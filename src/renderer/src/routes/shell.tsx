@@ -58,6 +58,7 @@ export function VaultShell(): React.JSX.Element {
   const activeVaultName = vaultName(session?.vaultPath)
   const platform = usePlatform()
   const isMac = platform === 'darwin'
+  const isWindows = platform === 'win32'
 
   return (
     <div className="flex h-svh flex-col bg-sidebar">
@@ -88,6 +89,13 @@ export function VaultShell(): React.JSX.Element {
         <div className="flex min-w-0 flex-1 items-center gap-2 px-4">
           <HeaderBreadcrumb categories={categories} />
         </div>
+        <div
+          id="naivault-header-right-slot"
+          className={cn(
+            'app-no-drag ml-auto flex shrink-0 items-center gap-2',
+            isWindows ? 'pr-[9rem]' : 'pr-3'
+          )}
+        />
       </header>
       <SidebarProvider className="min-h-0 flex-1">
         <Sidebar collapsible="none" className="border-r border-sidebar-border">

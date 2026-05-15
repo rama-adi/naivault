@@ -350,7 +350,8 @@ describe('renderer gallery grid', () => {
     await user.click(await screen.findByText('Delete'))
     await waitFor(() => expect(screen.getByText('0 selected')).toBeInTheDocument())
 
-    await user.click(screen.getByRole('combobox', { name: 'Sort images' }))
+    await user.click(screen.getByRole('button', { name: 'Filter images' }))
+    await user.click(await screen.findByRole('combobox', { name: 'Sort images' }))
     await user.click(await screen.findByRole('option', { name: 'Caption A-Z' }))
     expect((await screen.findAllByText('Caption A-Z')).length).toBeGreaterThan(0)
     await waitFor(() =>
@@ -361,15 +362,15 @@ describe('renderer gallery grid', () => {
       )
     )
 
-    await user.click(screen.getByRole('button', { name: 'Categories' }))
+    await user.click(await screen.findByRole('button', { name: 'Categories' }))
     await user.click(await screen.findByRole('menuitemcheckbox', { name: 'Favorites' }))
     await user.keyboard('{Escape}')
-    await user.click(screen.getByRole('combobox', { name: 'Category mode' }))
+    await user.click(await screen.findByRole('combobox', { name: 'Category mode' }))
     await user.click(await screen.findByRole('option', { name: 'In selected any' }))
     expect((await screen.findAllByText('In selected any')).length).toBeGreaterThan(0)
     expect(screen.getAllByText('Favorites').length).toBeGreaterThan(0)
 
-    await user.click(screen.getByRole('button', { name: 'Reset' }))
+    await user.click(await screen.findByRole('button', { name: 'Reset' }))
     expect(screen.queryByText('In selected any')).not.toBeInTheDocument()
   })
 

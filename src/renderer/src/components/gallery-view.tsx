@@ -10,6 +10,8 @@ import {
   InfoIcon,
   Loader2Icon,
   MoreHorizontalIcon,
+  PanelRightCloseIcon,
+  PanelRightOpenIcon,
   PlusIcon,
   SearchIcon,
   TagsIcon,
@@ -26,6 +28,7 @@ import {
   useRef,
   useState
 } from 'react'
+import { createPortal } from 'react-dom'
 import { toast } from 'sonner'
 import type {
   Category,
@@ -84,6 +87,7 @@ import {
   EmptyTitle
 } from './ui/empty'
 import { Input } from './ui/input'
+import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from './ui/resizable'
 import {
   Select,
@@ -510,11 +514,16 @@ export function GalleryView({
 
   const galleryBody = (
     <>
+      <GalleryHeaderControls
+        mode={mode}
+        setMode={setMode}
+        onInspect={() => setInspectorOpen((open) => !open)}
+        inspectorDisabled={selectedIds.size === 0}
+        inspectorOpen={inspectorOpen}
+      />
       <GalleryToolbar
         title={title}
         titleBadge={titleBadge}
-        mode={mode}
-        setMode={setMode}
         search={search}
         setSearch={setSearch}
         selectedCount={selectedIds.size}
@@ -524,7 +533,6 @@ export function GalleryView({
         onCopy={() => void copySelection()}
         onDelete={requestDelete}
         onAssign={(nextCategoryId) => void assignSelection(nextCategoryId)}
-        onInspect={() => setInspectorOpen((open) => !open)}
         filters={filters}
         setFilters={setFilters}
         hasActiveFilters={hasActiveFilters(filters)}
@@ -742,8 +750,6 @@ function InfiniteSentinel({
 function GalleryToolbar({
   title,
   titleBadge,
-  mode,
-  setMode,
   search,
   setSearch,
   selectedCount,
@@ -753,15 +759,12 @@ function GalleryToolbar({
   onCopy,
   onDelete,
   onAssign,
-  onInspect,
   filters,
   setFilters,
   hasActiveFilters
 }: {
   title: string
   titleBadge?: ReactNode
-  mode: GalleryMode
-  setMode: (mode: GalleryMode) => void
   search: string
   setSearch: (search: string) => void
   selectedCount: number
@@ -771,16 +774,17 @@ function GalleryToolbar({
   onCopy: () => void
   onDelete: () => void
   onAssign: (categoryId: string) => void
-  onInspect: () => void
   filters: GalleryFilters
   setFilters: (filters: GalleryFilters) => void
   hasActiveFilters: boolean
 }): React.JSX.Element {
   const updateFilters = (patch: Partial<GalleryFilters>): void =>
     setFilters({ ...filters, ...patch })
+  const activeFilterCount = countActiveFilters(filters)
+  const hasAnyActive = hasActiveFilters || Boolean(search.trim())
 
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
@@ -806,41 +810,41 @@ function GalleryToolbar({
               aria-label="Search captions"
             />
           </div>
-          <ToggleGroup
-            type="single"
-            value={mode}
-            onValueChange={(value) => value && setMode(value as GalleryMode)}
-            variant="outline"
-            size="sm"
-            aria-label="Gallery mode"
-          >
-            <ToggleGroupItem value="grid" aria-label="Grid mode">
-              <Grid2X2Icon data-icon="inline-start" />
-              Grid
-            </ToggleGroupItem>
-            <ToggleGroupItem value="gallery" aria-label="Gallery mode">
-              <ImageIcon data-icon="inline-start" />
-              Gallery
-            </ToggleGroupItem>
-          </ToggleGroup>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={onInspect}
-                  disabled={selectedCount === 0}
-                >
-                  <InfoIcon data-icon="inline-start" />
-                  Inspector
-                </Button>
-              </span>
-            </TooltipTrigger>
-            <TooltipContent>
-              {selectedCount === 0 ? 'Select an image to inspect' : 'Toggle inspector'}
-            </TooltipContent>
-          </Tooltip>
+          <Popover>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <PopoverTrigger asChild>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    aria-label="Filter images"
+                    data-active={activeFilterCount > 0 ? 'true' : undefined}
+                  >
+                    <FilterIcon data-icon="inline-start" />
+                    Filters
+                    {activeFilterCount > 0 && (
+                      <Badge variant="secondary" className="ml-1 h-5 px-1.5 text-[10px]">
+                        {activeFilterCount}
+                      </Badge>
+                    )}
+                  </Button>
+                </PopoverTrigger>
+              </TooltipTrigger>
+              <TooltipContent>Filter and sort</TooltipContent>
+            </Tooltip>
+            <PopoverContent align="end" className="w-80">
+              <FilterPopoverContent
+                filters={filters}
+                categories={categories}
+                hasAnyActive={hasAnyActive}
+                updateFilters={updateFilters}
+                onReset={() => {
+                  setSearch('')
+                  setFilters(defaultFilters)
+                }}
+              />
+            </PopoverContent>
+          </Popover>
           <DropdownMenu>
             <Tooltip>
               <TooltipTrigger asChild>
@@ -863,13 +867,51 @@ function GalleryToolbar({
           </DropdownMenu>
         </div>
       </div>
-      <div className="flex flex-wrap items-center gap-2">
-        <FilterIcon className="text-muted-foreground" />
+      <ActiveFilterBadges
+        filters={filters}
+        categories={categories}
+        search={search}
+        onClearSearch={() => setSearch('')}
+        onPatchFilters={updateFilters}
+        onRemoveCategory={(removeId) =>
+          updateFilters({
+            categoryIds: filters.categoryIds.filter((id) => id !== removeId)
+          })
+        }
+      />
+    </div>
+  )
+}
+
+function FilterPopoverContent({
+  filters,
+  categories,
+  hasAnyActive,
+  updateFilters,
+  onReset
+}: {
+  filters: GalleryFilters
+  categories: Category[]
+  hasAnyActive: boolean
+  updateFilters: (patch: Partial<GalleryFilters>) => void
+  onReset: () => void
+}): React.JSX.Element {
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-center justify-between">
+        <p className="text-sm font-semibold">Filters</p>
+        {hasAnyActive && (
+          <Button variant="ghost" size="sm" className="h-7 px-2" onClick={onReset}>
+            Reset
+          </Button>
+        )}
+      </div>
+      <FilterField label="Sort">
         <Select
           value={filters.sort}
           onValueChange={(sort) => updateFilters({ sort: sort as GalleryFilters['sort'] })}
         >
-          <SelectTrigger size="sm" aria-label="Sort images">
+          <SelectTrigger size="sm" aria-label="Sort images" className="w-full">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -881,13 +923,15 @@ function GalleryToolbar({
             </SelectGroup>
           </SelectContent>
         </Select>
+      </FilterField>
+      <FilterField label="Created within">
         <Select
           value={filters.createdWithin}
           onValueChange={(createdWithin) =>
             updateFilters({ createdWithin: createdWithin as GalleryFilters['createdWithin'] })
           }
         >
-          <SelectTrigger size="sm" aria-label="Created within">
+          <SelectTrigger size="sm" aria-label="Created within" className="w-full">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -900,13 +944,15 @@ function GalleryToolbar({
             </SelectGroup>
           </SelectContent>
         </Select>
+      </FilterField>
+      <FilterField label="Category filter">
         <Select
           value={filters.categoryMode}
           onValueChange={(categoryMode) =>
             updateFilters({ categoryMode: categoryMode as GalleryFilters['categoryMode'] })
           }
         >
-          <SelectTrigger size="sm" aria-label="Category mode">
+          <SelectTrigger size="sm" aria-label="Category mode" className="w-full">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -919,38 +965,110 @@ function GalleryToolbar({
             </SelectGroup>
           </SelectContent>
         </Select>
+      </FilterField>
+      <FilterField label="Categories">
         <CategoryFilterMenu
           categories={categories}
           selectedIds={filters.categoryIds}
           onChange={(categoryIds) => updateFilters({ categoryIds })}
         />
-        {(hasActiveFilters || search.trim()) && (
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => {
-              setSearch('')
-              setFilters(defaultFilters)
-            }}
-          >
-            Reset
-          </Button>
-        )}
-        <ActiveFilterBadges
-          filters={filters}
-          categories={categories}
-          search={search}
-          onClearSearch={() => setSearch('')}
-          onPatchFilters={updateFilters}
-          onRemoveCategory={(removeId) =>
-            updateFilters({
-              categoryIds: filters.categoryIds.filter((id) => id !== removeId)
-            })
-          }
-        />
-      </div>
+      </FilterField>
     </div>
   )
+}
+
+function FilterField({
+  label,
+  children
+}: {
+  label: string
+  children: React.ReactNode
+}): React.JSX.Element {
+  return (
+    <div className="flex flex-col gap-1.5">
+      <span className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+        {label}
+      </span>
+      {children}
+    </div>
+  )
+}
+
+function GalleryHeaderControls({
+  mode,
+  setMode,
+  onInspect,
+  inspectorDisabled,
+  inspectorOpen
+}: {
+  mode: GalleryMode
+  setMode: (mode: GalleryMode) => void
+  onInspect: () => void
+  inspectorDisabled: boolean
+  inspectorOpen: boolean
+}): React.JSX.Element | null {
+  const container = typeof document === 'undefined'
+    ? null
+    : document.getElementById('naivault-header-right-slot')
+  if (!container) return null
+  const InspectorToggleIcon = inspectorOpen ? PanelRightCloseIcon : PanelRightOpenIcon
+  return createPortal(
+    <>
+      <ToggleGroup
+        type="single"
+        value={mode}
+        onValueChange={(value) => value && setMode(value as GalleryMode)}
+        variant="outline"
+        size="sm"
+        aria-label="Gallery mode"
+        className="h-8"
+      >
+        <ToggleGroupItem value="grid" aria-label="Grid mode">
+          <Grid2X2Icon data-icon="inline-start" />
+          Grid
+        </ToggleGroupItem>
+        <ToggleGroupItem value="gallery" aria-label="Gallery mode">
+          <ImageIcon data-icon="inline-start" />
+          Gallery
+        </ToggleGroupItem>
+      </ToggleGroup>
+      <div
+        aria-hidden
+        role="separator"
+        className="my-auto h-6 w-px shrink-0 bg-sidebar-border"
+      />
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span>
+            <Button
+              variant={inspectorOpen ? 'secondary' : 'ghost'}
+              size="sm"
+              onClick={onInspect}
+              disabled={inspectorDisabled}
+              aria-pressed={inspectorOpen}
+              aria-label="Inspector"
+            >
+              <InspectorToggleIcon data-icon="inline-start" />
+              Inspector
+            </Button>
+          </span>
+        </TooltipTrigger>
+        <TooltipContent>
+          {inspectorDisabled ? 'Select an image to inspect' : 'Toggle inspector'}
+        </TooltipContent>
+      </Tooltip>
+    </>,
+    container
+  )
+}
+
+function countActiveFilters(filters: GalleryFilters): number {
+  let count = 0
+  if (filters.sort !== defaultFilters.sort) count += 1
+  if (filters.createdWithin !== defaultFilters.createdWithin) count += 1
+  if (filters.categoryMode !== defaultFilters.categoryMode) count += 1
+  if (filters.categoryIds.length > 0) count += filters.categoryIds.length
+  return count
 }
 
 function GalleryActionsMenu({

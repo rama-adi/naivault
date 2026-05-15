@@ -5,3 +5,14 @@ out
 .eslintcache
 *.log*
 NaiVaultSwift
+*.naivl
+!tests/fixtures/swift-vaults/*.naivl
+test-results/
+
+# GoalBuddy local board output
+**/.goalbuddy-board/
+
+# Rust/native build output
+target/
+native/**/target/
+native/**/*.node

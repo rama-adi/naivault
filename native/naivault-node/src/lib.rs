@@ -1,0 +1,443 @@
+#![forbid(unsafe_op_in_unsafe_fn)]
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use napi::bindgen_prelude::Buffer;
+use napi::{Error, Result, Status};
+use napi_derive::napi;
+use rusqlite::Connection;
+use serde::Deserialize;
+
+mod crypto;
+mod error;
+mod metadata;
+mod schema;
+mod store;
+
+use error::StoreError;
+use metadata::ImageInput;
+use store::{LockMode, VaultStore};
+
+#[napi]
+pub struct NativeVaultStore {
+    inner: Mutex<Option<VaultStore>>,
+}
+
+#[napi]
+impl NativeVaultStore {
+    #[napi(factory)]
+    pub fn create_vault(
+        vault_path: String,
+        lock_mode: String,
+        password: Option<String>,
+    ) -> Result<Self> {
+        let mode = parse_lock_mode(&lock_mode)?;
+        let conn = Connection::open(vault_path).map_err(map_db_open_error)?;
+        let store = VaultStore::create(conn, mode, password.as_deref()).map_err(map_store_error)?;
+        Ok(Self {
+            inner: Mutex::new(Some(store)),
+        })
+    }
+
+    #[napi(factory)]
+    pub fn open_vault(vault_path: String, password: Option<String>) -> Result<Self> {
+        if !Path::new(&vault_path).exists() {
+            return Err(code_error("missing_file", "vault file does not exist"));
+        }
+        let conn = Connection::open(vault_path).map_err(map_db_open_error)?;
+        let store = VaultStore::unlock(conn, password.as_deref()).map_err(map_store_error)?;
+        Ok(Self {
+            inner: Mutex::new(Some(store)),
+        })
+    }
+
+    #[napi]
+    pub fn close(&self) -> Result<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| code_error("native_failure", "vault mutex poisoned"))?;
+        *guard = None;
+        Ok(())
+    }
+
+    #[napi]
+    pub fn load_thumbnail_page(
+        &self,
+        limit: u32,
+        offset: u32,
+        category_id: Option<String>,
+    ) -> Result<NativeThumbnailPage> {
+        let page = self.with_store(|store| match category_id {
+            Some(category_id) => {
+                store.load_thumbnails_by_category_id(&category_id, limit as usize, offset as usize)
+            }
+            None => store.load_thumbnails(limit as usize, offset as usize),
+        })?;
+
+        let value = serde_json::to_value(page)
+            .map_err(|error| code_error("native_failure", error.to_string()))?;
+        let page: StoreThumbnailPage = serde_json::from_value(value)
+            .map_err(|error| code_error("native_failure", error.to_string()))?;
+
+        let mut items = Vec::with_capacity(page.items.len());
+        for item in page.items {
+            let thumbnail = BASE64
+                .decode(item.thumbnail_base64)
+                .map_err(|error| code_error("native_failure", error.to_string()))?;
+            items.push(NativeThumbnail {
+                id: item.id,
+                thumbnail: Buffer::from(thumbnail),
+                created_at: item.created_at,
+                captions: item
+                    .captions
+                    .into_iter()
+                    .map(|caption| NativeCaption {
+                        id: caption.id,
+                        text: caption.text,
+                        caption_type: caption.caption_type,
+                    })
+                    .collect(),
+                categories: item
+                    .categories
+                    .into_iter()
+                    .map(|category| NativeCategory {
+                        id: category.id,
+                        title: category.title,
+                    })
+                    .collect(),
+            });
+        }
+
+        Ok(NativeThumbnailPage {
+            items,
+            total: page.total as u32,
+            next_offset: page.next_offset.map(|value| value as u32),
+        })
+    }
+
+    #[napi]
+    pub fn load_captions(&self) -> Result<Vec<NativeCaption>> {
+        let captions = self.with_store(|store| store.load_captions())?;
+        let value = serde_json::to_value(captions)
+            .map_err(|error| code_error("native_failure", error.to_string()))?;
+        let captions: Vec<StoreCaption> = serde_json::from_value(value)
+            .map_err(|error| code_error("native_failure", error.to_string()))?;
+        Ok(captions
+            .into_iter()
+            .map(|caption| NativeCaption {
+                id: caption.id,
+                text: caption.text,
+                caption_type: caption.caption_type,
+            })
+            .collect())
+    }
+
+    #[napi]
+    pub fn load_categories(&self) -> Result<Vec<NativeCategory>> {
+        let categories = self.with_store(|store| store.load_categories())?;
+        let value = serde_json::to_value(categories)
+            .map_err(|error| code_error("native_failure", error.to_string()))?;
+        let categories: Vec<StoreCategory> = serde_json::from_value(value)
+            .map_err(|error| code_error("native_failure", error.to_string()))?;
+        Ok(categories
+            .into_iter()
+            .map(|category| NativeCategory {
+                id: category.id,
+                title: category.title,
+            })
+            .collect())
+    }
+
+    #[napi]
+    pub fn load_full_image(&self, image_id: String) -> Result<NativeFullImage> {
+        let (mime_type, data, _created_at) =
+            self.with_store(|store| store.load_full_image_bytes(&image_id))?;
+        Ok(NativeFullImage {
+            image_id,
+            mime_type,
+            data: Buffer::from(data),
+        })
+    }
+
+    #[napi]
+    pub fn insert_image(
+        &self,
+        image_id: Option<String>,
+        metadata_comment_json: String,
+        image_type: String,
+        image: Buffer,
+        thumbnail: Buffer,
+        created_at: Option<i64>,
+    ) -> Result<String> {
+        self.with_store(|store| {
+            store.insert_image(ImageInput {
+                id: image_id.as_deref(),
+                metadata_comment_json: &metadata_comment_json,
+                image_type: &image_type,
+                image_bytes: image.as_ref(),
+                thumbnail_bytes: thumbnail.as_ref(),
+                created_at,
+            })
+        })
+    }
+
+    #[napi]
+    pub fn delete_image(&self, image_id: String) -> Result<bool> {
+        self.with_store(|store| store.delete_image(&image_id))
+    }
+
+    #[napi]
+    pub fn add_category(&self, title: String) -> Result<String> {
+        self.with_store(|store| store.add_category(&title))
+    }
+
+    #[napi]
+    pub fn delete_category(&self, category_id: String) -> Result<bool> {
+        self.with_store(|store| store.delete_category(&category_id))
+    }
+
+    #[napi]
+    pub fn assign_category(&self, image_id: String, category_id: String) -> Result<bool> {
+        self.with_store(|store| store.assign_image_to_category(&image_id, &category_id))?;
+        Ok(true)
+    }
+}
+
+impl NativeVaultStore {
+    fn with_store<T>(
+        &self,
+        action: impl FnOnce(&VaultStore) -> std::result::Result<T, StoreError>,
+    ) -> Result<T> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| code_error("native_failure", "vault mutex poisoned"))?;
+        let store = guard
+            .as_ref()
+            .ok_or_else(|| code_error("closed_session", "vault session is closed"))?;
+        action(store).map_err(map_store_error)
+    }
+}
+
+#[napi(object)]
+pub struct NativeCaption {
+    pub id: String,
+    pub text: String,
+    pub caption_type: String,
+}
+
+#[napi(object)]
+pub struct NativeCategory {
+    pub id: String,
+    pub title: String,
+}
+
+#[napi(object)]
+pub struct NativeThumbnail {
+    pub id: String,
+    pub thumbnail: Buffer,
+    pub created_at: i64,
+    pub captions: Vec<NativeCaption>,
+    pub categories: Vec<NativeCategory>,
+}
+
+#[napi(object)]
+pub struct NativeThumbnailPage {
+    pub items: Vec<NativeThumbnail>,
+    pub total: u32,
+    pub next_offset: Option<u32>,
+}
+
+#[napi(object)]
+pub struct NativeFullImage {
+    pub image_id: String,
+    pub mime_type: String,
+    pub data: Buffer,
+}
+
+#[derive(Deserialize)]
+struct StoreCaption {
+    id: String,
+    text: String,
+    caption_type: String,
+}
+
+#[derive(Deserialize)]
+struct StoreCategory {
+    id: String,
+    title: String,
+}
+
+#[derive(Deserialize)]
+struct StoreThumbnail {
+    id: String,
+    thumbnail_base64: String,
+    created_at: i64,
+    captions: Vec<StoreCaption>,
+    categories: Vec<StoreCategory>,
+}
+
+#[derive(Deserialize)]
+struct StoreThumbnailPage {
+    items: Vec<StoreThumbnail>,
+    total: usize,
+    next_offset: Option<usize>,
+}
+
+fn parse_lock_mode(value: &str) -> Result<LockMode> {
+    match value {
+        "open" => Ok(LockMode::Open),
+        "password" => Ok(LockMode::MasterPassword),
+        _ => Err(code_error("invalid_vault", "invalid lock mode")),
+    }
+}
+
+fn map_db_open_error(error: rusqlite::Error) -> Error {
+    code_error("invalid_vault", format!("open db failed: {error}"))
+}
+
+fn map_store_error(error: StoreError) -> Error {
+    match error {
+        StoreError::MissingPassword => {
+            code_error("missing_password", "master password is required")
+        }
+        StoreError::UnexpectedPassword | StoreError::PasswordNotExpected => {
+            code_error("unexpected_password", "password was not expected")
+        }
+        StoreError::Crypto => code_error("wrong_password", "password was incorrect"),
+        StoreError::InvalidMetadata(message) => code_error("invalid_vault", message),
+        StoreError::Db(error) => code_error("native_failure", error.to_string()),
+        StoreError::Serde(error) => code_error("native_failure", error.to_string()),
+    }
+}
+
+fn code_error(code: &str, message: impl Into<String>) -> Error {
+    Error::new(
+        Status::GenericFailure,
+        format!("{code}: {}", message.into()),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn metadata() -> String {
+        serde_json::json!({
+            "prompt": "fallback prompt",
+            "prompt_structure": {
+                "caption": {
+                    "base_caption": "cat, blue sky",
+                    "char_captions": [{ "char_caption": "white dress" }]
+                }
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn create_open_password_failure_and_close() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("vault.naivl");
+        let vault = NativeVaultStore::create_vault(
+            path.to_string_lossy().to_string(),
+            "password".to_string(),
+            Some("secret".to_string()),
+        )
+        .unwrap();
+        vault.close().unwrap();
+
+        let error = match NativeVaultStore::open_vault(
+            path.to_string_lossy().to_string(),
+            Some("wrong".to_string()),
+        ) {
+            Ok(_) => panic!("wrong password unexpectedly opened vault"),
+            Err(error) => error,
+        };
+        assert!(error.reason.starts_with("wrong_password:"));
+
+        let reopened = NativeVaultStore::open_vault(
+            path.to_string_lossy().to_string(),
+            Some("secret".to_string()),
+        )
+        .unwrap();
+        reopened.close().unwrap();
+        let error = match reopened.load_captions() {
+            Ok(_) => panic!("closed vault unexpectedly loaded captions"),
+            Err(error) => error,
+        };
+        assert!(error.reason.starts_with("closed_session:"));
+    }
+
+    #[test]
+    fn insert_load_delete_image_and_categories() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("vault.naivl");
+        let vault = NativeVaultStore::create_vault(
+            path.to_string_lossy().to_string(),
+            "open".to_string(),
+            None,
+        )
+        .unwrap();
+
+        let image_id = vault
+            .insert_image(
+                Some("image-1".to_string()),
+                metadata(),
+                "image/png".to_string(),
+                Buffer::from(vec![1, 2, 3, 4]),
+                Buffer::from(vec![9, 8, 7]),
+                Some(10),
+            )
+            .unwrap();
+        assert_eq!(image_id, "image-1");
+
+        let category_id = vault.add_category("Favorites".to_string()).unwrap();
+        assert!(
+            vault
+                .assign_category(image_id.clone(), category_id.clone())
+                .unwrap()
+        );
+
+        let page = vault.load_thumbnail_page(1, 0, None).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].thumbnail.as_ref(), &[9, 8, 7]);
+        assert_eq!(page.items[0].captions.len(), 3);
+        assert_eq!(page.items[0].categories[0].title, "Favorites");
+
+        let category_page = vault
+            .load_thumbnail_page(10, 0, Some(category_id.clone()))
+            .unwrap();
+        assert_eq!(category_page.items.len(), 1);
+
+        let full = vault.load_full_image(image_id.clone()).unwrap();
+        assert_eq!(full.mime_type, "image/png");
+        assert_eq!(full.data.as_ref(), &[1, 2, 3, 4]);
+
+        let captions = vault.load_captions().unwrap();
+        assert!(captions.iter().any(|caption| caption.text == "cat"));
+
+        assert!(vault.delete_category(category_id).unwrap());
+        assert!(vault.load_categories().unwrap().is_empty());
+        assert!(vault.delete_image(image_id).unwrap());
+        assert_eq!(vault.load_thumbnail_page(10, 0, None).unwrap().total, 0);
+    }
+
+    #[test]
+    fn missing_file_maps_to_stable_code() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("missing.naivl");
+        let error = match NativeVaultStore::open_vault(path.to_string_lossy().to_string(), None) {
+            Ok(_) => panic!("missing file unexpectedly opened vault"),
+            Err(error) => error,
+        };
+        assert!(error.reason.starts_with("missing_file:"));
+        assert!(!std::fs::exists(path).unwrap());
+    }
+}

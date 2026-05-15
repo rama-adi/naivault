@@ -1,0 +1,14 @@
+{
+  "name": "@naivault/native",
+  "version": "0.1.0",
+  "main": "index.js",
+  "scripts": {
+    "build": "pnpm --dir ../.. native:build"
+  },
+  "napi": {
+    "name": "naivault_node",
+    "triples": {
+      "defaults": true
+    }
+  }
+}

@@ -1,0 +1,163 @@
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::error::StoreError;
+
+pub fn initialize_schema(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(
+        "
+        PRAGMA foreign_keys = ON;
+
+        CREATE TABLE IF NOT EXISTS vault_metadata (
+            key TEXT PRIMARY KEY,
+            value BLOB NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS images (
+            id TEXT PRIMARY KEY,
+            base_caption BLOB NOT NULL,
+            charas_caption BLOB NOT NULL,
+            type TEXT NOT NULL,
+            image BLOB NOT NULL,
+            thumbnail BLOB NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS captions (
+            id TEXT PRIMARY KEY,
+            text BLOB NOT NULL,
+            type TEXT NOT NULL,
+            parent_id TEXT NULL REFERENCES captions(id) ON DELETE SET NULL,
+            lookup_hash BLOB NOT NULL UNIQUE,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS image_captions (
+            image_id TEXT NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+            caption_id TEXT NOT NULL REFERENCES captions(id) ON DELETE CASCADE,
+            chara_idx INTEGER NULL,
+            PRIMARY KEY (image_id, caption_id, chara_idx)
+        );
+
+        CREATE TABLE IF NOT EXISTS categories (
+            id TEXT PRIMARY KEY,
+            title BLOB NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS category_images (
+            image_id TEXT NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+            category_id TEXT NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+            PRIMARY KEY (image_id, category_id)
+        );
+        ",
+    )?;
+
+    migrate_add_created_at_columns(conn)?;
+    conn.execute_batch(
+        "
+        CREATE INDEX IF NOT EXISTS idx_images_created_at ON images(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_images_created_at_id ON images(created_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_captions_created_at ON captions(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_categories_created_at ON categories(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_category_images_category_id_image_id ON category_images(category_id, image_id);
+        ",
+    )?;
+    Ok(())
+}
+
+fn migrate_add_created_at_columns(conn: &Connection) -> Result<(), StoreError> {
+    ensure_column(
+        conn,
+        "images",
+        "created_at",
+        "ALTER TABLE images ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "captions",
+        "created_at",
+        "ALTER TABLE captions ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "categories",
+        "created_at",
+        "ALTER TABLE categories ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
+    )?;
+
+    conn.execute(
+        "UPDATE images SET created_at = CAST(strftime('%s','now') AS INTEGER) WHERE created_at = 0",
+        [],
+    )?;
+    conn.execute(
+        "UPDATE captions SET created_at = CAST(strftime('%s','now') AS INTEGER) WHERE created_at = 0",
+        [],
+    )?;
+    conn.execute(
+        "UPDATE categories SET created_at = CAST(strftime('%s','now') AS INTEGER) WHERE created_at = 0",
+        [],
+    )?;
+    Ok(())
+}
+
+fn ensure_column(
+    conn: &Connection,
+    table_name: &str,
+    column_name: &str,
+    alter_sql: &str,
+) -> Result<(), StoreError> {
+    let pragma = format!("PRAGMA table_info({table_name})");
+    let mut stmt = conn.prepare(&pragma)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column_name {
+            return Ok(());
+        }
+    }
+    conn.execute(alter_sql, [])?;
+    Ok(())
+}
+
+pub fn set_meta(conn: &Connection, key: &str, value: &[u8]) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO vault_metadata (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+pub fn get_meta(conn: &Connection, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
+    let result = conn
+        .query_row(
+            "SELECT value FROM vault_metadata WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(result)
+}
+
+pub fn read_u32_meta(conn: &Connection, key: &str) -> Result<u32, StoreError> {
+    let bytes = get_meta(conn, key)?.ok_or(StoreError::InvalidMetadata("kdf field missing"))?;
+    if bytes.len() != 4 {
+        return Err(StoreError::InvalidMetadata("kdf field length"));
+    }
+    let mut arr = [0_u8; 4];
+    arr.copy_from_slice(&bytes);
+    Ok(u32::from_le_bytes(arr))
+}
+
+pub fn read_fixed_meta<const LEN: usize>(
+    conn: &Connection,
+    key: &str,
+) -> Result<[u8; LEN], StoreError> {
+    let bytes = get_meta(conn, key)?.ok_or(StoreError::InvalidMetadata("field missing"))?;
+    if bytes.len() != LEN {
+        return Err(StoreError::InvalidMetadata("field length"));
+    }
+    let mut out = [0_u8; LEN];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}

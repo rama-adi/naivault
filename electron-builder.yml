@@ -9,7 +9,11 @@ files:
   - '!{.eslintcache,eslint.config.mjs,.prettierignore,.prettierrc.yaml,dev-app-update.yml,CHANGELOG.md,README.md}'
   - '!{.env,.env.*,.npmrc,pnpm-lock.yaml}'
   - '!{tsconfig.json,tsconfig.node.json,tsconfig.web.json}'
+  - '!native/naivault-node/Cargo.*'
+  - '!native/naivault-node/src/**'
+  - '!native/naivault-node/target/**'
 asarUnpack:
+  - native/naivault-node/*.node
   - resources/**
 win:
   executableName: naivault

@@ -1,0 +1,253 @@
+import { describe, expect, it, vi } from 'vitest'
+
+const electronMocks = vi.hoisted(() => ({
+  createFromBuffer: vi.fn(() => ({ nativeImage: true })),
+  writeImage: vi.fn(),
+  showOpenDialog: vi.fn(),
+  showSaveDialog: vi.fn()
+}))
+
+vi.mock('electron', () => ({
+  clipboard: { writeImage: electronMocks.writeImage },
+  dialog: {
+    showOpenDialog: electronMocks.showOpenDialog,
+    showSaveDialog: electronMocks.showSaveDialog
+  },
+  nativeImage: { createFromBuffer: electronMocks.createFromBuffer }
+}))
+
+import type { VaultBackend } from '../../src/main/naivault/backend'
+import { registerNaiVaultIpcHandlers } from '../../src/main/naivault/ipc'
+import type {
+  Caption,
+  Category,
+  FullImage,
+  FullImageRequest,
+  InsertImageRequest,
+  ImportPreview,
+  ImportPreviewRequest,
+  NovelAIMetadata,
+  ThumbnailPage,
+  VaultSession
+} from '../../src/shared'
+import { naivaultIpcChannels } from '../../src/shared'
+
+type RegisteredHandler = (_event: unknown, ...args: unknown[]) => Promise<unknown>
+
+function createIpcHarness(backend?: VaultBackend): Map<string, RegisteredHandler> {
+  const handlers = new Map<string, RegisteredHandler>()
+  registerNaiVaultIpcHandlers(
+    {
+      handle: (channel, handler) => {
+        handlers.set(channel, handler as RegisteredHandler)
+      }
+    },
+    backend
+  )
+  return handlers
+}
+
+function createBackend(session: VaultSession): VaultBackend {
+  return {
+    createVault: vi.fn(async (): Promise<VaultSession> => session),
+    openVault: vi.fn(async (): Promise<VaultSession> => session),
+    closeVault: vi.fn(async (): Promise<void> => undefined),
+    loadThumbnailPage: vi.fn(async (): Promise<ThumbnailPage> => {
+      return { items: [], limit: 50, offset: 0 }
+    }),
+    loadCaptions: vi.fn(async (): Promise<Caption[]> => []),
+    loadCategories: vi.fn(async (): Promise<Category[]> => []),
+    loadFullImage: vi.fn(async (request: FullImageRequest): Promise<FullImage> => {
+      return { imageId: request.imageId, mimeType: 'image/png', data: new Uint8Array() }
+    }),
+    loadImageMetadata: vi.fn(async (): Promise<NovelAIMetadata | null> => null),
+    insertImage: vi.fn(async (request: InsertImageRequest) => ({
+      imageId: request.imageId ?? 'inserted-image'
+    })),
+    deleteImage: vi.fn(async () => ({ deleted: true })),
+    addCategory: vi.fn(async () => ({ categoryId: 'category-1' })),
+    deleteCategory: vi.fn(async () => ({ deleted: true })),
+    assignCategory: vi.fn(async () => ({ assigned: true })),
+    previewImport: vi.fn(async (request: ImportPreviewRequest): Promise<ImportPreview> => {
+      return {
+        filePath: request.filePath,
+        fileName: 'sample.png',
+        metadata: null,
+        captions: [],
+        canImport: false
+      }
+    })
+  }
+}
+
+async function invoke<T>(
+  handlers: Map<string, RegisteredHandler>,
+  channel: string,
+  ...args: unknown[]
+): Promise<T> {
+  const handler = handlers.get(channel)
+  if (!handler) throw new Error(`Missing handler ${channel}`)
+  return (await handler({}, ...args)) as T
+}
+
+describe('NaiVault main IPC contract', () => {
+  it('registers the stable NaiVault channel surface', () => {
+    const handlers = createIpcHarness()
+
+    expect([...handlers.keys()].sort()).toEqual(Object.values(naivaultIpcChannels).sort())
+  })
+
+  it('normalizes placeholder backend calls as not_implemented', async () => {
+    const handlers = createIpcHarness()
+
+    await expect(
+      invoke(handlers, naivaultIpcChannels.openVault, { vaultPath: '/tmp/demo.naivl' })
+    ).resolves.toEqual({
+      ok: false,
+      error: {
+        code: 'not_implemented',
+        message: 'NaiVault backend operation is not implemented yet.'
+      }
+    })
+  })
+
+  it('keeps an explicit one-active-session lifecycle and rejects closed sessions', async () => {
+    const session: VaultSession = {
+      id: 'session-1',
+      vaultPath: '/tmp/demo.naivl',
+      lockMode: 'password',
+      openedAt: '2026-05-16T00:00:00.000Z'
+    }
+    const backend = createBackend(session)
+    const handlers = createIpcHarness(backend)
+
+    await expect(
+      invoke(handlers, naivaultIpcChannels.openVault, {
+        vaultPath: session.vaultPath,
+        password: 'pw'
+      })
+    ).resolves.toEqual({ ok: true, value: session })
+
+    await expect(invoke(handlers, naivaultIpcChannels.getSession)).resolves.toEqual({
+      ok: true,
+      value: session
+    })
+    await expect(
+      invoke(handlers, naivaultIpcChannels.loadThumbnailPage, {
+        sessionId: session.id,
+        limit: 50
+      })
+    ).resolves.toEqual({ ok: true, value: { items: [], limit: 50, offset: 0 } })
+    await expect(
+      invoke(handlers, naivaultIpcChannels.insertImage, {
+        sessionId: session.id,
+        metadataCommentJson: '{}',
+        imageType: 'image/png',
+        image: new Uint8Array([1]),
+        thumbnail: new Uint8Array([1])
+      })
+    ).resolves.toEqual({ ok: true, value: { imageId: 'inserted-image' } })
+    await expect(
+      invoke(handlers, naivaultIpcChannels.addCategory, {
+        sessionId: session.id,
+        title: 'Favorites'
+      })
+    ).resolves.toEqual({ ok: true, value: { categoryId: 'category-1' } })
+    await expect(
+      invoke(handlers, naivaultIpcChannels.closeVault, { sessionId: session.id })
+    ).resolves.toEqual({ ok: true, value: { closed: true } })
+    await expect(invoke(handlers, naivaultIpcChannels.getSession)).resolves.toEqual({
+      ok: true,
+      value: null
+    })
+    await expect(
+      invoke(handlers, naivaultIpcChannels.loadThumbnailPage, {
+        sessionId: session.id,
+        limit: 50
+      })
+    ).resolves.toEqual({
+      ok: false,
+      error: {
+        code: 'closed_session',
+        message: 'The vault session is closed.'
+      }
+    })
+  })
+
+  it('copies full-size image data through Electron clipboard', async () => {
+    const session: VaultSession = {
+      id: 'session-1',
+      vaultPath: '/tmp/demo.naivl',
+      lockMode: 'open',
+      openedAt: '2026-05-16T00:00:00.000Z'
+    }
+    const backend = createBackend(session)
+    const handlers = createIpcHarness(backend)
+
+    await invoke(handlers, naivaultIpcChannels.openVault, { vaultPath: session.vaultPath })
+    await expect(
+      invoke(handlers, naivaultIpcChannels.copyFullImage, {
+        sessionId: session.id,
+        imageId: 'image-1'
+      })
+    ).resolves.toEqual({ ok: true, value: { copied: true } })
+
+    expect(backend.loadFullImage).toHaveBeenCalledWith({
+      sessionId: session.id,
+      imageId: 'image-1'
+    })
+    expect(electronMocks.createFromBuffer).toHaveBeenCalledWith(expect.any(Buffer), {
+      width: undefined,
+      height: undefined
+    })
+    expect(electronMocks.writeImage).toHaveBeenCalledWith({ nativeImage: true })
+  })
+
+  it('selects create and open vault paths through native dialogs', async () => {
+    electronMocks.showSaveDialog.mockResolvedValueOnce({
+      canceled: false,
+      filePath: '/vaults/new.naivl'
+    })
+    electronMocks.showOpenDialog.mockResolvedValueOnce({
+      canceled: false,
+      filePaths: ['/vaults/existing.naivl']
+    })
+    const handlers = createIpcHarness()
+
+    await expect(invoke(handlers, naivaultIpcChannels.selectCreateVaultPath)).resolves.toEqual({
+      ok: true,
+      value: { vaultPath: '/vaults/new.naivl' }
+    })
+    await expect(invoke(handlers, naivaultIpcChannels.selectOpenVaultPath)).resolves.toEqual({
+      ok: true,
+      value: { vaultPath: '/vaults/existing.naivl' }
+    })
+
+    expect(electronMocks.showSaveDialog).toHaveBeenCalledWith({
+      title: 'Create NaiVault Vault',
+      defaultPath: 'naivault.naivl',
+      filters: [{ name: 'NaiVault vaults', extensions: ['naivl'] }],
+      properties: ['createDirectory', 'showOverwriteConfirmation']
+    })
+    expect(electronMocks.showOpenDialog).toHaveBeenCalledWith({
+      title: 'Open NaiVault Vault',
+      properties: ['openFile'],
+      filters: [{ name: 'NaiVault vaults', extensions: ['naivl'] }]
+    })
+  })
+
+  it('returns null vault paths when native dialogs are canceled', async () => {
+    electronMocks.showSaveDialog.mockResolvedValueOnce({ canceled: true })
+    electronMocks.showOpenDialog.mockResolvedValueOnce({ canceled: true, filePaths: [] })
+    const handlers = createIpcHarness()
+
+    await expect(invoke(handlers, naivaultIpcChannels.selectCreateVaultPath)).resolves.toEqual({
+      ok: true,
+      value: { vaultPath: null }
+    })
+    await expect(invoke(handlers, naivaultIpcChannels.selectOpenVaultPath)).resolves.toEqual({
+      ok: true,
+      value: { vaultPath: null }
+    })
+  })
+})

@@ -1,0 +1,317 @@
+/* @vitest-environment jsdom */
+import '@testing-library/jest-dom/vitest'
+import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import * as React from 'react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import App from '../../src/renderer/src/App'
+import { defaultVaultPath } from '../../src/renderer/src/lib/session-utils'
+import type { Category, NaiVaultApi, VaultSession } from '../../src/shared'
+
+const activeSession: VaultSession = {
+  id: 'session-1',
+  vaultPath: '/vaults/main.naivl',
+  lockMode: 'password',
+  openedAt: '2026-05-15T10:00:00.000Z'
+}
+
+interface Deferred<T> {
+  promise: Promise<T>
+  resolve: (value: T) => void
+  reject: (error: unknown) => void
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void
+  let reject!: (error: unknown) => void
+  const promise = new Promise<T>((nextResolve, nextReject) => {
+    resolve = nextResolve
+    reject = nextReject
+  })
+  return { promise, resolve, reject }
+}
+
+function installNaiVaultApi(overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
+  const api = {
+    createVault: vi.fn<NaiVaultApi['createVault']>(async () => activeSession),
+    openVault: vi.fn<NaiVaultApi['openVault']>(async () => activeSession),
+    closeVault: vi.fn<NaiVaultApi['closeVault']>(async () => ({ closed: true })),
+    getSession: vi.fn<NaiVaultApi['getSession']>(async () => null),
+    loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () => ({
+      items: [],
+      limit: 50,
+      offset: 0
+    })),
+    loadCaptions: vi.fn<NaiVaultApi['loadCaptions']>(async () => []),
+    loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => []),
+    loadFullImage: vi.fn<NaiVaultApi['loadFullImage']>(async () => ({
+      imageId: 'image-1',
+      mimeType: 'image/png',
+      data: new Uint8Array()
+    })),
+    loadImageMetadata: vi.fn<NaiVaultApi['loadImageMetadata']>(async () => null),
+    copyFullImage: vi.fn<NaiVaultApi['copyFullImage']>(async () => ({ copied: true })),
+    insertImage: vi.fn<NaiVaultApi['insertImage']>(async () => ({ imageId: 'image-1' })),
+    deleteImage: vi.fn<NaiVaultApi['deleteImage']>(async () => ({ deleted: true })),
+    addCategory: vi.fn<NaiVaultApi['addCategory']>(async () => ({ categoryId: 'category-1' })),
+    deleteCategory: vi.fn<NaiVaultApi['deleteCategory']>(async () => ({ deleted: true })),
+    assignCategory: vi.fn<NaiVaultApi['assignCategory']>(async () => ({ assigned: true })),
+    selectCreateVaultPath: vi.fn<NaiVaultApi['selectCreateVaultPath']>(async () => ({
+      vaultPath: null
+    })),
+    selectOpenVaultPath: vi.fn<NaiVaultApi['selectOpenVaultPath']>(async () => ({
+      vaultPath: null
+    })),
+    selectImportFile: vi.fn<NaiVaultApi['selectImportFile']>(async () => ({ filePath: null })),
+    previewImport: vi.fn<NaiVaultApi['previewImport']>(async (request) => ({
+      filePath: request.filePath,
+      fileName: request.filePath.split('/').at(-1) ?? request.filePath,
+      metadata: null,
+      captions: [],
+      canImport: false
+    })),
+    importImageFile: vi.fn<NaiVaultApi['importImageFile']>(async () => ({
+      imageId: 'image-1',
+      preview: {
+        filePath: '/tmp/image.png',
+        fileName: 'image.png',
+        metadata: { prompt: 'prompt', extra: {} },
+        captions: [],
+        canImport: true
+      }
+    })),
+    createBulkIngestFolder: vi.fn<NaiVaultApi['createBulkIngestFolder']>(async () => ({
+      folderPath: '/tmp/naivault-bulk-test',
+      uploadPath: '/tmp/naivault-bulk-test/UPLOAD IMAGES HERE'
+    })),
+    openBulkIngestFolder: vi.fn<NaiVaultApi['openBulkIngestFolder']>(async () => undefined),
+    scanBulkIngestFolder: vi.fn<NaiVaultApi['scanBulkIngestFolder']>(async (request) => ({
+      folderPath: request.folderPath,
+      rows: []
+    })),
+    cleanupBulkIngestFolder: vi.fn<NaiVaultApi['cleanupBulkIngestFolder']>(async () => ({
+      cleaned: true
+    })),
+    ...overrides
+  } satisfies NaiVaultApi
+
+  Object.defineProperty(window, 'naivault', {
+    configurable: true,
+    value: api
+  })
+
+  return api
+}
+
+function renderApp(route: string, overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
+  window.location.hash = route
+  const api = installNaiVaultApi(overrides)
+  render(React.createElement(App))
+  return api
+}
+
+beforeEach(() => {
+  Object.defineProperty(window, 'matchMedia', {
+    configurable: true,
+    value: vi.fn().mockImplementation((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn()
+    }))
+  })
+  window.HTMLElement.prototype.scrollIntoView = vi.fn()
+})
+
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+})
+
+describe('renderer shell route guards', () => {
+  it('redirects locked users away from unlocked routes', async () => {
+    renderApp('/items')
+
+    expect(await screen.findByRole('heading', { name: 'NaiVault' })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'All Items' })).not.toBeInTheDocument()
+    await waitFor(() => expect(window.location.hash).toBe('#/'))
+  })
+
+  it('redirects unlocked users away from locked routes', async () => {
+    renderApp('/open', {
+      getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession)
+    })
+
+    expect((await screen.findAllByText('All Items')).length).toBeGreaterThan(0)
+    expect(screen.queryByRole('button', { name: 'Unlock Vault' })).not.toBeInTheDocument()
+    await waitFor(() => expect(window.location.hash).toBe('#/items'))
+  })
+})
+
+describe('renderer shell create and open forms', () => {
+  it('validates password create requests and sends the expected payload', async () => {
+    const user = userEvent.setup()
+    const api = renderApp('/create')
+
+    const submitButton = await screen.findByRole('button', { name: 'Create and Unlock' })
+    expect(submitButton).toBeDisabled()
+
+    await user.clear(screen.getByLabelText('Vault file path'))
+    expect(submitButton).toBeDisabled()
+
+    await user.type(screen.getByLabelText('Vault file path'), '/vaults/new.naivl')
+    await user.type(screen.getByLabelText('Password'), 'hunter2')
+    await user.click(submitButton)
+
+    await waitFor(() =>
+      expect(api.createVault).toHaveBeenCalledWith({
+        vaultPath: '/vaults/new.naivl',
+        lockMode: 'password',
+        password: 'hunter2'
+      })
+    )
+    expect(await screen.findByRole('heading', { name: 'All Items' })).toBeInTheDocument()
+  })
+
+  it('sends open create requests without a password', async () => {
+    const user = userEvent.setup()
+    const api = renderApp('/create')
+
+    await screen.findByText('Create an open or password-protected `.naivl` vault.')
+    await user.click(screen.getByRole('button', { name: 'Open' }))
+    expect(screen.queryByLabelText('Password')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Create and Unlock' }))
+
+    await waitFor(() =>
+      expect(api.createVault).toHaveBeenCalledWith({
+        vaultPath: defaultVaultPath,
+        lockMode: 'open',
+        password: undefined
+      })
+    )
+  })
+
+  it('fills the create path from the native save dialog API', async () => {
+    const user = userEvent.setup()
+    const api = renderApp('/create', {
+      selectCreateVaultPath: vi.fn<NaiVaultApi['selectCreateVaultPath']>(async () => ({
+        vaultPath: '/vaults/dialog-created.naivl'
+      }))
+    })
+
+    await screen.findByText('Create an open or password-protected `.naivl` vault.')
+    await user.click(screen.getByRole('button', { name: 'Save As' }))
+
+    expect(await screen.findByDisplayValue('/vaults/dialog-created.naivl')).toBeInTheDocument()
+    expect(api.selectCreateVaultPath).toHaveBeenCalledOnce()
+  })
+
+  it('opens the default vault path when the open path field is empty', async () => {
+    const user = userEvent.setup()
+    const api = renderApp('/open')
+
+    const submitButton = await screen.findByRole('button', { name: 'Unlock Vault' })
+    expect(submitButton).toBeDisabled()
+
+    await user.clear(screen.getByLabelText('Vault file path'))
+    await user.type(screen.getByLabelText('Password'), 'hunter2')
+    await user.click(submitButton)
+
+    await waitFor(() =>
+      expect(api.openVault).toHaveBeenCalledWith({
+        vaultPath: defaultVaultPath,
+        password: 'hunter2'
+      })
+    )
+  })
+
+  it('fills the open path from the native open dialog API', async () => {
+    const user = userEvent.setup()
+    const api = renderApp('/open', {
+      selectOpenVaultPath: vi.fn<NaiVaultApi['selectOpenVaultPath']>(async () => ({
+        vaultPath: '/vaults/dialog-opened.naivl'
+      }))
+    })
+
+    await screen.findByText(
+      'Open an explicit `.naivl` file or use the default Documents vault path.'
+    )
+    await user.click(screen.getByRole('button', { name: 'Browse' }))
+
+    expect(await screen.findByDisplayValue('/vaults/dialog-opened.naivl')).toBeInTheDocument()
+    expect(api.selectOpenVaultPath).toHaveBeenCalledOnce()
+  })
+})
+
+describe('renderer shell category sidebar', () => {
+  it('shows category loading and empty states', async () => {
+    const categories = deferred<Category[]>()
+    renderApp('/items', {
+      getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
+      loadCategories: vi.fn<NaiVaultApi['loadCategories']>(() => categories.promise)
+    })
+
+    expect(await screen.findByRole('heading', { name: 'All Items' })).toBeInTheDocument()
+    await waitFor(() => expect(screen.getAllByLabelText('Loading categories')).toHaveLength(2))
+
+    categories.resolve([])
+    expect(await screen.findByText('No Categories')).toBeInTheDocument()
+  })
+
+  it('shows category errors', async () => {
+    renderApp('/items', {
+      getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
+      loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => {
+        throw new Error('category load failed')
+      })
+    })
+
+    expect(await screen.findByText('Unavailable')).toBeInTheDocument()
+  })
+
+  it('renders dynamic category links and counts', async () => {
+    renderApp('/items', {
+      getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
+      loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => [
+        { id: 'landscapes', title: 'Landscapes', imageCount: 12 },
+        { id: 'portraits', title: 'Portraits', imageCount: 3 }
+      ])
+    })
+
+    const landscapes = await screen.findByRole('link', { name: 'Landscapes' })
+    expect(landscapes).toHaveAttribute('href', '#/categories/landscapes')
+    expect(screen.getByText('12')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Portraits' })).toHaveAttribute(
+      'href',
+      '#/categories/portraits'
+    )
+  })
+})
+
+describe('renderer shell lock flow', () => {
+  it('clears renderer session and category state before returning to the locked splash', async () => {
+    const user = userEvent.setup()
+    const api = renderApp('/settings', {
+      getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
+      loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => [
+        { id: 'landscapes', title: 'Landscapes', imageCount: 12 }
+      ])
+    })
+
+    expect(await screen.findByRole('link', { name: 'Landscapes' })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Lock Vault' }))
+    expect(await screen.findByRole('heading', { name: 'Lock this vault?' })).toBeInTheDocument()
+
+    const lockButtons = screen.getAllByRole('button', { name: 'Lock Vault' })
+    await user.click(lockButtons.at(-1)!)
+
+    expect(await screen.findByRole('heading', { name: 'NaiVault' })).toBeInTheDocument()
+    expect(api.closeVault).toHaveBeenCalledWith({ sessionId: activeSession.id })
+    expect(screen.queryByRole('link', { name: 'Landscapes' })).not.toBeInTheDocument()
+    await waitFor(() => expect(window.location.hash).toBe('#/'))
+  })
+})

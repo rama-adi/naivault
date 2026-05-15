@@ -1,0 +1,449 @@
+/* @vitest-environment jsdom */
+import '@testing-library/jest-dom/vitest'
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import * as React from 'react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import App from '../../src/renderer/src/App'
+import type {
+  Category,
+  NaiVaultApi,
+  Thumbnail,
+  ThumbnailPage,
+  VaultSession
+} from '../../src/shared'
+
+const activeSession: VaultSession = {
+  id: 'session-1',
+  vaultPath: '/vaults/main.naivl',
+  lockMode: 'password',
+  openedAt: '2026-05-15T10:00:00.000Z'
+}
+
+interface Deferred<T> {
+  promise: Promise<T>
+  resolve: (value: T) => void
+  reject: (error: unknown) => void
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void
+  let reject!: (error: unknown) => void
+  const promise = new Promise<T>((nextResolve, nextReject) => {
+    resolve = nextResolve
+    reject = nextReject
+  })
+  return { promise, resolve, reject }
+}
+
+class ResizeObserverMock {
+  observe = vi.fn()
+  unobserve = vi.fn()
+  disconnect = vi.fn()
+}
+
+function installNaiVaultApi(overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
+  const api = {
+    createVault: vi.fn<NaiVaultApi['createVault']>(async () => activeSession),
+    openVault: vi.fn<NaiVaultApi['openVault']>(async () => activeSession),
+    closeVault: vi.fn<NaiVaultApi['closeVault']>(async () => ({ closed: true })),
+    getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
+    loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
+      page(Array.from({ length: 12 }, (_, index) => thumbnail(index)))
+    ),
+    loadCaptions: vi.fn<NaiVaultApi['loadCaptions']>(async () => []),
+    loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => []),
+    loadFullImage: vi.fn<NaiVaultApi['loadFullImage']>(async (request) => ({
+      imageId: request.imageId,
+      mimeType: 'image/png',
+      width: 1200,
+      height: 900,
+      data: new Uint8Array([137, 80, 78, 71])
+    })),
+    loadImageMetadata: vi.fn<NaiVaultApi['loadImageMetadata']>(async () => null),
+    copyFullImage: vi.fn<NaiVaultApi['copyFullImage']>(async () => ({ copied: true })),
+    insertImage: vi.fn<NaiVaultApi['insertImage']>(async () => ({ imageId: 'image-1' })),
+    deleteImage: vi.fn<NaiVaultApi['deleteImage']>(async () => ({ deleted: true })),
+    addCategory: vi.fn<NaiVaultApi['addCategory']>(async () => ({ categoryId: 'category-1' })),
+    deleteCategory: vi.fn<NaiVaultApi['deleteCategory']>(async () => ({ deleted: true })),
+    assignCategory: vi.fn<NaiVaultApi['assignCategory']>(async () => ({ assigned: true })),
+    selectImportFile: vi.fn<NaiVaultApi['selectImportFile']>(async () => ({ filePath: null })),
+    previewImport: vi.fn<NaiVaultApi['previewImport']>(async (request) => ({
+      filePath: request.filePath,
+      fileName: request.filePath.split('/').at(-1) ?? request.filePath,
+      metadata: null,
+      captions: [],
+      canImport: false
+    })),
+    importImageFile: vi.fn<NaiVaultApi['importImageFile']>(async () => ({
+      imageId: 'image-1',
+      preview: {
+        filePath: '/tmp/image.png',
+        fileName: 'image.png',
+        metadata: { prompt: 'prompt', extra: {} },
+        captions: [],
+        canImport: true
+      }
+    })),
+    createBulkIngestFolder: vi.fn<NaiVaultApi['createBulkIngestFolder']>(async () => ({
+      folderPath: '/tmp/naivault-bulk-test',
+      uploadPath: '/tmp/naivault-bulk-test/UPLOAD IMAGES HERE'
+    })),
+    openBulkIngestFolder: vi.fn<NaiVaultApi['openBulkIngestFolder']>(async () => undefined),
+    scanBulkIngestFolder: vi.fn<NaiVaultApi['scanBulkIngestFolder']>(async (request) => ({
+      folderPath: request.folderPath,
+      rows: []
+    })),
+    cleanupBulkIngestFolder: vi.fn<NaiVaultApi['cleanupBulkIngestFolder']>(async () => ({
+      cleaned: true
+    })),
+    ...overrides
+  } satisfies NaiVaultApi
+
+  Object.defineProperty(window, 'naivault', {
+    configurable: true,
+    value: api
+  })
+
+  return api
+}
+
+function renderApp(route = '/items', overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
+  window.location.hash = route
+  const api = installNaiVaultApi(overrides)
+  render(React.createElement(App))
+  return api
+}
+
+beforeEach(() => {
+  Object.defineProperty(window, 'matchMedia', {
+    configurable: true,
+    value: vi.fn().mockImplementation((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn()
+    }))
+  })
+  Object.defineProperty(window, 'ResizeObserver', {
+    configurable: true,
+    value: ResizeObserverMock
+  })
+  Object.defineProperty(globalThis, 'ResizeObserver', {
+    configurable: true,
+    value: ResizeObserverMock
+  })
+  window.HTMLElement.prototype.scrollIntoView = vi.fn()
+  window.HTMLElement.prototype.hasPointerCapture = vi.fn(() => false)
+  window.HTMLElement.prototype.releasePointerCapture = vi.fn()
+})
+
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+})
+
+describe('renderer gallery grid', () => {
+  it('renders a virtualized thumbnail grid without mounting every loaded item', async () => {
+    renderApp('/items', {
+      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
+        page(
+          Array.from({ length: 100 }, (_, index) => thumbnail(index)),
+          { total: 100 }
+        )
+      )
+    })
+
+    expect(await screen.findByRole('heading', { name: 'All Items' })).toBeInTheDocument()
+    expect(
+      await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
+    ).toBeInTheDocument()
+
+    await waitFor(() => {
+      const mountedTiles = screen.getAllByTestId('thumbnail-tile')
+      expect(mountedTiles.length).toBeGreaterThan(0)
+      expect(mountedTiles.length).toBeLessThan(100)
+    })
+  })
+
+  it('shows loading, empty, and no-match states', async () => {
+    const thumbnailPage = deferred<ThumbnailPage>()
+    renderApp('/items', {
+      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(() => thumbnailPage.promise)
+    })
+
+    expect(await screen.findAllByLabelText('Loading thumbnails')).toHaveLength(8)
+
+    thumbnailPage.resolve(page([], { total: 0 }))
+    expect(await screen.findByText('No images yet')).toBeInTheDocument()
+
+    cleanup()
+    const user = userEvent.setup()
+    renderApp('/items', {
+      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
+        page([thumbnail(1, 'visible prompt')], { total: 1 })
+      )
+    })
+
+    await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
+    await user.type(screen.getByLabelText('Search captions'), 'missing caption')
+    expect(await screen.findByText('No matches')).toBeInTheDocument()
+  })
+
+  it('renders filtered matches returned from outside the first thumbnail page', async () => {
+    const user = userEvent.setup()
+    const firstPageItems = Array.from({ length: 50 }, (_, index) =>
+      thumbnail(index, `first ${index}`)
+    )
+    const laterMatch = thumbnail(99, 'distant-match')
+    const api = renderApp('/items', {
+      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async (request) => {
+        if (request.filters?.search === 'distant-match') {
+          return page([laterMatch], { total: 1 })
+        }
+        return page(firstPageItems, { total: 51, nextOffset: 50 })
+      })
+    })
+
+    await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
+    expect(screen.queryByText('distant-match')).not.toBeInTheDocument()
+
+    await user.type(screen.getByLabelText('Search captions'), 'distant-match')
+
+    expect(await screen.findByText('distant-match')).toBeInTheDocument()
+    await waitFor(() =>
+      expect(api.loadThumbnailPage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          offset: 0,
+          filters: expect.objectContaining({ search: 'distant-match' })
+        })
+      )
+    )
+  })
+
+  it('passes the route category id into thumbnail page requests', async () => {
+    const categories: Category[] = [{ id: 'landscapes', title: 'Landscapes', imageCount: 2 }]
+    const api = renderApp('/categories/landscapes', {
+      loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => categories),
+      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
+        page([thumbnail(1)], { total: 1 })
+      )
+    })
+
+    expect(await screen.findByRole('heading', { name: 'Landscapes' })).toBeInTheDocument()
+    await waitFor(() =>
+      expect(api.loadThumbnailPage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionId: activeSession.id,
+          categoryId: 'landscapes',
+          limit: 50,
+          offset: 0
+        })
+      )
+    )
+  })
+
+  it('supports selection and Ctrl+A selection for loaded thumbnails', async () => {
+    const user = userEvent.setup()
+    renderApp('/items', {
+      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
+        page(
+          Array.from({ length: 6 }, (_, index) => thumbnail(index)),
+          { total: 6 }
+        )
+      )
+    })
+
+    const grid = await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
+    const firstTile = within(grid).getAllByTestId('thumbnail-tile')[0]
+
+    await user.click(firstTile)
+    expect(screen.getByText('1 selected')).toBeInTheDocument()
+
+    await user.keyboard('{Control>}a{/Control}')
+    expect(screen.getByText('6 selected')).toBeInTheDocument()
+  })
+
+  it('loads the selected full image in gallery mode and navigates with arrow keys', async () => {
+    const user = userEvent.setup()
+    const api = renderApp('/items', {
+      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
+        page([thumbnail(0, 'first prompt'), thumbnail(1, 'second prompt')], { total: 2 })
+      )
+    })
+
+    const grid = await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
+    await user.click(within(grid).getAllByTestId('thumbnail-tile')[0])
+    await user.click(screen.getByRole('radio', { name: 'Gallery mode' }))
+
+    await waitFor(() =>
+      expect(api.loadFullImage).toHaveBeenCalledWith({
+        sessionId: activeSession.id,
+        imageId: 'image-1'
+      })
+    )
+
+    expect(screen.getByRole('button', { name: 'Previous image' })).toBeInTheDocument()
+  })
+
+  it('applies gallery filters, copies full-size image, and clears selection after delete', async () => {
+    const user = userEvent.setup()
+    const api = renderApp('/items', {
+      loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => [
+        { id: 'favorites', title: 'Favorites', imageCount: 1 }
+      ]),
+      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
+        page(
+          [
+            thumbnail(0, 'zebra prompt', {
+              createdAt: '2026-05-15T10:00:00.000Z',
+              categories: [{ id: 'favorites', title: 'Favorites' }]
+            }),
+            thumbnail(1, 'alpha prompt', { createdAt: '2026-05-14T10:00:00.000Z' })
+          ],
+          { total: 2 }
+        )
+      )
+    })
+
+    const grid = await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
+    await user.click(within(grid).getAllByTestId('thumbnail-tile')[0])
+    await user.click(screen.getByRole('button', { name: 'Gallery actions' }))
+    await user.click(await screen.findByText('Copy full-size image'))
+    expect(api.copyFullImage).toHaveBeenCalledWith({
+      sessionId: activeSession.id,
+      imageId: 'image-0'
+    })
+    await user.click(screen.getByRole('button', { name: 'Close' }))
+
+    await user.click(screen.getByRole('button', { name: 'Gallery actions' }))
+    await user.click(await screen.findByText('Delete'))
+    await waitFor(() => expect(screen.getByText('0 selected')).toBeInTheDocument())
+    await user.click(screen.getByRole('button', { name: 'Close' }))
+
+    await user.click(screen.getByRole('combobox', { name: 'Sort images' }))
+    await user.click(await screen.findByRole('option', { name: 'Caption A-Z' }))
+    expect((await screen.findAllByText('Caption A-Z')).length).toBeGreaterThan(0)
+    await waitFor(() =>
+      expect(api.loadThumbnailPage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          filters: expect.objectContaining({ sort: 'caption_asc' })
+        })
+      )
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Categories' }))
+    await user.click(await screen.findByRole('menuitemcheckbox', { name: 'Favorites' }))
+    await user.keyboard('{Escape}')
+    await user.click(screen.getByRole('combobox', { name: 'Category mode' }))
+    await user.click(await screen.findByRole('option', { name: 'In selected any' }))
+    expect((await screen.findAllByText('In selected any')).length).toBeGreaterThan(0)
+    expect(screen.getAllByText('Favorites').length).toBeGreaterThan(0)
+
+    await user.click(screen.getByRole('button', { name: 'Reset' }))
+    expect(screen.queryByText('In selected any')).not.toBeInTheDocument()
+  })
+
+  it('opens inspector, loads metadata, and shows assignment pending state', async () => {
+    const user = userEvent.setup()
+    const assign = deferred<{ assigned: true }>()
+    const api = renderApp('/items', {
+      loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => [
+        { id: 'favorites', title: 'Favorites' }
+      ]),
+      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
+        page([thumbnail(0, 'soft light', { captions: ['soft light', 'hero'] })], { total: 1 })
+      ),
+      loadImageMetadata: vi.fn<NaiVaultApi['loadImageMetadata']>(async () => ({
+        prompt: 'full prompt',
+        negativePrompt: 'bad hands',
+        extra: {}
+      })),
+      assignCategory: vi.fn<NaiVaultApi['assignCategory']>(() => assign.promise)
+    })
+
+    const grid = await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
+    await user.click(within(grid).getByTestId('thumbnail-tile'))
+    await user.click(screen.getByRole('button', { name: 'Inspector' }))
+
+    expect(await screen.findByRole('heading', { name: 'Inspector' })).toBeInTheDocument()
+    expect(await screen.findByText('Generic Tags')).toBeInTheDocument()
+    expect(screen.getByText('Character Tags')).toBeInTheDocument()
+    expect(await screen.findByText('full prompt')).toBeInTheDocument()
+    expect(screen.getByText('bad hands')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Assign' }))
+    expect(await screen.findByRole('button', { name: 'Assigning...' })).toBeDisabled()
+    expect(api.assignCategory).toHaveBeenCalledWith({
+      sessionId: activeSession.id,
+      imageId: 'image-0',
+      categoryId: 'favorites'
+    })
+    assign.resolve({ assigned: true })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Assign' })).toBeEnabled())
+  })
+})
+
+function page(
+  items: Thumbnail[],
+  options: { total?: number; offset?: number; nextOffset?: number | null } = {}
+): ThumbnailPage {
+  return {
+    items,
+    limit: 50,
+    offset: options.offset ?? 0,
+    total: options.total ?? items.length,
+    nextOffset: options.nextOffset === null ? undefined : options.nextOffset
+  }
+}
+
+function thumbnail(
+  index: number,
+  caption = `Prompt ${index}`,
+  options: {
+    createdAt?: string
+    categories?: Category[]
+    captions?: [string, string]
+  } = {}
+): Thumbnail {
+  return {
+    id: `thumb-${index}`,
+    imageId: `image-${index}`,
+    mimeType: 'image/png',
+    width: 256,
+    height: 256,
+    thumbnail: new Uint8Array([137, 80, 78, 71]),
+    createdAt: options.createdAt ?? new Date(Date.UTC(2026, 4, 15, 10, index)).toISOString(),
+    captions: options.captions
+      ? [
+          {
+            id: `caption-${index}-generic`,
+            imageId: `image-${index}`,
+            type: 'generic',
+            text: options.captions[0],
+            normalizedText: options.captions[0].toLowerCase()
+          },
+          {
+            id: `caption-${index}-chara`,
+            imageId: `image-${index}`,
+            type: 'chara',
+            text: options.captions[1],
+            normalizedText: options.captions[1].toLowerCase()
+          }
+        ]
+      : [
+          {
+            id: `caption-${index}`,
+            imageId: `image-${index}`,
+            type: 'generic',
+            text: caption,
+            normalizedText: caption.toLowerCase()
+          }
+        ],
+    categories: options.categories ?? []
+  }
+}

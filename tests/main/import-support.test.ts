@@ -1,0 +1,166 @@
+import { mkdir, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { describe, expect, it } from 'vitest'
+import {
+  cleanupBulkIngestFolder,
+  createBulkIngestFolder,
+  extractNovelAiMetadataJson,
+  generateThumbnailPayload,
+  parseNovelAiMetadata,
+  parsePng,
+  previewImportFile,
+  scanBulkIngestFolder
+} from '../../src/main/naivault/import-support'
+
+describe('import metadata parsing', () => {
+  it('extracts NovelAI Comment metadata and normalizes preview fields', async () => {
+    const metadata = JSON.stringify({
+      prompt: 'masterpiece, castle',
+      uc: 'low quality',
+      seed: 42,
+      steps: 28,
+      width: 64,
+      height: 32,
+      sampler: 'k_euler',
+      cfg_scale: 6.5,
+      prompt_structure: {
+        caption: {
+          base_caption: 'castle, sky',
+          char_captions: [{ char_caption: 'hero, armor' }]
+        }
+      }
+    })
+    const png = createPng({ width: 64, height: 32, text: { Comment: metadata } })
+    const parsed = parsePng(png)
+
+    expect(parsed.width).toBe(64)
+    expect(parsed.height).toBe(32)
+    expect(extractNovelAiMetadataJson(parsed.text)).toBe(metadata)
+    expect(parseNovelAiMetadata(metadata)).toMatchObject({
+      prompt: 'masterpiece, castle',
+      negativePrompt: 'low quality',
+      seed: 42,
+      steps: 28,
+      sampler: 'k_euler',
+      cfgScale: 6.5
+    })
+  })
+
+  it('previews PNG description JSON and generates a deterministic thumbnail payload', async () => {
+    const dir = await mkdir(join(tmpdir(), `naivault-import-${Date.now()}`), { recursive: true })
+    const filePath = join(dir, 'description.png')
+    const metadata = JSON.stringify({ prompt: 'forest, river', width: 8, height: 8, steps: 12 })
+    const png = createPng({ width: 8, height: 8, text: { Description: metadata } })
+    await writeFile(filePath, png)
+
+    const preview = await previewImportFile(filePath)
+    expect(preview.canImport).toBe(true)
+    expect(preview.metadata?.prompt).toBe('forest, river')
+    expect(preview.thumbnail).toEqual(
+      generateThumbnailPayload(png, 'image/png', { width: 8, height: 8 })
+    )
+    expect(preview.metadataCommentJson).toBe(metadata)
+  })
+
+  it('rejects PNG images without NovelAI metadata', async () => {
+    const dir = await mkdir(join(tmpdir(), `naivault-import-empty-${Date.now()}`), {
+      recursive: true
+    })
+    const filePath = join(dir, 'empty.png')
+    await writeFile(filePath, createPng({ width: 4, height: 4, text: {} }))
+
+    const preview = await previewImportFile(filePath)
+    expect(preview.canImport).toBe(false)
+    expect(preview.error).toContain('NovelAI')
+  })
+})
+
+describe('bulk ingest temp folder scanning', () => {
+  it('scans supported extensions recursively sorted by relative path and marks HEIC limitation', async () => {
+    const folder = await createBulkIngestFolder()
+    await mkdir(join(folder.uploadPath, 'nested'), { recursive: true })
+    await writeFile(
+      join(folder.uploadPath, 'b.png'),
+      createPng({ width: 4, height: 4, text: { Comment: JSON.stringify({ prompt: 'b' }) } })
+    )
+    await writeFile(join(folder.uploadPath, 'nested', 'a.heic'), new Uint8Array([1, 2, 3]))
+    await writeFile(join(folder.uploadPath, 'ignore.txt'), 'ignore')
+
+    const scan = await scanBulkIngestFolder({ folderPath: folder.folderPath })
+    expect(scan.rows.map((row) => row.relativePath)).toEqual(['b.png', 'nested/a.heic'])
+    expect(scan.rows[0]).toMatchObject({ canImport: true, supported: true })
+    expect(scan.rows[1]).toMatchObject({
+      canImport: false,
+      supported: true,
+      mimeType: 'image/heic'
+    })
+    expect(scan.rows[1].error).toContain('platform-dependent')
+
+    await expect(cleanupBulkIngestFolder({ folderPath: folder.folderPath })).resolves.toEqual({
+      cleaned: true
+    })
+  })
+
+  it('records non-PNG formats as discovered but blocked from deterministic metadata import', async () => {
+    const dir = await mkdir(join(tmpdir(), `naivault-import-formats-${Date.now()}`), {
+      recursive: true
+    })
+    const files = [
+      ['photo.jpg', 'image/jpeg', 'Only PNG files with NovelAI metadata can be imported'],
+      ['photo.webp', 'image/webp', 'Only PNG files with NovelAI metadata can be imported'],
+      ['photo.gif', 'image/gif', 'Only PNG files with NovelAI metadata can be imported'],
+      ['photo.bmp', 'image/bmp', 'Only PNG files with NovelAI metadata can be imported'],
+      ['photo.tiff', 'image/tiff', 'Only PNG files with NovelAI metadata can be imported'],
+      ['photo.heif', 'image/heif', 'platform-dependent']
+    ] as const
+
+    for (const [fileName] of files) {
+      await writeFile(join(dir, fileName), new Uint8Array([1, 2, 3, 4]))
+    }
+
+    for (const [fileName, mimeType, message] of files) {
+      const preview = await previewImportFile(join(dir, fileName))
+      expect(preview).toMatchObject({
+        fileName,
+        mimeType,
+        canImport: false
+      })
+      expect(preview.error).toContain(message)
+    }
+  })
+})
+
+function createPng({
+  width,
+  height,
+  text
+}: {
+  width: number
+  height: number
+  text: Record<string, string>
+}): Buffer {
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(width, 0)
+  ihdr.writeUInt32BE(height, 4)
+  ihdr[8] = 8
+  ihdr[9] = 2
+  const chunks = [
+    chunk('IHDR', ihdr),
+    ...Object.entries(text).map(([key, value]) =>
+      chunk(
+        'tEXt',
+        Buffer.concat([Buffer.from(key, 'latin1'), Buffer.from([0]), Buffer.from(value)])
+      )
+    ),
+    chunk('IEND', Buffer.alloc(0))
+  ]
+  return Buffer.concat([signature, ...chunks])
+}
+
+function chunk(type: string, data: Buffer): Buffer {
+  const length = Buffer.alloc(4)
+  length.writeUInt32BE(data.length, 0)
+  return Buffer.concat([length, Buffer.from(type, 'latin1'), data, Buffer.alloc(4)])
+}

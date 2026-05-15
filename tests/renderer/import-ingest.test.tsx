@@ -65,6 +65,10 @@ function installNaiVaultApi(overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
     cleanupBulkIngestFolder: vi.fn<NaiVaultApi['cleanupBulkIngestFolder']>(async () => ({
       cleaned: true
     })),
+    dropFilesToBulkIngestFolder: vi.fn<NaiVaultApi['dropFilesToBulkIngestFolder']>(async () => ({
+      copied: 0,
+      skipped: 0
+    })),
     ...overrides
   } satisfies NaiVaultApi
 
@@ -98,11 +102,13 @@ beforeEach(() => {
     }))
   })
   window.HTMLElement.prototype.scrollIntoView = vi.fn()
+  window.localStorage.setItem('naivault.hasSeenWelcome', '1')
 })
 
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
+  window.localStorage.clear()
 })
 
 describe('renderer import and bulk ingest', () => {
@@ -131,6 +137,8 @@ describe('renderer import and bulk ingest', () => {
     const user = userEvent.setup()
     const api = renderBulk()
 
+    // Start gating intro screen
+    await user.click(await screen.findByRole('button', { name: 'Start Bulk Ingest' }))
     await screen.findByText('/tmp/naivault-bulk-test/UPLOAD IMAGES HERE')
     await user.click(screen.getByRole('button', { name: 'Scan' }))
 
@@ -141,6 +149,9 @@ describe('renderer import and bulk ingest', () => {
 
     await user.click(screen.getByRole('button', { name: 'Portraits' }))
     await user.click(screen.getByRole('button', { name: 'Ingest valid' }))
+    // Confirmation AlertDialog
+    const confirmButtons = await screen.findAllByRole('button', { name: 'Ingest valid' })
+    await user.click(confirmButtons.at(-1)!)
 
     await waitFor(() =>
       expect(api.importImageFile).toHaveBeenCalledWith({

@@ -57,6 +57,7 @@ export function SessionProvider({ children }: { children: ReactNode }): React.JS
   const activateSession = useCallback((nextSession: VaultSession): void => {
     setSession(nextSession)
     setStatus('unlocked')
+    rememberRecentVault(nextSession.vaultPath, nextSession.lockMode)
   }, [])
 
   const reloadCategories = useCallback(async (): Promise<void> => {
@@ -181,4 +182,47 @@ export function useVaultSession(): SessionContextValue {
     throw new Error('useVaultSession must be used within SessionProvider')
   }
   return context
+}
+
+export interface RecentVault {
+  vaultPath: string
+  lockMode: VaultLockMode
+  openedAt: string
+}
+
+const RECENT_VAULTS_KEY = 'naivault.recentVaults'
+const RECENT_VAULTS_LIMIT = 5
+
+function rememberRecentVault(vaultPath: string, lockMode: VaultLockMode): void {
+  if (typeof window === 'undefined') return
+  try {
+    const existing = loadRecentVaults()
+    const next: RecentVault[] = [
+      { vaultPath, lockMode, openedAt: new Date().toISOString() },
+      ...existing.filter((entry) => entry.vaultPath !== vaultPath)
+    ].slice(0, RECENT_VAULTS_LIMIT)
+    window.localStorage.setItem(RECENT_VAULTS_KEY, JSON.stringify(next))
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadRecentVaults(): RecentVault[] {
+  if (typeof window === 'undefined') return []
+  try {
+    const raw = window.localStorage.getItem(RECENT_VAULTS_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter(
+      (entry): entry is RecentVault =>
+        typeof entry === 'object' &&
+        entry !== null &&
+        typeof (entry as RecentVault).vaultPath === 'string' &&
+        ((entry as RecentVault).lockMode === 'open' ||
+          (entry as RecentVault).lockMode === 'password')
+    )
+  } catch {
+    return []
+  }
 }

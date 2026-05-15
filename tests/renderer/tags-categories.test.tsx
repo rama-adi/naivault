@@ -20,6 +20,19 @@ class ResizeObserverMock {
   disconnect = vi.fn()
 }
 
+class IntersectionObserverMock {
+  observe = vi.fn()
+  unobserve = vi.fn()
+  disconnect = vi.fn()
+  takeRecords = vi.fn(() => [])
+  root = null
+  rootMargin = ''
+  thresholds = []
+  constructor(_callback: IntersectionObserverCallback) {
+    void _callback
+  }
+}
+
 function installNaiVaultApi(overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
   const api = {
     createVault: vi.fn<NaiVaultApi['createVault']>(async () => activeSession),
@@ -76,6 +89,10 @@ function installNaiVaultApi(overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
     cleanupBulkIngestFolder: vi.fn<NaiVaultApi['cleanupBulkIngestFolder']>(async () => ({
       cleaned: true
     })),
+    dropFilesToBulkIngestFolder: vi.fn<NaiVaultApi['dropFilesToBulkIngestFolder']>(async () => ({
+      copied: 0,
+      skipped: 0
+    })),
     ...overrides
   } satisfies NaiVaultApi
 
@@ -116,12 +133,24 @@ beforeEach(() => {
     configurable: true,
     value: ResizeObserverMock
   })
+  Object.defineProperty(window, 'IntersectionObserver', {
+    configurable: true,
+    value: IntersectionObserverMock
+  })
+  Object.defineProperty(globalThis, 'IntersectionObserver', {
+    configurable: true,
+    value: IntersectionObserverMock
+  })
   window.HTMLElement.prototype.scrollIntoView = vi.fn()
+  window.HTMLElement.prototype.hasPointerCapture = vi.fn(() => false)
+  window.HTMLElement.prototype.releasePointerCapture = vi.fn()
+  window.localStorage.setItem('naivault.hasSeenWelcome', '1')
 })
 
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
+  window.localStorage.clear()
 })
 
 describe('tags route', () => {
@@ -236,7 +265,8 @@ describe('manage categories route', () => {
 
     const favoritesRow = screen.getByTestId('category-row-favorites')
     await user.click(within(favoritesRow).getByRole('button', { name: 'Delete' }))
-    expect(await screen.findByRole('heading', { name: 'Delete category?' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: /^Delete/ })).toBeInTheDocument()
+    expect(screen.getAllByText(/Favorites/).length).toBeGreaterThan(0)
     const deleteButtons = screen.getAllByRole('button', { name: 'Delete' })
     await user.click(deleteButtons.at(-1)!)
     await waitFor(() =>

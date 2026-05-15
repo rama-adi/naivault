@@ -8,12 +8,25 @@ import {
   Grid2X2Icon,
   ImageIcon,
   InfoIcon,
+  Loader2Icon,
   MoreHorizontalIcon,
+  PlusIcon,
   SearchIcon,
   TagsIcon,
-  Trash2Icon
+  Trash2Icon,
+  XIcon
 } from 'lucide-react'
-import { KeyboardEvent, MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  KeyboardEvent,
+  MouseEvent,
+  ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState
+} from 'react'
+import { toast } from 'sonner'
 import type {
   Category,
   FullImage,
@@ -24,8 +37,19 @@ import type {
 } from '../../../shared'
 import { errorMessage } from '../lib/session-utils'
 import { cn } from '../lib/utils'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle
+} from './ui/alert-dialog'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
+import { Card, CardContent, CardHeader, CardTitle } from './ui/card'
 import {
   ContextMenu,
   ContextMenuContent,
@@ -60,6 +84,7 @@ import {
   EmptyTitle
 } from './ui/empty'
 import { Input } from './ui/input'
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from './ui/resizable'
 import {
   Select,
   SelectContent,
@@ -68,7 +93,7 @@ import {
   SelectTrigger,
   SelectValue
 } from './ui/select'
-import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from './ui/sheet'
+import { Separator } from './ui/separator'
 import { Skeleton } from './ui/skeleton'
 import { ToggleGroup, ToggleGroupItem } from './ui/toggle-group'
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip'
@@ -76,6 +101,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip'
 const PAGE_SIZE = 50
 const GRID_ROW_HEIGHT = 190
 const GRID_GAP = 12
+const STRIP_THUMB_SIZE = 96
+const PREFETCH_WINDOW = 2
 
 type GalleryMode = 'grid' | 'gallery'
 type GalleryStatus = 'idle' | 'loading' | 'ready' | 'error'
@@ -83,6 +110,7 @@ type FullImageStatus = 'idle' | 'loading' | 'ready' | 'error'
 
 interface GalleryViewProps {
   title: string
+  titleBadge?: ReactNode
   sessionId: string
   categoryId?: string
   tagFilter?: { type: string; text: string }
@@ -100,6 +128,7 @@ const defaultFilters: GalleryFilters = {
 
 export function GalleryView({
   title,
+  titleBadge,
   sessionId,
   categoryId,
   tagFilter,
@@ -119,9 +148,12 @@ export function GalleryView({
   const [fullImage, setFullImage] = useState<FullImage | null>(null)
   const [fullImageStatus, setFullImageStatus] = useState<FullImageStatus>('idle')
   const [fullImageError, setFullImageError] = useState<string | null>(null)
-  const [actionMessage, setActionMessage] = useState<string | null>(null)
   const [filters, setFilters] = useState<GalleryFilters>(defaultFilters)
   const [inspectorOpen, setInspectorOpen] = useState(false)
+  const [deleteConfirm, setDeleteConfirm] = useState<{ count: number } | null>(null)
+
+  const sectionRef = useRef<HTMLElement | null>(null)
+  const fullImageCacheRef = useRef<Map<string, FullImage>>(new Map())
 
   const loadedIds = useMemo(() => new Set(items.map((item) => item.imageId)), [items])
   const selectedItems = useMemo(
@@ -140,11 +172,6 @@ export function GalleryView({
     nextOffset !== null &&
     status !== 'loading' &&
     (typeof total !== 'number' || items.length < total)
-
-  const showActionMessage = useCallback((message: string): void => {
-    setActionMessage(message)
-    window.setTimeout(() => setActionMessage(null), 1800)
-  }, [])
 
   const loadPage = useCallback(
     async (offset: number, replace = false): Promise<void> => {
@@ -186,6 +213,7 @@ export function GalleryView({
     setTotal(null)
     setFullImage(null)
     setFullImageStatus('idle')
+    fullImageCacheRef.current.clear()
     void loadPage(0, true)
   }, [loadPage, reloadKey])
 
@@ -205,6 +233,15 @@ export function GalleryView({
   }, [mode, primarySelection, visibleItems])
 
   useEffect(() => {
+    if (mode !== 'gallery') {
+      sectionRef.current?.blur()
+      return
+    }
+    sectionRef.current?.focus()
+  }, [mode])
+
+  // Load primary image (cached) + prefetch ±N neighbors
+  useEffect(() => {
     if (mode !== 'gallery' || !primarySelection) {
       setFullImage(null)
       setFullImageStatus('idle')
@@ -212,27 +249,50 @@ export function GalleryView({
       return
     }
 
+    const cache = fullImageCacheRef.current
+    const cached = cache.get(primarySelection.imageId)
+    if (cached) {
+      setFullImage(cached)
+      setFullImageStatus('ready')
+      setFullImageError(null)
+    } else {
+      setFullImageStatus('loading')
+      setFullImageError(null)
+    }
+
     let cancelled = false
-    setFullImage(null)
-    setFullImageStatus('loading')
-    setFullImageError(null)
-    window.naivault
-      .loadFullImage({ sessionId, imageId: primarySelection.imageId })
-      .then((image) => {
+
+    const ensureLoaded = async (imageId: string, primary: boolean): Promise<void> => {
+      if (cache.has(imageId)) return
+      try {
+        const image = await window.naivault.loadFullImage({ sessionId, imageId })
         if (cancelled) return
-        setFullImage(image)
-        setFullImageStatus('ready')
-      })
-      .catch((fullError: unknown) => {
-        if (cancelled) return
-        setFullImageError(errorMessage(fullError))
+        cache.set(imageId, image)
+        if (primary) {
+          setFullImage(image)
+          setFullImageStatus('ready')
+        }
+      } catch (loadError) {
+        if (cancelled || !primary) return
+        setFullImageError(errorMessage(loadError))
         setFullImageStatus('error')
-      })
+      }
+    }
+
+    void ensureLoaded(primarySelection.imageId, true)
+
+    const currentIndex = visibleItems.findIndex((item) => item.imageId === primarySelection.imageId)
+    for (let offset = 1; offset <= PREFETCH_WINDOW; offset += 1) {
+      const before = visibleItems[currentIndex - offset]
+      const after = visibleItems[currentIndex + offset]
+      if (before) void ensureLoaded(before.imageId, false)
+      if (after) void ensureLoaded(after.imageId, false)
+    }
 
     return () => {
       cancelled = true
     }
-  }, [mode, primarySelection, sessionId])
+  }, [mode, primarySelection, sessionId, visibleItems])
 
   const selectOnly = useCallback((item: Thumbnail): void => {
     setSelectedIds(new Set([item.imageId]))
@@ -270,53 +330,83 @@ export function GalleryView({
     [anchorId, items, mode, selectOnly]
   )
 
-  const deleteSelection = useCallback(async (): Promise<void> => {
+  const handleItemContextMenu = useCallback(
+    (item: Thumbnail): void => {
+      if (selectedIds.has(item.imageId)) return
+      selectOnly(item)
+    },
+    [selectOnly, selectedIds]
+  )
+
+  const performDelete = useCallback(async (): Promise<void> => {
     const ids = [...selectedIds]
     if (ids.length === 0) return
-    await Promise.all(
-      ids.map((imageId) =>
-        window.naivault.deleteImage({
-          sessionId,
-          imageId
-        })
+    try {
+      await Promise.all(
+        ids.map((imageId) =>
+          window.naivault.deleteImage({
+            sessionId,
+            imageId
+          })
+        )
       )
-    )
-    showActionMessage(ids.length === 1 ? 'Deleted image' : `Deleted ${ids.length} images`)
-    setSelectedIds(new Set())
-    setAnchorId(null)
-    await loadPage(0, true)
-    await onCategoriesChanged?.()
-  }, [loadPage, onCategoriesChanged, selectedIds, sessionId, showActionMessage])
+      toast.success(ids.length === 1 ? 'Deleted image' : `Deleted ${ids.length} images`)
+      setSelectedIds(new Set())
+      setAnchorId(null)
+      await loadPage(0, true)
+      await onCategoriesChanged?.()
+    } catch (deleteError) {
+      toast.error(errorMessage(deleteError))
+    }
+  }, [loadPage, onCategoriesChanged, selectedIds, sessionId])
+
+  const requestDelete = useCallback((): void => {
+    const count = selectedIds.size
+    if (count === 0) return
+    if (count > 1) {
+      setDeleteConfirm({ count })
+      return
+    }
+    void performDelete()
+  }, [performDelete, selectedIds.size])
 
   const copySelection = useCallback(async (): Promise<void> => {
-    const imageId = primarySelection?.imageId ?? [...selectedIds][0]
-    if (!imageId) return
+    const ids = [...selectedIds]
+    if (ids.length === 0) return
     try {
-      await window.naivault.copyFullImage({ sessionId, imageId })
-      showActionMessage('Copied full-size image')
+      for (const imageId of ids) {
+        await window.naivault.copyFullImage({ sessionId, imageId })
+      }
+      toast.success(
+        ids.length === 1 ? 'Copied full-size image' : `Copied ${ids.length} full-size images`
+      )
     } catch (copyError) {
-      showActionMessage(errorMessage(copyError))
+      toast.error(errorMessage(copyError))
     }
-  }, [primarySelection, selectedIds, sessionId, showActionMessage])
+  }, [selectedIds, sessionId])
 
   const assignSelection = useCallback(
     async (nextCategoryId: string): Promise<void> => {
       const ids = [...selectedIds]
       if (ids.length === 0) return
-      await Promise.all(
-        ids.map((imageId) =>
-          window.naivault.assignCategory({
-            sessionId,
-            imageId,
-            categoryId: nextCategoryId
-          })
+      try {
+        await Promise.all(
+          ids.map((imageId) =>
+            window.naivault.assignCategory({
+              sessionId,
+              imageId,
+              categoryId: nextCategoryId
+            })
+          )
         )
-      )
-      showActionMessage(ids.length === 1 ? 'Assigned category' : `Assigned ${ids.length} images`)
-      await loadPage(0, true)
-      await onCategoriesChanged?.()
+        toast.success(ids.length === 1 ? 'Assigned category' : `Assigned ${ids.length} images`)
+        await loadPage(0, true)
+        await onCategoriesChanged?.()
+      } catch (assignError) {
+        toast.error(errorMessage(assignError))
+      }
     },
-    [loadPage, onCategoriesChanged, selectedIds, sessionId, showActionMessage]
+    [loadPage, onCategoriesChanged, selectedIds, sessionId]
   )
 
   const moveSelection = useCallback(
@@ -330,43 +420,99 @@ export function GalleryView({
     [primarySelection, selectOnly, visibleItems]
   )
 
+  const moveSelectionByRow = useCallback(
+    (direction: -1 | 1, columnCount: number): void => {
+      const current = primarySelection
+      if (!current) return
+      const currentIndex = visibleItems.findIndex((item) => item.imageId === current.imageId)
+      const nextItem = visibleItems[currentIndex + direction * columnCount]
+      if (nextItem) selectOnly(nextItem)
+    },
+    [primarySelection, selectOnly, visibleItems]
+  )
+
+  const [gridColumnCount, setGridColumnCount] = useState(4)
+
   const handleKeyDown = useCallback(
-    (event: KeyboardEvent<HTMLDivElement>): void => {
+    (event: KeyboardEvent<HTMLElement>): void => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'a') {
         event.preventDefault()
-        setSelectedIds(new Set(items.map((item) => item.imageId)))
-        setAnchorId(items.at(0)?.imageId ?? null)
+        setSelectedIds(new Set(visibleItems.map((item) => item.imageId)))
+        setAnchorId(visibleItems.at(0)?.imageId ?? null)
         return
       }
 
       if ((event.metaKey || event.ctrlKey) && event.key === 'Backspace') {
         event.preventDefault()
-        void deleteSelection()
+        requestDelete()
         return
       }
 
-      if (mode === 'gallery' && event.key === 'ArrowLeft') {
+      if (event.key === 'Escape' && selectedIds.size > 0) {
+        event.preventDefault()
+        setSelectedIds(new Set())
+        setAnchorId(null)
+        return
+      }
+
+      if (event.key === 'Enter' && selectedIds.size > 0) {
+        event.preventDefault()
+        if (mode === 'grid') {
+          setMode('gallery')
+        } else {
+          setInspectorOpen((open) => !open)
+        }
+        return
+      }
+
+      if (event.key === 'ArrowLeft') {
         event.preventDefault()
         moveSelection(-1)
+        return
       }
-
-      if (mode === 'gallery' && event.key === 'ArrowRight') {
+      if (event.key === 'ArrowRight') {
         event.preventDefault()
         moveSelection(1)
+        return
+      }
+      if (event.key === 'ArrowUp' && mode === 'grid') {
+        event.preventDefault()
+        moveSelectionByRow(-1, gridColumnCount)
+        return
+      }
+      if (event.key === 'ArrowDown' && mode === 'grid') {
+        event.preventDefault()
+        moveSelectionByRow(1, gridColumnCount)
       }
     },
-    [deleteSelection, items, mode, moveSelection]
+    [
+      gridColumnCount,
+      mode,
+      moveSelection,
+      moveSelectionByRow,
+      requestDelete,
+      selectedIds.size,
+      visibleItems
+    ]
   )
 
-  return (
-    <section
-      className="flex min-h-[calc(100svh-6rem)] flex-col gap-3"
-      aria-label={`${title} gallery`}
-      tabIndex={0}
-      onKeyDown={handleKeyDown}
-    >
+  const handleHoverPrefetch = useCallback(
+    (imageId: string): void => {
+      const cache = fullImageCacheRef.current
+      if (cache.has(imageId)) return
+      void window.naivault
+        .loadFullImage({ sessionId, imageId })
+        .then((image) => cache.set(imageId, image))
+        .catch(() => undefined)
+    },
+    [sessionId]
+  )
+
+  const galleryBody = (
+    <>
       <GalleryToolbar
         title={title}
+        titleBadge={titleBadge}
         mode={mode}
         setMode={setMode}
         search={search}
@@ -374,12 +520,11 @@ export function GalleryView({
         selectedCount={selectedIds.size}
         totalCount={total ?? items.length}
         loadedCount={items.length}
-        canDelete={selectedIds.size > 0}
         categories={categories}
         onCopy={() => void copySelection()}
-        onDelete={() => void deleteSelection()}
+        onDelete={requestDelete}
         onAssign={(nextCategoryId) => void assignSelection(nextCategoryId)}
-        onInspect={() => setInspectorOpen(true)}
+        onInspect={() => setInspectorOpen((open) => !open)}
         filters={filters}
         setFilters={setFilters}
         hasActiveFilters={hasActiveFilters(filters)}
@@ -387,26 +532,44 @@ export function GalleryView({
 
       {status === 'loading' && items.length === 0 && <GalleryLoading />}
       {status === 'error' && (
-        <GalleryEmpty
-          icon={ImageIcon}
-          title="Unable to load thumbnails"
-          description={error ?? 'The thumbnail page could not be loaded.'}
-          action={<Button onClick={() => void loadPage(0, true)}>Retry</Button>}
-        />
+        <Empty className="min-h-80 flex-1 border">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <ImageIcon />
+            </EmptyMedia>
+            <EmptyTitle>Unable to load thumbnails</EmptyTitle>
+            <EmptyDescription>
+              {error ?? 'The thumbnail page could not be loaded.'}
+            </EmptyDescription>
+          </EmptyHeader>
+          <EmptyContent>
+            <Button onClick={() => void loadPage(0, true)}>Retry</Button>
+          </EmptyContent>
+        </Empty>
       )}
       {status === 'ready' && items.length === 0 && !hasSearch && (
-        <GalleryEmpty
-          icon={ImageIcon}
-          title="No images yet"
-          description="Imported images will appear here once this vault has items."
-        />
+        <Empty className="min-h-80 flex-1 border">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <ImageIcon />
+            </EmptyMedia>
+            <EmptyTitle>No images yet</EmptyTitle>
+            <EmptyDescription>
+              Imported images will appear here once this vault has items.
+            </EmptyDescription>
+          </EmptyHeader>
+        </Empty>
       )}
       {items.length > 0 && visibleItems.length === 0 && (
-        <GalleryEmpty
-          icon={SearchIcon}
-          title="No matches"
-          description="No thumbnail matches the current filters."
-          action={
+        <Empty className="min-h-80 flex-1 border">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <SearchIcon />
+            </EmptyMedia>
+            <EmptyTitle>No matches</EmptyTitle>
+            <EmptyDescription>No thumbnail matches the current filters.</EmptyDescription>
+          </EmptyHeader>
+          <EmptyContent>
             <Button
               variant="outline"
               onClick={() => {
@@ -416,20 +579,23 @@ export function GalleryView({
             >
               Clear filters
             </Button>
-          }
-        />
+          </EmptyContent>
+        </Empty>
       )}
       {visibleItems.length > 0 && mode === 'grid' && (
         <VirtualThumbnailGrid
           items={visibleItems}
           selectedIds={selectedIds}
           onItemClick={handleItemClick}
+          onItemContextMenu={handleItemContextMenu}
+          onItemHover={handleHoverPrefetch}
+          onColumnCountChange={setGridColumnCount}
           contextMenu={
             <GalleryActionsMenu
               selectedCount={selectedIds.size}
               categories={categories}
               onCopy={() => void copySelection()}
-              onDelete={() => void deleteSelection()}
+              onDelete={requestDelete}
               onAssign={(nextCategoryId) => void assignSelection(nextCategoryId)}
               variant="context"
             />
@@ -447,49 +613,128 @@ export function GalleryView({
           onPrevious={() => moveSelection(-1)}
           onNext={() => moveSelection(1)}
           onSelect={selectOnly}
+          onHover={handleHoverPrefetch}
         />
       )}
 
       {visibleItems.length > 0 && (
-        <div className="flex items-center justify-between gap-3">
-          <p className="text-xs text-muted-foreground">
-            {items.length} loaded{typeof total === 'number' ? ` of ${total}` : ''}
-          </p>
-          <Button
-            variant="outline"
-            disabled={!canLoadMore}
-            onClick={() => nextOffset !== null && void loadPage(nextOffset)}
-          >
-            {status === 'loading' ? 'Loading...' : 'Load more'}
-          </Button>
-        </div>
+        <InfiniteSentinel
+          canLoadMore={canLoadMore}
+          loading={status === 'loading'}
+          loadedCount={items.length}
+          totalCount={total}
+          onLoadMore={() => nextOffset !== null && void loadPage(nextOffset)}
+        />
       )}
 
-      <Sheet open={Boolean(actionMessage)} onOpenChange={() => setActionMessage(null)}>
-        <SheetContent side="bottom" className="left-auto right-4 bottom-4 w-auto rounded-lg border">
-          <SheetHeader>
-            <SheetTitle>{actionMessage}</SheetTitle>
-            <SheetDescription>Gallery state has been updated for the loaded page.</SheetDescription>
-          </SheetHeader>
-        </SheetContent>
-      </Sheet>
-      <InspectorSheet
-        open={inspectorOpen}
-        onOpenChange={setInspectorOpen}
-        sessionId={sessionId}
-        item={primarySelection ?? null}
-        categories={categories}
-        onAssigned={async () => {
-          await loadPage(0, true)
-          await onCategoriesChanged?.()
-        }}
-      />
+      <AlertDialog
+        open={Boolean(deleteConfirm)}
+        onOpenChange={(open) => !open && setDeleteConfirm(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete {deleteConfirm?.count} images?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This permanently removes the selected images from this vault. This cannot be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={(event) => {
+                event.preventDefault()
+                setDeleteConfirm(null)
+                void performDelete()
+              }}
+            >
+              Delete
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
+  )
+
+  return (
+    <section
+      ref={sectionRef}
+      className="flex min-h-[calc(100svh-6rem)] min-w-0 flex-col gap-3 outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+      aria-label={`${title} gallery`}
+      tabIndex={0}
+      onKeyDown={handleKeyDown}
+    >
+      {inspectorOpen ? (
+        <ResizablePanelGroup orientation="horizontal" className="flex min-h-0 flex-1 gap-0">
+          <ResizablePanel defaultSize={68} minSize={40} className="flex flex-col gap-3">
+            {galleryBody}
+          </ResizablePanel>
+          <ResizableHandle withHandle className="mx-1" />
+          <ResizablePanel defaultSize={32} minSize={22} maxSize={48} className="min-w-[18rem]">
+            <InspectorPanel
+              sessionId={sessionId}
+              item={primarySelection ?? null}
+              categories={categories}
+              onClose={() => setInspectorOpen(false)}
+              onAssigned={async () => {
+                await loadPage(0, true)
+                await onCategoriesChanged?.()
+              }}
+            />
+          </ResizablePanel>
+        </ResizablePanelGroup>
+      ) : (
+        galleryBody
+      )}
     </section>
+  )
+}
+
+function InfiniteSentinel({
+  canLoadMore,
+  loading,
+  loadedCount,
+  totalCount,
+  onLoadMore
+}: {
+  canLoadMore: boolean
+  loading: boolean
+  loadedCount: number
+  totalCount: number | null
+  onLoadMore: () => void
+}): React.JSX.Element {
+  const ref = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    const element = ref.current
+    if (!element || !canLoadMore) return
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          onLoadMore()
+        }
+      },
+      { rootMargin: '200px 0px' }
+    )
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [canLoadMore, onLoadMore])
+
+  return (
+    <div ref={ref} className="flex items-center justify-between gap-3">
+      <p className="text-xs text-muted-foreground">
+        {loadedCount} loaded{typeof totalCount === 'number' ? ` of ${totalCount}` : ''}
+      </p>
+      <Button variant="outline" disabled={!canLoadMore} onClick={onLoadMore}>
+        {loading ? 'Loading...' : 'Load more'}
+      </Button>
+    </div>
   )
 }
 
 function GalleryToolbar({
   title,
+  titleBadge,
   mode,
   setMode,
   search,
@@ -497,7 +742,6 @@ function GalleryToolbar({
   selectedCount,
   loadedCount,
   totalCount,
-  canDelete,
   categories,
   onCopy,
   onDelete,
@@ -508,6 +752,7 @@ function GalleryToolbar({
   hasActiveFilters
 }: {
   title: string
+  titleBadge?: ReactNode
   mode: GalleryMode
   setMode: (mode: GalleryMode) => void
   search: string
@@ -515,7 +760,6 @@ function GalleryToolbar({
   selectedCount: number
   loadedCount: number
   totalCount: number
-  canDelete: boolean
   categories: Category[]
   onCopy: () => void
   onDelete: () => void
@@ -532,7 +776,10 @@ function GalleryToolbar({
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
-          <h1 className="truncate text-xl font-semibold">{title}</h1>
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="truncate text-xl font-semibold">{title}</h1>
+            {titleBadge}
+          </div>
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
             <span>{loadedCount} loaded</span>
             <span>{totalCount} total</span>
@@ -543,7 +790,7 @@ function GalleryToolbar({
         </div>
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <div className="relative min-w-48">
-            <SearchIcon className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground" />
+            <SearchIcon className="pointer-events-none absolute left-2 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input
               value={search}
               onChange={(event) => setSearch(event.target.value)}
@@ -569,10 +816,24 @@ function GalleryToolbar({
               Gallery
             </ToggleGroupItem>
           </ToggleGroup>
-          <Button variant="outline" size="sm" onClick={onInspect} disabled={selectedCount === 0}>
-            <InfoIcon data-icon="inline-start" />
-            Inspector
-          </Button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={onInspect}
+                  disabled={selectedCount === 0}
+                >
+                  <InfoIcon data-icon="inline-start" />
+                  Inspector
+                </Button>
+              </span>
+            </TooltipTrigger>
+            <TooltipContent>
+              {selectedCount === 0 ? 'Select an image to inspect' : 'Toggle inspector'}
+            </TooltipContent>
+          </Tooltip>
           <DropdownMenu>
             <Tooltip>
               <TooltipTrigger asChild>
@@ -590,7 +851,6 @@ function GalleryToolbar({
               onCopy={onCopy}
               onDelete={onDelete}
               onAssign={onAssign}
-              canDelete={canDelete}
               variant="dropdown"
             />
           </DropdownMenu>
@@ -669,7 +929,18 @@ function GalleryToolbar({
             Reset
           </Button>
         )}
-        <ActiveFilterBadges filters={filters} categories={categories} search={search} />
+        <ActiveFilterBadges
+          filters={filters}
+          categories={categories}
+          search={search}
+          onClearSearch={() => setSearch('')}
+          onPatchFilters={updateFilters}
+          onRemoveCategory={(removeId) =>
+            updateFilters({
+              categoryIds: filters.categoryIds.filter((id) => id !== removeId)
+            })
+          }
+        />
       </div>
     </div>
   )
@@ -778,34 +1049,85 @@ function CategoryFilterMenu({
             </DropdownMenuCheckboxItem>
           ))}
         </DropdownMenuGroup>
+        {selectedIds.length > 0 && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onSelect={() => onChange([])}>Clear all</DropdownMenuItem>
+          </>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   )
 }
 
+interface ActiveFilter {
+  key: string
+  label: string
+  onRemove: () => void
+}
+
 function ActiveFilterBadges({
   filters,
   categories,
-  search
+  search,
+  onClearSearch,
+  onPatchFilters,
+  onRemoveCategory
 }: {
   filters: GalleryFilters
   categories: Category[]
   search: string
+  onClearSearch: () => void
+  onPatchFilters: (patch: Partial<GalleryFilters>) => void
+  onRemoveCategory: (categoryId: string) => void
 }): React.JSX.Element | null {
-  const badges: string[] = []
-  if (search.trim()) badges.push(`Search: ${search.trim()}`)
-  if (filters.sort !== 'newest') badges.push(sortLabel(filters.sort))
-  if (filters.createdWithin !== 'any') badges.push(createdWithinLabel(filters.createdWithin))
-  if (filters.categoryMode !== 'any') badges.push(categoryModeLabel(filters.categoryMode))
+  const badges: ActiveFilter[] = []
+  if (search.trim()) {
+    badges.push({ key: 'search', label: `Search: ${search.trim()}`, onRemove: onClearSearch })
+  }
+  if (filters.sort !== 'newest') {
+    badges.push({
+      key: `sort:${filters.sort}`,
+      label: sortLabel(filters.sort),
+      onRemove: () => onPatchFilters({ sort: 'newest' })
+    })
+  }
+  if (filters.createdWithin !== 'any') {
+    badges.push({
+      key: `time:${filters.createdWithin}`,
+      label: createdWithinLabel(filters.createdWithin),
+      onRemove: () => onPatchFilters({ createdWithin: 'any' })
+    })
+  }
+  if (filters.categoryMode !== 'any') {
+    badges.push({
+      key: `mode:${filters.categoryMode}`,
+      label: categoryModeLabel(filters.categoryMode),
+      onRemove: () => onPatchFilters({ categoryMode: 'any' })
+    })
+  }
   for (const categoryId of filters.categoryIds) {
-    badges.push(categories.find((category) => category.id === categoryId)?.title ?? categoryId)
+    const title = categories.find((category) => category.id === categoryId)?.title ?? categoryId
+    badges.push({
+      key: `cat:${categoryId}`,
+      label: title,
+      onRemove: () => onRemoveCategory(categoryId)
+    })
   }
   if (badges.length === 0) return null
   return (
     <div className="flex flex-wrap items-center gap-1">
       {badges.map((badge) => (
-        <Badge key={badge} variant="secondary">
-          {badge}
+        <Badge key={badge.key} variant="secondary" className="pl-2 pr-1">
+          <span className="select-text">{badge.label}</span>
+          <button
+            type="button"
+            aria-label={`Remove filter ${badge.label}`}
+            className="ml-1 inline-flex size-4 items-center justify-center rounded hover:bg-foreground/10"
+            onClick={badge.onRemove}
+          >
+            <XIcon className="size-3" />
+          </button>
         </Badge>
       ))}
     </div>
@@ -868,11 +1190,17 @@ function VirtualThumbnailGrid({
   items,
   selectedIds,
   onItemClick,
+  onItemContextMenu,
+  onItemHover,
+  onColumnCountChange,
   contextMenu
 }: {
   items: Thumbnail[]
   selectedIds: Set<string>
   onItemClick: (event: MouseEvent<HTMLButtonElement>, item: Thumbnail) => void
+  onItemContextMenu: (item: Thumbnail) => void
+  onItemHover: (imageId: string) => void
+  onColumnCountChange: (count: number) => void
   contextMenu: React.JSX.Element
 }): React.JSX.Element {
   const parentRef = useRef<HTMLDivElement | null>(null)
@@ -885,14 +1213,16 @@ function VirtualThumbnailGrid({
 
     const updateColumns = (): void => {
       const width = element.clientWidth || 960
-      setColumnCount(Math.max(1, Math.floor((width + GRID_GAP) / 172)))
+      const next = Math.max(1, Math.floor((width + GRID_GAP) / 172))
+      setColumnCount(next)
+      onColumnCountChange(next)
     }
 
     updateColumns()
     const observer = new ResizeObserver(updateColumns)
     observer.observe(element)
     return () => observer.disconnect()
-  }, [])
+  }, [onColumnCountChange])
 
   const rowVirtualizer = useVirtualizer({
     count: rowCount,
@@ -961,6 +1291,8 @@ function VirtualThumbnailGrid({
                       item={item}
                       selected={selectedIds.has(item.imageId)}
                       onClick={onItemClick}
+                      onContextMenu={onItemContextMenu}
+                      onMouseEnter={onItemHover}
                     />
                   ))}
                 </div>
@@ -977,11 +1309,15 @@ function VirtualThumbnailGrid({
 function ThumbnailTile({
   item,
   selected,
-  onClick
+  onClick,
+  onContextMenu,
+  onMouseEnter
 }: {
   item: Thumbnail
   selected: boolean
   onClick: (event: MouseEvent<HTMLButtonElement>, item: Thumbnail) => void
+  onContextMenu: (item: Thumbnail) => void
+  onMouseEnter: (imageId: string) => void
 }): React.JSX.Element {
   return (
     <button
@@ -994,6 +1330,8 @@ function ThumbnailTile({
         selected && 'border-primary ring-2 ring-ring/40'
       )}
       onClick={(event) => onClick(event, item)}
+      onContextMenu={() => onContextMenu(item)}
+      onMouseEnter={() => onMouseEnter(item.imageId)}
       data-testid="thumbnail-tile"
     >
       <img
@@ -1017,7 +1355,8 @@ function FullImageGallery({
   error,
   onPrevious,
   onNext,
-  onSelect
+  onSelect,
+  onHover
 }: {
   item: Thumbnail
   items: Thumbnail[]
@@ -1028,6 +1367,7 @@ function FullImageGallery({
   onPrevious: () => void
   onNext: () => void
   onSelect: (item: Thumbnail) => void
+  onHover: (imageId: string) => void
 }): React.JSX.Element {
   return (
     <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)_auto] gap-3">
@@ -1042,17 +1382,23 @@ function FullImageGallery({
           <ChevronLeftIcon />
         </Button>
         {status === 'loading' && (
-          <div className="flex flex-col items-center gap-3">
-            <Skeleton className="size-40 rounded-lg" />
-            <p className="text-sm text-muted-foreground">Loading full image...</p>
-          </div>
+          <Loader2Icon
+            className="size-12 animate-spin text-muted-foreground"
+            aria-label="Loading full image"
+          />
         )}
         {status === 'error' && (
-          <GalleryEmpty
-            icon={ImageIcon}
-            title="Unable to load full image"
-            description={error ?? 'The selected image could not be opened.'}
-          />
+          <Empty className="min-h-80 flex-1 border-0 bg-transparent">
+            <EmptyHeader>
+              <EmptyMedia variant="icon">
+                <ImageIcon />
+              </EmptyMedia>
+              <EmptyTitle>Unable to load full image</EmptyTitle>
+              <EmptyDescription>
+                {error ?? 'The selected image could not be opened.'}
+              </EmptyDescription>
+            </EmptyHeader>
+          </Empty>
         )}
         {status === 'ready' && fullImage && (
           <img
@@ -1072,27 +1418,79 @@ function FullImageGallery({
           <ChevronRightIcon />
         </Button>
       </div>
-      <div className="flex gap-2 overflow-x-auto rounded-lg border p-2" aria-label="Gallery strip">
-        {items.map((stripItem) => (
-          <button
-            key={stripItem.imageId}
-            type="button"
-            aria-label={`Select ${thumbnailLabel(stripItem)}`}
-            aria-current={selectedIds.has(stripItem.imageId)}
-            className={cn(
-              'size-16 shrink-0 overflow-hidden rounded-md border bg-card focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50',
-              selectedIds.has(stripItem.imageId) && 'border-primary ring-2 ring-ring/40'
-            )}
-            onClick={() => onSelect(stripItem)}
-          >
-            <img
-              src={bytesToDataUrl(stripItem.thumbnail, stripItem.mimeType)}
-              alt=""
-              className="size-full object-cover"
-              draggable={false}
-            />
-          </button>
-        ))}
+      <GalleryStrip items={items} selectedIds={selectedIds} onSelect={onSelect} onHover={onHover} />
+    </div>
+  )
+}
+
+function GalleryStrip({
+  items,
+  selectedIds,
+  onSelect,
+  onHover
+}: {
+  items: Thumbnail[]
+  selectedIds: Set<string>
+  onSelect: (item: Thumbnail) => void
+  onHover: (imageId: string) => void
+}): React.JSX.Element {
+  const parentRef = useRef<HTMLDivElement | null>(null)
+  const columnVirtualizer = useVirtualizer({
+    horizontal: true,
+    count: items.length,
+    getScrollElement: () => parentRef.current,
+    estimateSize: () => STRIP_THUMB_SIZE + 8,
+    overscan: 8,
+    initialRect: { width: 800, height: 120 }
+  })
+
+  return (
+    <div
+      ref={parentRef}
+      className="overflow-x-auto rounded-lg border p-3"
+      aria-label="Gallery strip"
+    >
+      <div
+        className="relative"
+        style={{
+          width: `${columnVirtualizer.getTotalSize()}px`,
+          height: `${STRIP_THUMB_SIZE}px`
+        }}
+      >
+        {columnVirtualizer.getVirtualItems().map((virtualItem) => {
+          const stripItem = items[virtualItem.index]
+          if (!stripItem) return null
+          const selected = selectedIds.has(stripItem.imageId)
+          return (
+            <button
+              key={stripItem.imageId}
+              type="button"
+              aria-label={`Select ${thumbnailLabel(stripItem)}`}
+              aria-current={selected}
+              style={{
+                position: 'absolute',
+                left: 0,
+                top: 0,
+                width: `${STRIP_THUMB_SIZE}px`,
+                height: `${STRIP_THUMB_SIZE}px`,
+                transform: `translateX(${virtualItem.start}px)`
+              }}
+              className={cn(
+                'shrink-0 overflow-hidden rounded-md border bg-card focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50',
+                selected && 'border-primary ring-2 ring-ring/40'
+              )}
+              onClick={() => onSelect(stripItem)}
+              onMouseEnter={() => onHover(stripItem.imageId)}
+            >
+              <img
+                src={bytesToDataUrl(stripItem.thumbnail, stripItem.mimeType)}
+                alt=""
+                className="size-full object-cover"
+                draggable={false}
+              />
+            </button>
+          )
+        })}
       </div>
     </div>
   )
@@ -1112,44 +1510,17 @@ function GalleryLoading(): React.JSX.Element {
   )
 }
 
-function GalleryEmpty({
-  icon: Icon,
-  title,
-  description,
-  action
-}: {
-  icon: typeof ImageIcon
-  title: string
-  description: string
-  action?: React.ReactNode
-}): React.JSX.Element {
-  return (
-    <Empty className="min-h-80 flex-1 border">
-      <EmptyHeader>
-        <EmptyMedia variant="icon">
-          <Icon />
-        </EmptyMedia>
-        <EmptyTitle>{title}</EmptyTitle>
-        <EmptyDescription>{description}</EmptyDescription>
-      </EmptyHeader>
-      {action && <EmptyContent>{action}</EmptyContent>}
-    </Empty>
-  )
-}
-
-function InspectorSheet({
-  open,
-  onOpenChange,
+function InspectorPanel({
   sessionId,
   item,
   categories,
+  onClose,
   onAssigned
 }: {
-  open: boolean
-  onOpenChange: (open: boolean) => void
   sessionId: string
   item: Thumbnail | null
   categories: Category[]
+  onClose: () => void
   onAssigned: () => Promise<void>
 }): React.JSX.Element {
   const [metadata, setMetadata] = useState<NovelAIMetadata | null>(null)
@@ -1157,10 +1528,9 @@ function InspectorSheet({
     'idle'
   )
   const [assigningCategoryId, setAssigningCategoryId] = useState<string | null>(null)
-  const [selectedCategoryId, setSelectedCategoryId] = useState('')
 
   useEffect(() => {
-    if (!open || !item) {
+    if (!item) {
       setMetadata(null)
       setMetadataStatus('idle')
       return
@@ -1182,23 +1552,19 @@ function InspectorSheet({
     return () => {
       cancelled = true
     }
-  }, [item, open, sessionId])
-
-  useEffect(() => {
-    setSelectedCategoryId(categories[0]?.id ?? '')
-  }, [categories, item?.imageId])
+  }, [item, sessionId])
 
   const assigned = new Set(item?.categories.map((category) => category.id) ?? [])
   const availableCategories = categories.filter((category) => !assigned.has(category.id))
 
-  const assignFromInspector = async (): Promise<void> => {
-    if (!selectedCategoryId || !item) return
-    setAssigningCategoryId(selectedCategoryId)
+  const assignSingle = async (categoryId: string): Promise<void> => {
+    if (!item) return
+    setAssigningCategoryId(categoryId)
     try {
       await window.naivault.assignCategory({
         sessionId,
         imageId: item.imageId,
-        categoryId: selectedCategoryId
+        categoryId
       })
       await onAssigned()
     } finally {
@@ -1207,93 +1573,114 @@ function InspectorSheet({
   }
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="w-full overflow-y-auto sm:max-w-md">
-        <SheetHeader>
-          <SheetTitle>Inspector</SheetTitle>
-          <SheetDescription>
+    <aside
+      className="flex h-full min-h-0 flex-col gap-3 overflow-y-auto border-l bg-background px-3 pb-4"
+      aria-label="Inspector"
+    >
+      <header className="sticky top-0 z-10 -mx-3 flex items-center justify-between gap-2 border-b bg-background px-3 py-2">
+        <div className="flex flex-col gap-0.5">
+          <h2 className="text-base font-semibold leading-tight">Inspector</h2>
+          <p className="select-text truncate text-xs text-muted-foreground">
             {item ? (primaryCaption(item) ?? item.imageId) : 'Select an image to inspect.'}
-          </SheetDescription>
-        </SheetHeader>
-        {!item && (
-          <GalleryEmpty
-            icon={InfoIcon}
-            title="No selection"
-            description="Select an image in the gallery to inspect details."
-          />
-        )}
-        {item && (
-          <div className="flex flex-col gap-5 py-4">
-            <InspectorSection title="Created">
-              <p className="text-sm">{formatDate(item.createdAt)}</p>
-              <p className="text-xs text-muted-foreground">{relativeTime(item.createdAt)}</p>
-            </InspectorSection>
-            <InspectorSection title="Captions">
-              <CaptionGroup label="Generic Tags" captions={item.captions} type="generic" />
-              <CaptionGroup label="Character Tags" captions={item.captions} type="chara" />
-            </InspectorSection>
-            <InspectorSection title="Categories">
-              <div className="flex flex-wrap gap-1">
-                {item.categories.length === 0 && <Badge variant="outline">Uncategorized</Badge>}
-                {item.categories.map((category) => (
-                  <Badge key={category.id} variant="secondary">
-                    {category.title}
-                  </Badge>
-                ))}
+          </p>
+        </div>
+        <Button variant="ghost" size="icon" aria-label="Close inspector" onClick={onClose}>
+          <XIcon />
+        </Button>
+      </header>
+
+      {!item && (
+        <Empty className="min-h-40 flex-1 border-0">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <InfoIcon />
+            </EmptyMedia>
+            <EmptyTitle>No selection</EmptyTitle>
+            <EmptyDescription>Select an image in the gallery to inspect details.</EmptyDescription>
+          </EmptyHeader>
+        </Empty>
+      )}
+      {item && (
+        <div className="flex flex-col gap-3">
+          <InspectorCard title="Created">
+            <p className="text-sm">{formatDate(item.createdAt)}</p>
+            <p className="text-xs text-muted-foreground">{relativeTime(item.createdAt)}</p>
+          </InspectorCard>
+          <InspectorCard title="Captions">
+            <CaptionGroup label="Generic Tags" captions={item.captions} type="generic" />
+            <CaptionGroup label="Character Tags" captions={item.captions} type="chara" />
+          </InspectorCard>
+          <InspectorCard title="Categories">
+            <div className="flex flex-wrap gap-1">
+              {item.categories.length === 0 && <Badge variant="outline">Uncategorized</Badge>}
+              {item.categories.map((category) => (
+                <Badge key={category.id} variant="secondary">
+                  <span className="select-text">{category.title}</span>
+                </Badge>
+              ))}
+            </div>
+            <Separator className="my-2" />
+            <p className="text-xs font-medium text-muted-foreground">Assign</p>
+            {availableCategories.length === 0 ? (
+              <p className="text-xs text-muted-foreground">All categories are assigned.</p>
+            ) : (
+              <div className="flex flex-col gap-1">
+                {availableCategories.map((category) => {
+                  const busy = assigningCategoryId === category.id
+                  return (
+                    <Button
+                      key={category.id}
+                      variant="ghost"
+                      size="sm"
+                      className="justify-start"
+                      disabled={Boolean(assigningCategoryId)}
+                      onClick={() => void assignSingle(category.id)}
+                    >
+                      {busy ? (
+                        <Loader2Icon className="animate-spin" data-icon="inline-start" />
+                      ) : (
+                        <PlusIcon data-icon="inline-start" />
+                      )}
+                      {category.title}
+                    </Button>
+                  )
+                })}
               </div>
-              <div className="flex gap-2">
-                <Select
-                  value={selectedCategoryId}
-                  onValueChange={setSelectedCategoryId}
-                  disabled={availableCategories.length === 0 || Boolean(assigningCategoryId)}
-                >
-                  <SelectTrigger aria-label="Inspector category assignment">
-                    <SelectValue placeholder="Assign category" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectGroup>
-                      {availableCategories.map((category) => (
-                        <SelectItem key={category.id} value={category.id}>
-                          {category.title}
-                        </SelectItem>
-                      ))}
-                    </SelectGroup>
-                  </SelectContent>
-                </Select>
-                <Button
-                  onClick={() => void assignFromInspector()}
-                  disabled={!selectedCategoryId || Boolean(assigningCategoryId)}
-                >
-                  {assigningCategoryId ? 'Assigning...' : 'Assign'}
-                </Button>
-              </div>
-            </InspectorSection>
-            <InspectorSection title="NovelAI Metadata">
-              {metadataStatus === 'loading' && <Skeleton className="h-20 rounded-md" />}
-              {metadataStatus === 'error' && (
-                <p className="text-sm text-muted-foreground">Metadata could not be loaded.</p>
-              )}
-              {metadataStatus === 'ready' && !metadata && (
-                <p className="text-sm text-muted-foreground">No prompt metadata is available.</p>
-              )}
-              {metadata && (
-                <div className="flex flex-col gap-3">
-                  <MetadataBlock label="Prompt" value={metadata.prompt} />
-                  <MetadataBlock
-                    label="Negative prompt"
-                    value={metadata.negativePrompt ?? metadata.uc}
-                  />
+            )}
+          </InspectorCard>
+          <InspectorCard title="NovelAI Metadata">
+            {metadataStatus === 'loading' && <Skeleton className="h-20 rounded-md" />}
+            {metadataStatus === 'error' && (
+              <p className="text-sm text-muted-foreground">Metadata could not be loaded.</p>
+            )}
+            {metadataStatus === 'ready' && !metadata && (
+              <p className="text-sm text-muted-foreground">No prompt metadata is available.</p>
+            )}
+            {metadata && (
+              <div className="flex flex-col gap-3">
+                <MetadataBlock label="Prompt" value={metadata.prompt} />
+                <MetadataBlock
+                  label="Negative prompt"
+                  value={metadata.negativePrompt ?? metadata.uc}
+                />
+                <div className="grid grid-cols-2 gap-2 text-xs">
+                  <MetadataValue label="Seed" value={metadata.seed} />
+                  <MetadataValue label="Steps" value={metadata.steps} />
+                  <MetadataValue label="Width" value={metadata.width ?? item.width} />
+                  <MetadataValue label="Height" value={metadata.height ?? item.height} />
+                  <MetadataValue label="Sampler" value={metadata.sampler} />
+                  <MetadataValue label="CFG scale" value={metadata.cfgScale ?? metadata.scale} />
                 </div>
-              )}
-            </InspectorSection>
-          </div>
-        )}
-      </SheetContent>
-    </Sheet>
+              </div>
+            )}
+          </InspectorCard>
+        </div>
+      )}
+    </aside>
   )
 }
 
-function InspectorSection({
+function InspectorCard({
   title,
   children
 }: {
@@ -1301,10 +1688,12 @@ function InspectorSection({
   children: React.ReactNode
 }): React.JSX.Element {
   return (
-    <section className="flex flex-col gap-2">
-      <h2 className="text-sm font-medium">{title}</h2>
-      {children}
-    </section>
+    <Card>
+      <CardHeader className="pb-2">
+        <CardTitle className="text-sm">{title}</CardTitle>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-2 pt-0">{children}</CardContent>
+    </Card>
   )
 }
 
@@ -1324,8 +1713,8 @@ function CaptionGroup({
       <div className="flex flex-wrap gap-1">
         {matches.length === 0 && <Badge variant="outline">None</Badge>}
         {matches.map((caption) => (
-          <Badge key={`${caption.type}-${caption.text}`} variant="secondary">
-            {caption.text}
+          <Badge key={`${caption.type}-${caption.text}`} variant="secondary" asChild>
+            <span className="select-text">{caption.text}</span>
           </Badge>
         ))}
       </div>
@@ -1337,9 +1726,28 @@ function MetadataBlock({ label, value }: { label: string; value?: string }): Rea
   return (
     <div className="flex flex-col gap-1">
       <p className="text-xs font-medium text-muted-foreground">{label}</p>
-      <p className="max-h-32 overflow-auto rounded-md border bg-muted/30 p-2 text-xs">
+      <p className="max-h-32 select-text overflow-auto rounded-md border bg-muted/30 p-2 text-xs">
         {value?.trim() || 'Empty'}
       </p>
+    </div>
+  )
+}
+
+function MetadataValue({
+  label,
+  value
+}: {
+  label: string
+  value: string | number | undefined
+}): React.JSX.Element {
+  return (
+    <div className="flex flex-col gap-0.5">
+      <span className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+        {label}
+      </span>
+      <span className="select-text truncate text-xs">
+        {value !== undefined && value !== null && value !== '' ? String(value) : '—'}
+      </span>
     </div>
   )
 }
@@ -1476,9 +1884,10 @@ function primaryCaption(item: Thumbnail): string | null {
 }
 
 function bytesToDataUrl(bytes: Uint8Array, mimeType: string): string {
+  const CHUNK = 8192
   let binary = ''
-  for (const byte of bytes) {
-    binary += String.fromCharCode(byte)
+  for (let index = 0; index < bytes.length; index += CHUNK) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + CHUNK))
   }
   return `data:${mimeType};base64,${window.btoa(binary)}`
 }

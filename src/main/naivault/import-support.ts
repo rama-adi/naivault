@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
-import { access, mkdir, readdir, readFile, rm, stat } from 'node:fs/promises'
+import { access, copyFile, mkdir, readdir, readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, extname, join, relative, resolve, sep } from 'node:path'
 import { inflateSync } from 'node:zlib'
@@ -8,6 +8,8 @@ import { shell, type Shell } from 'electron'
 import { createNaiVaultError } from '../../shared/errors'
 import type {
   BulkIngestCleanupResponse,
+  BulkIngestDropFilesRequest,
+  BulkIngestDropFilesResponse,
   BulkIngestFolder,
   BulkIngestScanResponse,
   BulkIngestScanRow,
@@ -291,6 +293,34 @@ export function generateThumbnailPayload(
   if (mimeType !== 'image/png') throw createNaiVaultError('invalid_import')
   if (dimensions.width <= 0 || dimensions.height <= 0) throw createNaiVaultError('invalid_import')
   return new Uint8Array(image).slice(0)
+}
+
+export async function dropFilesToBulkIngestFolder(
+  request: BulkIngestDropFilesRequest
+): Promise<BulkIngestDropFilesResponse> {
+  const uploadPath = await resolveUploadPath(request.folderPath)
+  let copied = 0
+  let skipped = 0
+  for (const sourcePath of request.filePaths) {
+    try {
+      const resolved = resolve(sourcePath)
+      const fileStats = await stat(resolved)
+      if (!fileStats.isFile()) {
+        skipped += 1
+        continue
+      }
+      if (!supportedBulkExtensions.has(extname(resolved).toLowerCase())) {
+        skipped += 1
+        continue
+      }
+      const destination = join(uploadPath, basename(resolved))
+      await copyFile(resolved, destination)
+      copied += 1
+    } catch {
+      skipped += 1
+    }
+  }
+  return { copied, skipped }
 }
 
 async function resolveUploadPath(folderPath: string): Promise<string> {

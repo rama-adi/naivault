@@ -1,4 +1,6 @@
 import { HashRouter, Navigate, Route, Routes } from 'react-router-dom'
+import { ShortcutsHelpProvider } from './components/shortcuts-help'
+import { Toaster } from './components/ui/sonner'
 import { TooltipProvider } from './components/ui/tooltip'
 import { BulkIngestPage } from './routes/bulk-ingest'
 import { ManageCategoriesPage } from './routes/categories'
@@ -12,28 +14,31 @@ import { TagsPage } from './routes/tags'
 function App(): React.JSX.Element {
   return (
     <TooltipProvider>
-      <SessionProvider>
-        <HashRouter>
-          <Routes>
-            <Route path="/" element={<LockedRoute />}>
-              <Route index element={<LockedSplash />} />
-              <Route path="create" element={<CreateVaultScreen />} />
-              <Route path="open" element={<OpenVaultScreen />} />
-            </Route>
-            <Route path="/" element={<UnlockedRoute />}>
-              <Route element={<VaultShell />}>
-                <Route path="items" element={<AllItemsPage />} />
-                <Route path="bulk-ingest" element={<BulkIngestPage />} />
-                <Route path="tags" element={<TagsPage />} />
-                <Route path="categories" element={<ManageCategoriesPage />} />
-                <Route path="categories/:categoryId" element={<CategoryGalleryPage />} />
-                <Route path="settings" element={<SettingsPage />} />
+      <ShortcutsHelpProvider>
+        <SessionProvider>
+          <HashRouter>
+            <Routes>
+              <Route path="/" element={<LockedRoute />}>
+                <Route index element={<LockedSplash />} />
+                <Route path="create" element={<CreateVaultScreen />} />
+                <Route path="open" element={<OpenVaultScreen />} />
               </Route>
-            </Route>
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
-        </HashRouter>
-      </SessionProvider>
+              <Route path="/" element={<UnlockedRoute />}>
+                <Route element={<VaultShell />}>
+                  <Route path="items" element={<AllItemsPage />} />
+                  <Route path="bulk-ingest" element={<BulkIngestPage />} />
+                  <Route path="tags" element={<TagsPage />} />
+                  <Route path="categories" element={<ManageCategoriesPage />} />
+                  <Route path="categories/:categoryId" element={<CategoryGalleryPage />} />
+                  <Route path="settings" element={<SettingsPage />} />
+                </Route>
+              </Route>
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </HashRouter>
+        </SessionProvider>
+      </ShortcutsHelpProvider>
+      <Toaster richColors closeButton position="bottom-right" />
     </TooltipProvider>
   )
 }

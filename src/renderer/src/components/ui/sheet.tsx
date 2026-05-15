@@ -1,4 +1,3 @@
-/* eslint-disable @typescript-eslint/explicit-function-return-type */
 import * as React from 'react'
 import { Dialog as SheetPrimitive } from 'radix-ui'
 

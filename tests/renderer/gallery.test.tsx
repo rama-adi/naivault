@@ -42,6 +42,19 @@ class ResizeObserverMock {
   disconnect = vi.fn()
 }
 
+class IntersectionObserverMock {
+  observe = vi.fn()
+  unobserve = vi.fn()
+  disconnect = vi.fn()
+  takeRecords = vi.fn(() => [])
+  root = null
+  rootMargin = ''
+  thresholds = []
+  constructor(_callback: IntersectionObserverCallback) {
+    void _callback
+  }
+}
+
 function installNaiVaultApi(overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
   const api = {
     createVault: vi.fn<NaiVaultApi['createVault']>(async () => activeSession),
@@ -97,6 +110,10 @@ function installNaiVaultApi(overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
     cleanupBulkIngestFolder: vi.fn<NaiVaultApi['cleanupBulkIngestFolder']>(async () => ({
       cleaned: true
     })),
+    dropFilesToBulkIngestFolder: vi.fn<NaiVaultApi['dropFilesToBulkIngestFolder']>(async () => ({
+      copied: 0,
+      skipped: 0
+    })),
     ...overrides
   } satisfies NaiVaultApi
 
@@ -137,14 +154,24 @@ beforeEach(() => {
     configurable: true,
     value: ResizeObserverMock
   })
+  Object.defineProperty(window, 'IntersectionObserver', {
+    configurable: true,
+    value: IntersectionObserverMock
+  })
+  Object.defineProperty(globalThis, 'IntersectionObserver', {
+    configurable: true,
+    value: IntersectionObserverMock
+  })
   window.HTMLElement.prototype.scrollIntoView = vi.fn()
   window.HTMLElement.prototype.hasPointerCapture = vi.fn(() => false)
   window.HTMLElement.prototype.releasePointerCapture = vi.fn()
+  window.localStorage.setItem('naivault.hasSeenWelcome', '1')
 })
 
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
+  window.localStorage.clear()
 })
 
 describe('renderer gallery grid', () => {
@@ -318,12 +345,10 @@ describe('renderer gallery grid', () => {
       sessionId: activeSession.id,
       imageId: 'image-0'
     })
-    await user.click(screen.getByRole('button', { name: 'Close' }))
 
     await user.click(screen.getByRole('button', { name: 'Gallery actions' }))
     await user.click(await screen.findByText('Delete'))
     await waitFor(() => expect(screen.getByText('0 selected')).toBeInTheDocument())
-    await user.click(screen.getByRole('button', { name: 'Close' }))
 
     await user.click(screen.getByRole('combobox', { name: 'Sort images' }))
     await user.click(await screen.findByRole('option', { name: 'Caption A-Z' }))
@@ -376,15 +401,16 @@ describe('renderer gallery grid', () => {
     expect(await screen.findByText('full prompt')).toBeInTheDocument()
     expect(screen.getByText('bad hands')).toBeInTheDocument()
 
-    await user.click(screen.getByRole('button', { name: 'Assign' }))
-    expect(await screen.findByRole('button', { name: 'Assigning...' })).toBeDisabled()
+    const assignButton = screen.getByRole('button', { name: 'Favorites' })
+    await user.click(assignButton)
     expect(api.assignCategory).toHaveBeenCalledWith({
       sessionId: activeSession.id,
       imageId: 'image-0',
       categoryId: 'favorites'
     })
+    await waitFor(() => expect(assignButton).toBeDisabled())
     assign.resolve({ assigned: true })
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Assign' })).toBeEnabled())
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Favorites' })).toBeEnabled())
   })
 })
 

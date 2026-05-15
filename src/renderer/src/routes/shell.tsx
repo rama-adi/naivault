@@ -3,13 +3,16 @@ import {
   BoxesIcon,
   FolderIcon,
   ImageIcon,
+  LockIcon,
   SettingsIcon,
   TagsIcon,
   UploadIcon,
   type LucideIcon
 } from 'lucide-react'
-import { Navigate, NavLink, Outlet, useLocation } from 'react-router-dom'
+import { Navigate, NavLink, Outlet, useLocation, useMatch } from 'react-router-dom'
+import { LockConfirmDialog } from '../components/lock-confirm-dialog'
 import { Badge } from '../components/ui/badge'
+import { Button } from '../components/ui/button'
 import { Separator } from '../components/ui/separator'
 import {
   Sidebar,
@@ -30,6 +33,7 @@ import {
   SidebarSeparator,
   SidebarTrigger
 } from '../components/ui/sidebar'
+import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/tooltip'
 import { vaultName } from '../lib/session-utils'
 import { BootScreen } from './locked'
 import { useVaultSession } from './session'
@@ -51,6 +55,7 @@ export function UnlockedRoute(): React.JSX.Element {
 
 export function VaultShell(): React.JSX.Element {
   const { session, categories, categoriesError, categoriesStatus } = useVaultSession()
+  const activeVaultName = vaultName(session?.vaultPath)
 
   return (
     <SidebarProvider>
@@ -58,10 +63,15 @@ export function VaultShell(): React.JSX.Element {
         <SidebarHeader>
           <SidebarMenu>
             <SidebarMenuItem>
-              <SidebarMenuButton size="lg" asChild tooltip="NaiVault">
-                <NavLink to="/items">
+              <SidebarMenuButton size="lg" asChild tooltip={activeVaultName}>
+                <NavLink to="/items" end>
                   <ArchiveIcon />
-                  <span>NaiVault</span>
+                  <div className="flex min-w-0 flex-col leading-tight">
+                    <span className="truncate font-semibold">NaiVault</span>
+                    <span className="truncate text-[11px] text-muted-foreground">
+                      {activeVaultName}
+                    </span>
+                  </div>
                 </NavLink>
               </SidebarMenuButton>
             </SidebarMenuItem>
@@ -75,7 +85,12 @@ export function VaultShell(): React.JSX.Element {
                 <ShellNavItem to="/items" label="All Items" icon={ImageIcon} />
                 <ShellNavItem to="/bulk-ingest" label="Bulk Ingest" icon={UploadIcon} />
                 <ShellNavItem to="/tags" label="All Tags" icon={TagsIcon} />
-                <ShellNavItem to="/categories" label="Manage Categories" icon={BoxesIcon} />
+                <ShellNavItem
+                  to="/categories"
+                  label="Manage Categories"
+                  icon={BoxesIcon}
+                  end={false}
+                />
               </SidebarMenu>
             </SidebarGroupContent>
           </SidebarGroup>
@@ -85,10 +100,10 @@ export function VaultShell(): React.JSX.Element {
             <SidebarGroupContent>
               <SidebarMenu>
                 {categoriesStatus === 'loading' && (
-                  <>
-                    <SidebarMenuSkeleton aria-label="Loading categories" showIcon />
-                    <SidebarMenuSkeleton aria-label="Loading categories" showIcon />
-                  </>
+                  <div role="status" aria-label="Loading categories">
+                    <SidebarMenuSkeleton showIcon />
+                    <SidebarMenuSkeleton showIcon />
+                  </div>
                 )}
                 {categoriesStatus === 'error' && (
                   <SidebarMenuItem>
@@ -121,25 +136,68 @@ export function VaultShell(): React.JSX.Element {
               </SidebarMenu>
             </SidebarGroupContent>
           </SidebarGroup>
+          <SidebarSeparator />
+          <SidebarGroup>
+            <SidebarGroupContent>
+              <SidebarMenu>
+                <ShellNavItem to="/settings" label="Vault Settings" icon={SettingsIcon} />
+              </SidebarMenu>
+            </SidebarGroupContent>
+          </SidebarGroup>
         </SidebarContent>
         <SidebarFooter>
           <SidebarSeparator />
           <SidebarMenu>
-            <ShellNavItem to="/settings" label="Vault Settings" icon={SettingsIcon} />
+            <SidebarMenuItem>
+              <LockConfirmDialog
+                trigger={
+                  <SidebarMenuButton tooltip="Lock vault">
+                    <LockIcon />
+                    <span>Lock vault</span>
+                  </SidebarMenuButton>
+                }
+                triggerAriaLabel="Lock vault"
+              />
+            </SidebarMenuItem>
           </SidebarMenu>
-          <div className="truncate px-2 text-xs text-muted-foreground">
-            {vaultName(session?.vaultPath)}
-          </div>
+          <div className="truncate px-2 text-xs text-muted-foreground">{activeVaultName}</div>
         </SidebarFooter>
         <SidebarRail />
       </Sidebar>
       <SidebarInset>
-        <header className="flex h-12 shrink-0 items-center gap-2 border-b px-4">
-          <SidebarTrigger />
+        <header className="app-drag-region flex h-12 shrink-0 items-center gap-2 border-b px-4 pl-20 sm:pl-4">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <SidebarTrigger aria-label="Toggle sidebar" className="app-no-drag" />
+            </TooltipTrigger>
+            <TooltipContent>Toggle sidebar (⌘B)</TooltipContent>
+          </Tooltip>
           <Separator orientation="vertical" className="h-5" />
           <div className="flex min-w-0 items-center gap-2 text-sm">
             <Badge variant="outline">Unlocked</Badge>
-            <span className="truncate text-muted-foreground">{session?.vaultPath}</span>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="app-no-drag max-w-[40ch] truncate text-muted-foreground">
+                  {activeVaultName}
+                </span>
+              </TooltipTrigger>
+              <TooltipContent className="max-w-md break-all">{session?.vaultPath}</TooltipContent>
+            </Tooltip>
+          </div>
+          <div className="ml-auto flex items-center gap-1">
+            <LockConfirmDialog
+              trigger={
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="app-no-drag"
+                  aria-label="Lock vault now"
+                >
+                  <LockIcon />
+                </Button>
+              }
+              triggerAriaLabel="Lock vault now"
+            />
           </div>
         </header>
         <main className="min-h-0 flex-1 overflow-auto p-4">
@@ -154,20 +212,22 @@ function ShellNavItem({
   to,
   label,
   icon: Icon,
-  badge
+  badge,
+  end = true
 }: {
   to: string
   label: string
   icon: LucideIcon
   badge?: number
+  end?: boolean
 }): React.JSX.Element {
-  const location = useLocation()
-  const isActive = location.pathname === to
+  const match = useMatch(end ? to : `${to}/*`)
+  const isActive = Boolean(match)
 
   return (
     <SidebarMenuItem>
       <SidebarMenuButton asChild isActive={isActive} tooltip={label}>
-        <NavLink to={to}>
+        <NavLink to={to} end={end}>
           <Icon />
           <span>{label}</span>
         </NavLink>

@@ -27,6 +27,8 @@ import type {
   ImportImageFileRequest,
   ImportImageFileResponse,
   BulkIngestCleanupResponse,
+  BulkIngestDropFilesRequest,
+  BulkIngestDropFilesResponse,
   BulkIngestFolder,
   BulkIngestFolderRequest,
   BulkIngestScanRequest,
@@ -44,6 +46,7 @@ import { naivaultIpcChannels } from '../../shared'
 import {
   cleanupBulkIngestFolder,
   createBulkIngestFolder,
+  dropFilesToBulkIngestFolder,
   openBulkIngestFolder,
   scanBulkIngestFolder
 } from './import-support'
@@ -182,6 +185,14 @@ export function registerNaiVaultIpcHandlers(
       asResult<[BulkIngestFolderRequest], BulkIngestCleanupResponse>(cleanupBulkIngestFolder, [
         request
       ])
+  )
+  ipcMain.handle(
+    naivaultIpcChannels.dropFilesToBulkIngestFolder,
+    (_event, request: BulkIngestDropFilesRequest) =>
+      asResult<[BulkIngestDropFilesRequest], BulkIngestDropFilesResponse>(
+        dropFilesToBulkIngestFolder,
+        [request]
+      )
   )
 
   return service

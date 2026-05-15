@@ -1,6 +1,5 @@
 'use client'
 
-/* eslint-disable @typescript-eslint/explicit-function-return-type */
 import { useMemo } from 'react'
 import { cva, type VariantProps } from 'class-variance-authority'
 

@@ -24,7 +24,8 @@ export const naivaultIpcChannels = {
   createBulkIngestFolder: 'naivault:bulk:create-folder',
   openBulkIngestFolder: 'naivault:bulk:open-folder',
   scanBulkIngestFolder: 'naivault:bulk:scan-folder',
-  cleanupBulkIngestFolder: 'naivault:bulk:cleanup-folder'
+  cleanupBulkIngestFolder: 'naivault:bulk:cleanup-folder',
+  dropFilesToBulkIngestFolder: 'naivault:bulk:drop-files'
 } as const
 
 export type VaultLockMode = 'open' | 'password'
@@ -292,6 +293,16 @@ export interface BulkIngestCleanupResponse {
   cleaned: boolean
 }
 
+export interface BulkIngestDropFilesRequest {
+  folderPath: string
+  filePaths: string[]
+}
+
+export interface BulkIngestDropFilesResponse {
+  copied: number
+  skipped: number
+}
+
 export interface NaiVaultApi {
   createVault(request: CreateVaultRequest): Promise<VaultSession>
   openVault(request: OpenVaultRequest): Promise<VaultSession>
@@ -317,6 +328,9 @@ export interface NaiVaultApi {
   openBulkIngestFolder(request: BulkIngestFolderRequest): Promise<void>
   scanBulkIngestFolder(request: BulkIngestScanRequest): Promise<BulkIngestScanResponse>
   cleanupBulkIngestFolder(request: BulkIngestFolderRequest): Promise<BulkIngestCleanupResponse>
+  dropFilesToBulkIngestFolder(
+    request: BulkIngestDropFilesRequest
+  ): Promise<BulkIngestDropFilesResponse>
 }
 
 export type NaiVaultApiResult<T> = Promise<NaiVaultResult<T>>

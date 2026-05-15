@@ -92,6 +92,10 @@ function installNaiVaultApi(overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
     cleanupBulkIngestFolder: vi.fn<NaiVaultApi['cleanupBulkIngestFolder']>(async () => ({
       cleaned: true
     })),
+    dropFilesToBulkIngestFolder: vi.fn<NaiVaultApi['dropFilesToBulkIngestFolder']>(async () => ({
+      copied: 0,
+      skipped: 0
+    })),
     ...overrides
   } satisfies NaiVaultApi
 
@@ -125,11 +129,13 @@ beforeEach(() => {
     }))
   })
   window.HTMLElement.prototype.scrollIntoView = vi.fn()
+  window.localStorage.setItem('naivault.hasSeenWelcome', '1')
 })
 
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
+  window.localStorage.clear()
 })
 
 describe('renderer shell route guards', () => {
@@ -158,6 +164,7 @@ describe('renderer shell create and open forms', () => {
     const api = renderApp('/create')
 
     const submitButton = await screen.findByRole('button', { name: 'Create and Unlock' })
+    await user.click(screen.getByRole('radio', { name: 'Password' }))
     expect(submitButton).toBeDisabled()
 
     await user.clear(screen.getByLabelText('Vault file path'))
@@ -182,7 +189,7 @@ describe('renderer shell create and open forms', () => {
     const api = renderApp('/create')
 
     await screen.findByText('Create an open or password-protected `.naivl` vault.')
-    await user.click(screen.getByRole('button', { name: 'Open' }))
+    // Default lockMode is 'open', so the password field should already be hidden.
     expect(screen.queryByLabelText('Password')).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Create and Unlock' }))
 
@@ -215,6 +222,8 @@ describe('renderer shell create and open forms', () => {
     const api = renderApp('/open')
 
     const submitButton = await screen.findByRole('button', { name: 'Unlock Vault' })
+    // Switch to password mode (default is now 'open')
+    await user.click(screen.getByRole('radio', { name: 'Password' }))
     expect(submitButton).toBeDisabled()
 
     await user.clear(screen.getByLabelText('Vault file path'))
@@ -256,7 +265,7 @@ describe('renderer shell category sidebar', () => {
     })
 
     expect(await screen.findByRole('heading', { name: 'All Items' })).toBeInTheDocument()
-    await waitFor(() => expect(screen.getAllByLabelText('Loading categories')).toHaveLength(2))
+    await waitFor(() => expect(screen.getByLabelText('Loading categories')).toBeInTheDocument())
 
     categories.resolve([])
     expect(await screen.findByText('No Categories')).toBeInTheDocument()

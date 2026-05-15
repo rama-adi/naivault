@@ -1,4 +1,3 @@
-/* eslint-disable @typescript-eslint/explicit-function-return-type */
 import * as React from 'react'
 import { Checkbox as CheckboxPrimitive } from 'radix-ui'
 

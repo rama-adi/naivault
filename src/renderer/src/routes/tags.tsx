@@ -1,5 +1,4 @@
 /* eslint-disable react-hooks/set-state-in-effect */
-import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   PanelLeftCloseIcon,
   PanelLeftOpenIcon,
@@ -7,8 +6,10 @@ import {
   SearchIcon,
   TagsIcon
 } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { Caption, Thumbnail } from '../../../shared'
 import { GalleryView } from '../components/gallery-view'
+import { Alert, AlertDescription, AlertTitle } from '../components/ui/alert'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
 import {
@@ -20,9 +21,16 @@ import {
 } from '../components/ui/empty'
 import { Input } from '../components/ui/input'
 import { ScrollArea } from '../components/ui/scroll-area'
+import {
+  SidebarMenu,
+  SidebarMenuBadge,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarMenuSkeleton
+} from '../components/ui/sidebar'
 import { Skeleton } from '../components/ui/skeleton'
+import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/tooltip'
 import { errorMessage } from '../lib/session-utils'
-import { cn } from '../lib/utils'
 import { useVaultSession } from './session'
 
 interface TagSummary {
@@ -34,6 +42,9 @@ interface TagSummary {
 
 type TagsStatus = 'idle' | 'loading' | 'ready' | 'error'
 
+const TAG_PAGE_LIMIT = 200
+const TAG_PAGE_SAFETY_CAP = 200
+
 export function TagsPage(): React.JSX.Element {
   const { session, categories, reloadCategories } = useVaultSession()
   const [tags, setTags] = useState<TagSummary[]>([])
@@ -43,17 +54,19 @@ export function TagsPage(): React.JSX.Element {
   const [selectedTagKey, setSelectedTagKey] = useState<string | null>(null)
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const [reloadKey, setReloadKey] = useState(0)
+  const [capped, setCapped] = useState(false)
 
   const loadTags = useCallback(async (): Promise<void> => {
     if (!session) return
     setStatus('loading')
     setError(null)
     try {
-      const [captions, thumbnails] = await Promise.all([
+      const [captions, scan] = await Promise.all([
         window.naivault.loadCaptions(session.id),
         loadAllThumbnails(session.id)
       ])
-      setTags(buildTagSummaries(captions, thumbnails))
+      setTags(buildTagSummaries(captions, scan.items))
+      setCapped(scan.capped)
       setStatus('ready')
     } catch (loadError) {
       setError(errorMessage(loadError))
@@ -74,9 +87,20 @@ export function TagsPage(): React.JSX.Element {
     )
   }, [search, tags])
 
+  useEffect(() => {
+    if (status !== 'ready') return
+    if (filteredTags.length === 0) {
+      if (selectedTagKey !== null) setSelectedTagKey(null)
+      return
+    }
+    const hasSelected = filteredTags.some((tag) => tagKey(tag) === selectedTagKey)
+    if (!hasSelected) setSelectedTagKey(tagKey(filteredTags[0]))
+  }, [filteredTags, selectedTagKey, status])
+
   const selectedTag =
     filteredTags.find((tag) => tagKey(tag) === selectedTagKey) ?? filteredTags[0] ?? null
-  const groupedTags = groupTags(filteredTags)
+  const groupedTags = useMemo(() => groupTags(filteredTags), [filteredTags])
+  const hasSearch = search.trim().length > 0
 
   if (!session) {
     return (
@@ -93,119 +117,172 @@ export function TagsPage(): React.JSX.Element {
   }
 
   return (
-    <section className="grid min-h-[calc(100svh-6rem)] grid-cols-1 gap-4 lg:grid-cols-[minmax(16rem,20rem)_minmax(0,1fr)]">
-      {sidebarOpen && (
-        <aside className="flex min-h-0 flex-col gap-3 rounded-lg border p-3">
-          <div className="flex items-center justify-between gap-2">
-            <div>
-              <h1 className="text-lg font-semibold">All Tags</h1>
-              <p className="text-xs text-muted-foreground">{tags.length} indexed tags</p>
-            </div>
+    <section className="flex min-h-[calc(100svh-6rem)] flex-col gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon"
+                onClick={() => setSidebarOpen((current) => !current)}
+                aria-label={sidebarOpen ? 'Hide tag sidebar' : 'Tags'}
+              >
+                {sidebarOpen ? <PanelLeftCloseIcon /> : <PanelLeftOpenIcon />}
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>{sidebarOpen ? 'Hide tag list' : 'Show tag list'}</TooltipContent>
+          </Tooltip>
+          <div>
+            <h1 className="text-lg font-semibold">All Tags</h1>
+            <p className="text-xs text-muted-foreground">{tags.length} indexed tags</p>
+          </div>
+        </div>
+        <Tooltip>
+          <TooltipTrigger asChild>
             <Button
-              variant="ghost"
-              size="icon"
-              onClick={() => setSidebarOpen(false)}
-              aria-label="Hide tag sidebar"
+              variant="outline"
+              size="sm"
+              onClick={() => setReloadKey((current) => current + 1)}
+              disabled={status === 'loading'}
             >
-              <PanelLeftCloseIcon />
+              <RefreshCwIcon data-icon="inline-start" />
+              Resync
             </Button>
-          </div>
-          <div className="relative">
-            <SearchIcon className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              className="pl-8"
-              placeholder="Search tags"
-              aria-label="Search tags"
+          </TooltipTrigger>
+          <TooltipContent>Reload tags from vault</TooltipContent>
+        </Tooltip>
+      </div>
+
+      {capped && (
+        <Alert variant="destructive">
+          <AlertTitle>Tag index may be incomplete</AlertTitle>
+          <AlertDescription>
+            This vault is large enough that the renderer-side aggregation hit a safety cap. Some
+            tags may show lower counts than reality.
+          </AlertDescription>
+        </Alert>
+      )}
+
+      <div
+        className={
+          'grid min-h-0 flex-1 gap-4 ' +
+          (sidebarOpen ? 'md:grid-cols-[minmax(16rem,20rem)_minmax(0,1fr)]' : 'grid-cols-1')
+        }
+      >
+        {sidebarOpen && (
+          <aside className="flex min-h-0 flex-col gap-3 rounded-lg border p-3">
+            <div className="relative w-full min-w-0">
+              <SearchIcon className="pointer-events-none absolute left-2 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+                className="w-full pl-8"
+                placeholder="Search tags"
+                aria-label="Search tags"
+              />
+            </div>
+            {status === 'loading' && (
+              <div role="status" aria-label="Loading tags" className="flex flex-col gap-1">
+                {Array.from({ length: 6 }).map((_, index) => (
+                  <Skeleton key={index} className="h-8 rounded-md" />
+                ))}
+              </div>
+            )}
+            {status === 'error' && (
+              <Alert variant="destructive">
+                <AlertTitle>Failed to load tags</AlertTitle>
+                <AlertDescription>{error}</AlertDescription>
+              </Alert>
+            )}
+            {status === 'ready' && filteredTags.length === 0 && (
+              <Empty className="min-h-40 border">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    {hasSearch ? <SearchIcon /> : <TagsIcon />}
+                  </EmptyMedia>
+                  <EmptyTitle>{hasSearch ? 'No tags found' : 'No tags yet'}</EmptyTitle>
+                  <EmptyDescription>
+                    {hasSearch
+                      ? 'Try a different search term.'
+                      : 'Tags will appear here as you add images.'}
+                  </EmptyDescription>
+                </EmptyHeader>
+              </Empty>
+            )}
+            <ScrollArea className="min-h-0 flex-1">
+              <SidebarMenu className="pr-3">
+                {groupedTags.map(([label, groupTagsValue]) => (
+                  <div key={label} className="mb-3 flex flex-col gap-1">
+                    <p className="px-2 text-xs font-medium text-muted-foreground">{label}</p>
+                    {groupTagsValue.map((tag) => (
+                      <SidebarMenuItem key={tagKey(tag)}>
+                        <SidebarMenuButton
+                          isActive={tagKey(tag) === selectedTagKey}
+                          onClick={() => setSelectedTagKey(tagKey(tag))}
+                        >
+                          <span className="min-w-0 truncate">{tag.text}</span>
+                        </SidebarMenuButton>
+                        <SidebarMenuBadge>{tag.imageCount}</SidebarMenuBadge>
+                      </SidebarMenuItem>
+                    ))}
+                  </div>
+                ))}
+                {status === 'loading' && groupedTags.length === 0 && (
+                  <>
+                    <SidebarMenuSkeleton />
+                    <SidebarMenuSkeleton />
+                    <SidebarMenuSkeleton />
+                  </>
+                )}
+              </SidebarMenu>
+            </ScrollArea>
+          </aside>
+        )}
+
+        <div className="min-w-0">
+          {selectedTag ? (
+            <GalleryView
+              key={`${tagKey(selectedTag)}-${reloadKey}`}
+              title={selectedTag.text}
+              titleBadge={<Badge variant="secondary">{selectedTag.imageCount} tagged</Badge>}
+              sessionId={session.id}
+              categories={categories}
+              onCategoriesChanged={reloadCategories}
+              tagFilter={{ type: selectedTag.type, text: selectedTag.text }}
+              reloadKey={reloadKey}
             />
-          </div>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => setReloadKey((current) => current + 1)}
-            disabled={status === 'loading'}
-          >
-            <RefreshCwIcon data-icon="inline-start" />
-            Resync
-          </Button>
-          {status === 'loading' && <Skeleton className="h-40 rounded-md" />}
-          {status === 'error' && <Badge variant="destructive">{error}</Badge>}
-          {status === 'ready' && filteredTags.length === 0 && (
-            <Empty className="min-h-40 border">
+          ) : (
+            <Empty className="min-h-[calc(100svh-6rem)] border">
               <EmptyHeader>
                 <EmptyMedia variant="icon">
                   <TagsIcon />
                 </EmptyMedia>
-                <EmptyTitle>No tags</EmptyTitle>
-                <EmptyDescription>No caption tag matches this search.</EmptyDescription>
+                <EmptyTitle>Select a tag</EmptyTitle>
+                <EmptyDescription>Choose a caption tag to open its gallery.</EmptyDescription>
               </EmptyHeader>
             </Empty>
           )}
-          <ScrollArea className="min-h-0 flex-1">
-            <div className="flex flex-col gap-4 pr-3">
-              {groupedTags.map(([label, groupTags]) => (
-                <div key={label} className="flex flex-col gap-1">
-                  <p className="text-xs font-medium text-muted-foreground">{label}</p>
-                  {groupTags.map((tag) => (
-                    <button
-                      key={tagKey(tag)}
-                      type="button"
-                      className={cn(
-                        'flex items-center justify-between gap-3 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent',
-                        tagKey(tag) === selectedTagKey && 'bg-accent text-accent-foreground'
-                      )}
-                      onClick={() => setSelectedTagKey(tagKey(tag))}
-                    >
-                      <span className="truncate">{tag.text}</span>
-                      <Badge variant="secondary">{tag.imageCount}</Badge>
-                    </button>
-                  ))}
-                </div>
-              ))}
-            </div>
-          </ScrollArea>
-        </aside>
-      )}
-
-      <div className="min-w-0">
-        {!sidebarOpen && (
-          <Button variant="outline" size="sm" className="mb-3" onClick={() => setSidebarOpen(true)}>
-            <PanelLeftOpenIcon data-icon="inline-start" />
-            Tags
-          </Button>
-        )}
-        {selectedTag ? (
-          <GalleryView
-            key={`${tagKey(selectedTag)}-${reloadKey}`}
-            title={selectedTag.text}
-            sessionId={session.id}
-            categories={categories}
-            onCategoriesChanged={reloadCategories}
-            tagFilter={{ type: selectedTag.type, text: selectedTag.text }}
-            reloadKey={reloadKey}
-          />
-        ) : (
-          <Empty className="min-h-[calc(100svh-6rem)] border">
-            <EmptyHeader>
-              <EmptyMedia variant="icon">
-                <TagsIcon />
-              </EmptyMedia>
-              <EmptyTitle>Select a tag</EmptyTitle>
-              <EmptyDescription>Choose a caption tag to open its gallery.</EmptyDescription>
-            </EmptyHeader>
-          </Empty>
-        )}
+        </div>
       </div>
     </section>
   )
 }
 
-async function loadAllThumbnails(sessionId: string): Promise<Thumbnail[]> {
+interface TagScanResult {
+  items: Thumbnail[]
+  capped: boolean
+}
+
+async function loadAllThumbnails(sessionId: string): Promise<TagScanResult> {
   const items: Thumbnail[] = []
   let offset = 0
-  for (let index = 0; index < 20; index += 1) {
-    const page = await window.naivault.loadThumbnailPage({ sessionId, limit: 200, offset })
+  for (let index = 0; index < TAG_PAGE_SAFETY_CAP; index += 1) {
+    const page = await window.naivault.loadThumbnailPage({
+      sessionId,
+      limit: TAG_PAGE_LIMIT,
+      offset
+    })
     items.push(...page.items)
     if (typeof page.nextOffset === 'number') {
       offset = page.nextOffset
@@ -216,11 +293,11 @@ async function loadAllThumbnails(sessionId: string): Promise<Thumbnail[]> {
       page.items.length < page.limit ||
       (typeof page.total === 'number' && nextOffset >= page.total)
     ) {
-      break
+      return { items, capped: false }
     }
     offset = nextOffset
   }
-  return items
+  return { items, capped: true }
 }
 
 function buildTagSummaries(captions: Caption[], thumbnails: Thumbnail[]): TagSummary[] {

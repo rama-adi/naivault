@@ -17,6 +17,8 @@ import {
   type AssignCategoryRequest,
   type AssignCategoryResponse,
   type BulkIngestCleanupResponse,
+  type BulkIngestDropFilesRequest,
+  type BulkIngestDropFilesResponse,
   type BulkIngestFolder,
   type BulkIngestFolderRequest,
   type BulkIngestScanRequest,
@@ -101,7 +103,9 @@ export function createNaiVaultPreloadApi(invoke: Invoke): NaiVaultApi {
     scanBulkIngestFolder: (request: BulkIngestScanRequest) =>
       call<BulkIngestScanResponse>(naivaultIpcChannels.scanBulkIngestFolder, request),
     cleanupBulkIngestFolder: (request: BulkIngestFolderRequest) =>
-      call<BulkIngestCleanupResponse>(naivaultIpcChannels.cleanupBulkIngestFolder, request)
+      call<BulkIngestCleanupResponse>(naivaultIpcChannels.cleanupBulkIngestFolder, request),
+    dropFilesToBulkIngestFolder: (request: BulkIngestDropFilesRequest) =>
+      call<BulkIngestDropFilesResponse>(naivaultIpcChannels.dropFilesToBulkIngestFolder, request)
   }
 }
 

@@ -130,12 +130,26 @@
   body {
     @apply bg-background text-foreground;
     overflow: hidden;
-    user-select: none;
   }
 
   button,
   input,
   textarea {
     font: inherit;
+  }
+}
+
+@layer utilities {
+  .app-drag-region {
+    -webkit-app-region: drag;
+  }
+
+  .app-drag-region button,
+  .app-drag-region a,
+  .app-drag-region input,
+  .app-drag-region [role='button'],
+  .app-drag-region [role='link'],
+  .app-no-drag {
+    -webkit-app-region: no-drag;
   }
 }

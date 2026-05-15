@@ -1,16 +1,28 @@
-/* eslint-disable react-hooks/set-state-in-effect */
 import {
+  AlertCircleIcon,
   CheckCircle2Icon,
+  ClipboardCopyIcon,
   FolderOpenIcon,
   ImagePlusIcon,
   Loader2Icon,
   RefreshCwIcon,
-  Trash2Icon,
+  RotateCcwIcon,
   UploadIcon,
   XCircleIcon
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { DragEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { toast } from 'sonner'
 import type { BulkIngestFolder, BulkIngestScanRow, ImportPreview } from '../../../shared'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle
+} from '../components/ui/alert-dialog'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card'
@@ -43,92 +55,113 @@ import {
   TableHeader,
   TableRow
 } from '../components/ui/table'
+import { ToggleGroup, ToggleGroupItem } from '../components/ui/toggle-group'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/tooltip'
-import { errorMessage } from '../lib/session-utils'
 import { cn } from '../lib/utils'
+import { errorMessage } from '../lib/session-utils'
 import { useVaultSession } from './session'
 
-type BulkStatus = 'idle' | 'creating' | 'ready' | 'scanning' | 'ingesting' | 'error'
+type BulkPhase = 'intro' | 'preparing' | 'ready' | 'scanning' | 'ingesting' | 'folder_error'
+
+interface ProgressState {
+  current: number
+  total: number
+  fileName: string | null
+}
 
 export function BulkIngestPage(): React.JSX.Element {
   const { session, categories, reloadCategories } = useVaultSession()
+  const [phase, setPhase] = useState<BulkPhase>('intro')
   const [folder, setFolder] = useState<BulkIngestFolder | null>(null)
+  const [folderError, setFolderError] = useState<string | null>(null)
   const [rows, setRows] = useState<BulkIngestScanRow[]>([])
+  const [excludedPaths, setExcludedPaths] = useState<Set<string>>(() => new Set())
   const [selectedCategoryIds, setSelectedCategoryIds] = useState<Set<string>>(() => new Set())
-  const [status, setStatus] = useState<BulkStatus>('idle')
-  const [message, setMessage] = useState<string | null>(null)
-  const [progress, setProgress] = useState({ current: 0, total: 0 })
+  const [progress, setProgress] = useState<ProgressState>({
+    current: 0,
+    total: 0,
+    fileName: null
+  })
+  const [confirmIngestOpen, setConfirmIngestOpen] = useState(false)
+  const [confirmResetOpen, setConfirmResetOpen] = useState(false)
   const [singlePreview, setSinglePreview] = useState<ImportPreview | null>(null)
   const [singleDialogOpen, setSingleDialogOpen] = useState(false)
   const [singleBusy, setSingleBusy] = useState(false)
+  const [dragActive, setDragActive] = useState(false)
+  const abortRef = useRef<AbortController | null>(null)
+  const folderRef = useRef<BulkIngestFolder | null>(null)
 
-  const validRows = useMemo(() => rows.filter((row) => row.canImport), [rows])
+  useEffect(() => {
+    folderRef.current = folder
+  }, [folder])
+
+  const validRows = useMemo(
+    () => rows.filter((row) => row.canImport && !excludedPaths.has(row.filePath)),
+    [excludedPaths, rows]
+  )
+
   const selectedCategories = useMemo(
     () => categories.filter((category) => selectedCategoryIds.has(category.id)),
     [categories, selectedCategoryIds]
   )
 
   const createFolder = useCallback(async (): Promise<void> => {
-    setStatus('creating')
-    setMessage(null)
+    setPhase('preparing')
+    setFolderError(null)
     try {
       const nextFolder = await window.naivault.createBulkIngestFolder()
       setFolder(nextFolder)
       setRows([])
-      setStatus('ready')
+      setExcludedPaths(new Set())
+      setPhase('ready')
       await window.naivault.openBulkIngestFolder({ folderPath: nextFolder.folderPath })
     } catch (error) {
-      setStatus('error')
-      setMessage(errorMessage(error))
+      setFolderError(errorMessage(error))
+      setPhase('folder_error')
     }
   }, [])
 
   useEffect(() => {
-    void createFolder()
-  }, [createFolder])
-
-  useEffect(() => {
     return () => {
-      if (folder) {
-        void window.naivault.cleanupBulkIngestFolder({ folderPath: folder.folderPath })
+      const current = folderRef.current
+      if (current) {
+        void window.naivault.cleanupBulkIngestFolder({ folderPath: current.folderPath })
       }
     }
-  }, [folder])
+  }, [])
 
   const scanFolder = useCallback(async (): Promise<void> => {
     if (!folder) return
-    setStatus('scanning')
-    setMessage(null)
+    setPhase('scanning')
     try {
       const response = await window.naivault.scanBulkIngestFolder({ folderPath: folder.folderPath })
       setRows(response.rows)
-      setStatus('ready')
-      setMessage(`Scanned ${response.rows.length} supported image file(s).`)
+      setExcludedPaths(new Set())
+      setPhase('ready')
+      toast.success(`Scanned ${response.rows.length} supported image file(s).`)
     } catch (error) {
-      setStatus('error')
-      setMessage(errorMessage(error))
+      toast.error(errorMessage(error))
+      setPhase('ready')
     }
   }, [folder])
 
-  const cleanupFolder = useCallback(async (): Promise<void> => {
+  const resetFolder = useCallback(async (): Promise<void> => {
     if (!folder) return
     try {
       await window.naivault.cleanupBulkIngestFolder({ folderPath: folder.folderPath })
       setFolder(null)
       setRows([])
-      setSelectedCategoryIds(new Set())
-      setMessage('Temporary bulk folder cleaned up.')
+      setExcludedPaths(new Set())
       await createFolder()
+      toast.success('Temp folder reset.')
     } catch (error) {
-      setStatus('error')
-      setMessage(errorMessage(error))
+      toast.error(errorMessage(error))
     }
   }, [createFolder, folder])
 
   const selectSingleImage = useCallback(async (): Promise<void> => {
     if (!session) return
     setSingleBusy(true)
-    setMessage(null)
     try {
       const selection = await window.naivault.selectImportFile()
       if (!selection.filePath) return
@@ -139,7 +172,7 @@ export function BulkIngestPage(): React.JSX.Element {
       setSinglePreview(preview)
       setSingleDialogOpen(true)
     } catch (error) {
-      setMessage(errorMessage(error))
+      toast.error(errorMessage(error))
     } finally {
       setSingleBusy(false)
     }
@@ -155,10 +188,10 @@ export function BulkIngestPage(): React.JSX.Element {
       })
       setSingleDialogOpen(false)
       setSinglePreview(null)
-      setMessage('Imported image and refreshed vault data.')
+      toast.success('Imported image and refreshed vault data.')
       await reloadCategories()
     } catch (error) {
-      setMessage(errorMessage(error))
+      toast.error(errorMessage(error))
     } finally {
       setSingleBusy(false)
     }
@@ -166,13 +199,16 @@ export function BulkIngestPage(): React.JSX.Element {
 
   const ingestBulk = useCallback(async (): Promise<void> => {
     if (!session || validRows.length === 0) return
-    setStatus('ingesting')
-    setMessage(null)
-    setProgress({ current: 0, total: validRows.length })
+    const controller = new AbortController()
+    abortRef.current = controller
+    setPhase('ingesting')
+    setProgress({ current: 0, total: validRows.length, fileName: null })
 
     let imported = 0
     try {
       for (const row of validRows) {
+        if (controller.signal.aborted) break
+        setProgress({ current: imported, total: validRows.length, fileName: row.relativePath })
         const response = await window.naivault.importImageFile({
           sessionId: session.id,
           filePath: row.filePath
@@ -187,32 +223,108 @@ export function BulkIngestPage(): React.JSX.Element {
           )
         )
         imported += 1
-        setProgress({ current: imported, total: validRows.length })
+        setProgress({ current: imported, total: validRows.length, fileName: row.relativePath })
       }
-      setMessage(`Imported ${imported} image(s).`)
+
+      if (controller.signal.aborted) {
+        toast.warning(`Cancelled after ${imported} image(s).`)
+      } else {
+        toast.success(`Imported ${imported} image(s).`)
+      }
       setRows([])
+      setExcludedPaths(new Set())
       await reloadCategories()
       if (folder) {
         await window.naivault.cleanupBulkIngestFolder({ folderPath: folder.folderPath })
         setFolder(null)
         await createFolder()
       } else {
-        setStatus('ready')
+        setPhase('ready')
       }
     } catch (error) {
-      setStatus('error')
-      setMessage(errorMessage(error))
+      toast.error(errorMessage(error))
+      setPhase('ready')
+    } finally {
+      abortRef.current = null
     }
   }, [createFolder, folder, reloadCategories, selectedCategories, session, validRows])
 
-  const toggleCategory = useCallback((categoryId: string): void => {
-    setSelectedCategoryIds((current) => {
+  const cancelIngest = useCallback((): void => {
+    abortRef.current?.abort()
+  }, [])
+
+  const toggleCategory = useCallback((categoryIds: string[]): void => {
+    setSelectedCategoryIds(new Set(categoryIds))
+  }, [])
+
+  const handleDrop = useCallback(
+    async (event: DragEvent<HTMLDivElement>): Promise<void> => {
+      event.preventDefault()
+      setDragActive(false)
+      if (!folder) return
+      const files = Array.from(event.dataTransfer.files) as Array<File & { path?: string }>
+      const filePaths = files
+        .map((file) => file.path)
+        .filter((path): path is string => Boolean(path))
+      if (filePaths.length === 0) {
+        toast.error('Could not read dropped file paths. Use the temp folder instead.')
+        return
+      }
+      try {
+        const result = await window.naivault.dropFilesToBulkIngestFolder({
+          folderPath: folder.folderPath,
+          filePaths
+        })
+        toast.success(
+          result.skipped > 0
+            ? `Copied ${result.copied}, skipped ${result.skipped} unsupported file(s).`
+            : `Copied ${result.copied} file(s).`
+        )
+        await scanFolder()
+      } catch (error) {
+        toast.error(errorMessage(error))
+      }
+    },
+    [folder, scanFolder]
+  )
+
+  const copyUploadPath = useCallback((): void => {
+    if (!folder) return
+    void navigator.clipboard.writeText(folder.uploadPath)
+    toast.success('Copied upload path to clipboard.')
+  }, [folder])
+
+  const toggleRowExclusion = useCallback((row: BulkIngestScanRow, excluded: boolean): void => {
+    setExcludedPaths((current) => {
       const next = new Set(current)
-      if (next.has(categoryId)) next.delete(categoryId)
-      else next.add(categoryId)
+      if (excluded) next.add(row.filePath)
+      else next.delete(row.filePath)
       return next
     })
   }, [])
+
+  const importDialog = (
+    <ImportPreviewDialog
+      open={singleDialogOpen}
+      preview={singlePreview}
+      busy={singleBusy}
+      onOpenChange={setSingleDialogOpen}
+      onImport={() => void importSingleImage()}
+    />
+  )
+
+  if (phase === 'intro') {
+    return (
+      <>
+        <BulkIntroScreen
+          busy={singleBusy}
+          onStart={() => void createFolder()}
+          onImportPng={() => void selectSingleImage()}
+        />
+        {importDialog}
+      </>
+    )
+  }
 
   return (
     <section className="flex min-h-[calc(100svh-6rem)] flex-col gap-4">
@@ -220,13 +332,18 @@ export function BulkIngestPage(): React.JSX.Element {
         <div className="min-w-0">
           <h1 className="truncate text-xl font-semibold">Bulk Ingest</h1>
           <p className="text-sm text-muted-foreground">
-            Preview NovelAI PNG metadata before importing single files or temp-folder batches.
+            Drop NovelAI PNG files or browse the temp folder, then ingest a batch.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" onClick={selectSingleImage} disabled={singleBusy || !session}>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => void selectSingleImage()}
+            disabled={singleBusy || !session}
+          >
             {singleBusy ? (
-              <Loader2Icon data-icon="inline-start" />
+              <Loader2Icon className="animate-spin" data-icon="inline-start" />
             ) : (
               <ImagePlusIcon data-icon="inline-start" />
             )}
@@ -252,169 +369,392 @@ export function BulkIngestPage(): React.JSX.Element {
         </div>
       </div>
 
-      {message && (
-        <div className="rounded-lg border bg-muted/40 px-3 py-2 text-sm text-muted-foreground">
-          {message}
-        </div>
+      {phase === 'folder_error' && (
+        <Empty className="min-h-64 border">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <AlertCircleIcon />
+            </EmptyMedia>
+            <EmptyTitle>Could not prepare temp folder</EmptyTitle>
+            <EmptyDescription>{folderError ?? 'Unknown error.'}</EmptyDescription>
+          </EmptyHeader>
+          <EmptyContent>
+            <Button onClick={() => void createFolder()}>
+              <RefreshCwIcon data-icon="inline-start" />
+              Retry
+            </Button>
+          </EmptyContent>
+        </Empty>
       )}
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Categories</CardTitle>
-          <CardDescription>
-            Selected categories are assigned to every imported bulk image.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() =>
-                setSelectedCategoryIds(new Set(categories.map((category) => category.id)))
-              }
-              disabled={categories.length === 0}
-            >
-              Select all
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => setSelectedCategoryIds(new Set())}
-              disabled={selectedCategoryIds.size === 0}
-            >
-              Clear all
-            </Button>
-            {categories.map((category) => (
-              <button
-                key={category.id}
-                type="button"
-                className="rounded-4xl focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none"
-                onClick={() => toggleCategory(category.id)}
-                aria-pressed={selectedCategoryIds.has(category.id)}
-              >
-                <Badge variant={selectedCategoryIds.has(category.id) ? 'default' : 'outline'}>
-                  {category.title}
-                </Badge>
-              </button>
-            ))}
-            {categories.length === 0 && <Badge variant="secondary">No categories yet</Badge>}
-          </div>
-        </CardContent>
-      </Card>
-
-      <Card className="min-h-0 flex-1">
-        <CardHeader>
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <CardTitle>Temporary Folder</CardTitle>
-              <CardDescription className="break-all">
-                {folder?.uploadPath ?? 'Creating temporary upload folder...'}
+      {phase !== 'folder_error' && (
+        <>
+          <Card>
+            <CardHeader>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <CardTitle>Categories</CardTitle>
+                  <Badge variant="secondary">
+                    {selectedCategoryIds.size}/{categories.length} selected
+                  </Badge>
+                </div>
+                <div className="flex items-center gap-1">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() =>
+                      setSelectedCategoryIds(new Set(categories.map((category) => category.id)))
+                    }
+                    disabled={categories.length === 0}
+                  >
+                    Select all
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setSelectedCategoryIds(new Set())}
+                    disabled={selectedCategoryIds.size === 0}
+                  >
+                    Clear all
+                  </Button>
+                </div>
+              </div>
+              <CardDescription>
+                Selected categories are assigned to every imported bulk image.
               </CardDescription>
-            </div>
-            <div className="flex items-center gap-2">
-              <Button
-                variant="outline"
-                onClick={scanFolder}
-                disabled={!folder || status === 'scanning' || status === 'ingesting'}
-              >
-                {status === 'scanning' ? (
-                  <Loader2Icon data-icon="inline-start" />
-                ) : (
-                  <RefreshCwIcon data-icon="inline-start" />
-                )}
-                Scan
-              </Button>
-              <Button
-                onClick={ingestBulk}
-                disabled={validRows.length === 0 || status === 'ingesting' || !session}
-              >
-                <UploadIcon data-icon="inline-start" />
-                Ingest valid
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon"
-                onClick={cleanupFolder}
-                disabled={!folder}
-                aria-label="Clean temp folder"
-              >
-                <Trash2Icon />
-              </Button>
-            </div>
-          </div>
-        </CardHeader>
-        <CardContent className="flex min-h-0 flex-col gap-3">
-          {status === 'ingesting' && (
-            <div className="flex flex-col gap-2">
-              <Progress value={progress.total ? (progress.current / progress.total) * 100 : 0} />
-              <p className="text-xs text-muted-foreground">
-                {progress.current} of {progress.total} valid image(s) imported
-              </p>
-            </div>
-          )}
-          {status === 'creating' && <BulkLoading />}
-          {status !== 'creating' && rows.length === 0 && (
-            <BulkEmpty canScan={Boolean(folder)} onScan={() => void scanFolder()} />
-          )}
-          {rows.length > 0 && <BulkRows rows={rows} />}
-        </CardContent>
-      </Card>
+            </CardHeader>
+            <CardContent>
+              {categories.length === 0 ? (
+                <Badge variant="secondary">No categories yet</Badge>
+              ) : (
+                <ToggleGroup
+                  type="multiple"
+                  variant="outline"
+                  size="sm"
+                  value={[...selectedCategoryIds]}
+                  onValueChange={toggleCategory}
+                  className="flex flex-wrap justify-start gap-1"
+                  aria-label="Assign categories to imported images"
+                >
+                  {categories.map((category) => (
+                    <ToggleGroupItem
+                      key={category.id}
+                      value={category.id}
+                      aria-label={category.title}
+                    >
+                      {category.title}
+                    </ToggleGroupItem>
+                  ))}
+                </ToggleGroup>
+              )}
+            </CardContent>
+          </Card>
 
-      <ImportPreviewDialog
-        open={singleDialogOpen}
-        preview={singlePreview}
-        busy={singleBusy}
-        onOpenChange={setSingleDialogOpen}
-        onImport={() => void importSingleImage()}
-      />
+          <Card className="min-h-0 flex-1">
+            <CardHeader>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <CardTitle>Temporary Folder</CardTitle>
+                  <CardDescription className="flex items-center gap-2">
+                    {folder ? (
+                      <>
+                        <span className="select-all break-all font-mono text-xs">
+                          {folder.uploadPath}
+                        </span>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              className="size-6"
+                              onClick={copyUploadPath}
+                              aria-label="Copy upload path"
+                            >
+                              <ClipboardCopyIcon className="size-3.5" />
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent>Copy upload path</TooltipContent>
+                        </Tooltip>
+                      </>
+                    ) : (
+                      <span>Creating temporary upload folder...</span>
+                    )}
+                  </CardDescription>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="outline"
+                    onClick={() => void scanFolder()}
+                    disabled={!folder || phase === 'scanning' || phase === 'ingesting'}
+                  >
+                    {phase === 'scanning' ? (
+                      <Loader2Icon className="animate-spin" data-icon="inline-start" />
+                    ) : (
+                      <RefreshCwIcon data-icon="inline-start" />
+                    )}
+                    Scan
+                  </Button>
+                  <Button
+                    onClick={() => setConfirmIngestOpen(true)}
+                    disabled={validRows.length === 0 || phase === 'ingesting' || !session}
+                  >
+                    <UploadIcon data-icon="inline-start" />
+                    Ingest valid
+                  </Button>
+                  <Button
+                    variant="outline"
+                    onClick={() => setConfirmResetOpen(true)}
+                    disabled={!folder || phase === 'ingesting'}
+                  >
+                    <RotateCcwIcon data-icon="inline-start" />
+                    Reset folder
+                  </Button>
+                </div>
+              </div>
+            </CardHeader>
+            <CardContent className="flex min-h-0 flex-col gap-3">
+              {phase === 'ingesting' && (
+                <div className="flex flex-col gap-2">
+                  <Progress
+                    value={progress.total ? (progress.current / progress.total) * 100 : 0}
+                  />
+                  <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
+                    <span className="truncate">
+                      {progress.fileName
+                        ? `Processing: ${progress.fileName}`
+                        : 'Preparing import...'}
+                    </span>
+                    <span className="shrink-0">
+                      {progress.current} of {progress.total} (
+                      {progress.total ? Math.round((progress.current / progress.total) * 100) : 0}
+                      %)
+                    </span>
+                  </div>
+                  <div className="flex justify-end">
+                    <Button variant="outline" size="sm" onClick={cancelIngest}>
+                      Cancel
+                    </Button>
+                  </div>
+                </div>
+              )}
+              {phase === 'preparing' && <BulkLoading />}
+              {phase !== 'preparing' &&
+                phase !== 'ingesting' &&
+                (rows.length === 0 ? (
+                  phase === 'scanning' ? (
+                    <BulkLoading message="Scanning folder..." />
+                  ) : (
+                    <BulkEmpty
+                      canScan={Boolean(folder)}
+                      onScan={() => void scanFolder()}
+                      dragActive={dragActive}
+                      onDragOver={(event) => {
+                        event.preventDefault()
+                        setDragActive(true)
+                      }}
+                      onDragLeave={() => setDragActive(false)}
+                      onDrop={(event) => void handleDrop(event)}
+                    />
+                  )
+                ) : (
+                  <BulkRows
+                    rows={rows}
+                    excludedPaths={excludedPaths}
+                    onToggleRow={toggleRowExclusion}
+                  />
+                ))}
+            </CardContent>
+          </Card>
+        </>
+      )}
+
+      {importDialog}
+
+      <AlertDialog open={confirmIngestOpen} onOpenChange={setConfirmIngestOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Ingest {validRows.length} image(s)?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {selectedCategories.length > 0
+                ? `Imports ${validRows.length} image(s), assigns ${selectedCategories.length} categor${selectedCategories.length === 1 ? 'y' : 'ies'}, and resets the temp folder.`
+                : `Imports ${validRows.length} image(s) and resets the temp folder.`}{' '}
+              This cannot be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={(event) => {
+                event.preventDefault()
+                setConfirmIngestOpen(false)
+                void ingestBulk()
+              }}
+            >
+              Ingest valid
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={confirmResetOpen} onOpenChange={setConfirmResetOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Reset temp folder?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This deletes all files in the temp folder. Unsaved images will be lost.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={(event) => {
+                event.preventDefault()
+                setConfirmResetOpen(false)
+                void resetFolder()
+              }}
+            >
+              Reset folder
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </section>
   )
 }
 
-function BulkRows({ rows }: { rows: BulkIngestScanRow[] }): React.JSX.Element {
+function BulkIntroScreen({
+  busy,
+  onStart,
+  onImportPng
+}: {
+  busy: boolean
+  onStart: () => void
+  onImportPng: () => void
+}): React.JSX.Element {
+  return (
+    <section className="mx-auto flex w-full max-w-2xl flex-col gap-5">
+      <div className="flex items-center gap-3">
+        <span
+          aria-hidden
+          className="flex size-12 items-center justify-center rounded-xl bg-primary/10 text-primary"
+        >
+          <UploadIcon className="size-6" />
+        </span>
+        <div>
+          <h1 className="text-xl font-semibold">Bulk Ingest</h1>
+          <p className="text-sm text-muted-foreground">
+            Import many NovelAI PNGs at once into the active vault.
+          </p>
+        </div>
+      </div>
+      <Card>
+        <CardHeader>
+          <CardTitle>How it works</CardTitle>
+          <CardDescription>
+            NaiVault creates a temporary folder, you fill it (drop or copy), and we import only
+            files with valid NovelAI metadata.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <ol className="ml-5 list-decimal space-y-2 text-sm text-muted-foreground">
+            <li>Start Bulk Ingest to create a fresh temporary folder.</li>
+            <li>Drag PNGs in or copy them into the opened upload directory.</li>
+            <li>Scan, optionally assign categories, and ingest the valid rows.</li>
+            <li>The temp folder is removed automatically after import.</li>
+          </ol>
+        </CardContent>
+      </Card>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Button variant="ghost" onClick={onImportPng} disabled={busy}>
+          {busy ? (
+            <Loader2Icon className="animate-spin" data-icon="inline-start" />
+          ) : (
+            <ImagePlusIcon data-icon="inline-start" />
+          )}
+          Import PNG
+        </Button>
+        <Button onClick={onStart} disabled={busy}>
+          <UploadIcon data-icon="inline-start" />
+          Start Bulk Ingest
+        </Button>
+      </div>
+    </section>
+  )
+}
+
+function BulkRows({
+  rows,
+  excludedPaths,
+  onToggleRow
+}: {
+  rows: BulkIngestScanRow[]
+  excludedPaths: Set<string>
+  onToggleRow: (row: BulkIngestScanRow, excluded: boolean) => void
+}): React.JSX.Element {
   return (
     <ScrollArea className="h-[min(58svh,620px)] rounded-lg border">
       <Table>
         <TableHeader>
           <TableRow>
-            <TableHead className="w-10">Valid</TableHead>
+            <TableHead className="w-10">Import</TableHead>
             <TableHead>Image</TableHead>
             <TableHead>Status</TableHead>
             <TableHead>Prompt preview</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
-          {rows.map((row) => (
-            <TableRow key={row.filePath} data-state={row.canImport ? 'selected' : undefined}>
-              <TableCell>
-                <Checkbox
-                  checked={row.canImport}
-                  disabled
-                  aria-label={`${row.relativePath} valid metadata`}
-                />
-              </TableCell>
-              <TableCell>
-                <div className="flex min-w-56 items-center gap-3">
-                  <PreviewThumb preview={row} />
-                  <div className="min-w-0">
-                    <p className="truncate font-medium">{row.relativePath}</p>
-                    <p className="text-xs text-muted-foreground">
-                      {row.width && row.height ? `${row.width} x ${row.height}` : row.mimeType}
-                    </p>
+          {rows.map((row) => {
+            const excluded = excludedPaths.has(row.filePath)
+            const importable = row.canImport && !excluded
+            return (
+              <TableRow key={row.filePath} data-state={importable ? 'selected' : undefined}>
+                <TableCell>
+                  {row.canImport ? (
+                    <Checkbox
+                      checked={importable}
+                      onCheckedChange={(value) => onToggleRow(row, !value)}
+                      aria-label={`Import ${row.relativePath}`}
+                    />
+                  ) : (
+                    <Checkbox
+                      checked={false}
+                      disabled
+                      aria-label={`${row.relativePath} has invalid metadata`}
+                    />
+                  )}
+                </TableCell>
+                <TableCell>
+                  <div className="flex min-w-56 items-center gap-3">
+                    <PreviewThumb preview={row} />
+                    <div className="min-w-0">
+                      <p className="truncate font-medium">{row.relativePath}</p>
+                      <p className="text-xs text-muted-foreground">
+                        {row.width && row.height ? `${row.width} x ${row.height}` : row.mimeType}
+                      </p>
+                    </div>
                   </div>
-                </div>
-              </TableCell>
-              <TableCell>
-                <StatusBadge preview={row} />
-              </TableCell>
-              <TableCell className="max-w-md">
-                <p className="truncate text-muted-foreground">
-                  {row.metadata?.prompt ?? row.error ?? 'No prompt preview'}
-                </p>
-              </TableCell>
-            </TableRow>
-          ))}
+                </TableCell>
+                <TableCell>
+                  <StatusBadge preview={row} />
+                </TableCell>
+                <TableCell className="max-w-md">
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <p className="truncate text-muted-foreground">
+                        {row.metadata?.prompt ?? row.error ?? 'No prompt preview'}
+                      </p>
+                    </TooltipTrigger>
+                    {row.metadata?.prompt && (
+                      <TooltipContent className="max-w-md whitespace-pre-wrap">
+                        {row.metadata.prompt}
+                      </TooltipContent>
+                    )}
+                  </Tooltip>
+                </TableCell>
+              </TableRow>
+            )
+          })}
         </TableBody>
       </Table>
     </ScrollArea>
@@ -463,7 +803,7 @@ function ImportPreviewDialog({
           </Button>
           <Button onClick={onImport} disabled={!preview?.canImport || busy}>
             {busy ? (
-              <Loader2Icon data-icon="inline-start" />
+              <Loader2Icon className="animate-spin" data-icon="inline-start" />
             ) : (
               <UploadIcon data-icon="inline-start" />
             )}
@@ -497,7 +837,7 @@ function MetadataPreview({ preview }: { preview: ImportPreview }): React.JSX.Ele
       {rows.map(([label, value]) => (
         <div key={label} className="contents">
           <dt className="text-muted-foreground">{label}</dt>
-          <dd className="min-w-0 truncate">{String(value)}</dd>
+          <dd className="min-w-0 select-text truncate">{String(value)}</dd>
         </div>
       ))}
     </dl>
@@ -550,9 +890,14 @@ function PreviewThumb({
   )
 }
 
-function BulkLoading(): React.JSX.Element {
+function BulkLoading({
+  message = 'Creating temporary upload folder…'
+}: {
+  message?: string
+}): React.JSX.Element {
   return (
-    <div className="flex flex-col gap-2" aria-label="Creating temp folder">
+    <div className="flex flex-col gap-2" role="status" aria-live="polite">
+      <span className="sr-only">{message}</span>
       <Skeleton className="h-10 w-full" />
       <Skeleton className="h-10 w-full" />
       <Skeleton className="h-10 w-full" />
@@ -562,34 +907,57 @@ function BulkLoading(): React.JSX.Element {
 
 function BulkEmpty({
   canScan,
-  onScan
+  onScan,
+  dragActive,
+  onDragOver,
+  onDragLeave,
+  onDrop
 }: {
   canScan: boolean
   onScan: () => void
+  dragActive: boolean
+  onDragOver: (event: DragEvent<HTMLDivElement>) => void
+  onDragLeave: (event: DragEvent<HTMLDivElement>) => void
+  onDrop: (event: DragEvent<HTMLDivElement>) => void
 }): React.JSX.Element {
   return (
-    <Empty className="min-h-80 border">
-      <EmptyHeader>
-        <EmptyMedia variant="icon">
-          <UploadIcon />
-        </EmptyMedia>
-        <EmptyTitle>No scanned images</EmptyTitle>
-        <EmptyDescription>
-          Put images in the temporary folder, then scan for valid NovelAI PNG metadata.
-        </EmptyDescription>
-      </EmptyHeader>
-      <EmptyContent>
-        <Button onClick={onScan} disabled={!canScan}>
-          <RefreshCwIcon data-icon="inline-start" />
-          Scan folder
-        </Button>
-      </EmptyContent>
-    </Empty>
+    <div
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+      className={cn(
+        'flex min-h-80 flex-col items-center justify-center gap-4 rounded-lg border-2 border-dashed bg-background p-6 text-center transition',
+        dragActive && 'border-primary bg-primary/5'
+      )}
+      data-testid="bulk-drop-zone"
+    >
+      <Empty>
+        <EmptyHeader>
+          <EmptyMedia variant="icon">
+            <UploadIcon />
+          </EmptyMedia>
+          <EmptyTitle>No scanned images</EmptyTitle>
+          <EmptyDescription>
+            Drop PNGs here, or put images in the temporary folder and scan for valid NovelAI
+            metadata.
+          </EmptyDescription>
+        </EmptyHeader>
+        <EmptyContent>
+          <Button onClick={onScan} disabled={!canScan}>
+            <RefreshCwIcon data-icon="inline-start" />
+            Scan folder
+          </Button>
+        </EmptyContent>
+      </Empty>
+    </div>
   )
 }
 
 function dataUrl(bytes: Uint8Array, mimeType: string): string {
+  const CHUNK = 8192
   let binary = ''
-  for (const byte of bytes) binary += String.fromCharCode(byte)
+  for (let index = 0; index < bytes.length; index += CHUNK) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + CHUNK))
+  }
   return `data:${mimeType};base64,${window.btoa(binary)}`
 }

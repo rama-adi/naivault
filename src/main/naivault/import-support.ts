@@ -1,0 +1,466 @@
+import { randomUUID } from 'node:crypto'
+import { constants } from 'node:fs'
+import { access, mkdir, readdir, readFile, rm, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { basename, extname, join, relative, resolve, sep } from 'node:path'
+import { inflateSync } from 'node:zlib'
+import { shell, type Shell } from 'electron'
+import { createNaiVaultError } from '../../shared/errors'
+import type {
+  BulkIngestCleanupResponse,
+  BulkIngestFolder,
+  BulkIngestScanResponse,
+  BulkIngestScanRow,
+  Caption,
+  ImportPreview,
+  NovelAIMetadata
+} from '../../shared/types'
+
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+const BULK_FOLDER_NAME = 'UPLOAD IMAGES HERE'
+
+export const supportedBulkExtensions = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.bmp',
+  '.tiff',
+  '.tif',
+  '.heic',
+  '.heif'
+])
+
+export async function createBulkIngestFolder(): Promise<BulkIngestFolder> {
+  const folderPath = join(tmpdir(), `naivault-bulk-${randomUUID()}`)
+  const uploadPath = join(folderPath, BULK_FOLDER_NAME)
+  await mkdir(uploadPath, { recursive: true })
+  return { folderPath, uploadPath }
+}
+
+export async function openBulkIngestFolder(
+  request: { folderPath: string },
+  electronShell: Pick<Shell, 'openPath'> = shell
+): Promise<void> {
+  const uploadPath = await resolveUploadPath(request.folderPath)
+  const failure = await electronShell.openPath(uploadPath)
+  if (failure) throw createNaiVaultError('native_failure', failure)
+}
+
+export async function cleanupBulkIngestFolder(request: {
+  folderPath: string
+}): Promise<BulkIngestCleanupResponse> {
+  const folderPath = resolve(request.folderPath)
+  if (!basename(folderPath).startsWith('naivault-bulk-')) {
+    throw createNaiVaultError(
+      'invalid_import',
+      'Bulk ingest cleanup is limited to NaiVault temp folders.'
+    )
+  }
+  await rm(folderPath, { recursive: true, force: true })
+  return { cleaned: true }
+}
+
+export async function scanBulkIngestFolder(request: {
+  folderPath: string
+}): Promise<BulkIngestScanResponse> {
+  const uploadPath = await resolveUploadPath(request.folderPath)
+  const filePaths = await collectSupportedFiles(uploadPath)
+  const rows = await Promise.all(
+    filePaths.map(async (filePath): Promise<BulkIngestScanRow> => {
+      const preview = await previewImportFile(filePath)
+      return {
+        ...preview,
+        relativePath: relative(uploadPath, filePath),
+        supported: supportedBulkExtensions.has(extname(filePath).toLowerCase())
+      }
+    })
+  )
+
+  return {
+    folderPath: request.folderPath,
+    rows: rows.sort((first, second) => first.relativePath.localeCompare(second.relativePath))
+  }
+}
+
+export async function previewImportFile(filePath: string): Promise<ImportPreview> {
+  const resolvedFilePath = resolve(filePath)
+  const fileName = basename(resolvedFilePath)
+  const extension = extname(resolvedFilePath).toLowerCase()
+
+  try {
+    const fileStats = await stat(resolvedFilePath)
+    if (!fileStats.isFile()) {
+      return invalidPreview(resolvedFilePath, fileName, 'Selected path is not a file.')
+    }
+
+    if (extension !== '.png') {
+      const mimeType = mimeTypeForExtension(extension)
+      return invalidPreview(
+        resolvedFilePath,
+        fileName,
+        heicLimitation(extension) ??
+          'Only PNG files with NovelAI metadata can be imported in this slice.',
+        mimeType,
+        fileStats.mtime
+      )
+    }
+
+    const image = await readFile(resolvedFilePath)
+    const png = parsePng(image)
+    const metadataCommentJson = extractNovelAiMetadataJson(png.text)
+    if (!metadataCommentJson) {
+      return invalidPreview(
+        resolvedFilePath,
+        fileName,
+        'PNG does not contain a NovelAI Comment or description JSON field.',
+        'image/png',
+        fileStats.mtime,
+        png.width,
+        png.height
+      )
+    }
+
+    const metadata = parseNovelAiMetadata(metadataCommentJson)
+    const captions = captionsFromMetadata(metadata)
+    const thumbnail = generateThumbnailPayload(image, 'image/png', png)
+
+    return {
+      filePath: resolvedFilePath,
+      fileName,
+      mimeType: 'image/png',
+      width: png.width,
+      height: png.height,
+      createdAt: fileStats.mtime.toISOString(),
+      metadataCommentJson,
+      metadata,
+      captions,
+      thumbnail,
+      canImport: true
+    }
+  } catch (error) {
+    return invalidPreview(
+      resolvedFilePath,
+      fileName,
+      error instanceof Error ? error.message : 'Unable to preview import.'
+    )
+  }
+}
+
+export async function readImportImageForInsert(filePath: string): Promise<{
+  preview: ImportPreview
+  image: Uint8Array
+  thumbnail: Uint8Array
+  imageType: string
+  metadataCommentJson: string
+  createdAt?: number
+}> {
+  const preview = await previewImportFile(filePath)
+  if (
+    !preview.canImport ||
+    !preview.metadataCommentJson ||
+    !preview.thumbnail ||
+    !preview.mimeType
+  ) {
+    throw createNaiVaultError('missing_metadata', preview.error)
+  }
+
+  const image = new Uint8Array(await readFile(preview.filePath))
+  return {
+    preview,
+    image,
+    thumbnail: preview.thumbnail,
+    imageType: preview.mimeType,
+    metadataCommentJson: preview.metadataCommentJson,
+    createdAt: preview.createdAt
+      ? Math.floor(new Date(preview.createdAt).getTime() / 1000)
+      : undefined
+  }
+}
+
+export function parseNovelAiMetadata(commentJson: string): NovelAIMetadata {
+  const parsed = JSON.parse(commentJson) as Record<string, unknown>
+  const camel = camelizeKeys(parsed) as Record<string, unknown>
+  const negativePrompt = stringValue(camel['negativePrompt']) ?? stringValue(camel['uc'])
+  const cfgScale = numberValue(camel['cfgScale']) ?? numberValue(camel['scale'])
+
+  return {
+    prompt: stringValue(camel['prompt']),
+    negativePrompt,
+    uc: stringValue(camel['uc']),
+    seed: numberValue(camel['seed']) ?? stringValue(camel['seed']),
+    steps: numberValue(camel['steps']),
+    width: numberValue(camel['width']),
+    height: numberValue(camel['height']),
+    sampler: stringValue(camel['sampler']),
+    scale: numberValue(camel['scale']),
+    cfgScale,
+    requestType: stringValue(camel['requestType']),
+    signedHash: stringValue(camel['signedHash']),
+    promptStructure: objectValue(camel['promptStructure']) as NovelAIMetadata['promptStructure'],
+    referenceInformationExtractedMultiple: arrayValue(
+      camel['referenceInformationExtractedMultiple']
+    ),
+    referenceStrengthMultiple: arrayValue(camel['referenceStrengthMultiple']),
+    directorReferenceStrength: numberValue(camel['directorReferenceStrength']),
+    controlnetStrength: numberValue(camel['controlnetStrength']),
+    loraUnetWeights: arrayValue(camel['loraUnetWeights']),
+    loraClipWeights: arrayValue(camel['loraClipWeights']),
+    version: numberValue(camel['version']) ?? stringValue(camel['version']),
+    extra: parsed
+  }
+}
+
+export function parsePng(buffer: Uint8Array): {
+  width: number
+  height: number
+  text: Map<string, string>
+} {
+  const bytes = Buffer.from(buffer)
+  if (bytes.length < 24 || !bytes.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)) {
+    throw createNaiVaultError('invalid_import', 'File is not a PNG image.')
+  }
+
+  let offset = PNG_SIGNATURE.length
+  let width = 0
+  let height = 0
+  const text = new Map<string, string>()
+
+  while (offset + 12 <= bytes.length) {
+    const length = bytes.readUInt32BE(offset)
+    const type = bytes.toString('latin1', offset + 4, offset + 8)
+    const dataStart = offset + 8
+    const dataEnd = dataStart + length
+    if (dataEnd + 4 > bytes.length) break
+    const data = bytes.subarray(dataStart, dataEnd)
+
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0)
+      height = data.readUInt32BE(4)
+    } else if (type === 'tEXt') {
+      const separator = data.indexOf(0)
+      if (separator > 0) {
+        text.set(data.toString('latin1', 0, separator), data.toString('utf8', separator + 1))
+      }
+    } else if (type === 'zTXt') {
+      const separator = data.indexOf(0)
+      if (separator > 0 && data[separator + 1] === 0) {
+        text.set(
+          data.toString('latin1', 0, separator),
+          inflateSync(data.subarray(separator + 2)).toString('utf8')
+        )
+      }
+    } else if (type === 'iTXt') {
+      const entry = parseInternationalText(data)
+      if (entry) text.set(entry.keyword, entry.value)
+    } else if (type === 'IEND') {
+      break
+    }
+
+    offset = dataEnd + 4
+  }
+
+  if (!width || !height) {
+    throw createNaiVaultError('invalid_import', 'PNG is missing dimensions.')
+  }
+
+  return { width, height, text }
+}
+
+export function extractNovelAiMetadataJson(text: Map<string, string>): string | null {
+  const candidates = ['Comment', 'comment', 'Description', 'description', 'parameters']
+  for (const key of candidates) {
+    const value = text.get(key)?.trim()
+    if (value && looksLikeJsonObject(value)) return value
+  }
+  for (const value of text.values()) {
+    const trimmed = value.trim()
+    if (looksLikeJsonObject(trimmed) && /"prompt"|"prompt_structure"|"v4_prompt"/.test(trimmed)) {
+      return trimmed
+    }
+  }
+  return null
+}
+
+export function generateThumbnailPayload(
+  image: Uint8Array,
+  mimeType: string,
+  dimensions: { width: number; height: number }
+): Uint8Array {
+  if (mimeType !== 'image/png') throw createNaiVaultError('invalid_import')
+  if (dimensions.width <= 0 || dimensions.height <= 0) throw createNaiVaultError('invalid_import')
+  return new Uint8Array(image).slice(0)
+}
+
+async function resolveUploadPath(folderPath: string): Promise<string> {
+  const uploadPath = join(resolve(folderPath), BULK_FOLDER_NAME)
+  await access(uploadPath, constants.R_OK | constants.W_OK)
+  return uploadPath
+}
+
+async function collectSupportedFiles(folderPath: string): Promise<string[]> {
+  const entries = await readdir(folderPath, { withFileTypes: true })
+  const files = await Promise.all(
+    entries.map(async (entry): Promise<string[]> => {
+      const childPath = join(folderPath, entry.name)
+      if (entry.isDirectory()) return collectSupportedFiles(childPath)
+      if (entry.isFile() && supportedBulkExtensions.has(extname(entry.name).toLowerCase())) {
+        return [childPath]
+      }
+      return []
+    })
+  )
+  return files.flat().sort((first, second) => first.localeCompare(second))
+}
+
+function invalidPreview(
+  filePath: string,
+  fileName: string,
+  error: string,
+  mimeType?: string,
+  modifiedAt?: Date,
+  width?: number,
+  height?: number
+): ImportPreview {
+  return {
+    filePath,
+    fileName,
+    mimeType,
+    width,
+    height,
+    createdAt: modifiedAt?.toISOString(),
+    metadata: null,
+    captions: [],
+    canImport: false,
+    error
+  }
+}
+
+function mimeTypeForExtension(extension: string): string | undefined {
+  switch (extension) {
+    case '.png':
+      return 'image/png'
+    case '.jpg':
+    case '.jpeg':
+      return 'image/jpeg'
+    case '.webp':
+      return 'image/webp'
+    case '.gif':
+      return 'image/gif'
+    case '.bmp':
+      return 'image/bmp'
+    case '.tiff':
+    case '.tif':
+      return 'image/tiff'
+    case '.heic':
+      return 'image/heic'
+    case '.heif':
+      return 'image/heif'
+    default:
+      return undefined
+  }
+}
+
+function heicLimitation(extension: string): string | null {
+  if (extension !== '.heic' && extension !== '.heif') return null
+  return 'HEIC/HEIF files are discovered for parity, but metadata preview/import is platform-dependent and not enabled in deterministic tests.'
+}
+
+function parseInternationalText(data: Buffer): { keyword: string; value: string } | null {
+  const keywordEnd = data.indexOf(0)
+  if (keywordEnd <= 0 || keywordEnd + 5 > data.length) return null
+  const compressionFlag = data[keywordEnd + 1]
+  const compressionMethod = data[keywordEnd + 2]
+  let cursor = keywordEnd + 3
+  const languageEnd = data.indexOf(0, cursor)
+  if (languageEnd < 0) return null
+  cursor = languageEnd + 1
+  const translatedEnd = data.indexOf(0, cursor)
+  if (translatedEnd < 0) return null
+  cursor = translatedEnd + 1
+  const valueBytes = data.subarray(cursor)
+  const value =
+    compressionFlag === 1 && compressionMethod === 0
+      ? inflateSync(valueBytes).toString('utf8')
+      : valueBytes.toString('utf8')
+  return { keyword: data.toString('latin1', 0, keywordEnd), value }
+}
+
+function looksLikeJsonObject(value: string): boolean {
+  return value.startsWith('{') && value.endsWith('}')
+}
+
+function captionsFromMetadata(metadata: NovelAIMetadata): Caption[] {
+  const captions: Caption[] = []
+  const baseCaption =
+    stringValue(metadata.promptStructure?.caption?.caption) ??
+    stringValue(metadata.promptStructure?.caption?.base_caption) ??
+    metadata.prompt
+  if (baseCaption) captions.push(createCaption('generic', baseCaption))
+
+  const characters = metadata.promptStructure?.caption?.characters
+  if (Array.isArray(characters)) {
+    for (const character of characters) {
+      const caption = stringValue(character.charCaption) ?? stringValue(character.char_caption)
+      if (caption) captions.push(createCaption('chara', caption))
+    }
+  }
+
+  const charCaptions = metadata.promptStructure?.caption?.charCaptions
+  if (Array.isArray(charCaptions)) {
+    for (const character of charCaptions) {
+      const caption = stringValue(character.charCaption) ?? stringValue(character.char_caption)
+      if (caption) captions.push(createCaption('chara', caption))
+    }
+  }
+
+  return captions
+}
+
+function createCaption(type: string, text: string): Caption {
+  return {
+    id: `${type}:${text.trim().toLowerCase()}`,
+    imageId: '',
+    type,
+    text,
+    normalizedText: text.trim().toLowerCase()
+  }
+}
+
+function camelizeKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(camelizeKeys)
+  if (!value || typeof value !== 'object') return value
+  return Object.fromEntries(
+    Object.entries(value).map(([key, entry]) => [snakeToCamel(key), camelizeKeys(entry)])
+  )
+}
+
+function snakeToCamel(value: string): string {
+  return value.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase())
+}
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined
+}
+
+function numberValue(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function arrayValue(value: unknown): unknown[] | undefined {
+  return Array.isArray(value) ? value : undefined
+}
+
+function objectValue(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
+}
+
+export function isInsideBulkFolder(folderPath: string, candidatePath: string): boolean {
+  const parent = resolve(folderPath)
+  const candidate = resolve(candidatePath)
+  const pathRelative = relative(parent, candidate)
+  return pathRelative !== '' && !pathRelative.startsWith(`..${sep}`) && pathRelative !== '..'
+}

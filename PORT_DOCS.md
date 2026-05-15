@@ -40,6 +40,12 @@ Acceptance criteria:
 
 The implementation should be run as a delegated multi-agent project. The main agent should act as coordinator only: it owns the overall plan, decomposes the work, dispatches focused subagents, reviews their receipts/patches, resolves integration conflicts, and verifies final acceptance criteria. The main agent should avoid doing feature implementation directly except for small integration fixes, unblockers, or final polish that cannot be safely delegated.
 
+Use the GoalBuddy subagent roles explicitly:
+
+- `goal_scout`: use for read-only mapping tasks, source discovery, dependency/API inventory, Swift feature tracing, Rust behavior analysis, and test gap discovery. Scouts should return compact evidence receipts, not implementation plans.
+- `goal_worker`: use for bounded implementation tasks with clear ownership, allowed files, verification commands, and expected receipts. Workers should edit files directly in their assigned scope and avoid touching unrelated work.
+- `goal_judge`: use as the skeptical review gate before major phase transitions, after worker patches land, before declaring acceptance criteria complete, and whenever scope/reliability/performance tradeoffs are unclear.
+
 Suggested delegation boundaries:
 
 - Rust/native bridge subagent: Rust crate cleanup, Node/Electron binding, binary payload handling, store tests.

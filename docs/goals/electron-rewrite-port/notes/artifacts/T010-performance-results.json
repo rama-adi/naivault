@@ -1,0 +1,81 @@
+{
+  "generatedAt": "2026-05-15T21:12:32.593Z",
+  "fixture": {
+    "imageCount": 160,
+    "lockMode": "open",
+    "vaultPathKind": "tempdir",
+    "destructiveWrites": false
+  },
+  "swiftBaseline": {
+    "status": "unavailable",
+    "note": "No Swift baseline was produced in T010 because NaiVaultSwift/** is outside this Worker scope."
+  },
+  "electronBaseline": {
+    "runner": "vitest node performance.now",
+    "measurements": [
+      {
+        "name": "thumbnail_page_50",
+        "iterations": 8,
+        "meanMs": 4.15,
+        "minMs": 3.8,
+        "maxMs": 4.785
+      },
+      {
+        "name": "filter_caption_search_full_result_set",
+        "iterations": 6,
+        "meanMs": 4.153,
+        "minMs": 3.909,
+        "maxMs": 4.571
+      },
+      {
+        "name": "tag_selection_caption_detail",
+        "iterations": 6,
+        "meanMs": 4.177,
+        "minMs": 3.78,
+        "maxMs": 4.678
+      },
+      {
+        "name": "category_thumbnail_page_50",
+        "iterations": 8,
+        "meanMs": 1.372,
+        "minMs": 1.262,
+        "maxMs": 1.647
+      },
+      {
+        "name": "full_image_load",
+        "iterations": 8,
+        "meanMs": 0.026,
+        "minMs": 0.017,
+        "maxMs": 0.082
+      },
+      {
+        "name": "category_assignment_loop_20",
+        "iterations": 1,
+        "meanMs": 9.454,
+        "minMs": 9.454,
+        "maxMs": 9.454
+      },
+      {
+        "name": "insert_delete_loop_20",
+        "iterations": 1,
+        "meanMs": 102.287,
+        "minMs": 102.287,
+        "maxMs": 102.287
+      },
+      {
+        "name": "single_import_preview_and_insert",
+        "iterations": 4,
+        "meanMs": 5.715,
+        "minMs": 3.771,
+        "maxMs": 8.793
+      },
+      {
+        "name": "native_backend_create_open_close_temp_vault",
+        "iterations": 3,
+        "meanMs": 12.701,
+        "minMs": 11.473,
+        "maxMs": 13.442
+      }
+    ]
+  }
+}

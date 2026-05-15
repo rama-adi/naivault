@@ -633,7 +633,7 @@ function BulkIntroScreen({
   onImportPng: () => void
 }): React.JSX.Element {
   return (
-    <section className="mx-auto flex w-full max-w-2xl flex-col gap-5">
+    <section className="flex w-full flex-col gap-5">
       <div className="flex items-center gap-3">
         <span
           aria-hidden

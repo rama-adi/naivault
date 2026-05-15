@@ -659,18 +659,25 @@ export function GalleryView({
   return (
     <section
       ref={sectionRef}
-      className="flex min-h-[calc(100svh-6rem)] min-w-0 flex-col gap-3 outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+      className="flex h-[calc(100svh-6rem)] min-w-0 flex-col gap-3 outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
       aria-label={`${title} gallery`}
       tabIndex={0}
       onKeyDown={handleKeyDown}
     >
       {inspectorOpen ? (
         <ResizablePanelGroup orientation="horizontal" className="flex min-h-0 flex-1 gap-0">
-          <ResizablePanel defaultSize={68} minSize={40} className="flex flex-col gap-3">
+          <ResizablePanel
+            defaultSize={68}
+            minSize={40}
+            className="flex min-w-0 flex-col gap-3 pr-1"
+          >
             {galleryBody}
           </ResizablePanel>
-          <ResizableHandle withHandle className="mx-1" />
-          <ResizablePanel defaultSize={32} minSize={22} maxSize={48} className="min-w-[18rem]">
+          <ResizableHandle
+            withHandle
+            className="mx-0 w-1.5 bg-transparent transition-colors hover:bg-border data-[resize-handle-state=drag]:bg-primary/40 data-[resize-handle-state=hover]:bg-border"
+          />
+          <ResizablePanel defaultSize={32} minSize={22} maxSize={55} className="min-w-[18rem] pl-1">
             <InspectorPanel
               sessionId={sessionId}
               item={primarySelection ?? null}

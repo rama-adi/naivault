@@ -9,7 +9,6 @@ interface Shortcut {
 }
 
 const shortcuts: Shortcut[] = [
-  { keys: '⌘ B', description: 'Toggle sidebar' },
   { keys: '⌘ A', description: 'Select all visible thumbnails' },
   { keys: '⌘ ⌫', description: 'Delete selection' },
   { keys: '← →', description: 'Move to previous / next image' },

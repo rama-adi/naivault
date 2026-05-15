@@ -130,12 +130,36 @@
   body {
     @apply bg-background text-foreground;
     overflow: hidden;
+    -webkit-user-select: none;
+    user-select: none;
+    cursor: default;
   }
 
   button,
   input,
   textarea {
     font: inherit;
+  }
+
+  /* Native-app feel: only enable text selection on content the user is meant
+     to copy. Form controls remain selectable by default; everywhere else
+     opt-in via the `select-text` Tailwind utility or these tags. */
+  input,
+  textarea,
+  [contenteditable='true'],
+  [contenteditable=''],
+  pre,
+  code,
+  kbd,
+  .select-text,
+  .select-all,
+  .select-auto {
+    -webkit-user-select: text;
+    user-select: text;
+  }
+
+  ::selection {
+    background: color-mix(in oklch, var(--primary) 35%, transparent);
   }
 }
 

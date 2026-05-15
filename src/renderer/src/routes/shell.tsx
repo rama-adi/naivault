@@ -1,6 +1,7 @@
 import {
   ArchiveIcon,
   BoxesIcon,
+  ChevronRightIcon,
   FolderIcon,
   ImageIcon,
   LockIcon,
@@ -10,10 +11,8 @@ import {
   type LucideIcon
 } from 'lucide-react'
 import { Navigate, NavLink, Outlet, useLocation, useMatch } from 'react-router-dom'
+import type { Category } from '../../../shared'
 import { LockConfirmDialog } from '../components/lock-confirm-dialog'
-import { Badge } from '../components/ui/badge'
-import { Button } from '../components/ui/button'
-import { Separator } from '../components/ui/separator'
 import {
   Sidebar,
   SidebarContent,
@@ -21,7 +20,6 @@ import {
   SidebarGroup,
   SidebarGroupContent,
   SidebarGroupLabel,
-  SidebarHeader,
   SidebarInset,
   SidebarMenu,
   SidebarMenuBadge,
@@ -29,14 +27,16 @@ import {
   SidebarMenuItem,
   SidebarMenuSkeleton,
   SidebarProvider,
-  SidebarRail,
-  SidebarSeparator,
-  SidebarTrigger
+  SidebarSeparator
 } from '../components/ui/sidebar'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/tooltip'
+import { usePlatform } from '../hooks/use-platform'
+import { cn } from '../lib/utils'
 import { vaultName } from '../lib/session-utils'
 import { BootScreen } from './locked'
 import { useVaultSession } from './session'
+
+const SIDEBAR_WIDTH_REM = 16
 
 export function UnlockedRoute(): React.JSX.Element {
   const { status } = useVaultSession()
@@ -56,155 +56,228 @@ export function UnlockedRoute(): React.JSX.Element {
 export function VaultShell(): React.JSX.Element {
   const { session, categories, categoriesError, categoriesStatus } = useVaultSession()
   const activeVaultName = vaultName(session?.vaultPath)
+  const platform = usePlatform()
+  const isMac = platform === 'darwin'
 
   return (
-    <SidebarProvider>
-      <Sidebar collapsible="icon">
-        <SidebarHeader>
-          <SidebarMenu>
-            <SidebarMenuItem>
-              <SidebarMenuButton size="lg" asChild tooltip={activeVaultName}>
-                <NavLink to="/items" end>
-                  <ArchiveIcon />
-                  <div className="flex min-w-0 flex-col leading-tight">
-                    <span className="truncate font-semibold">NaiVault</span>
-                    <span className="truncate text-[11px] text-muted-foreground">
-                      {activeVaultName}
-                    </span>
-                  </div>
-                </NavLink>
-              </SidebarMenuButton>
-            </SidebarMenuItem>
-          </SidebarMenu>
-        </SidebarHeader>
-        <SidebarContent>
-          <SidebarGroup>
-            <SidebarGroupLabel>Vault</SidebarGroupLabel>
-            <SidebarGroupContent>
-              <SidebarMenu>
-                <ShellNavItem to="/items" label="All Items" icon={ImageIcon} />
-                <ShellNavItem to="/bulk-ingest" label="Bulk Ingest" icon={UploadIcon} />
-                <ShellNavItem to="/tags" label="All Tags" icon={TagsIcon} />
-                <ShellNavItem
-                  to="/categories"
-                  label="Manage Categories"
-                  icon={BoxesIcon}
-                  end={false}
-                />
-              </SidebarMenu>
-            </SidebarGroupContent>
-          </SidebarGroup>
-          <SidebarSeparator />
-          <SidebarGroup>
-            <SidebarGroupLabel>Categories</SidebarGroupLabel>
-            <SidebarGroupContent>
-              <SidebarMenu>
-                {categoriesStatus === 'loading' && (
-                  <div role="status" aria-label="Loading categories">
-                    <SidebarMenuSkeleton showIcon />
-                    <SidebarMenuSkeleton showIcon />
-                  </div>
-                )}
-                {categoriesStatus === 'error' && (
-                  <SidebarMenuItem>
-                    <SidebarMenuButton
-                      disabled
-                      tooltip={categoriesError ?? 'Unable to load categories'}
-                    >
-                      <FolderIcon />
-                      <span>Unavailable</span>
-                    </SidebarMenuButton>
-                  </SidebarMenuItem>
-                )}
-                {categoriesStatus === 'ready' && categories.length === 0 && (
-                  <SidebarMenuItem>
-                    <SidebarMenuButton disabled tooltip="No categories yet">
-                      <FolderIcon />
-                      <span>No Categories</span>
-                    </SidebarMenuButton>
-                  </SidebarMenuItem>
-                )}
-                {categories.map((category) => (
+    <div className="flex h-svh flex-col bg-sidebar">
+      <header
+        className={cn(
+          'app-drag-region flex h-12 shrink-0 select-none items-center border-b border-sidebar-border bg-[oklch(0.96_0_0)] text-sidebar-foreground dark:bg-[oklch(0.12_0_0)]'
+        )}
+      >
+        <div
+          className={cn('flex shrink-0 items-center gap-2', isMac ? 'pl-[6.25rem] pr-3' : 'px-4')}
+          style={{ width: `${SIDEBAR_WIDTH_REM}rem` }}
+        >
+          <NavLink
+            to="/items"
+            end
+            className="app-no-drag flex min-w-0 items-center gap-2 rounded-md px-1 py-1 text-sm hover:bg-sidebar-accent/60"
+          >
+            <span
+              aria-hidden
+              className="flex size-6 shrink-0 items-center justify-center rounded-md bg-sidebar-accent text-sidebar-accent-foreground"
+            >
+              <ArchiveIcon className="size-3.5" />
+            </span>
+            <span className="truncate font-semibold">NaiVault</span>
+          </NavLink>
+        </div>
+        <div aria-hidden role="separator" className="my-auto h-6 w-px shrink-0 bg-sidebar-border" />
+        <div className="flex min-w-0 flex-1 items-center gap-2 px-4">
+          <HeaderBreadcrumb categories={categories} />
+        </div>
+      </header>
+      <SidebarProvider className="min-h-0 flex-1">
+        <Sidebar collapsible="none" className="border-r border-sidebar-border">
+          <SidebarContent className="select-none">
+            <SidebarGroup>
+              <SidebarGroupLabel>Vault</SidebarGroupLabel>
+              <SidebarGroupContent>
+                <SidebarMenu>
+                  <ShellNavItem to="/items" label="All Items" icon={ImageIcon} />
+                  <ShellNavItem to="/bulk-ingest" label="Bulk Ingest" icon={UploadIcon} />
+                  <ShellNavItem to="/tags" label="All Tags" icon={TagsIcon} />
                   <ShellNavItem
-                    key={category.id}
-                    to={`/categories/${category.id}`}
-                    label={category.title}
-                    icon={FolderIcon}
-                    badge={category.imageCount}
+                    to="/categories"
+                    label="Manage Categories"
+                    icon={BoxesIcon}
+                    end={false}
                   />
-                ))}
-              </SidebarMenu>
-            </SidebarGroupContent>
-          </SidebarGroup>
-          <SidebarSeparator />
-          <SidebarGroup>
-            <SidebarGroupContent>
-              <SidebarMenu>
-                <ShellNavItem to="/settings" label="Vault Settings" icon={SettingsIcon} />
-              </SidebarMenu>
-            </SidebarGroupContent>
-          </SidebarGroup>
-        </SidebarContent>
-        <SidebarFooter>
-          <SidebarSeparator />
-          <SidebarMenu>
-            <SidebarMenuItem>
-              <LockConfirmDialog
-                trigger={
-                  <SidebarMenuButton tooltip="Lock vault">
-                    <LockIcon />
-                    <span>Lock vault</span>
-                  </SidebarMenuButton>
-                }
-                triggerAriaLabel="Lock vault"
-              />
-            </SidebarMenuItem>
-          </SidebarMenu>
-          <div className="truncate px-2 text-xs text-muted-foreground">{activeVaultName}</div>
-        </SidebarFooter>
-        <SidebarRail />
-      </Sidebar>
-      <SidebarInset>
-        <header className="app-drag-region flex h-12 shrink-0 items-center gap-2 border-b px-4 pl-20 sm:pl-4">
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <SidebarTrigger aria-label="Toggle sidebar" className="app-no-drag" />
-            </TooltipTrigger>
-            <TooltipContent>Toggle sidebar (⌘B)</TooltipContent>
-          </Tooltip>
-          <Separator orientation="vertical" className="h-5" />
-          <div className="flex min-w-0 items-center gap-2 text-sm">
-            <Badge variant="outline">Unlocked</Badge>
+                </SidebarMenu>
+              </SidebarGroupContent>
+            </SidebarGroup>
+            <SidebarSeparator />
+            <SidebarGroup>
+              <SidebarGroupLabel>Categories</SidebarGroupLabel>
+              <SidebarGroupContent>
+                <SidebarMenu>
+                  {categoriesStatus === 'loading' && (
+                    <div role="status" aria-label="Loading categories">
+                      <SidebarMenuSkeleton showIcon />
+                      <SidebarMenuSkeleton showIcon />
+                    </div>
+                  )}
+                  {categoriesStatus === 'error' && (
+                    <SidebarMenuItem>
+                      <SidebarMenuButton
+                        disabled
+                        tooltip={categoriesError ?? 'Unable to load categories'}
+                      >
+                        <FolderIcon />
+                        <span>Unavailable</span>
+                      </SidebarMenuButton>
+                    </SidebarMenuItem>
+                  )}
+                  {categoriesStatus === 'ready' && categories.length === 0 && (
+                    <SidebarMenuItem>
+                      <SidebarMenuButton disabled tooltip="No categories yet">
+                        <FolderIcon />
+                        <span>No Categories</span>
+                      </SidebarMenuButton>
+                    </SidebarMenuItem>
+                  )}
+                  {categories.map((category) => (
+                    <ShellNavItem
+                      key={category.id}
+                      to={`/categories/${category.id}`}
+                      label={category.title}
+                      icon={FolderIcon}
+                      badge={category.imageCount}
+                    />
+                  ))}
+                </SidebarMenu>
+              </SidebarGroupContent>
+            </SidebarGroup>
+            <SidebarSeparator />
+            <SidebarGroup>
+              <SidebarGroupContent>
+                <SidebarMenu>
+                  <ShellNavItem to="/settings" label="Vault Settings" icon={SettingsIcon} />
+                </SidebarMenu>
+              </SidebarGroupContent>
+            </SidebarGroup>
+          </SidebarContent>
+          <SidebarFooter className="select-none gap-2">
+            <SidebarSeparator />
             <Tooltip>
               <TooltipTrigger asChild>
-                <span className="app-no-drag max-w-[40ch] truncate text-muted-foreground">
-                  {activeVaultName}
-                </span>
+                <div className="flex min-w-0 items-center gap-2 rounded-md bg-sidebar-accent/40 px-2 py-1.5">
+                  <span
+                    aria-hidden
+                    className="flex size-7 shrink-0 items-center justify-center rounded-md bg-sidebar text-sidebar-foreground"
+                  >
+                    <ArchiveIcon className="size-3.5" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="select-text truncate text-xs font-medium">{activeVaultName}</p>
+                    <p className="flex items-center gap-1 text-[10px] text-muted-foreground">
+                      <span
+                        aria-hidden
+                        className="size-1.5 rounded-full bg-emerald-500 shadow-[0_0_0_2px_rgba(16,185,129,0.18)]"
+                      />
+                      Unlocked
+                    </p>
+                  </div>
+                </div>
               </TooltipTrigger>
-              <TooltipContent className="max-w-md break-all">{session?.vaultPath}</TooltipContent>
+              <TooltipContent side="top" className="max-w-md break-all">
+                {session?.vaultPath}
+              </TooltipContent>
             </Tooltip>
-          </div>
-          <div className="ml-auto flex items-center gap-1">
-            <LockConfirmDialog
-              trigger={
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="app-no-drag"
-                  aria-label="Lock vault now"
-                >
-                  <LockIcon />
-                </Button>
-              }
-              triggerAriaLabel="Lock vault now"
-            />
-          </div>
-        </header>
-        <main className="min-h-0 flex-1 overflow-auto p-4">
-          <Outlet />
-        </main>
-      </SidebarInset>
-    </SidebarProvider>
+            <SidebarMenu>
+              <SidebarMenuItem>
+                <LockConfirmDialog
+                  trigger={
+                    <SidebarMenuButton tooltip="Lock vault">
+                      <LockIcon />
+                      <span>Lock vault</span>
+                    </SidebarMenuButton>
+                  }
+                  triggerAriaLabel="Lock vault"
+                />
+              </SidebarMenuItem>
+            </SidebarMenu>
+          </SidebarFooter>
+        </Sidebar>
+        <SidebarInset>
+          <main className="min-h-0 flex-1 overflow-auto bg-background p-4">
+            <Outlet />
+          </main>
+        </SidebarInset>
+      </SidebarProvider>
+    </div>
+  )
+}
+
+interface Crumb {
+  label: string
+  icon?: LucideIcon
+}
+
+function resolveCrumbs(pathname: string, categories: Category[]): Crumb[] {
+  const segments = pathname.split('/').filter(Boolean)
+  const [root, sub] = segments
+  switch (root) {
+    case undefined:
+    case 'items':
+      return [{ label: 'All Items', icon: ImageIcon }]
+    case 'bulk-ingest':
+      return [{ label: 'Bulk Ingest', icon: UploadIcon }]
+    case 'tags':
+      return [{ label: 'All Tags', icon: TagsIcon }]
+    case 'settings':
+      return [{ label: 'Vault Settings', icon: SettingsIcon }]
+    case 'categories': {
+      const base: Crumb = { label: 'Categories', icon: BoxesIcon }
+      if (!sub) return [base]
+      const category = categories.find((entry) => entry.id === sub)
+      return [base, { label: category?.title ?? sub, icon: FolderIcon }]
+    }
+    default:
+      return [{ label: 'NaiVault', icon: ArchiveIcon }]
+  }
+}
+
+function HeaderBreadcrumb({ categories }: { categories: Category[] }): React.JSX.Element {
+  const { pathname } = useLocation()
+  const crumbs = resolveCrumbs(pathname, categories)
+
+  return (
+    <nav aria-label="Breadcrumb" className="app-no-drag flex min-w-0 items-center gap-1.5 text-sm">
+      {crumbs.map((crumb, index) => {
+        const Icon = crumb.icon
+        const isLast = index === crumbs.length - 1
+        return (
+          <span key={`${crumb.label}-${index}`} className="flex min-w-0 items-center gap-1.5">
+            {index > 0 && (
+              <ChevronRightIcon
+                aria-hidden
+                className="size-3.5 shrink-0 text-muted-foreground/60"
+              />
+            )}
+            {Icon && (
+              <Icon
+                aria-hidden
+                className={cn(
+                  'size-3.5 shrink-0',
+                  isLast ? 'text-foreground' : 'text-muted-foreground'
+                )}
+              />
+            )}
+            <span
+              className={cn(
+                'truncate',
+                isLast ? 'font-medium text-foreground' : 'text-muted-foreground'
+              )}
+            >
+              {crumb.label}
+            </span>
+          </span>
+        )
+      })}
+    </nav>
   )
 }
 

@@ -1,34 +1,40 @@
-import Versions from './components/Versions'
-import electronLogo from './assets/electron.svg'
+import { HashRouter, Navigate, Route, Routes } from 'react-router-dom'
+import { TooltipProvider } from './components/ui/tooltip'
+import { BulkIngestPage } from './routes/bulk-ingest'
+import { ManageCategoriesPage } from './routes/categories'
+import { AllItemsPage, CategoryGalleryPage } from './routes/gallery'
+import { CreateVaultScreen, LockedRoute, LockedSplash, OpenVaultScreen } from './routes/locked'
+import { SessionProvider } from './routes/session'
+import { SettingsPage } from './routes/settings'
+import { UnlockedRoute, VaultShell } from './routes/shell'
+import { TagsPage } from './routes/tags'
 
 function App(): React.JSX.Element {
-  const ipcHandle = (): void => window.electron.ipcRenderer.send('ping')
-
   return (
-    <>
-      <img alt="logo" className="logo" src={electronLogo} />
-      <div className="creator">Powered by electron-vite</div>
-      <div className="text">
-        Build an Electron app with <span className="react">React</span>
-        &nbsp;and <span className="ts">TypeScript</span>
-      </div>
-      <p className="tip">
-        Please try pressing <code>F12</code> to open the devTool
-      </p>
-      <div className="actions">
-        <div className="action">
-          <a href="https://electron-vite.org/" target="_blank" rel="noreferrer">
-            Documentation
-          </a>
-        </div>
-        <div className="action">
-          <a target="_blank" rel="noreferrer" onClick={ipcHandle}>
-            Send IPC
-          </a>
-        </div>
-      </div>
-      <Versions></Versions>
-    </>
+    <TooltipProvider>
+      <SessionProvider>
+        <HashRouter>
+          <Routes>
+            <Route path="/" element={<LockedRoute />}>
+              <Route index element={<LockedSplash />} />
+              <Route path="create" element={<CreateVaultScreen />} />
+              <Route path="open" element={<OpenVaultScreen />} />
+            </Route>
+            <Route path="/" element={<UnlockedRoute />}>
+              <Route element={<VaultShell />}>
+                <Route path="items" element={<AllItemsPage />} />
+                <Route path="bulk-ingest" element={<BulkIngestPage />} />
+                <Route path="tags" element={<TagsPage />} />
+                <Route path="categories" element={<ManageCategoriesPage />} />
+                <Route path="categories/:categoryId" element={<CategoryGalleryPage />} />
+                <Route path="settings" element={<SettingsPage />} />
+              </Route>
+            </Route>
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </HashRouter>
+      </SessionProvider>
+    </TooltipProvider>
   )
 }
 

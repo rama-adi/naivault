@@ -1,0 +1,62 @@
+import { useMemo } from 'react'
+import { useParams } from 'react-router-dom'
+import { GalleryView } from '../components/gallery-view'
+import {
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle
+} from '../components/ui/empty'
+import { FolderOpenIcon } from 'lucide-react'
+import { useVaultSession } from './session'
+
+export function AllItemsPage(): React.JSX.Element {
+  const { session, categories, reloadCategories } = useVaultSession()
+
+  if (!session) return <MissingSession />
+
+  return (
+    <GalleryView
+      title="All Items"
+      sessionId={session.id}
+      categories={categories}
+      onCategoriesChanged={reloadCategories}
+    />
+  )
+}
+
+export function CategoryGalleryPage(): React.JSX.Element {
+  const { categoryId } = useParams()
+  const { session, categories, reloadCategories } = useVaultSession()
+  const category = useMemo(
+    () => categories.find((candidate) => candidate.id === categoryId),
+    [categories, categoryId]
+  )
+
+  if (!session) return <MissingSession />
+
+  return (
+    <GalleryView
+      title={category?.title ?? 'Category'}
+      sessionId={session.id}
+      categoryId={categoryId}
+      categories={categories}
+      onCategoriesChanged={reloadCategories}
+    />
+  )
+}
+
+function MissingSession(): React.JSX.Element {
+  return (
+    <Empty className="min-h-[calc(100svh-6rem)] border">
+      <EmptyHeader>
+        <EmptyMedia variant="icon">
+          <FolderOpenIcon />
+        </EmptyMedia>
+        <EmptyTitle>No active vault session</EmptyTitle>
+        <EmptyDescription>Unlock a vault before browsing gallery content.</EmptyDescription>
+      </EmptyHeader>
+    </Empty>
+  )
+}

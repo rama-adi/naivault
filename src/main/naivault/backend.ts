@@ -3,6 +3,12 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { createNaiVaultError, type NaiVaultErrorCode } from '../../shared/errors'
+import {
+  generateThumbnailPayload,
+  parsePng,
+  THUMBNAIL_MAX_BYTES,
+  THUMBNAIL_MAX_EDGE
+} from './import-support'
 import type {
   AddCategoryRequest,
   AddCategoryResponse,
@@ -119,6 +125,7 @@ interface NativeVaultStore {
     thumbnail: Uint8Array,
     createdAt?: number
   ): string
+  updateThumbnail(imageId: string, thumbnail: Uint8Array): boolean
   deleteImage(imageId: string): boolean
   addCategory(title: string): string
   deleteCategory(categoryId: string): boolean
@@ -168,6 +175,10 @@ interface NativeFullImage {
 
 const BACKEND_FULL_IMAGE_CACHE_LIMIT = 12
 const BACKEND_FULL_IMAGE_CACHE_BYTES = 768 * 1024 * 1024
+const LEGACY_THUMBNAIL_THRESHOLD_BYTES = THUMBNAIL_MAX_BYTES
+const LEGACY_THUMBNAIL_REPAIR_PAGE_SIZE = 8
+const LEGACY_THUMBNAIL_REPAIR_DELAY_MS = 75
+const FULL_IMAGE_URGENT_WINDOW_MS = 1000
 
 const requireNative = createRequire(import.meta.url)
 
@@ -212,6 +223,8 @@ function formatLoadErrors(errors: unknown[]): string {
 
 export class NativeVaultBackend implements VaultBackend {
   private native: NativeVaultStore | null = null
+  private legacyRepairGeneration = 0
+  private fullImageUrgentUntil = 0
   private readonly fullImageCache = new BackendFullImageCache(
     BACKEND_FULL_IMAGE_CACHE_LIMIT,
     BACKEND_FULL_IMAGE_CACHE_BYTES
@@ -235,6 +248,7 @@ export class NativeVaultBackend implements VaultBackend {
         request.lockMode,
         request.password
       )
+      this.stopLegacyThumbnailRepair()
       return createSession(request.vaultPath, request.lockMode)
     } catch (error) {
       throw mapNativeError(error)
@@ -251,7 +265,9 @@ export class NativeVaultBackend implements VaultBackend {
         request.vaultPath,
         request.password
       )
-      return createSession(request.vaultPath, request.password ? 'password' : 'open')
+      const session = createSession(request.vaultPath, request.password ? 'password' : 'open')
+      this.scheduleLegacyThumbnailRepair()
+      return session
     } catch (error) {
       throw mapNativeError(error)
     }
@@ -266,7 +282,11 @@ export class NativeVaultBackend implements VaultBackend {
       const native = this.requireNative()
       const offset = request.offset ?? 0
       if (request.filters) {
-        const items = loadAllNativeThumbnails(native, request.categoryId)
+        const items = (
+          await this.compactLegacyThumbnailItems(
+            loadAllNativeThumbnails(native, request.categoryId)
+          )
+        )
           .map(mapThumbnail)
           .filter((item) => thumbnailMatchesFilters(item, request.filters ?? {}))
           .sort((a, b) => compareThumbnails(a, b, request.filters?.sort ?? 'newest'))
@@ -281,8 +301,9 @@ export class NativeVaultBackend implements VaultBackend {
         }
       }
       const page = native.loadThumbnailPage(request.limit, offset, request.categoryId)
+      const items = await this.compactLegacyThumbnailItems(page.items)
       return {
-        items: page.items.map(mapThumbnail),
+        items: items.map(mapThumbnail),
         limit: request.limit,
         offset,
         total: page.total,
@@ -313,6 +334,7 @@ export class NativeVaultBackend implements VaultBackend {
 
   async loadFullImage(request: FullImageRequest): Promise<FullImage> {
     try {
+      this.markFullImageUrgent()
       const cached = this.fullImageCache.get(request.imageId)
       if (cached) return cached
       const full = this.requireNative().loadFullImage(request.imageId)
@@ -322,6 +344,7 @@ export class NativeVaultBackend implements VaultBackend {
         data: toUint8Array(full.data)
       }
       this.fullImageCache.set(request.imageId, image)
+      this.markFullImageUrgent()
       return image
     } catch (error) {
       throw mapNativeError(error)
@@ -394,11 +417,86 @@ export class NativeVaultBackend implements VaultBackend {
   }
 
   private closeCurrent(): void {
+    this.stopLegacyThumbnailRepair()
     this.fullImageCache.clear()
     if (!this.native) return
     this.native.close()
     this.native = null
   }
+
+  private markFullImageUrgent(): void {
+    this.fullImageUrgentUntil = Date.now() + FULL_IMAGE_URGENT_WINDOW_MS
+  }
+
+  private stopLegacyThumbnailRepair(): void {
+    this.legacyRepairGeneration += 1
+  }
+
+  private scheduleLegacyThumbnailRepair(): void {
+    const generation = ++this.legacyRepairGeneration
+    setTimeout(() => {
+      void this.repairLegacyThumbnails(generation)
+    }, LEGACY_THUMBNAIL_REPAIR_DELAY_MS)
+  }
+
+  private async repairLegacyThumbnails(generation: number): Promise<void> {
+    let offset = 0
+    while (this.native && generation === this.legacyRepairGeneration) {
+      await this.waitForFullImageUrgencyToPass(generation)
+      if (!this.native || generation !== this.legacyRepairGeneration) return
+
+      const page = this.native.loadThumbnailPage(LEGACY_THUMBNAIL_REPAIR_PAGE_SIZE, offset)
+      await this.compactLegacyThumbnailItems(page.items)
+
+      if (typeof page.nextOffset !== 'number') return
+      offset = page.nextOffset
+      await delay(LEGACY_THUMBNAIL_REPAIR_DELAY_MS)
+    }
+  }
+
+  private async waitForFullImageUrgencyToPass(generation: number): Promise<void> {
+    while (
+      this.native &&
+      generation === this.legacyRepairGeneration &&
+      Date.now() < this.fullImageUrgentUntil
+    ) {
+      await delay(Math.max(16, this.fullImageUrgentUntil - Date.now()))
+    }
+  }
+
+  private async compactLegacyThumbnailItems(items: NativeThumbnail[]): Promise<NativeThumbnail[]> {
+    for (const item of items) {
+      const compacted = await this.compactLegacyThumbnail(item)
+      if (compacted) item.thumbnail = compacted
+    }
+    return items
+  }
+
+  private async compactLegacyThumbnail(item: NativeThumbnail): Promise<Uint8Array | null> {
+    if (item.thumbnail.byteLength <= LEGACY_THUMBNAIL_THRESHOLD_BYTES) return null
+
+    try {
+      const dimensions = parsePng(item.thumbnail)
+      if (
+        item.thumbnail.byteLength <= LEGACY_THUMBNAIL_THRESHOLD_BYTES &&
+        dimensions.width <= THUMBNAIL_MAX_EDGE &&
+        dimensions.height <= THUMBNAIL_MAX_EDGE
+      ) {
+        return null
+      }
+      const thumbnail = await generateThumbnailPayload(item.thumbnail, 'image/png', dimensions)
+      if (thumbnail.byteLength >= item.thumbnail.byteLength) return null
+      if (this.native?.updateThumbnail(item.id, thumbnail)) return thumbnail
+    } catch {
+      return null
+    }
+
+    return null
+  }
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 class BackendFullImageCache {

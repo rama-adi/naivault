@@ -9,6 +9,7 @@ export declare class NativeVaultStore {
   loadCategories(): Array<NativeCategory>
   loadFullImage(imageId: string): NativeFullImage
   insertImage(imageId: string | undefined | null, metadataCommentJson: string, imageType: string, image: Buffer, thumbnail: Buffer, createdAt?: number | undefined | null): string
+  updateThumbnail(imageId: string, thumbnail: Buffer): boolean
   deleteImage(imageId: string): boolean
   addCategory(title: string): string
   deleteCategory(categoryId: string): boolean

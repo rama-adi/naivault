@@ -1,8 +1,16 @@
+import { randomBytes } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
+import { Buffer } from 'node:buffer'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { deflateSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 import { NativeVaultBackend } from '../../src/main/naivault/backend'
+import {
+  parsePng,
+  THUMBNAIL_MAX_BYTES,
+  THUMBNAIL_MAX_EDGE
+} from '../../src/main/naivault/import-support'
 
 const tempDirs: string[] = []
 
@@ -181,4 +189,78 @@ describe('NativeVaultBackend temp vault slice', () => {
       nextOffset: 1
     })
   })
+
+  it('compacts legacy full-size thumbnail payloads when loading thumbnail pages', async () => {
+    const vaultPath = await tempVaultPath()
+    const backend = new NativeVaultBackend()
+    const session = await backend.createVault({ vaultPath, lockMode: 'open' })
+    const legacyThumbnail = createNoisyPng(768, 768)
+
+    expect(legacyThumbnail.byteLength).toBeGreaterThan(THUMBNAIL_MAX_BYTES)
+    await backend.insertImage({
+      sessionId: session.id,
+      imageId: 'legacy-thumb',
+      metadataCommentJson: metadata(),
+      imageType: 'image/png',
+      image: new Uint8Array([1, 2, 3, 4]),
+      thumbnail: legacyThumbnail,
+      createdAt: 10
+    })
+
+    const firstLoad = await backend.loadThumbnailPage({ sessionId: session.id, limit: 1 })
+    const compacted = firstLoad.items[0]?.thumbnail
+    expect(compacted?.byteLength).toBeLessThan(legacyThumbnail.byteLength)
+    expect(compacted?.byteLength).toBeLessThanOrEqual(THUMBNAIL_MAX_BYTES)
+    expect(compacted ? parsePng(compacted) : null).toMatchObject({
+      width: THUMBNAIL_MAX_EDGE,
+      height: THUMBNAIL_MAX_EDGE
+    })
+
+    const secondLoad = await backend.loadThumbnailPage({ sessionId: session.id, limit: 1 })
+    expect(secondLoad.items[0]?.thumbnail.byteLength).toBe(compacted?.byteLength)
+  })
 })
+
+function createNoisyPng(width: number, height: number): Uint8Array {
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(width, 0)
+  ihdr.writeUInt32BE(height, 4)
+  ihdr[8] = 8
+  ihdr[9] = 2
+
+  const scanlineLength = 1 + width * 3
+  const pixels = Buffer.alloc(scanlineLength * height)
+  for (let y = 0; y < height; y += 1) {
+    const row = y * scanlineLength
+    pixels[row] = 0
+    randomBytes(width * 3).copy(pixels, row + 1)
+  }
+
+  return Buffer.concat([
+    signature,
+    chunk('IHDR', ihdr),
+    chunk('IDAT', deflateSync(pixels)),
+    chunk('IEND', Buffer.alloc(0))
+  ])
+}
+
+function chunk(type: string, data: Buffer): Buffer {
+  const length = Buffer.alloc(4)
+  length.writeUInt32BE(data.length, 0)
+  const chunkType = Buffer.from(type, 'latin1')
+  const crc = Buffer.alloc(4)
+  crc.writeUInt32BE(crc32(Buffer.concat([chunkType, data])), 0)
+  return Buffer.concat([length, chunkType, data, crc])
+}
+
+function crc32(buffer: Buffer): number {
+  let crc = 0xffffffff
+  for (const byte of buffer) {
+    crc ^= byte
+    for (let index = 0; index < 8; index += 1) {
+      crc = crc & 1 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}

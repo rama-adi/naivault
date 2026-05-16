@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from 'react'
 import type { Category, Thumbnail, ThumbnailPage } from '../../../shared'
 
-const HYDRATE_PAGE_SIZE = 120
+const HYDRATE_PAGE_SIZE = 24
 const HYDRATE_PAGE_YIELD_MS = 16
 const HYDRATE_SAFETY_CAP = 100_000
 
@@ -96,12 +96,22 @@ export function clearGalleryCache(sessionId?: string): void {
 export function pauseGalleryCacheHydration(sessionId: string): () => void {
   const cache = getOrCreateCache(sessionId)
   cache.hydrationPauseCount += 1
+  cache.requestId += 1
+  cache.promise = null
+  cache.loading = false
+  cache.error = null
+  resumeHydrationWaiters(cache)
+  publish(cache)
+
   let released = false
   return () => {
     if (released) return
     released = true
     cache.hydrationPauseCount = Math.max(0, cache.hydrationPauseCount - 1)
-    if (cache.hydrationPauseCount === 0) resumeHydrationWaiters(cache)
+    if (cache.hydrationPauseCount === 0) {
+      resumeHydrationWaiters(cache)
+      if (!cache.complete) void ensureGalleryCache(sessionId)
+    }
   }
 }
 
@@ -184,6 +194,9 @@ async function hydrateThumbnails(
 
   try {
     for (let pageIndex = 0; pageIndex < HYDRATE_SAFETY_CAP; pageIndex += 1) {
+      await waitForHydrationResume(cache, requestId)
+      if (cache.requestId !== requestId) return
+
       const page = await window.naivault.loadThumbnailPage({
         sessionId,
         limit: HYDRATE_PAGE_SIZE,

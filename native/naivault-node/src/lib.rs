@@ -167,6 +167,11 @@ impl NativeVaultStore {
     }
 
     #[napi]
+    pub fn update_thumbnail(&self, image_id: String, thumbnail: Buffer) -> Result<bool> {
+        self.with_store(|store| store.update_thumbnail(&image_id, thumbnail.as_ref()))
+    }
+
+    #[napi]
     pub fn delete_image(&self, image_id: String) -> Result<bool> {
         self.with_store(|store| store.delete_image(&image_id))
     }

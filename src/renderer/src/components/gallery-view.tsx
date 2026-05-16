@@ -112,13 +112,12 @@ const GRID_TILE_WIDTH = 172
 const GRID_TILE_HEIGHT =
   GRID_TILE_WIDTH - TILE_PADDING * 2 + TILE_GAP * 2 + TILE_TEXT_HEIGHT * 2 + TILE_PADDING * 2
 const GRID_ROW_HEIGHT = GRID_TILE_HEIGHT + GRID_PADDING * 2
-const NEIGHBOR_PREFETCH_DELAY_MS = 16
 const HOVER_PREFETCH_DELAY_MS = 120
 const STRIP_THUMB_SIZE = 96
-const PREFETCH_WINDOW = 2
+const PREFETCH_WINDOW = 3
 const THUMBNAIL_OBJECT_URL_LIMIT = 1500
 const THUMBNAIL_OBJECT_URL_BYTES = 96 * 1024 * 1024
-const FULL_IMAGE_CACHE_LIMIT = 5
+const FULL_IMAGE_CACHE_LIMIT = 24
 const INSPECTOR_DEFAULT_WIDTH = 360
 const INSPECTOR_MIN_WIDTH = 280
 const INSPECTOR_MAX_RATIO = 0.7
@@ -292,7 +291,6 @@ export function GalleryView({
     const requestId = fullImageRequestIdRef.current + 1
     fullImageRequestIdRef.current = requestId
 
-    let prefetchTimer: number | null = null
     const loadImage = async (
       item: Thumbnail,
       priority: FullImageLoadPriority
@@ -312,19 +310,27 @@ export function GalleryView({
       if (cancelled || fullImageRequestIdRef.current !== requestId) return
       const originIndex = primarySelectionIndexRef.current
       if (originIndex < 0) return
+      const keepIds = new Set<string>([primarySelectionId])
       const firstDirection = lastGalleryMoveDirectionRef.current
       const directions: Direction[] = firstDirection === -1 ? [-1, 1] : [1, -1]
       for (let offset = 1; offset <= PREFETCH_WINDOW; offset += 1) {
         for (const direction of directions) {
           const neighbor = itemAtOffset(originIndex, direction * offset)
-          if (neighbor) prefetchImage(neighbor)
+          if (neighbor) keepIds.add(neighbor.imageId)
         }
+      }
+      fullImageCache.cancelQueuedPrefetchesExcept(keepIds)
+      for (const imageId of keepIds) {
+        if (imageId === primarySelectionId) continue
+        const neighbor = visibleItemsRef.current.find((item) => item.imageId === imageId)
+        if (neighbor) prefetchImage(neighbor)
       }
     }
 
     const loadSelectedThenPrefetch = async (): Promise<void> => {
       try {
         const selectedItem = visibleItemsRef.current[primarySelectionIndexRef.current]
+        prefetchNeighbors()
         const source =
           cached ?? (selectedItem ? await loadImage(selectedItem, 'primary') : undefined)
         if (!source) return
@@ -332,7 +338,6 @@ export function GalleryView({
         setFullImageSource(source)
         setFullImageStatus('ready')
         setFullImageError(null)
-        prefetchTimer = window.setTimeout(prefetchNeighbors, NEIGHBOR_PREFETCH_DELAY_MS)
       } catch (loadError) {
         if (cancelled || fullImageRequestIdRef.current !== requestId) return
         setFullImageError(errorMessage(loadError))
@@ -344,7 +349,6 @@ export function GalleryView({
 
     return () => {
       cancelled = true
-      if (prefetchTimer !== null) window.clearTimeout(prefetchTimer)
     }
   }, [fullImageCache, mode, primarySelectionId, sessionId])
 
@@ -566,6 +570,7 @@ export function GalleryView({
 
   const handleGalleryHoverPrefetch = useCallback(
     (item: Thumbnail): void => {
+      if (item.imageId === primarySelectionId) return
       if (fullImageCache.get(item.imageId)) return
       if (hoverPrefetchTimerRef.current !== null) {
         window.clearTimeout(hoverPrefetchTimerRef.current)
@@ -578,7 +583,7 @@ export function GalleryView({
           .catch(() => undefined)
       }, HOVER_PREFETCH_DELAY_MS)
     },
-    [fullImageCache, sessionId]
+    [fullImageCache, primarySelectionId, sessionId]
   )
 
   useEffect(() => {
@@ -2304,6 +2309,19 @@ export class BoundedFullImageSourceCache {
     }
     this.queue = []
     this.inflight.clear()
+  }
+
+  cancelQueuedPrefetchesExcept(keepIds: Set<string>): void {
+    const keptQueue: PendingFullImageSourceLoad[] = []
+    for (const request of this.queue) {
+      if (request.priority === 'primary' || keepIds.has(request.imageId)) {
+        keptQueue.push(request)
+        continue
+      }
+      this.inflight.delete(request.imageId)
+      request.reject(new Error('full image source prefetch cancelled'))
+    }
+    this.queue = keptQueue
   }
 
   private pump(): void {

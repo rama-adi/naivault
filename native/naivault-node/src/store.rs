@@ -252,6 +252,19 @@ impl VaultStore {
         Ok(image_id)
     }
 
+    pub fn update_thumbnail(
+        &self,
+        image_id: &str,
+        thumbnail_bytes: &[u8],
+    ) -> Result<bool, StoreError> {
+        let encrypted_thumbnail = self.encrypt_bytes(thumbnail_bytes)?;
+        let updated = self.conn.execute(
+            "UPDATE images SET thumbnail = ?1 WHERE id = ?2",
+            params![encrypted_thumbnail, image_id],
+        )?;
+        Ok(updated > 0)
+    }
+
     pub fn add_category(&self, title: &str) -> Result<String, StoreError> {
         let category_id = Uuid::new_v4().to_string();
         let created_at = unix_timestamp_now();

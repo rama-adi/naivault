@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { basename, extname, join, relative, resolve, sep } from 'node:path'
 import { inflateSync } from 'node:zlib'
 import { shell, type Shell } from 'electron'
+import sharp from 'sharp'
 import { createNaiVaultError } from '../../shared/errors'
 import type {
   BulkIngestCleanupResponse,
@@ -20,6 +21,8 @@ import type {
 
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
 const BULK_FOLDER_NAME = 'UPLOAD IMAGES HERE'
+export const THUMBNAIL_MAX_EDGE = 384
+export const THUMBNAIL_MAX_BYTES = 512 * 1024
 
 export const supportedBulkExtensions = new Set([
   '.png',
@@ -126,7 +129,7 @@ export async function previewImportFile(filePath: string): Promise<ImportPreview
 
     const metadata = parseNovelAiMetadata(metadataCommentJson)
     const captions = captionsFromMetadata(metadata)
-    const thumbnail = generateThumbnailPayload(image, 'image/png', png)
+    const thumbnail = await generateThumbnailPayload(image, 'image/png', png)
 
     return {
       filePath: resolvedFilePath,
@@ -285,14 +288,51 @@ export function extractNovelAiMetadataJson(text: Map<string, string>): string | 
   return null
 }
 
-export function generateThumbnailPayload(
+export async function generateThumbnailPayload(
   image: Uint8Array,
   mimeType: string,
   dimensions: { width: number; height: number }
-): Uint8Array {
+): Promise<Uint8Array> {
   if (mimeType !== 'image/png') throw createNaiVaultError('invalid_import')
   if (dimensions.width <= 0 || dimensions.height <= 0) throw createNaiVaultError('invalid_import')
-  return new Uint8Array(image).slice(0)
+
+  const source = Buffer.from(image.buffer, image.byteOffset, image.byteLength)
+  const thumbnail = await sharp(source, { limitInputPixels: false })
+    .rotate()
+    .resize({
+      width: THUMBNAIL_MAX_EDGE,
+      height: THUMBNAIL_MAX_EDGE,
+      fit: 'inside',
+      withoutEnlargement: true
+    })
+    .png({
+      compressionLevel: 6,
+      adaptiveFiltering: false,
+      effort: 4
+    })
+    .toBuffer()
+
+  if (thumbnail.byteLength <= THUMBNAIL_MAX_BYTES) return toUint8Array(thumbnail)
+
+  return toUint8Array(
+    await sharp(thumbnail, { limitInputPixels: false })
+      .resize({
+        width: 256,
+        height: 256,
+        fit: 'inside',
+        withoutEnlargement: true
+      })
+      .png({
+        compressionLevel: 7,
+        adaptiveFiltering: false,
+        effort: 4
+      })
+      .toBuffer()
+  )
+}
+
+function toUint8Array(value: Uint8Array): Uint8Array {
+  return new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
 }
 
 export async function dropFilesToBulkIngestFolder(

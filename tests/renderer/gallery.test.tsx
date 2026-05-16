@@ -305,7 +305,7 @@ describe('renderer gallery grid', () => {
       expect(api.loadThumbnailPage).toHaveBeenCalledWith(
         expect.objectContaining({
           sessionId: activeSession.id,
-          limit: 120,
+          limit: 24,
           offset: 0
         })
       )
@@ -378,7 +378,7 @@ describe('renderer gallery grid', () => {
     expect(screen.getByRole('button', { name: 'Previous image' })).toBeInTheDocument()
   })
 
-  it('does not start neighbor protocol prefetch while the selected image is still decoding', async () => {
+  it('starts neighbor protocol prefetch while the selected image is still decoding', async () => {
     const user = userEvent.setup()
     const selectedDecode = deferred<void>()
     const decodedSources: string[] = []
@@ -424,12 +424,9 @@ describe('renderer gallery grid', () => {
     )
 
     await new Promise((resolve) => setTimeout(resolve, 180))
-    expect(decodedSources.some((src) => src.includes('imageId=image-1'))).toBe(false)
+    expect(decodedSources.some((src) => src.includes('imageId=image-1'))).toBe(true)
 
     selectedDecode.resolve()
-    await waitFor(() =>
-      expect(decodedSources.some((src) => src.includes('imageId=image-1'))).toBe(true)
-    )
     expect(api.loadFullImage).not.toHaveBeenCalled()
   })
 
@@ -495,9 +492,8 @@ describe('renderer gallery grid', () => {
 
     const hydration = ensureGalleryCache(activeSession.id, { force: true })
 
-    await waitFor(() => expect(api.loadThumbnailPage).toHaveBeenCalledTimes(1))
     await new Promise((resolve) => setTimeout(resolve, 40))
-    expect(api.loadThumbnailPage).toHaveBeenCalledTimes(1)
+    expect(api.loadThumbnailPage).not.toHaveBeenCalled()
     expect(getGalleryCacheSnapshot(activeSession.id)).toMatchObject({
       loading: true,
       complete: false

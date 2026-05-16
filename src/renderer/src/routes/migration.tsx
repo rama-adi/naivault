@@ -29,7 +29,7 @@ import {
   FieldLabel
 } from '../components/ui/field'
 import { Progress } from '../components/ui/progress'
-import { Separator } from '../components/ui/separator'
+import { usePlatform } from '../hooks/use-platform'
 import { errorMessage, vaultName } from '../lib/session-utils'
 import { cn } from '../lib/utils'
 import { clearGalleryCache, ensureGalleryCache, useGalleryCache } from '../stores/gallery-cache'
@@ -58,6 +58,9 @@ export function MigrationPage(): React.JSX.Element {
   const { session, migrateVaultSchema, reloadCategories } = useVaultSession()
   const galleryCache = useGalleryCache(session?.id ?? '')
   const navigate = useNavigate()
+  const platform = usePlatform()
+  const isMac = platform === 'darwin'
+  const isWindows = platform === 'win32'
   const [keepV1Backcompat, setKeepV1Backcompat] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [phase, setPhase] = useState<MigrationPhase>('idle')
@@ -133,33 +136,48 @@ export function MigrationPage(): React.JSX.Element {
 
   return (
     <div className="flex h-svh min-w-0 flex-col overflow-hidden bg-background">
-      <header
-        aria-hidden
-        className="app-drag-region h-12 shrink-0 border-b border-sidebar-border bg-[oklch(0.96_0_0)] dark:bg-[oklch(0.12_0_0)]"
-      />
-      <main className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
-        <div className="flex min-h-full justify-center py-4 sm:items-center sm:py-6">
-          <div className="flex w-full max-w-2xl flex-col gap-4">
-            <div className="flex items-start gap-3">
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                aria-label="Back"
-                disabled={migrating}
-                onClick={() => navigate('/items')}
-              >
-                <ArrowLeftIcon />
-              </Button>
-              <div className="min-w-0">
-                <h1 className="text-xl font-semibold tracking-normal">Upgrade Metadata Storage</h1>
-                <p className="text-sm text-muted-foreground">
-                  Migrate {vaultName(session.vaultPath)} to the v2 metadata schema. The gallery
-                  stays offline during migration, then its cache is rebuilt from the upgraded vault.
-                </p>
-              </div>
-            </div>
+      <header className="app-drag-region flex h-12 shrink-0 select-none items-center gap-3 border-b border-sidebar-border bg-[oklch(0.96_0_0)] text-sidebar-foreground dark:bg-[oklch(0.12_0_0)]">
+        <div
+          className={cn(
+            'app-no-drag flex shrink-0 items-center',
+            isMac ? 'pl-[6.25rem] pr-1' : 'pl-3 pr-1'
+          )}
+        >
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            aria-label="Back to gallery"
+            disabled={migrating}
+            onClick={() => navigate('/items')}
+            className="h-7 gap-1.5 px-2"
+          >
+            <ArrowLeftIcon className="size-3.5" />
+            <span>Back</span>
+          </Button>
+        </div>
+        <div className="flex min-w-0 flex-1 items-center">
+          <h1 className="truncate text-sm font-semibold">Upgrade Metadata Storage</h1>
+        </div>
+        <div
+          aria-hidden
+          className={cn('shrink-0', isWindows ? 'w-[9rem]' : 'w-3')}
+        />
+      </header>
+      <main className="min-h-0 flex-1 overflow-y-auto">
+        <div className="flex min-h-full justify-center px-4 py-6 sm:items-center sm:px-6 sm:py-8">
+          <div className="flex w-full max-w-2xl flex-col gap-6">
+          <section className="flex flex-col gap-1.5">
+            <h2 className="text-lg font-semibold tracking-tight">
+              Migrate {vaultName(session.vaultPath)} to v2
+            </h2>
+            <p className="text-sm text-muted-foreground">
+              The gallery stays offline during migration, then its cache is rebuilt from the
+              upgraded vault.
+            </p>
+          </section>
 
+          <section className="rounded-lg border bg-card p-4">
             <FieldGroup>
               <Field orientation="horizontal" data-disabled={migrating}>
                 <Checkbox
@@ -177,73 +195,75 @@ export function MigrationPage(): React.JSX.Element {
                 </FieldContent>
               </Field>
             </FieldGroup>
+          </section>
 
-            {migrating && (
-              <Alert variant="destructive">
-                <AlertTriangleIcon />
-                <AlertTitle>Do not close NaiVault</AlertTitle>
-                <AlertDescription>
-                  The vault file is being rewritten and compacted. Closing the app before migration
-                  finishes can corrupt the vault.
-                </AlertDescription>
-              </Alert>
-            )}
+          {migrating && (
+            <Alert variant="destructive">
+              <AlertTriangleIcon />
+              <AlertTitle>Do not close NaiVault</AlertTitle>
+              <AlertDescription>
+                The vault file is being rewritten and compacted. Closing the app before migration
+                finishes can corrupt the vault.
+              </AlertDescription>
+            </Alert>
+          )}
 
-            {error && (
-              <Alert variant="destructive">
-                <AlertTriangleIcon />
-                <AlertTitle>Migration failed</AlertTitle>
-                <AlertDescription>{error}</AlertDescription>
-              </Alert>
-            )}
+          {error && (
+            <Alert variant="destructive">
+              <AlertTriangleIcon />
+              <AlertTitle>Migration failed</AlertTitle>
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          )}
 
-            <div className="flex flex-col gap-3">
-              <div className="flex items-center justify-between gap-4 text-sm">
-                <span className="font-medium">{phaseTitle(phase, progressEvent)}</span>
-                <span className="text-muted-foreground">{Math.round(progress)}%</span>
-              </div>
-              <Progress value={progress} aria-label="Migration progress" />
-              <p className="text-sm text-muted-foreground">{progressLabel}</p>
+          <section className="flex flex-col gap-3 rounded-lg border bg-card p-4">
+            <div className="flex items-center justify-between gap-4 text-sm">
+              <span className="font-medium">{phaseTitle(phase, progressEvent)}</span>
+              <span className="tabular-nums text-muted-foreground">{Math.round(progress)}%</span>
             </div>
+            <Progress value={progress} aria-label="Migration progress" />
+            <p className="text-xs text-muted-foreground">{progressLabel}</p>
+          </section>
 
-            <div className="flex flex-wrap gap-2">
-              <Button disabled={migrating || phase === 'done'} onClick={() => setConfirmOpen(true)}>
-                {phase === 'done' ? 'Migration complete' : 'Migrate to v2'}
+          <div className="flex flex-wrap gap-2">
+            <Button disabled={migrating || phase === 'done'} onClick={() => setConfirmOpen(true)}>
+              {phase === 'done' ? 'Migration complete' : 'Migrate to v2'}
+            </Button>
+            {phase === 'done' && (
+              <Button variant="outline" onClick={() => navigate('/items')}>
+                Return to gallery
               </Button>
-              {phase === 'done' && (
-                <Button variant="outline" onClick={() => navigate('/items')}>
-                  Return to gallery
-                </Button>
-              )}
-            </div>
+            )}
+          </div>
 
-            <Separator />
-
-            <div className="rounded-lg border bg-card">
-              <div className="border-b px-4 py-2.5">
-                <h2 className="text-sm font-medium">Migration work</h2>
-              </div>
-              <ul className="divide-y">
-                {WORK_ITEMS.map((item) => {
-                  const complete = completedWorkIds.has(item.id)
-                  const active = item.id === activeWorkId && migrating
-                  return (
-                    <li key={item.id} className="flex items-center gap-3 px-4 py-2.5 text-sm">
-                      <WorkIcon complete={complete} active={active} />
-                      <span
-                        className={cn(
-                          'min-w-0 flex-1',
-                          complete && 'text-foreground',
-                          !complete && !active && 'text-muted-foreground'
-                        )}
-                      >
-                        {item.label}
-                      </span>
-                    </li>
-                  )
-                })}
-              </ul>
+          <section className="overflow-hidden rounded-lg border bg-card">
+            <div className="border-b bg-muted/40 px-4 py-2.5">
+              <h2 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                Migration work
+              </h2>
             </div>
+            <ul className="divide-y">
+              {WORK_ITEMS.map((item) => {
+                const complete = completedWorkIds.has(item.id)
+                const active = item.id === activeWorkId && migrating
+                return (
+                  <li key={item.id} className="flex items-center gap-3 px-4 py-2.5 text-sm">
+                    <WorkIcon complete={complete} active={active} />
+                    <span
+                      className={cn(
+                        'min-w-0 flex-1',
+                        complete && 'text-foreground',
+                        active && 'font-medium text-foreground',
+                        !complete && !active && 'text-muted-foreground'
+                      )}
+                    >
+                      {item.label}
+                    </span>
+                  </li>
+                )
+              })}
+            </ul>
+          </section>
           </div>
         </div>
 

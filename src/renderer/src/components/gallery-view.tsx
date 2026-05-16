@@ -126,6 +126,7 @@ const FULL_IMAGE_CACHE_LIMIT = 8
 const INSPECTOR_DEFAULT_WIDTH = 256
 const INSPECTOR_MIN_WIDTH = 256
 const INSPECTOR_MAX_RATIO = 0.7
+const INSPECTOR_HANDLE_WIDTH = 8
 const PRIVATE_THUMBNAIL_IMAGE_CLASS = 'scale-110 blur-2xl brightness-75 saturate-50 contrast-75'
 const PRIVATE_FULL_IMAGE_CLASS = 'scale-110 blur-3xl brightness-75 saturate-50 contrast-75'
 
@@ -185,6 +186,7 @@ export function GalleryView({
   }))
   const [inspectorOpen, setInspectorOpen] = useState(false)
   const [inspectorWidth, setInspectorWidth] = useState(INSPECTOR_DEFAULT_WIDTH)
+  const [inspectorResizing, setInspectorResizing] = useState(false)
   const [deleteConfirm, setDeleteConfirm] = useState<{ count: number } | null>(null)
 
   const sectionRef = useRef<HTMLElement | null>(null)
@@ -194,6 +196,7 @@ export function GalleryView({
   const fullImageRequestIdRef = useRef(0)
   const hoverPrefetchTimerRef = useRef<number | null>(null)
   const inspectorPanelRef = useRef<HTMLDivElement | null>(null)
+  const inspectorWrapperRef = useRef<HTMLDivElement | null>(null)
   const primarySelectionIndexRef = useRef(-1)
   const visibleItemsRef = useRef<Thumbnail[]>([])
   const lastGalleryMoveDirectionRef = useRef<Direction>(1)
@@ -634,6 +637,9 @@ export function GalleryView({
         if (inspectorPanelRef.current) {
           inspectorPanelRef.current.style.width = `${nextWidth}px`
         }
+        if (inspectorWrapperRef.current) {
+          inspectorWrapperRef.current.style.width = `${nextWidth + INSPECTOR_HANDLE_WIDTH}px`
+        }
       }
 
       const handlePointerMove = (moveEvent: globalThis.PointerEvent): void => {
@@ -641,10 +647,12 @@ export function GalleryView({
       }
       const handlePointerUp = (): void => {
         setInspectorWidth(nextWidth)
+        setInspectorResizing(false)
         window.removeEventListener('pointermove', handlePointerMove)
         window.removeEventListener('pointerup', handlePointerUp)
       }
 
+      setInspectorResizing(true)
       updateWidth(event.clientX)
       window.addEventListener('pointermove', handlePointerMove)
       window.addEventListener('pointerup', handlePointerUp, { once: true })
@@ -815,10 +823,19 @@ export function GalleryView({
       onKeyDown={handleKeyDown}
     >
       {galleryBody}
-      {inspectorOpen &&
-        inspectorSlotTarget &&
+      {inspectorSlotTarget &&
         createPortal(
-          <>
+          <div
+            ref={inspectorWrapperRef}
+            className={cn(
+              'flex h-full min-w-0 overflow-hidden bg-background',
+              !inspectorResizing && 'transition-[width] duration-200 ease-out',
+              !inspectorOpen && 'pointer-events-none'
+            )}
+            style={{ width: inspectorOpen ? inspectorWidth + INSPECTOR_HANDLE_WIDTH : 0 }}
+            aria-hidden={!inspectorOpen}
+            inert={!inspectorOpen}
+          >
             <div
               role="separator"
               aria-orientation="vertical"
@@ -847,7 +864,7 @@ export function GalleryView({
                 metadataCache={metadataCache}
               />
             </div>
-          </>,
+          </div>,
           inspectorSlotTarget
         )}
     </section>

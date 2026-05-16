@@ -1109,6 +1109,74 @@ mod tests {
     }
 
     #[test]
+    fn v1_vaults_can_insert_images_without_upgrading() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+        store
+            .conn
+            .execute(
+                "DELETE FROM vault_metadata WHERE key = 'schema_version'",
+                [],
+            )
+            .expect("clear schema version");
+        store
+            .conn
+            .execute(
+                "DELETE FROM vault_metadata WHERE key = 'backcompat_target'",
+                [],
+            )
+            .expect("clear backcompat target");
+
+        assert_eq!(store.schema_version().expect("schema version"), 1);
+        store
+            .insert_image(ImageInput {
+                id: Some("v1-new-img"),
+                metadata_comment_json: &sample_v2_metadata(),
+                image_type: "image/png",
+                image_bytes: b"image",
+                thumbnail_bytes: b"thumb",
+                created_at: Some(200),
+            })
+            .expect("insert image into v1 vault");
+        assert_eq!(store.schema_version().expect("schema version"), 1);
+
+        let current_reader_captions = store.load_captions().expect("current reader captions");
+        assert!(
+            current_reader_captions
+                .iter()
+                .any(|caption| caption.text == "2boys")
+        );
+
+        let legacy_base: String = store
+            .conn
+            .query_row(
+                "SELECT base_caption FROM images WHERE id = 'v1-new-img'",
+                [],
+                |row| {
+                    let encrypted: Vec<u8> = row.get(0)?;
+                    Ok(store
+                        .decrypt_string(&encrypted)
+                        .expect("decrypt base caption"))
+                },
+            )
+            .expect("legacy base caption");
+        assert_eq!(legacy_base, "2boys, park, ice cream cart");
+
+        let legacy_captions_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*)
+                 FROM image_captions ic
+                 INNER JOIN captions c ON c.id = ic.caption_id
+                 WHERE ic.image_id = 'v1-new-img'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("legacy caption count");
+        assert!(legacy_captions_count > 0);
+    }
+
+    #[test]
     fn wraps_and_unlocks_master_password_vault_key() {
         let conn = Connection::open_in_memory().expect("in-memory db");
         let store = VaultStore::create(

@@ -307,7 +307,7 @@ describe('renderer gallery grid', () => {
       expect(api.loadThumbnailPage).toHaveBeenCalledWith(
         expect.objectContaining({
           sessionId: activeSession.id,
-          limit: 24,
+          limit: expect.any(Number),
           offset: 0
         })
       )

@@ -3,15 +3,12 @@ productName: naivault
 directories:
   buildResources: build
 files:
-  - '!**/.vscode/*'
-  - '!src/*'
-  - '!electron.vite.config.{js,ts,mjs,cjs}'
-  - '!{.eslintcache,eslint.config.mjs,.prettierignore,.prettierrc.yaml,dev-app-update.yml,CHANGELOG.md,README.md}'
-  - '!{.env,.env.*,.npmrc,pnpm-lock.yaml}'
-  - '!{tsconfig.json,tsconfig.node.json,tsconfig.web.json}'
-  - '!native/naivault-node/Cargo.*'
-  - '!native/naivault-node/src/**'
-  - '!native/naivault-node/target/**'
+  - out/**
+  - package.json
+  - native/naivault-node/index.js
+  - native/naivault-node/package.json
+  - native/naivault-node/*.node
+  - resources/**
 asarUnpack:
   - native/naivault-node/*.node
   - resources/**

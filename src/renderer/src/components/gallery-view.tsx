@@ -1684,6 +1684,9 @@ function ThumbnailTile({
           src={thumbnailObjectUrls.get(thumbnailUrlKey(item), item.thumbnail, item.mimeType)}
           alt=""
           className={cn('size-full object-cover', privacyMode && PRIVATE_THUMBNAIL_IMAGE_CLASS)}
+          loading="lazy"
+          decoding="async"
+          fetchPriority="low"
           draggable={false}
         />
         {privacyMode && <PrivacyImageNoise />}
@@ -1938,6 +1941,9 @@ function GalleryStrip({
                   'size-full object-cover',
                   privacyMode && PRIVATE_THUMBNAIL_IMAGE_CLASS
                 )}
+                loading="lazy"
+                decoding="async"
+                fetchPriority="low"
                 draggable={false}
               />
               {privacyMode && <PrivacyImageNoise />}

@@ -1,8 +1,10 @@
 import { useSyncExternalStore } from 'react'
 import type { Category, Thumbnail, ThumbnailPage } from '../../../shared'
 
-const HYDRATE_PAGE_SIZE = 24
+const HYDRATE_PAGE_SIZE = 128
 const HYDRATE_PAGE_YIELD_MS = 16
+const HYDRATE_PUBLISH_BATCH_SIZE = 512
+const HYDRATE_PUBLISH_INTERVAL_MS = 250
 const HYDRATE_SAFETY_CAP = 100_000
 
 export interface GalleryCacheSnapshot {
@@ -59,6 +61,7 @@ export function ensureGalleryCache(
 ): Promise<void> {
   const cache = getOrCreateCache(sessionId)
   if (cache.promise && !options.force) return cache.promise
+  if (cache.complete && !options.force) return Promise.resolve()
 
   const requestId = cache.requestId + 1
   cache.requestId = requestId
@@ -191,6 +194,8 @@ async function hydrateThumbnails(
   let total: number | null = null
   let items: Thumbnail[] = []
   const byId = new Map<string, Thumbnail>()
+  let lastPublishedCount = 0
+  let lastPublishedAt = 0
 
   try {
     for (let pageIndex = 0; pageIndex < HYDRATE_SAFETY_CAP; pageIndex += 1) {
@@ -208,12 +213,21 @@ async function hydrateThumbnails(
       const merged = mergeItems(items, byId, page)
       items = merged.items
 
-      cache.items = items
-      cache.byId = byId
-      cache.total = total
-      cache.loading = true
-      cache.error = null
-      publish(cache)
+      const shouldPublishProgress =
+        lastPublishedCount === 0 ||
+        items.length - lastPublishedCount >= HYDRATE_PUBLISH_BATCH_SIZE ||
+        Date.now() - lastPublishedAt >= HYDRATE_PUBLISH_INTERVAL_MS
+
+      if (shouldPublishProgress) {
+        cache.items = items
+        cache.byId = byId
+        cache.total = total
+        cache.loading = true
+        cache.error = null
+        publish(cache)
+        lastPublishedCount = items.length
+        lastPublishedAt = Date.now()
+      }
 
       const nextOffset = resolveNextOffset(page)
       if (nextOffset === null) break
@@ -224,6 +238,9 @@ async function hydrateThumbnails(
     }
 
     if (cache.requestId !== requestId) return
+    cache.items = items
+    cache.byId = byId
+    cache.total = total
     cache.complete = true
     cache.loading = false
     cache.error = null

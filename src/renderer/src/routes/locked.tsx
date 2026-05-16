@@ -9,14 +9,26 @@ import {
   SaveIcon,
   ShieldCheckIcon,
   TagsIcon,
+  Trash2Icon,
   UploadIcon,
   type LucideIcon
 } from 'lucide-react'
-import { FormEvent, ReactNode, useState } from 'react'
-import { Navigate, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
+import { FormEvent, useEffect, useState } from 'react'
+import { Navigate, Outlet, useNavigate } from 'react-router-dom'
 import type { VaultLockMode } from '../../../shared'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger
+} from '../components/ui/alert-dialog'
 import { Button } from '../components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card'
+import { Card, CardDescription, CardTitle } from '../components/ui/card'
 import {
   Dialog,
   DialogContent,
@@ -31,14 +43,15 @@ import { Skeleton } from '../components/ui/skeleton'
 import { ToggleGroup, ToggleGroupItem } from '../components/ui/toggle-group'
 import {
   canSubmitCreate,
-  canSubmitOpen,
   defaultVaultPath,
-  errorMessage
+  errorMessage,
+  isMissingPasswordError
 } from '../lib/session-utils'
 import {
+  clearRecentVaults,
   loadRecentVaults,
   type CreateVaultFormState,
-  type OpenVaultFormState,
+  type RecentVault,
   useVaultSession
 } from './session'
 
@@ -76,7 +89,16 @@ export function BootScreen(): React.JSX.Element {
   )
 }
 
+interface OpenDialogState {
+  open: boolean
+  vaultPath?: string
+  requirePassword?: boolean
+  error?: string | null
+}
+
 export function LockedSplash(): React.JSX.Element {
+  const { openVault } = useVaultSession()
+  const navigate = useNavigate()
   const [showWelcome, setShowWelcome] = useState(() => {
     if (typeof window === 'undefined') return false
     try {
@@ -85,6 +107,9 @@ export function LockedSplash(): React.JSX.Element {
       return false
     }
   })
+  const [createOpen, setCreateOpen] = useState(false)
+  const [openState, setOpenState] = useState<OpenDialogState>({ open: false })
+  const [pendingRecentPath, setPendingRecentPath] = useState<string | null>(null)
 
   const dismissWelcome = (): void => {
     try {
@@ -93,6 +118,27 @@ export function LockedSplash(): React.JSX.Element {
       // ignore
     }
     setShowWelcome(false)
+  }
+
+  const handleOpenDialogChange = (next: boolean): void => {
+    setOpenState((current) => ({ ...current, open: next }))
+  }
+
+  async function handleRecentSelect(vaultPath: string): Promise<void> {
+    if (pendingRecentPath) return
+    setPendingRecentPath(vaultPath)
+    try {
+      await openVault({ vaultPath, lockMode: 'open', password: '' })
+      navigate('/items', { replace: true })
+    } catch (nextError) {
+      if (isMissingPasswordError(nextError)) {
+        setOpenState({ open: true, vaultPath, requirePassword: true, error: null })
+      } else {
+        setOpenState({ open: true, vaultPath, error: errorMessage(nextError) })
+      }
+    } finally {
+      setPendingRecentPath(null)
+    }
   }
 
   return (
@@ -112,75 +158,134 @@ export function LockedSplash(): React.JSX.Element {
         </div>
         <div className="grid gap-3 md:grid-cols-2">
           <SplashActionCard
-            to="/open"
             icon={FolderOpenIcon}
             title="Open Existing Vault"
             description="Unlock a `.naivl` file from disk."
+            onClick={() => setOpenState({ open: true })}
           />
           <SplashActionCard
-            to="/create"
             icon={PlusIcon}
             title="Create New Vault"
             description="Set a vault path and choose the lock mode."
+            onClick={() => setCreateOpen(true)}
           />
         </div>
-        <RecentVaultsList />
+        <RecentVaultsList
+          onSelect={handleRecentSelect}
+          pendingVaultPath={pendingRecentPath}
+        />
       </section>
+      <OpenVaultDialog
+        open={openState.open}
+        onOpenChange={handleOpenDialogChange}
+        initialVaultPath={openState.vaultPath}
+        initialRequirePassword={openState.requirePassword}
+        initialError={openState.error ?? null}
+      />
+      <CreateVaultDialog open={createOpen} onOpenChange={setCreateOpen} />
       <WelcomeDialog open={showWelcome} onClose={dismissWelcome} />
     </main>
   )
 }
 
-function RecentVaultsList(): React.JSX.Element | null {
-  const navigate = useNavigate()
-  const recent = loadRecentVaults()
+function RecentVaultsList({
+  onSelect,
+  pendingVaultPath
+}: {
+  onSelect: (vaultPath: string) => void | Promise<void>
+  pendingVaultPath: string | null
+}): React.JSX.Element | null {
+  const [recent, setRecent] = useState<RecentVault[]>(() => loadRecentVaults())
 
   if (recent.length === 0) return null
 
+  const handleClear = (): void => {
+    clearRecentVaults()
+    setRecent([])
+  }
+
   return (
     <div className="flex flex-col gap-2">
-      <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-        Recent vaults
-      </p>
-      <ul className="flex flex-col gap-1">
-        {recent.map((entry) => (
-          <li key={entry.vaultPath}>
-            <button
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+          Recent vaults
+        </p>
+        <AlertDialog>
+          <AlertDialogTrigger asChild>
+            <Button
               type="button"
-              className="flex w-full items-center justify-between gap-3 rounded-md border bg-card px-3 py-2 text-sm hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
-              onClick={() => navigate('/open', { state: { vaultPath: entry.vaultPath } })}
+              variant="ghost"
+              size="sm"
+              className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
             >
-              <span className="flex min-w-0 items-center gap-2">
-                <FolderOpenIcon className="size-4 shrink-0 text-muted-foreground" />
-                <span className="min-w-0 truncate font-medium">
-                  {extractFileName(entry.vaultPath)}
+              <Trash2Icon data-icon="inline-start" />
+              Clear
+            </Button>
+          </AlertDialogTrigger>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Clear recent vaults?</AlertDialogTitle>
+              <AlertDialogDescription>
+                This only removes the local shortcut list. Your vault files stay on disk.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>Cancel</AlertDialogCancel>
+              <AlertDialogAction variant="destructive" onClick={handleClear}>
+                Clear
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </div>
+      <ul className="flex flex-col gap-1">
+        {recent.map((entry) => {
+          const pending = pendingVaultPath === entry.vaultPath
+          return (
+            <li key={entry.vaultPath}>
+              <button
+                type="button"
+                disabled={pendingVaultPath !== null}
+                className="flex w-full items-center justify-between gap-3 rounded-md border bg-card px-3 py-2 text-sm hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 disabled:cursor-not-allowed disabled:opacity-70"
+                onClick={() => void onSelect(entry.vaultPath)}
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  {pending ? (
+                    <Loader2Icon className="size-4 shrink-0 animate-spin text-muted-foreground" />
+                  ) : (
+                    <FolderOpenIcon className="size-4 shrink-0 text-muted-foreground" />
+                  )}
+                  <span className="min-w-0 truncate font-medium">
+                    {extractFileName(entry.vaultPath)}
+                  </span>
                 </span>
-              </span>
-              <span className="hidden truncate text-xs text-muted-foreground sm:inline">
-                {entry.vaultPath}
-              </span>
-            </button>
-          </li>
-        ))}
+                <span className="hidden truncate text-xs text-muted-foreground sm:inline">
+                  {entry.vaultPath}
+                </span>
+              </button>
+            </li>
+          )
+        })}
       </ul>
     </div>
   )
 }
 
 function SplashActionCard({
-  to,
   icon: Icon,
   title,
-  description
+  description,
+  onClick
 }: {
-  to: string
   icon: LucideIcon
   title: string
   description: string
+  onClick: () => void
 }): React.JSX.Element {
   return (
-    <NavLink
-      to={to}
+    <button
+      type="button"
+      onClick={onClick}
       className="group flex h-full rounded-xl text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
     >
       <Card className="flex w-full flex-row items-center gap-3 p-4 transition hover:bg-accent group-focus-visible:border-ring">
@@ -193,7 +298,7 @@ function SplashActionCard({
         </div>
         <ChevronRightIcon className="size-5 shrink-0 text-muted-foreground" />
       </Card>
-    </NavLink>
+    </button>
   )
 }
 
@@ -261,7 +366,164 @@ function WelcomeDialog({
   )
 }
 
-export function CreateVaultScreen(): React.JSX.Element {
+function OpenVaultDialog({
+  open,
+  onOpenChange,
+  initialVaultPath,
+  initialRequirePassword,
+  initialError
+}: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  initialVaultPath?: string
+  initialRequirePassword?: boolean
+  initialError?: string | null
+}): React.JSX.Element {
+  const { openVault } = useVaultSession()
+  const navigate = useNavigate()
+  const [vaultPath, setVaultPath] = useState<string>(initialVaultPath ?? defaultVaultPath)
+  const [password, setPassword] = useState('')
+  const [requirePassword, setRequirePassword] = useState<boolean>(
+    initialRequirePassword ?? false
+  )
+  const [busy, setBusy] = useState(false)
+  const [selectingPath, setSelectingPath] = useState(false)
+  const [error, setError] = useState<string | null>(initialError ?? null)
+  const [selectedFileName, setSelectedFileName] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    setVaultPath(initialVaultPath ?? defaultVaultPath)
+    setPassword('')
+    setRequirePassword(initialRequirePassword ?? false)
+    setError(initialError ?? null)
+    setSelectedFileName(null)
+    setBusy(false)
+    setSelectingPath(false)
+  }, [open, initialVaultPath, initialRequirePassword, initialError])
+
+  async function handleSelectPath(): Promise<void> {
+    setSelectingPath(true)
+    setError(null)
+    try {
+      const result = await window.naivault.selectOpenVaultPath()
+      if (result.vaultPath) {
+        setVaultPath(result.vaultPath)
+        setSelectedFileName(extractFileName(result.vaultPath))
+      }
+    } catch (nextError) {
+      setError(errorMessage(nextError))
+    } finally {
+      setSelectingPath(false)
+    }
+  }
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault()
+    setBusy(true)
+    setError(null)
+    try {
+      await openVault({
+        vaultPath,
+        lockMode: requirePassword ? 'password' : 'open',
+        password: requirePassword ? password : ''
+      })
+      onOpenChange(false)
+      navigate('/items', { replace: true })
+    } catch (nextError) {
+      if (!requirePassword && isMissingPasswordError(nextError)) {
+        setRequirePassword(true)
+        setPassword('')
+        setError('This vault is password protected. Enter the password below to unlock it.')
+      } else {
+        setError(errorMessage(nextError))
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const canSubmit = vaultPath.trim().length > 0 && (!requirePassword || password.trim().length > 0)
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>Open Vault</DialogTitle>
+          <DialogDescription>
+            Open an explicit `.naivl` file or use the default Documents vault path.
+          </DialogDescription>
+        </DialogHeader>
+        <form className="flex flex-col gap-5" onSubmit={handleSubmit} aria-busy={busy}>
+          <FieldGroup>
+            <Field>
+              <FieldLabel htmlFor="open-vault-path">Vault file path</FieldLabel>
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <Input
+                  className="min-w-0"
+                  id="open-vault-path"
+                  value={vaultPath}
+                  onChange={(event) => setVaultPath(event.target.value)}
+                  placeholder={defaultVaultPath}
+                />
+                <Button
+                  disabled={busy || selectingPath}
+                  type="button"
+                  variant="outline"
+                  className="sm:w-auto"
+                  onClick={handleSelectPath}
+                >
+                  <FolderOpenIcon data-icon="inline-start" />
+                  {selectingPath ? 'Selecting...' : 'Browse'}
+                </Button>
+              </div>
+              {selectedFileName ? (
+                <FieldDescription>Selected: {selectedFileName}</FieldDescription>
+              ) : (
+                <FieldDescription>
+                  Leave blank to use the default Documents vault path:{' '}
+                  <span className="font-mono">{defaultVaultPath}</span>
+                </FieldDescription>
+              )}
+            </Field>
+            {requirePassword && (
+              <Field>
+                <FieldLabel htmlFor="open-password">Password</FieldLabel>
+                <Input
+                  id="open-password"
+                  value={password}
+                  onChange={(event) => setPassword(event.target.value)}
+                  type="password"
+                  autoComplete="current-password"
+                  autoFocus
+                  required
+                />
+              </Field>
+            )}
+            {error && <FieldError>{error}</FieldError>}
+          </FieldGroup>
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={busy || !canSubmit}>
+              {busy && <Loader2Icon className="animate-spin" data-icon="inline-start" />}
+              {busy ? 'Opening...' : 'Unlock Vault'}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function CreateVaultDialog({
+  open,
+  onOpenChange
+}: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+}): React.JSX.Element {
   const { createVault } = useVaultSession()
   const navigate = useNavigate()
   const [formState, setFormState] = useState<CreateVaultFormState>({
@@ -273,6 +535,15 @@ export function CreateVaultScreen(): React.JSX.Element {
   const [selectingPath, setSelectingPath] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [selectedFileName, setSelectedFileName] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    setFormState({ vaultPath: defaultVaultPath, lockMode: 'open', password: '' })
+    setError(null)
+    setSelectedFileName(null)
+    setBusy(false)
+    setSelectingPath(false)
+  }, [open])
 
   async function handleSelectPath(): Promise<void> {
     setSelectingPath(true)
@@ -296,7 +567,7 @@ export function CreateVaultScreen(): React.JSX.Element {
     setError(null)
     try {
       await createVault(formState)
-      setFormState({ vaultPath: defaultVaultPath, lockMode: 'open', password: '' })
+      onOpenChange(false)
       navigate('/items', { replace: true })
     } catch (nextError) {
       setError(errorMessage(nextError))
@@ -306,204 +577,75 @@ export function CreateVaultScreen(): React.JSX.Element {
   }
 
   return (
-    <LockedFormShell
-      title="Create Vault"
-      description="Create an open or password-protected `.naivl` vault."
-      icon={PlusIcon}
-    >
-      <form className="flex flex-col gap-5" onSubmit={handleSubmit} aria-busy={busy}>
-        <FieldGroup>
-          <Field>
-            <FieldLabel htmlFor="create-vault-path">Vault file path</FieldLabel>
-            <div className="flex flex-col gap-2 sm:flex-row">
-              <Input
-                className="min-w-0"
-                id="create-vault-path"
-                value={formState.vaultPath}
-                onChange={(event) => setFormState({ ...formState, vaultPath: event.target.value })}
-                placeholder={defaultVaultPath}
-                required
-              />
-              <Button
-                disabled={busy || selectingPath}
-                type="button"
-                variant="outline"
-                className="sm:w-auto"
-                onClick={handleSelectPath}
-              >
-                <SaveIcon data-icon="inline-start" />
-                {selectingPath ? 'Selecting...' : 'Save As'}
-              </Button>
-            </div>
-            {selectedFileName ? (
-              <FieldDescription>Selected: {selectedFileName}</FieldDescription>
-            ) : (
-              <FieldDescription>
-                Use a `.naivl` path or pick one with the native save dialog.
-              </FieldDescription>
-            )}
-          </Field>
-          <LockModeFields
-            lockMode={formState.lockMode}
-            password={formState.password}
-            passwordId="create-password"
-            autoComplete="new-password"
-            showStrength
-            onLockModeChange={(lockMode) => setFormState({ ...formState, lockMode, password: '' })}
-            onPasswordChange={(password) => setFormState({ ...formState, password })}
-          />
-          {error && <FieldError>{error}</FieldError>}
-        </FieldGroup>
-        <div className="flex items-center justify-between gap-2">
-          <Button asChild variant="ghost">
-            <NavLink to="/">Cancel</NavLink>
-          </Button>
-          <Button disabled={busy || !canSubmitCreate(formState)} type="submit">
-            {busy && <Loader2Icon className="animate-spin" data-icon="inline-start" />}
-            {busy ? 'Creating...' : 'Create and Unlock'}
-          </Button>
-        </div>
-      </form>
-    </LockedFormShell>
-  )
-}
-
-export function OpenVaultScreen(): React.JSX.Element {
-  const { openVault } = useVaultSession()
-  const navigate = useNavigate()
-  const location = useLocation()
-  const incomingVaultPath = (location.state as { vaultPath?: string } | null)?.vaultPath
-  const [formState, setFormState] = useState<OpenVaultFormState>({
-    vaultPath: incomingVaultPath ?? defaultVaultPath,
-    lockMode: 'open',
-    password: ''
-  })
-  const [busy, setBusy] = useState(false)
-  const [selectingPath, setSelectingPath] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const [selectedFileName, setSelectedFileName] = useState<string | null>(null)
-
-  async function handleSelectPath(): Promise<void> {
-    setSelectingPath(true)
-    setError(null)
-    try {
-      const result = await window.naivault.selectOpenVaultPath()
-      if (result.vaultPath) {
-        setFormState((current) => ({ ...current, vaultPath: result.vaultPath! }))
-        setSelectedFileName(extractFileName(result.vaultPath))
-      }
-    } catch (nextError) {
-      setError(errorMessage(nextError))
-    } finally {
-      setSelectingPath(false)
-    }
-  }
-
-  async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault()
-    setBusy(true)
-    setError(null)
-    try {
-      await openVault(formState)
-      setFormState({ vaultPath: defaultVaultPath, lockMode: 'open', password: '' })
-      navigate('/items', { replace: true })
-    } catch (nextError) {
-      setError(errorMessage(nextError))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <LockedFormShell
-      title="Open Vault"
-      description="Open an explicit `.naivl` file or use the default Documents vault path."
-      icon={FolderOpenIcon}
-    >
-      <form className="flex flex-col gap-5" onSubmit={handleSubmit} aria-busy={busy}>
-        <FieldGroup>
-          <Field>
-            <FieldLabel htmlFor="open-vault-path">Vault file path</FieldLabel>
-            <div className="flex flex-col gap-2 sm:flex-row">
-              <Input
-                className="min-w-0"
-                id="open-vault-path"
-                value={formState.vaultPath}
-                onChange={(event) => setFormState({ ...formState, vaultPath: event.target.value })}
-                placeholder={defaultVaultPath}
-              />
-              <Button
-                disabled={busy || selectingPath}
-                type="button"
-                variant="outline"
-                className="sm:w-auto"
-                onClick={handleSelectPath}
-              >
-                <FolderOpenIcon data-icon="inline-start" />
-                {selectingPath ? 'Selecting...' : 'Browse'}
-              </Button>
-            </div>
-            {selectedFileName ? (
-              <FieldDescription>Selected: {selectedFileName}</FieldDescription>
-            ) : (
-              <FieldDescription>
-                Leave blank to use the default Documents vault path:{' '}
-                <span className="font-mono">{defaultVaultPath}</span>
-              </FieldDescription>
-            )}
-          </Field>
-          <LockModeFields
-            lockMode={formState.lockMode}
-            password={formState.password}
-            passwordId="open-password"
-            autoComplete="current-password"
-            onLockModeChange={(lockMode) => setFormState({ ...formState, lockMode, password: '' })}
-            onPasswordChange={(password) => setFormState({ ...formState, password })}
-          />
-          {error && <FieldError>{error}</FieldError>}
-        </FieldGroup>
-        <div className="flex items-center justify-between gap-2">
-          <Button asChild variant="ghost">
-            <NavLink to="/">Cancel</NavLink>
-          </Button>
-          <Button disabled={busy || !canSubmitOpen(formState)} type="submit">
-            {busy && <Loader2Icon className="animate-spin" data-icon="inline-start" />}
-            {busy ? 'Opening...' : 'Unlock Vault'}
-          </Button>
-        </div>
-      </form>
-    </LockedFormShell>
-  )
-}
-
-function LockedFormShell({
-  title,
-  description,
-  icon: Icon,
-  children
-}: {
-  title: string
-  description: string
-  icon: LucideIcon
-  children: ReactNode
-}): React.JSX.Element {
-  return (
-    <main className="flex min-h-svh items-center justify-center bg-background p-6">
-      <Card className="w-full max-w-xl">
-        <CardHeader>
-          <div className="flex items-center gap-3">
-            <div className="flex size-9 items-center justify-center rounded-lg bg-muted">
-              <Icon className="size-[18px]" />
-            </div>
-            <div className="flex min-w-0 flex-col gap-1">
-              <CardTitle>{title}</CardTitle>
-              <CardDescription>{description}</CardDescription>
-            </div>
-          </div>
-        </CardHeader>
-        <CardContent>{children}</CardContent>
-      </Card>
-    </main>
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>Create Vault</DialogTitle>
+          <DialogDescription>
+            Create an open or password-protected `.naivl` vault.
+          </DialogDescription>
+        </DialogHeader>
+        <form className="flex flex-col gap-5" onSubmit={handleSubmit} aria-busy={busy}>
+          <FieldGroup>
+            <Field>
+              <FieldLabel htmlFor="create-vault-path">Vault file path</FieldLabel>
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <Input
+                  className="min-w-0"
+                  id="create-vault-path"
+                  value={formState.vaultPath}
+                  onChange={(event) =>
+                    setFormState((current) => ({ ...current, vaultPath: event.target.value }))
+                  }
+                  placeholder={defaultVaultPath}
+                  required
+                />
+                <Button
+                  disabled={busy || selectingPath}
+                  type="button"
+                  variant="outline"
+                  className="sm:w-auto"
+                  onClick={handleSelectPath}
+                >
+                  <SaveIcon data-icon="inline-start" />
+                  {selectingPath ? 'Selecting...' : 'Save As'}
+                </Button>
+              </div>
+              {selectedFileName ? (
+                <FieldDescription>Selected: {selectedFileName}</FieldDescription>
+              ) : (
+                <FieldDescription>
+                  Use a `.naivl` path or pick one with the native save dialog.
+                </FieldDescription>
+              )}
+            </Field>
+            <LockModeFields
+              lockMode={formState.lockMode}
+              password={formState.password}
+              passwordId="create-password"
+              autoComplete="new-password"
+              showStrength
+              onLockModeChange={(lockMode) =>
+                setFormState((current) => ({ ...current, lockMode, password: '' }))
+              }
+              onPasswordChange={(password) =>
+                setFormState((current) => ({ ...current, password }))
+              }
+            />
+            {error && <FieldError>{error}</FieldError>}
+          </FieldGroup>
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={busy || !canSubmitCreate(formState)}>
+              {busy && <Loader2Icon className="animate-spin" data-icon="inline-start" />}
+              {busy ? 'Creating...' : 'Create and Unlock'}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
   )
 }
 

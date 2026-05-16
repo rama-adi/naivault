@@ -6,7 +6,7 @@ import * as React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../../src/renderer/src/App'
 import { defaultVaultPath } from '../../src/renderer/src/lib/session-utils'
-import type { Category, NaiVaultApi, VaultSession } from '../../src/shared'
+import { NaiVaultApiError, type Category, type NaiVaultApi, type VaultSession } from '../../src/shared'
 
 const activeSession: VaultSession = {
   id: 'session-1',
@@ -148,7 +148,7 @@ describe('renderer shell route guards', () => {
   })
 
   it('redirects unlocked users away from locked routes', async () => {
-    renderApp('/open', {
+    renderApp('/items', {
       getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession)
     })
 
@@ -158,10 +158,12 @@ describe('renderer shell route guards', () => {
   })
 })
 
-describe('renderer shell create and open forms', () => {
+describe('renderer shell create and open dialogs', () => {
   it('validates password create requests and sends the expected payload', async () => {
     const user = userEvent.setup()
-    const api = renderApp('/create')
+    const api = renderApp('/')
+
+    await user.click(await screen.findByRole('button', { name: /Create New Vault/i }))
 
     const submitButton = await screen.findByRole('button', { name: 'Create and Unlock' })
     await user.click(screen.getByRole('radio', { name: 'Password' }))
@@ -186,7 +188,9 @@ describe('renderer shell create and open forms', () => {
 
   it('sends open create requests without a password', async () => {
     const user = userEvent.setup()
-    const api = renderApp('/create')
+    const api = renderApp('/')
+
+    await user.click(await screen.findByRole('button', { name: /Create New Vault/i }))
 
     await screen.findByText('Create an open or password-protected `.naivl` vault.')
     // Default lockMode is 'open', so the password field should already be hidden.
@@ -204,12 +208,13 @@ describe('renderer shell create and open forms', () => {
 
   it('fills the create path from the native save dialog API', async () => {
     const user = userEvent.setup()
-    const api = renderApp('/create', {
+    const api = renderApp('/', {
       selectCreateVaultPath: vi.fn<NaiVaultApi['selectCreateVaultPath']>(async () => ({
         vaultPath: '/vaults/dialog-created.naivl'
       }))
     })
 
+    await user.click(await screen.findByRole('button', { name: /Create New Vault/i }))
     await screen.findByText('Create an open or password-protected `.naivl` vault.')
     await user.click(screen.getByRole('button', { name: 'Save As' }))
 
@@ -217,35 +222,71 @@ describe('renderer shell create and open forms', () => {
     expect(api.selectCreateVaultPath).toHaveBeenCalledOnce()
   })
 
-  it('opens the default vault path when the open path field is empty', async () => {
+  it('opens passwordless vaults directly without asking for credentials', async () => {
     const user = userEvent.setup()
-    const api = renderApp('/open')
+    const api = renderApp('/')
+
+    await user.click(await screen.findByRole('button', { name: /Open Existing Vault/i }))
 
     const submitButton = await screen.findByRole('button', { name: 'Unlock Vault' })
-    // Switch to password mode (default is now 'open')
-    await user.click(screen.getByRole('radio', { name: 'Password' }))
-    expect(submitButton).toBeDisabled()
-
-    await user.clear(screen.getByLabelText('Vault file path'))
-    await user.type(screen.getByLabelText('Password'), 'hunter2')
+    // No password field is shown until the backend reports one is required.
+    expect(screen.queryByLabelText('Password')).not.toBeInTheDocument()
     await user.click(submitButton)
 
     await waitFor(() =>
       expect(api.openVault).toHaveBeenCalledWith({
         vaultPath: defaultVaultPath,
-        password: 'hunter2'
+        password: undefined
       })
     )
   })
 
+  it('asks for a password only when the first attempt reports missing_password', async () => {
+    const user = userEvent.setup()
+    const openVault = vi.fn<NaiVaultApi['openVault']>(async (request) => {
+      if (!request.password) {
+        throw new NaiVaultApiError({
+          code: 'missing_password',
+          message: 'A password is required for this vault.'
+        })
+      }
+      return activeSession
+    })
+    const api = renderApp('/', { openVault })
+
+    await user.click(await screen.findByRole('button', { name: /Open Existing Vault/i }))
+    await user.click(await screen.findByRole('button', { name: 'Unlock Vault' }))
+
+    // First attempt happens with no password.
+    await waitFor(() =>
+      expect(api.openVault).toHaveBeenNthCalledWith(1, {
+        vaultPath: defaultVaultPath,
+        password: undefined
+      })
+    )
+
+    const passwordInput = await screen.findByLabelText('Password')
+    await user.type(passwordInput, 'hunter2')
+    await user.click(screen.getByRole('button', { name: 'Unlock Vault' }))
+
+    await waitFor(() =>
+      expect(api.openVault).toHaveBeenLastCalledWith({
+        vaultPath: defaultVaultPath,
+        password: 'hunter2'
+      })
+    )
+    expect(await screen.findByRole('heading', { name: 'All Items' })).toBeInTheDocument()
+  })
+
   it('fills the open path from the native open dialog API', async () => {
     const user = userEvent.setup()
-    const api = renderApp('/open', {
+    const api = renderApp('/', {
       selectOpenVaultPath: vi.fn<NaiVaultApi['selectOpenVaultPath']>(async () => ({
         vaultPath: '/vaults/dialog-opened.naivl'
       }))
     })
 
+    await user.click(await screen.findByRole('button', { name: /Open Existing Vault/i }))
     await screen.findByText(
       'Open an explicit `.naivl` file or use the default Documents vault path.'
     )

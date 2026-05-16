@@ -35,6 +35,7 @@ import {
 import { createPortal } from 'react-dom'
 import { toast } from 'sonner'
 import type { Category, GalleryFilters, NovelAIMetadata, Thumbnail } from '../../../shared'
+import { useInspectorSlot } from './inspector-slot'
 import { PrivacyText } from './privacy-text'
 import { errorMessage } from '../lib/session-utils'
 import { cn } from '../lib/utils'
@@ -147,6 +148,7 @@ interface GalleryViewProps {
   reloadKey?: number
   categories: Category[]
   onCategoriesChanged?: () => Promise<void>
+  initialFilters?: Partial<GalleryFilters>
 }
 
 const defaultFilters: GalleryFilters = {
@@ -164,7 +166,8 @@ export function GalleryView({
   tagFilter,
   reloadKey = 0,
   categories,
-  onCategoriesChanged
+  onCategoriesChanged,
+  initialFilters
 }: GalleryViewProps): React.JSX.Element {
   const thumbnailCache = useGalleryCache(sessionId)
   const [privacyMode, setPrivacyMode] = usePrivacyMode()
@@ -176,12 +179,16 @@ export function GalleryView({
   const [fullImageSource, setFullImageSource] = useState<FullImageSource | null>(null)
   const [fullImageStatus, setFullImageStatus] = useState<FullImageStatus>('idle')
   const [fullImageError, setFullImageError] = useState<string | null>(null)
-  const [filters, setFilters] = useState<GalleryFilters>(defaultFilters)
+  const [filters, setFilters] = useState<GalleryFilters>(() => ({
+    ...defaultFilters,
+    ...initialFilters
+  }))
   const [inspectorOpen, setInspectorOpen] = useState(false)
   const [inspectorWidth, setInspectorWidth] = useState(INSPECTOR_DEFAULT_WIDTH)
   const [deleteConfirm, setDeleteConfirm] = useState<{ count: number } | null>(null)
 
   const sectionRef = useRef<HTMLElement | null>(null)
+  const { target: inspectorSlotTarget } = useInspectorSlot()
   const [fullImageCache] = useState(() => new BoundedFullImageSourceCache(FULL_IMAGE_CACHE_LIMIT))
   const [metadataCache] = useState(() => new Map<string, NovelAIMetadata | null>())
   const fullImageRequestIdRef = useRef(0)
@@ -614,15 +621,16 @@ export function GalleryView({
   const startInspectorResize = useCallback(
     (event: PointerEvent<HTMLDivElement>): void => {
       event.preventDefault()
-      const section = sectionRef.current
-      if (!section) return
+      const slot = inspectorSlotTarget
+      if (!slot) return
 
-      const bounds = section.getBoundingClientRect()
-      const maxWidth = Math.max(INSPECTOR_MIN_WIDTH, bounds.width * INSPECTOR_MAX_RATIO)
+      const slotBounds = slot.getBoundingClientRect()
+      const containerWidth = slot.parentElement?.getBoundingClientRect().width ?? slotBounds.width
+      const maxWidth = Math.max(INSPECTOR_MIN_WIDTH, containerWidth * INSPECTOR_MAX_RATIO)
       let nextWidth = inspectorWidth
 
       const updateWidth = (clientX: number): void => {
-        nextWidth = Math.min(maxWidth, Math.max(INSPECTOR_MIN_WIDTH, bounds.right - clientX))
+        nextWidth = Math.min(maxWidth, Math.max(INSPECTOR_MIN_WIDTH, slotBounds.right - clientX))
         if (inspectorPanelRef.current) {
           inspectorPanelRef.current.style.width = `${nextWidth}px`
         }
@@ -641,7 +649,7 @@ export function GalleryView({
       window.addEventListener('pointermove', handlePointerMove)
       window.addEventListener('pointerup', handlePointerUp, { once: true })
     },
-    [inspectorWidth]
+    [inspectorSlotTarget, inspectorWidth]
   )
 
   const galleryBody = (
@@ -801,49 +809,47 @@ export function GalleryView({
   return (
     <section
       ref={sectionRef}
-      className={cn(
-        'flex min-w-0 flex-col outline-none focus-visible:ring-2 focus-visible:ring-ring/40',
-        inspectorOpen ? '-my-4 -mr-4 h-[calc(100svh-3rem)]' : 'h-[calc(100svh-6rem)] gap-3'
-      )}
+      className="flex h-[calc(100svh-6rem)] min-w-0 flex-col gap-3 outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
       aria-label={`${title} gallery`}
       tabIndex={0}
       onKeyDown={handleKeyDown}
     >
-      {inspectorOpen ? (
-        <div className="flex min-h-0 flex-1">
-          <div className="flex min-w-0 flex-1 flex-col gap-3 p-4 pr-3">{galleryBody}</div>
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="Resize inspector"
-            aria-valuemin={INSPECTOR_MIN_WIDTH}
-            aria-valuenow={Math.round(inspectorWidth)}
-            className="group relative mx-0 flex w-2 shrink-0 cursor-col-resize items-center justify-center"
-            onPointerDown={startInspectorResize}
-          >
-            <span className="h-8 w-1 rounded-full bg-sidebar-border transition-colors group-hover:bg-sidebar-ring/60" />
-          </div>
-          <div
-            ref={inspectorPanelRef}
-            className="min-w-0 shrink-0"
-            style={{ width: inspectorWidth }}
-          >
-            <InspectorPanel
-              sessionId={sessionId}
-              item={primarySelection ?? null}
-              categories={categories}
-              privacyMode={privacyMode}
-              onClose={() => setInspectorOpen(false)}
-              onAssigned={async () => {
-                await onCategoriesChanged?.()
-              }}
-              metadataCache={metadataCache}
-            />
-          </div>
-        </div>
-      ) : (
-        galleryBody
-      )}
+      {galleryBody}
+      {inspectorOpen &&
+        inspectorSlotTarget &&
+        createPortal(
+          <>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize inspector"
+              aria-valuemin={INSPECTOR_MIN_WIDTH}
+              aria-valuenow={Math.round(inspectorWidth)}
+              className="group relative flex w-2 shrink-0 cursor-col-resize items-center justify-center bg-background"
+              onPointerDown={startInspectorResize}
+            >
+              <span className="h-8 w-1 rounded-full bg-sidebar-border transition-colors group-hover:bg-sidebar-ring/60" />
+            </div>
+            <div
+              ref={inspectorPanelRef}
+              className="min-w-0 shrink-0 bg-background"
+              style={{ width: inspectorWidth }}
+            >
+              <InspectorPanel
+                sessionId={sessionId}
+                item={primarySelection ?? null}
+                categories={categories}
+                privacyMode={privacyMode}
+                onClose={() => setInspectorOpen(false)}
+                onAssigned={async () => {
+                  await onCategoriesChanged?.()
+                }}
+                metadataCache={metadataCache}
+              />
+            </div>
+          </>,
+          inspectorSlotTarget
+        )}
     </section>
   )
 }

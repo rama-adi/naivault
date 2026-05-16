@@ -3,6 +3,7 @@ import {
   BoxesIcon,
   ChevronRightIcon,
   FolderIcon,
+  FolderOpenIcon,
   ImageIcon,
   LockIcon,
   SettingsIcon,
@@ -10,8 +11,10 @@ import {
   UploadIcon,
   type LucideIcon
 } from 'lucide-react'
+import { useMemo } from 'react'
 import { Navigate, NavLink, Outlet, useLocation, useMatch } from 'react-router-dom'
 import type { Category } from '../../../shared'
+import { InspectorSlot, InspectorSlotProvider } from '../components/inspector-slot'
 import { LockConfirmDialog } from '../components/lock-confirm-dialog'
 import {
   Sidebar,
@@ -34,6 +37,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/toolti
 import { usePlatform } from '../hooks/use-platform'
 import { cn } from '../lib/utils'
 import { vaultName } from '../lib/session-utils'
+import { useGalleryCache } from '../stores/gallery-cache'
 import { usePrivacyMode } from '../stores/privacy-mode'
 import { BootScreen } from './locked'
 import { useVaultSession } from './session'
@@ -62,6 +66,11 @@ export function VaultShell(): React.JSX.Element {
   const platform = usePlatform()
   const isMac = platform === 'darwin'
   const isWindows = platform === 'win32'
+  const galleryCache = useGalleryCache(session?.id ?? '')
+  const uncategorizedCount = useMemo(
+    () => galleryCache.items.reduce((count, item) => (item.categories.length === 0 ? count + 1 : count), 0),
+    [galleryCache.items]
+  )
 
   return (
     <div className="flex h-svh min-w-0 flex-col overflow-hidden bg-sidebar">
@@ -102,7 +111,7 @@ export function VaultShell(): React.JSX.Element {
       </header>
       <SidebarProvider className="min-h-0 min-w-0 flex-1 overflow-hidden">
         <Sidebar collapsible="none" className="border-r border-sidebar-border">
-          <SidebarContent className="select-none">
+          <SidebarContent className="select-none overflow-hidden">
             <SidebarGroup>
               <SidebarGroupLabel>Vault</SidebarGroupLabel>
               <SidebarGroupContent>
@@ -116,13 +125,19 @@ export function VaultShell(): React.JSX.Element {
                     icon={BoxesIcon}
                     end={false}
                   />
+                  <ShellNavItem
+                    to="/uncategorized"
+                    label="Uncategorized"
+                    icon={FolderOpenIcon}
+                    badge={uncategorizedCount}
+                  />
                 </SidebarMenu>
               </SidebarGroupContent>
             </SidebarGroup>
             <SidebarSeparator />
-            <SidebarGroup>
+            <SidebarGroup className="flex min-h-0 flex-1 flex-col">
               <SidebarGroupLabel>Categories</SidebarGroupLabel>
-              <SidebarGroupContent>
+              <SidebarGroupContent className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
                 <SidebarMenu>
                   {categoriesStatus === 'loading' && (
                     <div role="status" aria-label="Loading categories">
@@ -162,17 +177,12 @@ export function VaultShell(): React.JSX.Element {
                 </SidebarMenu>
               </SidebarGroupContent>
             </SidebarGroup>
-            <SidebarSeparator />
-            <SidebarGroup>
-              <SidebarGroupContent>
-                <SidebarMenu>
-                  <ShellNavItem to="/settings" label="Vault Settings" icon={SettingsIcon} />
-                </SidebarMenu>
-              </SidebarGroupContent>
-            </SidebarGroup>
           </SidebarContent>
           <SidebarFooter className="select-none gap-2">
             <SidebarSeparator />
+            <SidebarMenu>
+              <ShellNavItem to="/settings" label="Vault Settings" icon={SettingsIcon} />
+            </SidebarMenu>
             <Tooltip>
               <TooltipTrigger asChild>
                 <div className="flex min-w-0 items-center gap-2 rounded-md bg-sidebar-accent/40 px-2 py-1.5">
@@ -214,9 +224,14 @@ export function VaultShell(): React.JSX.Element {
           </SidebarFooter>
         </Sidebar>
         <SidebarInset>
-          <main className="min-h-0 min-w-0 flex-1 overflow-auto bg-background p-4">
-            <Outlet />
-          </main>
+          <InspectorSlotProvider>
+            <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+              <main className="min-h-0 min-w-0 flex-1 overflow-auto bg-background p-4">
+                <Outlet />
+              </main>
+              <InspectorSlot />
+            </div>
+          </InspectorSlotProvider>
         </SidebarInset>
       </SidebarProvider>
     </div>
@@ -240,6 +255,8 @@ function resolveCrumbs(pathname: string, categories: Category[]): Crumb[] {
       return [{ label: 'Bulk Ingest', icon: UploadIcon }]
     case 'tags':
       return [{ label: 'All Tags', icon: TagsIcon }]
+    case 'uncategorized':
+      return [{ label: 'Uncategorized', icon: FolderOpenIcon }]
     case 'settings':
       return [{ label: 'Vault Settings', icon: SettingsIcon }]
     case 'categories': {

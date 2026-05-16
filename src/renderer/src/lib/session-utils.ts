@@ -1,4 +1,4 @@
-import type { VaultLockMode } from '../../../shared'
+import { naivaultErrorMessages, type VaultLockMode } from '../../../shared'
 
 export const defaultVaultPath = '~/Documents/naivault.naivl'
 
@@ -13,10 +13,6 @@ export function canSubmitCreate(formState: LockFormState): boolean {
     formState.vaultPath.trim() &&
     (formState.lockMode === 'open' || formState.password.trim().length > 0)
   )
-}
-
-export function canSubmitOpen(formState: LockFormState): boolean {
-  return Boolean(formState.lockMode === 'open' || formState.password.trim().length > 0)
 }
 
 export function normalizeVaultPath(vaultPath: string): string {
@@ -44,4 +40,14 @@ export function formatDate(date: string | undefined): string {
 export function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message
   return String(error)
+}
+
+// Electron's contextBridge clones errors via structured-clone, which only
+// preserves `name`/`message`/`stack` and drops custom properties like `code`.
+// Match on `code` when available, and fall back to the canonical message.
+export function isMissingPasswordError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const candidate = error as { code?: unknown; message?: unknown }
+  if (candidate.code === 'missing_password') return true
+  return candidate.message === naivaultErrorMessages.missing_password
 }

@@ -230,3 +230,12 @@ export function loadRecentVaults(): RecentVault[] {
     return []
   }
 }
+
+export function clearRecentVaults(): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.removeItem(RECENT_VAULTS_KEY)
+  } catch {
+    // ignore storage errors
+  }
+}

@@ -47,6 +47,22 @@ export function CategoryGalleryPage(): React.JSX.Element {
   )
 }
 
+export function UncategorizedGalleryPage(): React.JSX.Element {
+  const { session, categories, reloadCategories } = useVaultSession()
+
+  if (!session) return <MissingSession />
+
+  return (
+    <GalleryView
+      title="Uncategorized"
+      sessionId={session.id}
+      categories={categories}
+      onCategoriesChanged={reloadCategories}
+      initialFilters={{ categoryMode: 'uncategorized' }}
+    />
+  )
+}
+
 function MissingSession(): React.JSX.Element {
   return (
     <Empty className="min-h-[calc(100svh-6rem)] border">

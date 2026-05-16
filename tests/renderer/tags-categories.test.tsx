@@ -163,7 +163,7 @@ describe('tags route', () => {
     expect(await screen.findByText('Generic Tags')).toBeInTheDocument()
     expect(screen.getByText('Character Tags')).toBeInTheDocument()
     expect(screen.getAllByText('landscape').length).toBeGreaterThan(0)
-    expect(screen.getByText('2')).toBeInTheDocument()
+    expect(screen.getAllByText('2').length).toBeGreaterThan(0)
     await waitFor(() =>
       expect(api.loadThumbnailPage).toHaveBeenCalledWith(
         expect.objectContaining({

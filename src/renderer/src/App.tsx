@@ -4,8 +4,12 @@ import { Toaster } from './components/ui/sonner'
 import { TooltipProvider } from './components/ui/tooltip'
 import { BulkIngestPage } from './routes/bulk-ingest'
 import { ManageCategoriesPage } from './routes/categories'
-import { AllItemsPage, CategoryGalleryPage } from './routes/gallery'
-import { CreateVaultScreen, LockedRoute, LockedSplash, OpenVaultScreen } from './routes/locked'
+import {
+  AllItemsPage,
+  CategoryGalleryPage,
+  UncategorizedGalleryPage
+} from './routes/gallery'
+import { LockedRoute, LockedSplash } from './routes/locked'
 import { SessionProvider } from './routes/session'
 import { SettingsPage } from './routes/settings'
 import { UnlockedRoute, VaultShell } from './routes/shell'
@@ -20,8 +24,6 @@ function App(): React.JSX.Element {
             <Routes>
               <Route path="/" element={<LockedRoute />}>
                 <Route index element={<LockedSplash />} />
-                <Route path="create" element={<CreateVaultScreen />} />
-                <Route path="open" element={<OpenVaultScreen />} />
               </Route>
               <Route path="/" element={<UnlockedRoute />}>
                 <Route element={<VaultShell />}>
@@ -30,6 +32,7 @@ function App(): React.JSX.Element {
                   <Route path="tags" element={<TagsPage />} />
                   <Route path="categories" element={<ManageCategoriesPage />} />
                   <Route path="categories/:categoryId" element={<CategoryGalleryPage />} />
+                  <Route path="uncategorized" element={<UncategorizedGalleryPage />} />
                   <Route path="settings" element={<SettingsPage />} />
                 </Route>
               </Route>

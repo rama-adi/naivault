@@ -78,6 +78,7 @@ pub struct CategoryRecord {
     pub id: String,
     pub title: String,
     pub created_at: i64,
+    pub image_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -291,6 +292,7 @@ impl VaultStore {
         let batch_len = backfill.len() as u32;
         drop(stmt);
 
+        let tx = self.conn.unchecked_transaction()?;
         for (id, metadata_json) in backfill {
             self.store_metadata_json(&id, &metadata_json)?;
             let parsed: serde_json::Value = serde_json::from_str(&metadata_json)?;
@@ -312,6 +314,7 @@ impl VaultStore {
                 }
             }
         }
+        tx.commit()?;
 
         let remaining = remaining_before.saturating_sub(batch_len);
         if remaining == 0 {
@@ -785,22 +788,28 @@ impl VaultStore {
 
     pub fn load_categories(&self) -> Result<Vec<CategoryRecord>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, created_at FROM categories ORDER BY created_at DESC, rowid DESC",
+            "SELECT cat.id, cat.title, cat.created_at, COUNT(ci.image_id)
+             FROM categories cat
+             LEFT JOIN category_images ci ON ci.category_id = cat.id
+             GROUP BY cat.id, cat.title, cat.created_at
+             ORDER BY cat.created_at DESC, cat.rowid DESC",
         )?;
         let rows = stmt.query_map([], |row| {
             let id: String = row.get(0)?;
             let encrypted_title: Vec<u8> = row.get(1)?;
             let created_at: i64 = row.get(2)?;
-            Ok((id, encrypted_title, created_at))
+            let image_count: i64 = row.get(3)?;
+            Ok((id, encrypted_title, created_at, image_count))
         })?;
 
         let mut out = Vec::new();
         for row in rows {
-            let (id, encrypted_title, created_at) = row?;
+            let (id, encrypted_title, created_at, image_count) = row?;
             out.push(CategoryRecord {
                 id,
                 title: self.decrypt_string(&encrypted_title)?,
                 created_at,
+                image_count: Some(image_count.max(0) as u32),
             });
         }
         Ok(out)
@@ -1047,6 +1056,7 @@ impl VaultStore {
                     id: category_id,
                     title,
                     created_at,
+                    image_count: None,
                 });
             }
         }

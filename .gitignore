@@ -8,6 +8,7 @@ NaiVaultSwift
 *.naivl
 !tests/fixtures/swift-vaults/*.naivl
 test-results/
+*.tsbuildinfo
 
 # GoalBuddy local board output
 **/.goalbuddy-board/

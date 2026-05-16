@@ -327,15 +327,15 @@ export function BulkIngestPage(): React.JSX.Element {
   }
 
   return (
-    <section className="flex min-h-[calc(100svh-6rem)] flex-col gap-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
+    <section className="flex min-h-[calc(100svh-6rem)] min-w-0 max-w-full flex-col gap-4 overflow-hidden">
+      <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
           <h1 className="truncate text-xl font-semibold">Bulk Ingest</h1>
           <p className="text-sm text-muted-foreground">
             Drop NovelAI PNG files or browse the temp folder, then ingest a batch.
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
           <Button
             variant="ghost"
             size="sm"
@@ -389,16 +389,16 @@ export function BulkIngestPage(): React.JSX.Element {
 
       {phase !== 'folder_error' && (
         <>
-          <Card>
+          <Card className="min-w-0 max-w-full overflow-hidden">
             <CardHeader>
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-2">
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
                   <CardTitle>Categories</CardTitle>
                   <Badge variant="secondary">
                     {selectedCategoryIds.size}/{categories.length} selected
                   </Badge>
                 </div>
-                <div className="flex items-center gap-1">
+                <div className="flex shrink-0 items-center gap-1">
                   <Button
                     variant="ghost"
                     size="sm"
@@ -423,7 +423,7 @@ export function BulkIngestPage(): React.JSX.Element {
                 Selected categories are assigned to every imported bulk image.
               </CardDescription>
             </CardHeader>
-            <CardContent>
+            <CardContent className="min-w-0">
               {categories.length === 0 ? (
                 <Badge variant="secondary">No categories yet</Badge>
               ) : (
@@ -433,7 +433,7 @@ export function BulkIngestPage(): React.JSX.Element {
                   size="sm"
                   value={[...selectedCategoryIds]}
                   onValueChange={toggleCategory}
-                  className="flex flex-wrap justify-start gap-1"
+                  className="flex min-w-0 flex-wrap justify-start gap-1"
                   aria-label="Assign categories to imported images"
                 >
                   {categories.map((category) => (
@@ -441,8 +441,9 @@ export function BulkIngestPage(): React.JSX.Element {
                       key={category.id}
                       value={category.id}
                       aria-label={category.title}
+                      className="max-w-full min-w-0"
                     >
-                      {category.title}
+                      <span className="min-w-0 truncate">{category.title}</span>
                     </ToggleGroupItem>
                   ))}
                 </ToggleGroup>
@@ -450,15 +451,18 @@ export function BulkIngestPage(): React.JSX.Element {
             </CardContent>
           </Card>
 
-          <Card className="min-h-0 flex-1">
+          <Card className="min-h-0 min-w-0 max-w-full flex-1 overflow-hidden">
             <CardHeader>
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="min-w-0">
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0 flex-1">
                   <CardTitle>Temporary Folder</CardTitle>
-                  <CardDescription className="flex items-center gap-2">
+                  <CardDescription className="flex min-w-0 items-center gap-2">
                     {folder ? (
                       <>
-                        <span className="select-all break-all font-mono text-xs">
+                        <span
+                          className="min-w-0 flex-1 select-all truncate font-mono text-xs"
+                          title={folder.uploadPath}
+                        >
                           {folder.uploadPath}
                         </span>
                         <Tooltip>
@@ -481,7 +485,7 @@ export function BulkIngestPage(): React.JSX.Element {
                     )}
                   </CardDescription>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
                   <Button
                     variant="outline"
                     onClick={() => void scanFolder()}
@@ -512,14 +516,14 @@ export function BulkIngestPage(): React.JSX.Element {
                 </div>
               </div>
             </CardHeader>
-            <CardContent className="flex min-h-0 flex-col gap-3">
+            <CardContent className="flex min-h-0 min-w-0 flex-col gap-3">
               {phase === 'ingesting' && (
                 <div className="flex flex-col gap-2">
                   <Progress
                     value={progress.total ? (progress.current / progress.total) * 100 : 0}
                   />
-                  <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
-                    <span className="truncate">
+                  <div className="flex min-w-0 items-center justify-between gap-3 text-xs text-muted-foreground">
+                    <span className="min-w-0 truncate" title={progress.fileName ?? undefined}>
                       {progress.fileName
                         ? `Processing: ${progress.fileName}`
                         : 'Preparing import...'}
@@ -633,22 +637,22 @@ function BulkIntroScreen({
   onImportPng: () => void
 }): React.JSX.Element {
   return (
-    <section className="flex w-full flex-col gap-5">
-      <div className="flex items-center gap-3">
+    <section className="flex w-full min-w-0 max-w-full flex-col gap-5 overflow-hidden">
+      <div className="flex min-w-0 items-center gap-3">
         <span
           aria-hidden
           className="flex size-12 items-center justify-center rounded-xl bg-primary/10 text-primary"
         >
           <UploadIcon className="size-6" />
         </span>
-        <div>
-          <h1 className="text-xl font-semibold">Bulk Ingest</h1>
+        <div className="min-w-0">
+          <h1 className="truncate text-xl font-semibold">Bulk Ingest</h1>
           <p className="text-sm text-muted-foreground">
             Import many NovelAI PNGs at once into the active vault.
           </p>
         </div>
       </div>
-      <Card>
+      <Card className="min-w-0 max-w-full overflow-hidden">
         <CardHeader>
           <CardTitle>How it works</CardTitle>
           <CardDescription>
@@ -665,7 +669,7 @@ function BulkIntroScreen({
           </ol>
         </CardContent>
       </Card>
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
         <Button variant="ghost" onClick={onImportPng} disabled={busy}>
           {busy ? (
             <Loader2Icon className="animate-spin" data-icon="inline-start" />
@@ -693,70 +697,74 @@ function BulkRows({
   onToggleRow: (row: BulkIngestScanRow, excluded: boolean) => void
 }): React.JSX.Element {
   return (
-    <ScrollArea className="h-[min(58svh,620px)] rounded-lg border">
-      <Table>
-        <TableHeader>
-          <TableRow>
-            <TableHead className="w-10">Import</TableHead>
-            <TableHead>Image</TableHead>
-            <TableHead>Status</TableHead>
-            <TableHead>Prompt preview</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {rows.map((row) => {
-            const excluded = excludedPaths.has(row.filePath)
-            const importable = row.canImport && !excluded
-            return (
-              <TableRow key={row.filePath} data-state={importable ? 'selected' : undefined}>
-                <TableCell>
-                  {row.canImport ? (
-                    <Checkbox
-                      checked={importable}
-                      onCheckedChange={(value) => onToggleRow(row, !value)}
-                      aria-label={`Import ${row.relativePath}`}
-                    />
-                  ) : (
-                    <Checkbox
-                      checked={false}
-                      disabled
-                      aria-label={`${row.relativePath} has invalid metadata`}
-                    />
-                  )}
-                </TableCell>
-                <TableCell>
-                  <div className="flex min-w-56 items-center gap-3">
-                    <PreviewThumb preview={row} />
-                    <div className="min-w-0">
-                      <p className="truncate font-medium">{row.relativePath}</p>
-                      <p className="text-xs text-muted-foreground">
-                        {row.width && row.height ? `${row.width} x ${row.height}` : row.mimeType}
-                      </p>
-                    </div>
-                  </div>
-                </TableCell>
-                <TableCell>
-                  <StatusBadge preview={row} />
-                </TableCell>
-                <TableCell className="max-w-md">
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <p className="truncate text-muted-foreground">
-                        {row.metadata?.prompt ?? row.error ?? 'No prompt preview'}
-                      </p>
-                    </TooltipTrigger>
-                    {row.metadata?.prompt && (
-                      <TooltipContent className="max-w-md whitespace-pre-wrap">
-                        {row.metadata.prompt}
-                      </TooltipContent>
+    <ScrollArea className="h-[min(58svh,620px)] w-full min-w-0 max-w-full rounded-lg border">
+      <div className="max-w-full overflow-x-auto">
+        <Table className="min-w-[44rem] table-fixed">
+          <TableHeader>
+            <TableRow>
+              <TableHead className="w-12">Import</TableHead>
+              <TableHead className="w-[18rem]">Image</TableHead>
+              <TableHead className="w-40">Status</TableHead>
+              <TableHead>Prompt preview</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {rows.map((row) => {
+              const excluded = excludedPaths.has(row.filePath)
+              const importable = row.canImport && !excluded
+              return (
+                <TableRow key={row.filePath} data-state={importable ? 'selected' : undefined}>
+                  <TableCell>
+                    {row.canImport ? (
+                      <Checkbox
+                        checked={importable}
+                        onCheckedChange={(value) => onToggleRow(row, !value)}
+                        aria-label={`Import ${row.relativePath}`}
+                      />
+                    ) : (
+                      <Checkbox
+                        checked={false}
+                        disabled
+                        aria-label={`${row.relativePath} has invalid metadata`}
+                      />
                     )}
-                  </Tooltip>
-                </TableCell>
-              </TableRow>
-            )
-          })}
-        </TableBody>
-      </Table>
+                  </TableCell>
+                  <TableCell className="min-w-0">
+                    <div className="flex min-w-0 items-center gap-3">
+                      <PreviewThumb preview={row} />
+                      <div className="min-w-0">
+                        <p className="truncate font-medium" title={row.relativePath}>
+                          {row.relativePath}
+                        </p>
+                        <p className="text-xs text-muted-foreground">
+                          {row.width && row.height ? `${row.width} x ${row.height}` : row.mimeType}
+                        </p>
+                      </div>
+                    </div>
+                  </TableCell>
+                  <TableCell>
+                    <StatusBadge preview={row} />
+                  </TableCell>
+                  <TableCell className="min-w-0">
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <p className="truncate text-muted-foreground">
+                          {row.metadata?.prompt ?? row.error ?? 'No prompt preview'}
+                        </p>
+                      </TooltipTrigger>
+                      {row.metadata?.prompt && (
+                        <TooltipContent className="max-w-md whitespace-pre-wrap">
+                          {row.metadata.prompt}
+                        </TooltipContent>
+                      )}
+                    </Tooltip>
+                  </TableCell>
+                </TableRow>
+              )
+            })}
+          </TableBody>
+        </Table>
+      </div>
     </ScrollArea>
   )
 }

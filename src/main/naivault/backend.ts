@@ -242,7 +242,8 @@ const LEGACY_THUMBNAIL_THRESHOLD_BYTES = THUMBNAIL_MAX_BYTES
 const LEGACY_THUMBNAIL_REPAIR_PAGE_SIZE = 8
 const LEGACY_THUMBNAIL_REPAIR_DELAY_MS = 75
 const FULL_IMAGE_URGENT_WINDOW_MS = 1000
-const MIGRATION_BATCH_SIZE = 256
+const FAST_MIGRATION_BATCH_SIZE = 2048
+const SAFE_MIGRATION_BATCH_SIZE = 256
 
 const requireNative = createRequire(import.meta.url)
 
@@ -458,44 +459,69 @@ export class NativeVaultBackend implements VaultBackend {
       emit('prepare', 'Prepared vault for migration', 0, undefined, 'completed')
       emit('open_worker', 'Opening migration worker', 0)
 
-      const schemaVersion = await migrateVaultInWorker(
-        {
-          vaultPath,
-          password: lockMode === 'password' ? this.password : undefined,
-          backcompatTarget,
-          batchSize: MIGRATION_BATCH_SIZE,
-          nativeModuleCandidates: nativeModuleCandidates()
-        },
-        (message) => {
-          if (message.kind === 'opened') {
-            emit('open_worker', 'Migration worker opened vault', 0, undefined, 'completed')
-          }
-          if (message.kind === 'batch') {
-            const progress =
-              message.total > 0 ? Math.round((message.processed / message.total) * 100) : 100
+      let latestMigrationProgress = 0
+      const workerRequest = {
+        vaultPath,
+        password: lockMode === 'password' ? this.password : undefined,
+        backcompatTarget,
+        nativeModuleCandidates: nativeModuleCandidates()
+      }
+      const handleWorkerProgress = (message: WorkerProgressMessage): void => {
+        if (message.kind === 'opened') {
+          emit('open_worker', 'Migration worker opened vault', 0, undefined, 'completed')
+        }
+        if (message.kind === 'batch') {
+          const progress =
+            message.total > 0 ? Math.round((message.processed / message.total) * 100) : 100
+          latestMigrationProgress = progress
+          emit(
+            'backfill_metadata',
+            'Migrating image metadata',
+            progress,
+            `${message.processed.toLocaleString()} of ${message.total.toLocaleString()} images migrated`,
+            message.finalized ? 'completed' : 'running'
+          )
+          if (message.finalized) {
             emit(
-              'backfill_metadata',
-              'Migrating image metadata',
-              progress,
-              `${message.processed.toLocaleString()} of ${message.total.toLocaleString()} images migrated`,
-              message.finalized ? 'completed' : 'running'
+              'compatibility',
+              backcompatTarget === null
+                ? 'Discarded legacy v1 metadata'
+                : 'Preserved v1 compatibility data',
+              100,
+              backcompatTarget === null
+                ? 'Legacy v1 caption data was cleared and the vault was compacted.'
+                : 'Legacy v1 caption data is still maintained for older builds.',
+              'completed'
             )
-            if (message.finalized) {
-              emit(
-                'compatibility',
-                backcompatTarget === null
-                  ? 'Discarded legacy v1 metadata'
-                  : 'Preserved v1 compatibility data',
-                100,
-                backcompatTarget === null
-                  ? 'Legacy v1 caption data was cleared and the vault was compacted.'
-                  : 'Legacy v1 caption data is still maintained for older builds.',
-                'completed'
-              )
-            }
           }
         }
-      )
+      }
+
+      let schemaVersion: number
+      try {
+        schemaVersion = await migrateVaultInWorker(
+          { ...workerRequest, batchSize: FAST_MIGRATION_BATCH_SIZE },
+          handleWorkerProgress
+        )
+      } catch (fastError) {
+        emit(
+          'backfill_metadata',
+          'Retrying migration with smaller batches',
+          latestMigrationProgress,
+          'The fast migration worker stopped before completion. Already migrated images will be skipped.',
+          'running'
+        )
+        try {
+          schemaVersion = await migrateVaultInWorker(
+            { ...workerRequest, batchSize: SAFE_MIGRATION_BATCH_SIZE },
+            handleWorkerProgress
+          )
+        } catch (safeError) {
+          throw new Error(
+            `Fast migration failed: ${errorSummary(fastError)}; fallback migration failed: ${errorSummary(safeError)}`
+          )
+        }
+      }
 
       emit('reopen_vault', 'Reopening migrated vault', 100)
       this.native = this.nativeModule.NativeVaultStore.openVault(vaultPath, this.password)
@@ -1109,6 +1135,10 @@ function mapNativeError(error: unknown): ReturnType<typeof createNaiVaultError> 
   if (isNativeCode(error, 'invalid_vault')) return createNaiVaultError('invalid_vault', error)
   if (isNativeCode(error, 'not_implemented')) return createNaiVaultError('not_implemented', error)
   return createNaiVaultError('native_failure', error)
+}
+
+function errorSummary(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
 }
 
 function isNativeCode(error: unknown, code: NaiVaultErrorCode): boolean {

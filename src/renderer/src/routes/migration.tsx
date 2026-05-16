@@ -55,7 +55,7 @@ const WORK_ITEMS: WorkItem[] = [
 ]
 
 export function MigrationPage(): React.JSX.Element {
-  const { session, migrateVaultSchema, reloadCategories } = useVaultSession()
+  const { session, migrateVaultSchema } = useVaultSession()
   const navigate = useNavigate()
   const platform = usePlatform()
   const isMac = platform === 'darwin'
@@ -111,7 +111,6 @@ export function MigrationPage(): React.JSX.Element {
       setPhase('cache_cleanup')
       setCompletedWorkIds((current) => new Set([...current, 'cache_cleanup']))
       clearGalleryCache(session.id)
-      await reloadCategories()
       setPhase('cache_refill')
       setCompletedWorkIds((current) => new Set([...current, 'cache_refill']))
       setPhase('done')

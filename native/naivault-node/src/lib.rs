@@ -3,13 +3,10 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use napi::bindgen_prelude::Buffer;
 use napi::{Error, Result, Status};
 use napi_derive::napi;
 use rusqlite::Connection;
-use serde::Deserialize;
 
 mod crypto;
 mod error;
@@ -78,19 +75,11 @@ impl NativeVaultStore {
             None => store.load_thumbnails(limit as usize, offset as usize),
         })?;
 
-        let value = serde_json::to_value(page)
-            .map_err(|error| code_error("native_failure", error.to_string()))?;
-        let page: StoreThumbnailPage = serde_json::from_value(value)
-            .map_err(|error| code_error("native_failure", error.to_string()))?;
-
         let mut items = Vec::with_capacity(page.items.len());
         for item in page.items {
-            let thumbnail = BASE64
-                .decode(item.thumbnail_base64)
-                .map_err(|error| code_error("native_failure", error.to_string()))?;
             items.push(NativeThumbnail {
                 id: item.id,
-                thumbnail: Buffer::from(thumbnail),
+                thumbnail: Buffer::from(item.thumbnail),
                 created_at: item.created_at,
                 captions: item
                     .captions
@@ -122,10 +111,6 @@ impl NativeVaultStore {
     #[napi]
     pub fn load_captions(&self) -> Result<Vec<NativeCaption>> {
         let captions = self.with_store(|store| store.load_captions())?;
-        let value = serde_json::to_value(captions)
-            .map_err(|error| code_error("native_failure", error.to_string()))?;
-        let captions: Vec<StoreCaption> = serde_json::from_value(value)
-            .map_err(|error| code_error("native_failure", error.to_string()))?;
         Ok(captions
             .into_iter()
             .map(|caption| NativeCaption {
@@ -139,10 +124,6 @@ impl NativeVaultStore {
     #[napi]
     pub fn load_categories(&self) -> Result<Vec<NativeCategory>> {
         let categories = self.with_store(|store| store.load_categories())?;
-        let value = serde_json::to_value(categories)
-            .map_err(|error| code_error("native_failure", error.to_string()))?;
-        let categories: Vec<StoreCategory> = serde_json::from_value(value)
-            .map_err(|error| code_error("native_failure", error.to_string()))?;
         Ok(categories
             .into_iter()
             .map(|category| NativeCategory {
@@ -257,35 +238,6 @@ pub struct NativeFullImage {
     pub image_id: String,
     pub mime_type: String,
     pub data: Buffer,
-}
-
-#[derive(Deserialize)]
-struct StoreCaption {
-    id: String,
-    text: String,
-    caption_type: String,
-}
-
-#[derive(Deserialize)]
-struct StoreCategory {
-    id: String,
-    title: String,
-}
-
-#[derive(Deserialize)]
-struct StoreThumbnail {
-    id: String,
-    thumbnail_base64: String,
-    created_at: i64,
-    captions: Vec<StoreCaption>,
-    categories: Vec<StoreCategory>,
-}
-
-#[derive(Deserialize)]
-struct StoreThumbnailPage {
-    items: Vec<StoreThumbnail>,
-    total: usize,
-    next_offset: Option<usize>,
 }
 
 fn parse_lock_mode(value: &str) -> Result<LockMode> {

@@ -31,6 +31,7 @@ import {
 import { Skeleton } from '../components/ui/skeleton'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/tooltip'
 import { errorMessage } from '../lib/session-utils'
+import { ensureGalleryCache, getGalleryCacheSnapshot } from '../stores/gallery-cache'
 import { useVaultSession } from './session'
 
 interface TagSummary {
@@ -41,9 +42,6 @@ interface TagSummary {
 }
 
 type TagsStatus = 'idle' | 'loading' | 'ready' | 'error'
-
-const TAG_PAGE_LIMIT = 200
-const TAG_PAGE_SAFETY_CAP = 200
 
 export function TagsPage(): React.JSX.Element {
   const { session, categories, reloadCategories } = useVaultSession()
@@ -275,29 +273,9 @@ interface TagScanResult {
 }
 
 async function loadAllThumbnails(sessionId: string): Promise<TagScanResult> {
-  const items: Thumbnail[] = []
-  let offset = 0
-  for (let index = 0; index < TAG_PAGE_SAFETY_CAP; index += 1) {
-    const page = await window.naivault.loadThumbnailPage({
-      sessionId,
-      limit: TAG_PAGE_LIMIT,
-      offset
-    })
-    items.push(...page.items)
-    if (typeof page.nextOffset === 'number') {
-      offset = page.nextOffset
-      continue
-    }
-    const nextOffset = page.offset + page.items.length
-    if (
-      page.items.length < page.limit ||
-      (typeof page.total === 'number' && nextOffset >= page.total)
-    ) {
-      return { items, capped: false }
-    }
-    offset = nextOffset
-  }
-  return { items, capped: true }
+  await ensureGalleryCache(sessionId)
+  const snapshot = getGalleryCacheSnapshot(sessionId)
+  return { items: snapshot.items, capped: !snapshot.complete }
 }
 
 function buildTagSummaries(captions: Caption[], thumbnails: Thumbnail[]): TagSummary[] {

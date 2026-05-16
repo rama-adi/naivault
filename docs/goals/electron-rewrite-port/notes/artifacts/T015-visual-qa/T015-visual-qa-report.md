@@ -1,6 +1,6 @@
 # T015 Visual QA Evidence
 
-Date: 2026-05-15T21:12:35.859Z
+Date: 2026-05-16T09:01:02.968Z
 
 Captured with Playwright Electron from a real temp vault seeded through the preload API.
 

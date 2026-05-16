@@ -165,20 +165,15 @@ describe('tags route', () => {
     await waitFor(() =>
       expect(api.loadThumbnailPage).toHaveBeenCalledWith(
         expect.objectContaining({
-          filters: expect.objectContaining({ captionText: 'landscape' })
+          offset: 0
         })
       )
     )
+    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.filters)).toBe(false)
 
     await user.type(screen.getByLabelText('Search tags'), 'HERO')
     expect(screen.getAllByText('hero').length).toBeGreaterThan(0)
-    await waitFor(() =>
-      expect(api.loadThumbnailPage).toHaveBeenCalledWith(
-        expect.objectContaining({
-          filters: expect.objectContaining({ captionText: 'hero' })
-        })
-      )
-    )
+    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.filters)).toBe(false)
 
     await user.click(screen.getByRole('button', { name: 'Hide tag sidebar' }))
     expect(screen.queryByLabelText('Search tags')).not.toBeInTheDocument()
@@ -203,14 +198,6 @@ describe('tags route', () => {
         }
       ]),
       loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async (request) => {
-        if (request.filters?.captionText === 'distant landscape') {
-          return {
-            items: [lateTagThumbnail],
-            limit: 50,
-            offset: 0,
-            total: 1
-          }
-        }
         if (request.offset === 200) {
           return {
             items: [lateTagThumbnail],
@@ -234,10 +221,11 @@ describe('tags route', () => {
     await waitFor(() =>
       expect(api.loadThumbnailPage).toHaveBeenCalledWith(
         expect.objectContaining({
-          filters: expect.objectContaining({ captionText: 'distant landscape' })
+          offset: 200
         })
       )
     )
+    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.filters)).toBe(false)
     expect(
       await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
     ).toBeInTheDocument()

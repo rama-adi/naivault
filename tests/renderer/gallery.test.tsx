@@ -4,9 +4,11 @@ import { cleanup, render, screen, waitFor, within } from '@testing-library/react
 import userEvent from '@testing-library/user-event'
 import * as React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { BoundedFullImageCache } from '../../src/renderer/src/components/gallery-view'
 import App from '../../src/renderer/src/App'
 import type {
   Category,
+  FullImage,
   NaiVaultApi,
   Thumbnail,
   ThumbnailPage,
@@ -197,6 +199,24 @@ describe('renderer gallery grid', () => {
     })
   })
 
+  it('sizes virtualized rows from thumbnail width to avoid vertical overlap', async () => {
+    renderApp('/items', {
+      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
+        page(
+          Array.from({ length: 30 }, (_, index) => thumbnail(index)),
+          { total: 30 }
+        )
+      )
+    })
+
+    await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
+
+    await waitFor(() => {
+      const row = screen.getAllByTestId('virtual-grid-row')[0]
+      expect(Number.parseFloat(row.style.height)).toBeGreaterThan(190)
+    })
+  })
+
   it('shows loading, empty, and no-match states', async () => {
     const thumbnailPage = deferred<ThumbnailPage>()
     renderApp('/items', {
@@ -229,15 +249,12 @@ describe('renderer gallery grid', () => {
     const laterMatch = thumbnail(99, 'distant-match')
     const api = renderApp('/items', {
       loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async (request) => {
-        if (request.filters?.search === 'distant-match') {
-          return page([laterMatch], { total: 1 })
-        }
+        if ((request.offset ?? 0) >= 50) return page([laterMatch], { total: 51, offset: 50 })
         return page(firstPageItems, { total: 51, nextOffset: 50 })
       })
     })
 
     await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
-    expect(screen.queryByText('distant-match')).not.toBeInTheDocument()
 
     await user.type(screen.getByLabelText('Search captions'), 'distant-match')
 
@@ -245,11 +262,11 @@ describe('renderer gallery grid', () => {
     await waitFor(() =>
       expect(api.loadThumbnailPage).toHaveBeenCalledWith(
         expect.objectContaining({
-          offset: 0,
-          filters: expect.objectContaining({ search: 'distant-match' })
+          offset: 50
         })
       )
     )
+    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.filters)).toBe(false)
   })
 
   it('passes the route category id into thumbnail page requests', async () => {
@@ -257,7 +274,7 @@ describe('renderer gallery grid', () => {
     const api = renderApp('/categories/landscapes', {
       loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => categories),
       loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
-        page([thumbnail(1)], { total: 1 })
+        page([thumbnail(1, 'landscape prompt', { categories })], { total: 1 })
       )
     })
 
@@ -266,12 +283,31 @@ describe('renderer gallery grid', () => {
       expect(api.loadThumbnailPage).toHaveBeenCalledWith(
         expect.objectContaining({
           sessionId: activeSession.id,
-          categoryId: 'landscapes',
-          limit: 50,
+          limit: 300,
           offset: 0
         })
       )
     )
+    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.categoryId)).toBe(false)
+  })
+
+  it('keeps hydrated thumbnails visible when switching gallery pages', async () => {
+    const user = userEvent.setup()
+    const categories: Category[] = [{ id: 'landscapes', title: 'Landscapes', imageCount: 1 }]
+    renderApp('/items', {
+      loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => categories),
+      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
+        page([thumbnail(1, 'landscape prompt', { categories })], { total: 1 })
+      )
+    })
+
+    expect(await screen.findByText('landscape prompt')).toBeInTheDocument()
+
+    await user.click(await screen.findByRole('link', { name: /Landscapes/ }))
+
+    expect(await screen.findByRole('heading', { name: 'Landscapes' })).toBeInTheDocument()
+    expect(screen.queryAllByLabelText('Loading thumbnails')).toHaveLength(0)
+    expect(screen.getByText('landscape prompt')).toBeInTheDocument()
   })
 
   it('supports selection and Ctrl+A selection for loaded thumbnails', async () => {
@@ -317,6 +353,30 @@ describe('renderer gallery grid', () => {
     expect(screen.getByRole('button', { name: 'Previous image' })).toBeInTheDocument()
   })
 
+  it('deduplicates in-flight full-image loads before caching the result', async () => {
+    const cache = new BoundedFullImageCache(5, 1024 * 1024)
+    const pending = deferred<FullImage>()
+    const image: FullImage = {
+      imageId: 'image-1',
+      mimeType: 'image/png',
+      width: 1200,
+      height: 900,
+      data: new Uint8Array([137, 80, 78, 71])
+    }
+    const loader = vi.fn(() => pending.promise)
+    const unusedLoader = vi.fn(async () => image)
+
+    const first = cache.load('image-1', loader)
+    const second = cache.load('image-1', loader)
+
+    expect(loader).toHaveBeenCalledTimes(1)
+    pending.resolve(image)
+    await expect(first).resolves.toBe(image)
+    await expect(second).resolves.toBe(image)
+    await expect(cache.load('image-1', unusedLoader)).resolves.toBe(image)
+    expect(unusedLoader).not.toHaveBeenCalled()
+  })
+
   it('applies gallery filters, copies full-size image, and clears selection after delete', async () => {
     const user = userEvent.setup()
     const api = renderApp('/items', {
@@ -357,10 +417,11 @@ describe('renderer gallery grid', () => {
     await waitFor(() =>
       expect(api.loadThumbnailPage).toHaveBeenCalledWith(
         expect.objectContaining({
-          filters: expect.objectContaining({ sort: 'caption_asc' })
+          offset: 0
         })
       )
     )
+    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.filters)).toBe(false)
 
     await user.click(await screen.findByRole('button', { name: 'Categories' }))
     await user.click(await screen.findByRole('menuitemcheckbox', { name: 'Favorites' }))
@@ -411,7 +472,9 @@ describe('renderer gallery grid', () => {
     })
     await waitFor(() => expect(assignButton).toBeDisabled())
     assign.resolve({ assigned: true })
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Favorites' })).toBeEnabled())
+    await waitFor(() =>
+      expect(screen.getByText('All categories are assigned.')).toBeInTheDocument()
+    )
   })
 })
 

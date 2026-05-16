@@ -79,7 +79,7 @@ pub struct ThumbnailRecord {
     pub id: String,
     pub base_caption: String,
     pub charas_caption: String,
-    pub thumbnail_base64: String,
+    pub thumbnail: Vec<u8>,
     pub created_at: i64,
     pub captions: Vec<CaptionRecord>,
     pub categories: Vec<CategoryRecord>,
@@ -90,14 +90,6 @@ pub struct ThumbnailPage {
     pub items: Vec<ThumbnailRecord>,
     pub total: usize,
     pub next_offset: Option<usize>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct FullImageRecord {
-    pub id: String,
-    pub image_type: String,
-    pub image_base64: String,
-    pub created_at: i64,
 }
 
 const MAX_THUMBNAIL_PAGE_SIZE: usize = 1000;
@@ -201,15 +193,6 @@ impl VaultStore {
         }
 
         Ok(Self { conn, vault_key })
-    }
-
-    pub fn lock_mode(&self) -> Result<LockMode, StoreError> {
-        let mode = get_meta(&self.conn, "lock_mode")?
-            .ok_or(StoreError::InvalidMetadata("lock_mode missing"))?;
-        LockMode::parse(
-            std::str::from_utf8(&mode)
-                .map_err(|_| StoreError::InvalidMetadata("lock_mode utf8"))?,
-        )
     }
 
     pub fn insert_image(&self, input: ImageInput<'_>) -> Result<String, StoreError> {
@@ -481,22 +464,6 @@ impl VaultStore {
         Ok(out)
     }
 
-    pub fn load_full_image(&self, image_id: &str) -> Result<FullImageRecord, StoreError> {
-        let (id, image_type, encrypted_image, created_at): (String, String, Vec<u8>, i64) =
-            self.conn.query_row(
-                "SELECT id, type, image, created_at FROM images WHERE id = ?1",
-                params![image_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )?;
-        let image_base64 = encode_base64(&self.decrypt_bytes(&encrypted_image)?);
-        Ok(FullImageRecord {
-            id,
-            image_type,
-            image_base64,
-            created_at,
-        })
-    }
-
     pub fn load_full_image_bytes(
         &self,
         image_id: &str,
@@ -509,15 +476,6 @@ impl VaultStore {
             )?;
         let image_data = self.decrypt_bytes(&encrypted_image)?;
         Ok((image_type, image_data, created_at))
-    }
-
-    pub fn decrypt_caption_text(&self, caption_id: &str) -> Result<String, StoreError> {
-        let encrypted: Vec<u8> = self.conn.query_row(
-            "SELECT text FROM captions WHERE id = ?1",
-            params![caption_id],
-            |row| row.get(0),
-        )?;
-        self.decrypt_string(&encrypted)
     }
 
     fn build_thumbnail_page(
@@ -537,14 +495,14 @@ impl VaultStore {
         for (id, base_encrypted, charas_encrypted, thumbnail_encrypted, created_at) in rows {
             let base_caption = self.decrypt_string(&base_encrypted)?;
             let charas_caption = self.decrypt_string(&charas_encrypted)?;
-            let thumbnail_base64 = encode_base64(&self.decrypt_bytes(&thumbnail_encrypted)?);
+            let thumbnail = self.decrypt_bytes(&thumbnail_encrypted)?;
             let captions = captions_by_image.remove(&id).unwrap_or_default();
             let categories = categories_by_image.remove(&id).unwrap_or_default();
             items.push(ThumbnailRecord {
                 id,
                 base_caption,
                 charas_caption,
-                thumbnail_base64,
+                thumbnail,
                 created_at,
                 captions,
                 categories,
@@ -707,33 +665,6 @@ impl VaultStore {
     fn decrypt_bytes(&self, cipher: &[u8]) -> Result<Vec<u8>, StoreError> {
         decrypt_with_key(&self.vault_key, cipher)
     }
-}
-
-fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
-        let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | b2 as u32;
-
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(n & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-
-    out
 }
 
 fn unix_timestamp_now() -> i64 {

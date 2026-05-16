@@ -40,53 +40,57 @@ test.describe('Electron app smoke workflow', () => {
 
     const page = await app.firstWindow()
     await expect(page.getByRole('heading', { name: 'NaiVault' })).toBeVisible()
+    await dismissWelcome(page)
 
-    await page.getByRole('link', { name: 'Create Vault' }).click()
+    await page.getByRole('link', { name: /Create New Vault/ }).click()
     await page.getByLabel('Vault file path').fill(vaultPath)
-    await page.getByRole('button', { name: 'Open' }).click()
     await page.getByRole('button', { name: 'Create and Unlock' }).click()
 
     await expect(page.getByRole('heading', { name: 'All Items' })).toBeVisible()
-    await page.evaluate(async () => {
-      const session = await window.naivault.getSession()
-      if (!session) throw new Error('Expected active test session')
-      const category = await window.naivault.addCategory({
-        sessionId: session.id,
-        title: 'E2E Category'
-      })
-      for (let index = 0; index < 18; index += 1) {
-        const marker = index === 13 ? 'e2e-special' : `e2e-${index}`
-        const imageId = `e2e-image-${String(index).padStart(2, '0')}`
-        await window.naivault.insertImage({
+    await page.evaluate(
+      async (pngBytes) => {
+        const session = await window.naivault.getSession()
+        if (!session) throw new Error('Expected active test session')
+        const category = await window.naivault.addCategory({
           sessionId: session.id,
-          imageId,
-          metadataCommentJson: JSON.stringify({
-            prompt: `electron smoke, ${marker}`,
-            prompt_structure: {
-              caption: {
-                base_caption: `electron smoke, ${marker}`,
-                char_captions: [{ char_caption: 'test character' }]
-              }
-            }
-          }),
-          imageType: 'image/png',
-          image: new Uint8Array([137, 80, 78, 71, index]),
-          thumbnail: new Uint8Array([137, 80, 78, 71, index]),
-          createdAt: 1_768_478_400 - index
+          title: 'E2E Category'
         })
-        if (index % 2 === 0) {
-          await window.naivault.assignCategory({
+        for (let index = 0; index < 18; index += 1) {
+          const marker = index === 13 ? 'e2e-special' : `e2e-${index}`
+          const imageId = `e2e-image-${String(index).padStart(2, '0')}`
+          await window.naivault.insertImage({
             sessionId: session.id,
             imageId,
-            categoryId: category.categoryId
+            metadataCommentJson: JSON.stringify({
+              prompt: `electron smoke, ${marker}`,
+              prompt_structure: {
+                caption: {
+                  base_caption: `electron smoke, ${marker}`,
+                  char_captions: [{ char_caption: 'test character' }]
+                }
+              }
+            }),
+            imageType: 'image/png',
+            image: new Uint8Array(pngBytes),
+            thumbnail: new Uint8Array(pngBytes),
+            createdAt: 1_768_478_400 - index
           })
+          if (index % 2 === 0) {
+            await window.naivault.assignCategory({
+              sessionId: session.id,
+              imageId,
+              categoryId: category.categoryId
+            })
+          }
         }
-      }
-    })
+      },
+      [...createPng({ width: 18, height: 18, rgb: [106, 156, 255], text: {} })]
+    )
 
     await page.reload()
     await page.getByRole('link', { name: 'All Items' }).click()
     await expect(page.getByRole('grid', { name: 'Virtualized thumbnail grid' })).toBeVisible()
+    await expectLoadedGalleryImage(page)
     await expect(
       page.evaluate(async () => {
         const session = await window.naivault.getSession()
@@ -102,7 +106,7 @@ test.describe('Electron app smoke workflow', () => {
     await page.getByRole('link', { name: 'Vault Settings' }).click()
     await page.getByRole('button', { name: 'Lock Vault' }).click()
     await page
-      .getByRole('dialog', { name: 'Lock this vault?' })
+      .getByRole('alertdialog', { name: 'Lock this vault?' })
       .getByRole('button', {
         name: 'Lock Vault'
       })
@@ -127,12 +131,12 @@ test.describe('Electron app smoke workflow', () => {
     const page = await app.firstWindow()
     await page.setViewportSize({ width: 1280, height: 900 })
     await expect(page.getByRole('heading', { name: 'NaiVault' })).toBeVisible()
+    await dismissWelcome(page)
     const screenshots: string[] = []
     screenshots.push(await screenshotStep(page, '01-locked-shell'))
 
-    await page.getByRole('link', { name: 'Create Vault' }).click()
+    await page.getByRole('link', { name: /Create New Vault/ }).click()
     await page.getByLabel('Vault file path').fill(vaultPath)
-    await page.getByRole('button', { name: 'Open' }).click()
     await page.getByRole('button', { name: 'Create and Unlock' }).click()
     await expect(page.getByRole('heading', { name: 'All Items' })).toBeVisible()
 
@@ -140,6 +144,7 @@ test.describe('Electron app smoke workflow', () => {
     await page.reload()
     await page.getByRole('link', { name: 'All Items' }).click()
     await expect(page.getByRole('grid', { name: 'Virtualized thumbnail grid' })).toBeVisible()
+    await expectLoadedGalleryImage(page)
     screenshots.push(await screenshotStep(page, '02-gallery-grid'))
 
     await page.getByTestId('thumbnail-tile').first().click()
@@ -159,6 +164,7 @@ test.describe('Electron app smoke workflow', () => {
 
     await page.getByRole('link', { name: 'Bulk Ingest' }).click()
     await expect(page.getByRole('heading', { name: 'Bulk Ingest' })).toBeVisible()
+    await page.getByRole('button', { name: 'Start Bulk Ingest' }).click()
     const uploadPath = await page.getByText(/UPLOAD IMAGES HERE/).innerText()
     await writeFile(
       join(uploadPath, 'visual-import.png'),
@@ -213,6 +219,35 @@ test.describe('Electron app smoke workflow', () => {
     await rm(dirname(uploadPath), { recursive: true, force: true })
   })
 })
+
+async function dismissWelcome(page: Page): Promise<void> {
+  const welcome = page.getByRole('dialog', { name: 'Welcome to NaiVault' })
+  if (await welcome.isVisible().catch(() => false)) {
+    await welcome.getByRole('button', { name: 'Continue' }).click()
+  }
+}
+
+async function expectLoadedGalleryImage(page: Page): Promise<void> {
+  await expect
+    .poll(async () =>
+      page
+        .getByTestId('thumbnail-tile')
+        .first()
+        .locator('img')
+        .evaluate((image) => (image as HTMLImageElement).currentSrc || image.getAttribute('src'))
+    )
+    .toMatch(/^(blob:|data:)/)
+
+  await expect
+    .poll(() =>
+      page
+        .getByTestId('thumbnail-tile')
+        .first()
+        .locator('img')
+        .evaluate((image) => (image as HTMLImageElement).naturalWidth)
+    )
+    .toBeGreaterThan(0)
+}
 
 async function seedVisualQaVault(page: Page): Promise<void> {
   await page.evaluate(

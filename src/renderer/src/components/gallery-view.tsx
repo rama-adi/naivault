@@ -21,8 +21,10 @@ import {
 import {
   KeyboardEvent,
   MouseEvent,
+  PointerEvent,
   ReactNode,
   useCallback,
+  useDeferredValue,
   useEffect,
   useMemo,
   useRef,
@@ -35,11 +37,16 @@ import type {
   FullImage,
   GalleryFilters,
   NovelAIMetadata,
-  Thumbnail,
-  ThumbnailPage
+  Thumbnail
 } from '../../../shared'
 import { errorMessage } from '../lib/session-utils'
 import { cn } from '../lib/utils'
+import {
+  assignCachedCategory,
+  ensureGalleryCache,
+  removeCachedThumbnails,
+  useGalleryCache
+} from '../stores/gallery-cache'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -88,7 +95,6 @@ import {
 } from './ui/empty'
 import { Input } from './ui/input'
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
-import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from './ui/resizable'
 import {
   Select,
   SelectContent,
@@ -102,14 +108,24 @@ import { Skeleton } from './ui/skeleton'
 import { ToggleGroup, ToggleGroupItem } from './ui/toggle-group'
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip'
 
-const PAGE_SIZE = 50
 const GRID_ROW_HEIGHT = 190
 const GRID_GAP = 12
+const GRID_PADDING = 12
+const TILE_PADDING = 8
+const TILE_GAP = 8
+const TILE_TEXT_HEIGHT = 16
+const GRID_COLUMN_MIN_WIDTH = 172
 const STRIP_THUMB_SIZE = 96
 const PREFETCH_WINDOW = 2
+const THUMBNAIL_OBJECT_URL_LIMIT = 1500
+const THUMBNAIL_OBJECT_URL_BYTES = 96 * 1024 * 1024
+const FULL_IMAGE_CACHE_LIMIT = 5
+const FULL_IMAGE_CACHE_BYTES = 384 * 1024 * 1024
+const INSPECTOR_DEFAULT_WIDTH = 360
+const INSPECTOR_MIN_WIDTH = 280
+const INSPECTOR_MAX_RATIO = 0.7
 
 type GalleryMode = 'grid' | 'gallery'
-type GalleryStatus = 'idle' | 'loading' | 'ready' | 'error'
 type FullImageStatus = 'idle' | 'loading' | 'ready' | 'error'
 
 interface GalleryViewProps {
@@ -140,86 +156,59 @@ export function GalleryView({
   categories,
   onCategoriesChanged
 }: GalleryViewProps): React.JSX.Element {
-  const [items, setItems] = useState<Thumbnail[]>([])
-  const [status, setStatus] = useState<GalleryStatus>('idle')
-  const [error, setError] = useState<string | null>(null)
-  const [nextOffset, setNextOffset] = useState<number | null>(0)
-  const [total, setTotal] = useState<number | null>(null)
+  const thumbnailCache = useGalleryCache(sessionId)
   const [mode, setMode] = useState<GalleryMode>('grid')
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [anchorId, setAnchorId] = useState<string | null>(null)
   const [search, setSearch] = useState('')
+  const deferredSearch = useDeferredValue(search)
   const [fullImage, setFullImage] = useState<FullImage | null>(null)
   const [fullImageStatus, setFullImageStatus] = useState<FullImageStatus>('idle')
   const [fullImageError, setFullImageError] = useState<string | null>(null)
   const [filters, setFilters] = useState<GalleryFilters>(defaultFilters)
   const [inspectorOpen, setInspectorOpen] = useState(false)
+  const [inspectorWidth, setInspectorWidth] = useState(INSPECTOR_DEFAULT_WIDTH)
   const [deleteConfirm, setDeleteConfirm] = useState<{ count: number } | null>(null)
 
   const sectionRef = useRef<HTMLElement | null>(null)
-  const fullImageCacheRef = useRef<Map<string, FullImage>>(new Map())
-
-  const loadedIds = useMemo(() => new Set(items.map((item) => item.imageId)), [items])
-  const selectedItems = useMemo(
-    () => items.filter((item) => selectedIds.has(item.imageId)),
-    [items, selectedIds]
+  const [fullImageCache] = useState(
+    () => new BoundedFullImageCache(FULL_IMAGE_CACHE_LIMIT, FULL_IMAGE_CACHE_BYTES)
   )
-  const primarySelection =
-    selectedItems.at(-1) ?? items.find((item) => selectedIds.has(item.imageId))
-  const normalizedSearch = search.trim().toLowerCase()
+  const [metadataCache] = useState(() => new Map<string, NovelAIMetadata | null>())
+
+  const items = thumbnailCache.items
+  const normalizedSearch = deferredSearch.trim().toLowerCase()
   const visibleItems = useMemo(
-    () => applyGalleryFilters(items, filters, normalizedSearch, tagFilter),
-    [filters, items, normalizedSearch, tagFilter]
+    () => applyGalleryFilters(items, filters, normalizedSearch, categoryId, tagFilter),
+    [categoryId, filters, items, normalizedSearch, tagFilter]
   )
+  const loadedIds = useMemo(() => new Set(items.map((item) => item.imageId)), [items])
+  const primarySelectionIndex = useMemo(() => {
+    if (anchorId && selectedIds.has(anchorId)) {
+      const anchorIndex = visibleItems.findIndex((item) => item.imageId === anchorId)
+      if (anchorIndex >= 0) return anchorIndex
+    }
+    return visibleItems.findIndex((item) => selectedIds.has(item.imageId))
+  }, [anchorId, selectedIds, visibleItems])
+  const primarySelection =
+    primarySelectionIndex >= 0 ? visibleItems[primarySelectionIndex] : undefined
   const hasSearch = normalizedSearch.length > 0 || hasActiveFilters(filters) || Boolean(tagFilter)
-  const canLoadMore =
-    nextOffset !== null &&
-    status !== 'loading' &&
-    (typeof total !== 'number' || items.length < total)
-
-  const loadPage = useCallback(
-    async (offset: number, replace = false): Promise<void> => {
-      setStatus('loading')
-      setError(null)
-      try {
-        const page = await window.naivault.loadThumbnailPage({
-          sessionId,
-          categoryId,
-          limit: PAGE_SIZE,
-          offset,
-          filters: {
-            sort: filters.sort,
-            createdWithin: filters.createdWithin,
-            categoryMode: filters.categoryMode,
-            categoryIds: filters.categoryIds,
-            captionType: tagFilter?.type,
-            captionText: tagFilter?.text,
-            search: normalizedSearch || undefined
-          }
-        })
-        setItems((current) => mergePage(current, page, replace))
-        setNextOffset(resolveNextOffset(page))
-        setTotal(typeof page.total === 'number' ? page.total : null)
-        setStatus('ready')
-      } catch (loadError) {
-        setError(errorMessage(loadError))
-        setStatus('error')
-      }
-    },
-    [categoryId, filters, normalizedSearch, sessionId, tagFilter]
-  )
+  const visibleTotal = thumbnailCache.complete
+    ? visibleItems.length
+    : Math.max(visibleItems.length, thumbnailCache.total ?? items.length)
 
   useEffect(() => {
-    setItems([])
+    void ensureGalleryCache(sessionId, { force: reloadKey > 0 })
+  }, [reloadKey, sessionId])
+
+  useEffect(() => {
     setSelectedIds(new Set())
     setAnchorId(null)
-    setNextOffset(0)
-    setTotal(null)
     setFullImage(null)
     setFullImageStatus('idle')
-    fullImageCacheRef.current.clear()
-    void loadPage(0, true)
-  }, [loadPage, reloadKey])
+    fullImageCache.clear()
+    metadataCache.clear()
+  }, [fullImageCache, metadataCache, sessionId])
 
   useEffect(() => {
     setSelectedIds((current) => {
@@ -253,8 +242,7 @@ export function GalleryView({
       return
     }
 
-    const cache = fullImageCacheRef.current
-    const cached = cache.get(primarySelection.imageId)
+    const cached = fullImageCache.get(primarySelection.imageId)
     if (cached) {
       setFullImage(cached)
       setFullImageStatus('ready')
@@ -267,11 +255,12 @@ export function GalleryView({
     let cancelled = false
 
     const ensureLoaded = async (imageId: string, primary: boolean): Promise<void> => {
-      if (cache.has(imageId)) return
       try {
-        const image = await window.naivault.loadFullImage({ sessionId, imageId })
+        const image = await fullImageCache.load(imageId, () =>
+          window.naivault.loadFullImage({ sessionId, imageId })
+        )
+        warmFullImageDisplay(image)
         if (cancelled) return
-        cache.set(imageId, image)
         if (primary) {
           setFullImage(image)
           setFullImageStatus('ready')
@@ -285,10 +274,9 @@ export function GalleryView({
 
     void ensureLoaded(primarySelection.imageId, true)
 
-    const currentIndex = visibleItems.findIndex((item) => item.imageId === primarySelection.imageId)
     for (let offset = 1; offset <= PREFETCH_WINDOW; offset += 1) {
-      const before = visibleItems[currentIndex - offset]
-      const after = visibleItems[currentIndex + offset]
+      const before = visibleItems[primarySelectionIndex - offset]
+      const after = visibleItems[primarySelectionIndex + offset]
       if (before) void ensureLoaded(before.imageId, false)
       if (after) void ensureLoaded(after.imageId, false)
     }
@@ -296,7 +284,7 @@ export function GalleryView({
     return () => {
       cancelled = true
     }
-  }, [mode, primarySelection, sessionId, visibleItems])
+  }, [fullImageCache, mode, primarySelection, primarySelectionIndex, sessionId, visibleItems])
 
   const selectOnly = useCallback((item: Thumbnail): void => {
     setSelectedIds(new Set([item.imageId]))
@@ -325,13 +313,13 @@ export function GalleryView({
       }
 
       if (event.shiftKey && anchorId) {
-        setSelectedIds(selectionRange(items, anchorId, item.imageId))
+        setSelectedIds(selectionRange(visibleItems, anchorId, item.imageId))
         return
       }
 
       selectOnly(item)
     },
-    [anchorId, items, mode, selectOnly]
+    [anchorId, mode, selectOnly, visibleItems]
   )
 
   const handleItemContextMenu = useCallback(
@@ -355,14 +343,14 @@ export function GalleryView({
         )
       )
       toast.success(ids.length === 1 ? 'Deleted image' : `Deleted ${ids.length} images`)
+      removeCachedThumbnails(sessionId, ids)
       setSelectedIds(new Set())
       setAnchorId(null)
-      await loadPage(0, true)
       await onCategoriesChanged?.()
     } catch (deleteError) {
       toast.error(errorMessage(deleteError))
     }
-  }, [loadPage, onCategoriesChanged, selectedIds, sessionId])
+  }, [onCategoriesChanged, selectedIds, sessionId])
 
   const requestDelete = useCallback((): void => {
     const count = selectedIds.size
@@ -404,35 +392,32 @@ export function GalleryView({
           )
         )
         toast.success(ids.length === 1 ? 'Assigned category' : `Assigned ${ids.length} images`)
-        await loadPage(0, true)
+        const category = categories.find((candidate) => candidate.id === nextCategoryId)
+        if (category) assignCachedCategory(sessionId, ids, category)
         await onCategoriesChanged?.()
       } catch (assignError) {
         toast.error(errorMessage(assignError))
       }
     },
-    [loadPage, onCategoriesChanged, selectedIds, sessionId]
+    [categories, onCategoriesChanged, selectedIds, sessionId]
   )
 
   const moveSelection = useCallback(
     (direction: -1 | 1): void => {
-      const current = primarySelection
-      if (!current) return
-      const currentIndex = visibleItems.findIndex((item) => item.imageId === current.imageId)
-      const nextItem = visibleItems[currentIndex + direction]
+      if (primarySelectionIndex < 0) return
+      const nextItem = visibleItems[primarySelectionIndex + direction]
       if (nextItem) selectOnly(nextItem)
     },
-    [primarySelection, selectOnly, visibleItems]
+    [primarySelectionIndex, selectOnly, visibleItems]
   )
 
   const moveSelectionByRow = useCallback(
     (direction: -1 | 1, columnCount: number): void => {
-      const current = primarySelection
-      if (!current) return
-      const currentIndex = visibleItems.findIndex((item) => item.imageId === current.imageId)
-      const nextItem = visibleItems[currentIndex + direction * columnCount]
+      if (primarySelectionIndex < 0) return
+      const nextItem = visibleItems[primarySelectionIndex + direction * columnCount]
       if (nextItem) selectOnly(nextItem)
     },
-    [primarySelection, selectOnly, visibleItems]
+    [primarySelectionIndex, selectOnly, visibleItems]
   )
 
   const [gridColumnCount, setGridColumnCount] = useState(4)
@@ -500,17 +485,42 @@ export function GalleryView({
     ]
   )
 
-  const handleHoverPrefetch = useCallback(
+  const handleGalleryHoverPrefetch = useCallback(
     (imageId: string): void => {
-      const cache = fullImageCacheRef.current
-      if (cache.has(imageId)) return
-      void window.naivault
-        .loadFullImage({ sessionId, imageId })
-        .then((image) => cache.set(imageId, image))
+      if (fullImageCache.get(imageId)) return
+      void fullImageCache
+        .load(imageId, () => window.naivault.loadFullImage({ sessionId, imageId }))
+        .then(warmFullImageDisplay)
         .catch(() => undefined)
     },
-    [sessionId]
+    [fullImageCache, sessionId]
   )
+
+  const startInspectorResize = useCallback((event: PointerEvent<HTMLDivElement>): void => {
+    event.preventDefault()
+    const section = sectionRef.current
+    if (!section) return
+
+    const bounds = section.getBoundingClientRect()
+    const maxWidth = Math.max(INSPECTOR_MIN_WIDTH, bounds.width * INSPECTOR_MAX_RATIO)
+
+    const updateWidth = (clientX: number): void => {
+      const nextWidth = Math.min(maxWidth, Math.max(INSPECTOR_MIN_WIDTH, bounds.right - clientX))
+      setInspectorWidth(nextWidth)
+    }
+
+    const handlePointerMove = (moveEvent: globalThis.PointerEvent): void => {
+      updateWidth(moveEvent.clientX)
+    }
+    const handlePointerUp = (): void => {
+      window.removeEventListener('pointermove', handlePointerMove)
+      window.removeEventListener('pointerup', handlePointerUp)
+    }
+
+    updateWidth(event.clientX)
+    window.addEventListener('pointermove', handlePointerMove)
+    window.addEventListener('pointerup', handlePointerUp, { once: true })
+  }, [])
 
   const galleryBody = (
     <>
@@ -527,8 +537,8 @@ export function GalleryView({
         search={search}
         setSearch={setSearch}
         selectedCount={selectedIds.size}
-        totalCount={total ?? items.length}
-        loadedCount={items.length}
+        totalCount={visibleTotal}
+        loadedCount={visibleItems.length}
         categories={categories}
         onCopy={() => void copySelection()}
         onDelete={requestDelete}
@@ -538,8 +548,8 @@ export function GalleryView({
         hasActiveFilters={hasActiveFilters(filters)}
       />
 
-      {status === 'loading' && items.length === 0 && <GalleryLoading />}
-      {status === 'error' && (
+      {thumbnailCache.loading && items.length === 0 && <GalleryLoading />}
+      {thumbnailCache.error && items.length === 0 && (
         <Empty className="min-h-80 flex-1 border">
           <EmptyHeader>
             <EmptyMedia variant="icon">
@@ -547,15 +557,17 @@ export function GalleryView({
             </EmptyMedia>
             <EmptyTitle>Unable to load thumbnails</EmptyTitle>
             <EmptyDescription>
-              {error ?? 'The thumbnail page could not be loaded.'}
+              {thumbnailCache.error || 'The thumbnail page could not be loaded.'}
             </EmptyDescription>
           </EmptyHeader>
           <EmptyContent>
-            <Button onClick={() => void loadPage(0, true)}>Retry</Button>
+            <Button onClick={() => void ensureGalleryCache(sessionId, { force: true })}>
+              Retry
+            </Button>
           </EmptyContent>
         </Empty>
       )}
-      {status === 'ready' && items.length === 0 && !hasSearch && (
+      {!thumbnailCache.loading && !thumbnailCache.error && items.length === 0 && !hasSearch && (
         <Empty className="min-h-80 flex-1 border">
           <EmptyHeader>
             <EmptyMedia variant="icon">
@@ -596,7 +608,6 @@ export function GalleryView({
           selectedIds={selectedIds}
           onItemClick={handleItemClick}
           onItemContextMenu={handleItemContextMenu}
-          onItemHover={handleHoverPrefetch}
           onColumnCountChange={setGridColumnCount}
           contextMenu={
             <GalleryActionsMenu
@@ -621,18 +632,12 @@ export function GalleryView({
           onPrevious={() => moveSelection(-1)}
           onNext={() => moveSelection(1)}
           onSelect={selectOnly}
-          onHover={handleHoverPrefetch}
+          onHover={handleGalleryHoverPrefetch}
         />
       )}
 
-      {visibleItems.length > 0 && (
-        <InfiniteSentinel
-          canLoadMore={canLoadMore}
-          loading={status === 'loading'}
-          loadedCount={items.length}
-          totalCount={total}
-          onLoadMore={() => nextOffset !== null && void loadPage(nextOffset)}
-        />
+      {visibleItems.length > 0 && thumbnailCache.loading && (
+        <ThumbnailHydrationStatus loadedCount={items.length} totalCount={thumbnailCache.total} />
       )}
 
       <AlertDialog
@@ -673,31 +678,32 @@ export function GalleryView({
       onKeyDown={handleKeyDown}
     >
       {inspectorOpen ? (
-        <ResizablePanelGroup orientation="horizontal" className="flex min-h-0 flex-1 gap-0">
-          <ResizablePanel
-            defaultSize={68}
-            minSize={40}
-            className="flex min-w-0 flex-col gap-3 pr-1"
+        <div className="flex min-h-0 flex-1">
+          <div className="flex min-w-0 flex-1 flex-col gap-3 pr-1">{galleryBody}</div>
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize inspector"
+            aria-valuemin={INSPECTOR_MIN_WIDTH}
+            aria-valuenow={Math.round(inspectorWidth)}
+            className="group relative mx-0 flex w-2 shrink-0 cursor-col-resize items-center justify-center"
+            onPointerDown={startInspectorResize}
           >
-            {galleryBody}
-          </ResizablePanel>
-          <ResizableHandle
-            withHandle
-            className="mx-0 w-1.5 bg-transparent transition-colors hover:bg-border data-[resize-handle-state=drag]:bg-primary/40 data-[resize-handle-state=hover]:bg-border"
-          />
-          <ResizablePanel defaultSize={32} minSize={22} maxSize={55} className="min-w-[18rem] pl-1">
+            <span className="h-8 w-1 rounded-full bg-border transition-colors group-hover:bg-primary/40" />
+          </div>
+          <div className="min-w-0 pl-1" style={{ width: inspectorWidth }}>
             <InspectorPanel
               sessionId={sessionId}
               item={primarySelection ?? null}
               categories={categories}
               onClose={() => setInspectorOpen(false)}
               onAssigned={async () => {
-                await loadPage(0, true)
                 await onCategoriesChanged?.()
               }}
+              metadataCache={metadataCache}
             />
-          </ResizablePanel>
-        </ResizablePanelGroup>
+          </div>
+        </div>
       ) : (
         galleryBody
       )}
@@ -705,45 +711,18 @@ export function GalleryView({
   )
 }
 
-function InfiniteSentinel({
-  canLoadMore,
-  loading,
+function ThumbnailHydrationStatus({
   loadedCount,
-  totalCount,
-  onLoadMore
+  totalCount
 }: {
-  canLoadMore: boolean
-  loading: boolean
   loadedCount: number
   totalCount: number | null
-  onLoadMore: () => void
 }): React.JSX.Element {
-  const ref = useRef<HTMLDivElement | null>(null)
-
-  useEffect(() => {
-    const element = ref.current
-    if (!element || !canLoadMore) return
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          onLoadMore()
-        }
-      },
-      { rootMargin: '200px 0px' }
-    )
-    observer.observe(element)
-    return () => observer.disconnect()
-  }, [canLoadMore, onLoadMore])
-
   return (
-    <div ref={ref} className="flex items-center justify-between gap-3">
-      <p className="text-xs text-muted-foreground">
-        {loadedCount} loaded{typeof totalCount === 'number' ? ` of ${totalCount}` : ''}
-      </p>
-      <Button variant="outline" disabled={!canLoadMore} onClick={onLoadMore}>
-        {loading ? 'Loading...' : 'Load more'}
-      </Button>
-    </div>
+    <p className="text-xs text-muted-foreground">
+      Hydrating thumbnails in memory: {loadedCount}
+      {typeof totalCount === 'number' ? ` of ${totalCount}` : ''} loaded
+    </p>
   )
 }
 
@@ -1007,9 +986,8 @@ function GalleryHeaderControls({
   inspectorDisabled: boolean
   inspectorOpen: boolean
 }): React.JSX.Element | null {
-  const container = typeof document === 'undefined'
-    ? null
-    : document.getElementById('naivault-header-right-slot')
+  const container =
+    typeof document === 'undefined' ? null : document.getElementById('naivault-header-right-slot')
   if (!container) return null
   const InspectorToggleIcon = inspectorOpen ? PanelRightCloseIcon : PanelRightOpenIcon
   return createPortal(
@@ -1032,11 +1010,7 @@ function GalleryHeaderControls({
           Gallery
         </ToggleGroupItem>
       </ToggleGroup>
-      <div
-        aria-hidden
-        role="separator"
-        className="my-auto h-6 w-px shrink-0 bg-sidebar-border"
-      />
+      <div aria-hidden role="separator" className="my-auto h-6 w-px shrink-0 bg-sidebar-border" />
       <Tooltip>
         <TooltipTrigger asChild>
           <span>
@@ -1316,7 +1290,6 @@ function VirtualThumbnailGrid({
   selectedIds,
   onItemClick,
   onItemContextMenu,
-  onItemHover,
   onColumnCountChange,
   contextMenu
 }: {
@@ -1324,12 +1297,15 @@ function VirtualThumbnailGrid({
   selectedIds: Set<string>
   onItemClick: (event: MouseEvent<HTMLButtonElement>, item: Thumbnail) => void
   onItemContextMenu: (item: Thumbnail) => void
-  onItemHover: (imageId: string) => void
   onColumnCountChange: (count: number) => void
   contextMenu: React.JSX.Element
 }): React.JSX.Element {
   const parentRef = useRef<HTMLDivElement | null>(null)
-  const [columnCount, setColumnCount] = useState(4)
+  const [gridMetrics, setGridMetrics] = useState({
+    columnCount: 4,
+    rowHeight: GRID_ROW_HEIGHT
+  })
+  const { columnCount, rowHeight } = gridMetrics
   const rowCount = Math.ceil(items.length / columnCount)
 
   useEffect(() => {
@@ -1338,9 +1314,17 @@ function VirtualThumbnailGrid({
 
     const updateColumns = (): void => {
       const width = element.clientWidth || 960
-      const next = Math.max(1, Math.floor((width + GRID_GAP) / 172))
-      setColumnCount(next)
-      onColumnCountChange(next)
+      const nextColumnCount = Math.max(1, Math.floor((width + GRID_GAP) / GRID_COLUMN_MIN_WIDTH))
+      const nextRowHeight = estimateGridRowHeight(width, nextColumnCount)
+      setGridMetrics((current) =>
+        current.columnCount === nextColumnCount && current.rowHeight === nextRowHeight
+          ? current
+          : {
+              columnCount: nextColumnCount,
+              rowHeight: nextRowHeight
+            }
+      )
+      onColumnCountChange(nextColumnCount)
     }
 
     updateColumns()
@@ -1352,7 +1336,7 @@ function VirtualThumbnailGrid({
   const rowVirtualizer = useVirtualizer({
     count: rowCount,
     getScrollElement: () => parentRef.current,
-    estimateSize: () => GRID_ROW_HEIGHT,
+    estimateSize: () => rowHeight,
     observeElementRect: (instance, callback) => {
       const element = instance.scrollElement
       if (!element) return undefined
@@ -1406,6 +1390,7 @@ function VirtualThumbnailGrid({
                   className="absolute left-0 top-0 grid w-full gap-3 p-3"
                   style={{
                     gridTemplateColumns: `repeat(${columnCount}, minmax(0, 1fr))`,
+                    height: `${rowHeight}px`,
                     transform: `translateY(${virtualRow.start}px)`
                   }}
                   data-testid="virtual-grid-row"
@@ -1417,7 +1402,6 @@ function VirtualThumbnailGrid({
                       selected={selectedIds.has(item.imageId)}
                       onClick={onItemClick}
                       onContextMenu={onItemContextMenu}
-                      onMouseEnter={onItemHover}
                     />
                   ))}
                 </div>
@@ -1435,14 +1419,12 @@ function ThumbnailTile({
   item,
   selected,
   onClick,
-  onContextMenu,
-  onMouseEnter
+  onContextMenu
 }: {
   item: Thumbnail
   selected: boolean
   onClick: (event: MouseEvent<HTMLButtonElement>, item: Thumbnail) => void
   onContextMenu: (item: Thumbnail) => void
-  onMouseEnter: (imageId: string) => void
 }): React.JSX.Element {
   return (
     <button
@@ -1456,11 +1438,10 @@ function ThumbnailTile({
       )}
       onClick={(event) => onClick(event, item)}
       onContextMenu={() => onContextMenu(item)}
-      onMouseEnter={() => onMouseEnter(item.imageId)}
       data-testid="thumbnail-tile"
     >
       <img
-        src={bytesToDataUrl(item.thumbnail, item.mimeType)}
+        src={thumbnailObjectUrls.get(thumbnailUrlKey(item), item.thumbnail, item.mimeType)}
         alt=""
         className="aspect-square w-full rounded-md bg-muted object-cover"
         draggable={false}
@@ -1527,7 +1508,11 @@ function FullImageGallery({
         )}
         {status === 'ready' && fullImage && (
           <img
-            src={bytesToDataUrl(fullImage.data, fullImage.mimeType)}
+            src={fullImageObjectUrls.get(
+              fullImageUrlKey(fullImage),
+              fullImage.data,
+              fullImage.mimeType
+            )}
             alt={thumbnailLabel(item)}
             className="max-h-full max-w-full object-contain"
             draggable={false}
@@ -1608,7 +1593,11 @@ function GalleryStrip({
               onMouseEnter={() => onHover(stripItem.imageId)}
             >
               <img
-                src={bytesToDataUrl(stripItem.thumbnail, stripItem.mimeType)}
+                src={thumbnailObjectUrls.get(
+                  thumbnailUrlKey(stripItem),
+                  stripItem.thumbnail,
+                  stripItem.mimeType
+                )}
                 alt=""
                 className="size-full object-cover"
                 draggable={false}
@@ -1640,13 +1629,15 @@ function InspectorPanel({
   item,
   categories,
   onClose,
-  onAssigned
+  onAssigned,
+  metadataCache
 }: {
   sessionId: string
   item: Thumbnail | null
   categories: Category[]
   onClose: () => void
   onAssigned: () => Promise<void>
+  metadataCache: Map<string, NovelAIMetadata | null>
 }): React.JSX.Element {
   const [metadata, setMetadata] = useState<NovelAIMetadata | null>(null)
   const [metadataStatus, setMetadataStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>(
@@ -1660,12 +1651,18 @@ function InspectorPanel({
       setMetadataStatus('idle')
       return
     }
+    if (metadataCache.has(item.imageId)) {
+      setMetadata(metadataCache.get(item.imageId) ?? null)
+      setMetadataStatus('ready')
+      return
+    }
     let cancelled = false
     setMetadataStatus('loading')
     window.naivault
       .loadImageMetadata({ sessionId, imageId: item.imageId })
       .then((nextMetadata) => {
         if (cancelled) return
+        metadataCache.set(item.imageId, nextMetadata)
         setMetadata(nextMetadata)
         setMetadataStatus('ready')
       })
@@ -1677,7 +1674,7 @@ function InspectorPanel({
     return () => {
       cancelled = true
     }
-  }, [item, sessionId])
+  }, [item, metadataCache, sessionId])
 
   const assigned = new Set(item?.categories.map((category) => category.id) ?? [])
   const availableCategories = categories.filter((category) => !assigned.has(category.id))
@@ -1691,6 +1688,8 @@ function InspectorPanel({
         imageId: item.imageId,
         categoryId
       })
+      const category = categories.find((candidate) => candidate.id === categoryId)
+      if (category) assignCachedCategory(sessionId, [item.imageId], category)
       await onAssigned()
     } finally {
       setAssigningCategoryId(null)
@@ -1699,11 +1698,11 @@ function InspectorPanel({
 
   return (
     <aside
-      className="flex h-full min-h-0 flex-col gap-3 overflow-y-auto border-l bg-background px-3 pb-4"
+      className="flex h-full min-h-0 min-w-0 flex-col gap-3 overflow-y-auto border-l bg-background px-3 pb-4"
       aria-label="Inspector"
     >
-      <header className="sticky top-0 z-10 -mx-3 flex items-center justify-between gap-2 border-b bg-background px-3 py-2">
-        <div className="flex flex-col gap-0.5">
+      <header className="sticky top-0 z-10 -mx-3 flex min-w-0 items-center justify-between gap-2 border-b bg-background px-3 py-2">
+        <div className="flex min-w-0 flex-col gap-0.5">
           <h2 className="text-base font-semibold leading-tight">Inspector</h2>
           <p className="select-text truncate text-xs text-muted-foreground">
             {item ? (primaryCaption(item) ?? item.imageId) : 'Select an image to inspect.'}
@@ -1813,7 +1812,7 @@ function InspectorCard({
   children: React.ReactNode
 }): React.JSX.Element {
   return (
-    <Card>
+    <Card className="min-w-0 overflow-hidden">
       <CardHeader className="pb-2">
         <CardTitle className="text-sm">{title}</CardTitle>
       </CardHeader>
@@ -1851,7 +1850,7 @@ function MetadataBlock({ label, value }: { label: string; value?: string }): Rea
   return (
     <div className="flex flex-col gap-1">
       <p className="text-xs font-medium text-muted-foreground">{label}</p>
-      <p className="max-h-32 select-text overflow-auto rounded-md border bg-muted/30 p-2 text-xs">
+      <p className="max-h-32 select-text overflow-auto whitespace-pre-wrap break-words rounded-md border bg-muted/30 p-2 text-xs">
         {value?.trim() || 'Empty'}
       </p>
     </div>
@@ -1877,21 +1876,17 @@ function MetadataValue({
   )
 }
 
-function mergePage(current: Thumbnail[], page: ThumbnailPage, replace: boolean): Thumbnail[] {
-  if (replace) return page.items
-  const ids = new Set(current.map((item) => item.imageId))
-  return [...current, ...page.items.filter((item) => !ids.has(item.imageId))]
-}
-
 function applyGalleryFilters(
   items: Thumbnail[],
   filters: GalleryFilters,
   query: string,
+  categoryId?: string,
   tagFilter?: { type: string; text: string }
 ): Thumbnail[] {
   const minimumCreatedAt = createdWithinCutoff(filters.createdWithin)
   const selectedCategoryIds = new Set(filters.categoryIds)
   const filtered = items.filter((item) => {
+    if (categoryId && !item.categories.some((category) => category.id === categoryId)) return false
     if (query && !thumbnailMatches(item, query)) return false
     if (
       tagFilter &&
@@ -1976,14 +1971,6 @@ function categoryModeLabel(categoryMode: GalleryFilters['categoryMode']): string
   return 'Any category'
 }
 
-function resolveNextOffset(page: ThumbnailPage): number | null {
-  if (typeof page.nextOffset === 'number') return page.nextOffset
-  const nextOffset = page.offset + page.items.length
-  if (page.items.length < page.limit) return null
-  if (typeof page.total === 'number' && nextOffset >= page.total) return null
-  return nextOffset
-}
-
 function selectionRange(items: Thumbnail[], anchorId: string, imageId: string): Set<string> {
   const anchorIndex = items.findIndex((item) => item.imageId === anchorId)
   const nextIndex = items.findIndex((item) => item.imageId === imageId)
@@ -2008,6 +1995,19 @@ function primaryCaption(item: Thumbnail): string | null {
   return item.captions.at(0)?.text ?? null
 }
 
+function estimateGridRowHeight(containerWidth: number, columnCount: number): number {
+  const columns = Math.max(1, columnCount)
+  const horizontalPadding = GRID_PADDING * 2
+  const totalGap = GRID_GAP * Math.max(0, columns - 1)
+  const cellWidth = Math.max(
+    1,
+    (Math.max(1, containerWidth) - horizontalPadding - totalGap) / columns
+  )
+  const imageHeight = Math.max(1, cellWidth - TILE_PADDING * 2)
+  const tileContentHeight = imageHeight + TILE_GAP * 2 + TILE_TEXT_HEIGHT * 2 + TILE_PADDING * 2
+  return Math.ceil(tileContentHeight + horizontalPadding)
+}
+
 function bytesToDataUrl(bytes: Uint8Array, mimeType: string): string {
   const CHUNK = 8192
   let binary = ''
@@ -2015,6 +2015,156 @@ function bytesToDataUrl(bytes: Uint8Array, mimeType: string): string {
     binary += String.fromCharCode(...bytes.subarray(index, index + CHUNK))
   }
   return `data:${mimeType};base64,${window.btoa(binary)}`
+}
+
+function thumbnailUrlKey(item: Thumbnail): string {
+  return `${item.imageId}:${item.thumbnail.byteLength}:${item.createdAt}`
+}
+
+function fullImageUrlKey(image: FullImage): string {
+  return `${image.imageId}:${image.data.byteLength}:${image.mimeType}`
+}
+
+class BinaryObjectUrlCache {
+  private entries = new Map<string, { url: string; bytes: number }>()
+  private totalBytes = 0
+
+  constructor(
+    private readonly maxEntries: number,
+    private readonly maxBytes: number
+  ) {}
+
+  get(key: string, bytes: Uint8Array, mimeType: string): string {
+    const cached = this.entries.get(key)
+    if (cached) {
+      this.entries.delete(key)
+      this.entries.set(key, cached)
+      return cached.url
+    }
+
+    if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+      return bytesToDataUrl(bytes, mimeType)
+    }
+
+    const url = URL.createObjectURL(new Blob([toArrayBuffer(bytes)], { type: mimeType }))
+    const cost = Math.max(1, bytes.byteLength)
+    this.entries.set(key, { url, bytes: cost })
+    this.totalBytes += cost
+    this.evict()
+    return url
+  }
+
+  private evict(): void {
+    while (
+      this.entries.size > this.maxEntries ||
+      (this.totalBytes > this.maxBytes && this.entries.size > 1)
+    ) {
+      const oldest = this.entries.entries().next().value as
+        | [string, { url: string; bytes: number }]
+        | undefined
+      if (!oldest) return
+      const [key, entry] = oldest
+      this.entries.delete(key)
+      this.totalBytes -= entry.bytes
+      URL.revokeObjectURL(entry.url)
+    }
+  }
+}
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
+}
+
+export class BoundedFullImageCache {
+  private entries = new Map<string, { image: FullImage; bytes: number }>()
+  private inflight = new Map<string, Promise<FullImage>>()
+  private totalBytes = 0
+
+  constructor(
+    private readonly maxEntries: number,
+    private readonly maxBytes: number
+  ) {}
+
+  get(imageId: string): FullImage | null {
+    const entry = this.entries.get(imageId)
+    if (!entry) return null
+    this.entries.delete(imageId)
+    this.entries.set(imageId, entry)
+    return entry.image
+  }
+
+  set(imageId: string, image: FullImage): void {
+    const existing = this.entries.get(imageId)
+    if (existing) this.totalBytes -= existing.bytes
+    const bytes = Math.max(1, image.data.byteLength)
+    this.entries.set(imageId, { image, bytes })
+    this.totalBytes += bytes
+    this.evict()
+  }
+
+  load(imageId: string, loader: () => Promise<FullImage>): Promise<FullImage> {
+    const cached = this.get(imageId)
+    if (cached) return Promise.resolve(cached)
+
+    const pending = this.inflight.get(imageId)
+    if (pending) return pending
+
+    const promise = loader()
+      .then((image) => {
+        this.set(imageId, image)
+        return image
+      })
+      .finally(() => {
+        this.inflight.delete(imageId)
+      })
+
+    this.inflight.set(imageId, promise)
+    return promise
+  }
+
+  clear(): void {
+    this.entries.clear()
+    this.inflight.clear()
+    this.totalBytes = 0
+  }
+
+  private evict(): void {
+    while (
+      this.entries.size > this.maxEntries ||
+      (this.totalBytes > this.maxBytes && this.entries.size > 1)
+    ) {
+      const oldest = this.entries.entries().next().value as
+        | [string, { image: FullImage; bytes: number }]
+        | undefined
+      if (!oldest) return
+      this.entries.delete(oldest[0])
+      this.totalBytes -= oldest[1].bytes
+    }
+  }
+}
+
+const thumbnailObjectUrls = new BinaryObjectUrlCache(
+  THUMBNAIL_OBJECT_URL_LIMIT,
+  THUMBNAIL_OBJECT_URL_BYTES
+)
+const fullImageObjectUrls = new BinaryObjectUrlCache(FULL_IMAGE_CACHE_LIMIT, FULL_IMAGE_CACHE_BYTES)
+
+const warmedFullImageKeys = new Set<string>()
+
+function warmFullImageDisplay(image: FullImage): void {
+  try {
+    const key = fullImageUrlKey(image)
+    if (warmedFullImageKeys.has(key)) return
+    warmedFullImageKeys.add(key)
+    const url = fullImageObjectUrls.get(key, image.data, image.mimeType)
+    if (typeof Image === 'undefined') return
+    const preview = new Image()
+    preview.decoding = 'async'
+    preview.src = url
+    void preview.decode?.().catch(() => undefined)
+  } catch {
+    // Display warming is opportunistic; loading should still succeed if it fails.
+  }
 }
 
 function formatDate(value: string): string {

@@ -125,12 +125,6 @@ export function VaultShell(): React.JSX.Element {
                     icon={BoxesIcon}
                     end={false}
                   />
-                  <ShellNavItem
-                    to="/uncategorized"
-                    label="Uncategorized"
-                    icon={FolderOpenIcon}
-                    badge={uncategorizedCount}
-                  />
                 </SidebarMenu>
               </SidebarGroupContent>
             </SidebarGroup>
@@ -139,6 +133,12 @@ export function VaultShell(): React.JSX.Element {
               <SidebarGroupLabel>Categories</SidebarGroupLabel>
               <SidebarGroupContent className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
                 <SidebarMenu>
+                  <ShellNavItem
+                    to="/uncategorized"
+                    label="Uncategorized"
+                    icon={FolderOpenIcon}
+                    badge={uncategorizedCount}
+                  />
                   {categoriesStatus === 'loading' && (
                     <div role="status" aria-label="Loading categories">
                       <SidebarMenuSkeleton showIcon />
@@ -180,9 +180,6 @@ export function VaultShell(): React.JSX.Element {
           </SidebarContent>
           <SidebarFooter className="select-none gap-2">
             <SidebarSeparator />
-            <SidebarMenu>
-              <ShellNavItem to="/settings" label="Vault Settings" icon={SettingsIcon} />
-            </SidebarMenu>
             <Tooltip>
               <TooltipTrigger asChild>
                 <div className="flex min-w-0 items-center gap-2 rounded-md bg-sidebar-accent/40 px-2 py-1.5">
@@ -209,6 +206,7 @@ export function VaultShell(): React.JSX.Element {
               </TooltipContent>
             </Tooltip>
             <SidebarMenu>
+              <ShellNavItem to="/settings" label="Vault Settings" icon={SettingsIcon} />
               <SidebarMenuItem>
                 <LockConfirmDialog
                   trigger={

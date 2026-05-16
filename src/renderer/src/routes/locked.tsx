@@ -96,6 +96,11 @@ interface OpenDialogState {
   error?: string | null
 }
 
+interface RecentPasswordState {
+  open: boolean
+  vaultPath: string | null
+}
+
 export function LockedSplash(): React.JSX.Element {
   const { openVault } = useVaultSession()
   const navigate = useNavigate()
@@ -109,6 +114,10 @@ export function LockedSplash(): React.JSX.Element {
   })
   const [createOpen, setCreateOpen] = useState(false)
   const [openState, setOpenState] = useState<OpenDialogState>({ open: false })
+  const [recentPasswordState, setRecentPasswordState] = useState<RecentPasswordState>({
+    open: false,
+    vaultPath: null
+  })
   const [pendingRecentPath, setPendingRecentPath] = useState<string | null>(null)
 
   const dismissWelcome = (): void => {
@@ -124,6 +133,10 @@ export function LockedSplash(): React.JSX.Element {
     setOpenState((current) => ({ ...current, open: next }))
   }
 
+  const handleRecentPasswordChange = (next: boolean): void => {
+    setRecentPasswordState((current) => ({ ...current, open: next }))
+  }
+
   async function handleRecentSelect(vaultPath: string): Promise<void> {
     if (pendingRecentPath) return
     setPendingRecentPath(vaultPath)
@@ -132,7 +145,7 @@ export function LockedSplash(): React.JSX.Element {
       navigate('/items', { replace: true })
     } catch (nextError) {
       if (isMissingPasswordError(nextError)) {
-        setOpenState({ open: true, vaultPath, requirePassword: true, error: null })
+        setRecentPasswordState({ open: true, vaultPath })
       } else {
         setOpenState({ open: true, vaultPath, error: errorMessage(nextError) })
       }
@@ -181,6 +194,11 @@ export function LockedSplash(): React.JSX.Element {
         initialVaultPath={openState.vaultPath}
         initialRequirePassword={openState.requirePassword}
         initialError={openState.error ?? null}
+      />
+      <RecentVaultPasswordDialog
+        open={recentPasswordState.open}
+        vaultPath={recentPasswordState.vaultPath}
+        onOpenChange={handleRecentPasswordChange}
       />
       <CreateVaultDialog open={createOpen} onOpenChange={setCreateOpen} />
       <WelcomeDialog open={showWelcome} onClose={dismissWelcome} />
@@ -361,6 +379,89 @@ function WelcomeDialog({
         <DialogFooter>
           <Button onClick={onClose}>Continue</Button>
         </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function RecentVaultPasswordDialog({
+  open,
+  vaultPath,
+  onOpenChange
+}: {
+  open: boolean
+  vaultPath: string | null
+  onOpenChange: (open: boolean) => void
+}): React.JSX.Element {
+  const { openVault } = useVaultSession()
+  const navigate = useNavigate()
+  const [password, setPassword] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    setPassword('')
+    setError(null)
+    setBusy(false)
+  }, [open])
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault()
+    if (!vaultPath) return
+    setBusy(true)
+    setError(null)
+    try {
+      await openVault({ vaultPath, lockMode: 'password', password })
+      onOpenChange(false)
+      navigate('/items', { replace: true })
+    } catch (nextError) {
+      setError(errorMessage(nextError))
+      setPassword('')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const displayName = vaultPath ? extractFileName(vaultPath) : ''
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-sm">
+        <DialogHeader>
+          <DialogTitle>Unlock Vault</DialogTitle>
+          <DialogDescription>
+            {displayName
+              ? `Enter the master password for ${displayName}.`
+              : 'Enter the master password to unlock this vault.'}
+          </DialogDescription>
+        </DialogHeader>
+        <form className="flex flex-col gap-5" onSubmit={handleSubmit} aria-busy={busy}>
+          <FieldGroup>
+            <Field>
+              <FieldLabel htmlFor="recent-vault-password">Password</FieldLabel>
+              <Input
+                id="recent-vault-password"
+                type="password"
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+                autoComplete="current-password"
+                autoFocus
+                required
+              />
+            </Field>
+            {error && <FieldError>{error}</FieldError>}
+          </FieldGroup>
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={busy || password.length === 0}>
+              {busy && <Loader2Icon className="animate-spin" data-icon="inline-start" />}
+              {busy ? 'Unlocking...' : 'Unlock'}
+            </Button>
+          </DialogFooter>
+        </form>
       </DialogContent>
     </Dialog>
   )

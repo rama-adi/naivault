@@ -159,8 +159,8 @@ export function MigrationPage(): React.JSX.Element {
               Migrate {vaultName(session.vaultPath)} to v2
             </h2>
             <p className="text-sm text-muted-foreground">
-              The gallery stays offline during migration, then its cache is rebuilt from the
-              upgraded vault.
+              The gallery stays offline during migration, then thumbnails load from the upgraded
+              vault when you return.
             </p>
           </section>
 

@@ -141,6 +141,51 @@ impl NativeVaultStore {
     }
 
     #[napi]
+    pub fn load_thumbnail_metadata_page(
+        &self,
+        limit: u32,
+        offset: u32,
+        category_id: Option<String>,
+    ) -> Result<NativeThumbnailPage> {
+        let page = self.with_store(|store| {
+            store.load_thumbnail_metadata(limit as usize, offset as usize, category_id.as_deref())
+        })?;
+
+        let mut items = Vec::with_capacity(page.items.len());
+        for item in page.items {
+            items.push(NativeThumbnail {
+                id: item.id,
+                thumbnail: Buffer::from(Vec::new()),
+                created_at: item.created_at,
+                captions: item
+                    .captions
+                    .into_iter()
+                    .map(|caption| NativeCaption {
+                        id: caption.id,
+                        image_id: String::new(),
+                        text: caption.text,
+                        caption_type: caption.caption_type,
+                    })
+                    .collect(),
+                categories: item
+                    .categories
+                    .into_iter()
+                    .map(|category| NativeCategory {
+                        id: category.id,
+                        title: category.title,
+                    })
+                    .collect(),
+            });
+        }
+
+        Ok(NativeThumbnailPage {
+            items,
+            total: page.total as u32,
+            next_offset: page.next_offset.map(|value| value as u32),
+        })
+    }
+
+    #[napi]
     pub fn load_thumbnails_by_ids(
         &self,
         image_ids: Vec<String>,

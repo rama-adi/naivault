@@ -312,8 +312,9 @@ describe('renderer shell create and open dialogs', () => {
     })
     expect(await screen.findByText('128 of 256 images migrated')).toBeInTheDocument()
     migration.resolve({ schemaVersion: 2, backcompatTarget: null, migrated: true })
-    await screen.findByText('0 of 0 thumbnails cached')
-    expect(screen.getByRole('button', { name: 'Migration complete' })).toBeDisabled()
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Migration complete' })).toBeDisabled()
+    )
   })
 
   it('asks for a password only when the first attempt reports missing_password', async () => {

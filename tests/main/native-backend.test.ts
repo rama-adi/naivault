@@ -229,6 +229,36 @@ describe('NativeVaultBackend temp vault slice', () => {
     expect(extractNovelAiMetadataJson(parsePng(withMetadata.data).text)).toBe(metadataJson)
   })
 
+  it('loads gallery metadata without returning thumbnail bytes', async () => {
+    const vaultPath = await tempVaultPath()
+    const backend = new NativeVaultBackend()
+    const session = await backend.createVault({ vaultPath, lockMode: 'open' })
+
+    await backend.insertImage({
+      sessionId: session.id,
+      imageId: 'metadata-only',
+      metadataCommentJson: metadata(),
+      imageType: 'image/png',
+      image: new Uint8Array([1]),
+      thumbnail: new Uint8Array([2, 3, 4]),
+      createdAt: 10
+    })
+
+    const metadataPage = await backend.loadThumbnailPage({
+      sessionId: session.id,
+      limit: 1,
+      includeThumbnailBytes: false
+    })
+    expect(metadataPage.items[0]).toMatchObject({
+      imageId: 'metadata-only',
+      captions: expect.any(Array)
+    })
+    expect(metadataPage.items[0]?.thumbnail.byteLength).toBe(0)
+
+    const thumbnailPage = await backend.loadThumbnailPage({ sessionId: session.id, limit: 1 })
+    expect(thumbnailPage.items[0]?.thumbnail.byteLength).toBeGreaterThan(0)
+  })
+
   it('filters tag details and sorts across the full native result set before pagination', async () => {
     const vaultPath = await tempVaultPath()
     const backend = new NativeVaultBackend()

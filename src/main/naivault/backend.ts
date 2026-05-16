@@ -135,6 +135,7 @@ interface NativeVaultStore {
   migrateToV2(backcompatTarget?: number | null): number
   migrateToV2Batch(backcompatTarget: number | null | undefined, limit: number): NativeMigrationBatch
   loadThumbnailPage(limit: number, offset: number, categoryId?: string): NativeThumbnailPage
+  loadThumbnailMetadataPage(limit: number, offset: number, categoryId?: string): NativeThumbnailPage
   loadThumbnailsByIds(imageIds: string[], limit: number, offset: number): NativeThumbnailPage
   loadCaptions(): NativeCaption[]
   loadCategories(): NativeCategory[]
@@ -507,11 +508,14 @@ export class NativeVaultBackend implements VaultBackend {
     try {
       const native = this.requireNative()
       const offset = request.offset ?? 0
+      const includeThumbnailBytes = request.includeThumbnailBytes !== false
       if (request.imageIds) {
         const page = native.loadThumbnailsByIds(request.imageIds, request.limit, offset)
-        const items = await this.compactLegacyThumbnailItems(page.items)
+        const items = includeThumbnailBytes
+          ? await this.compactLegacyThumbnailItems(page.items)
+          : page.items
         return {
-          items: items.map(mapThumbnail),
+          items: items.map((item) => mapThumbnail(item, includeThumbnailBytes)),
           limit: request.limit,
           offset,
           total: page.total,
@@ -520,11 +524,13 @@ export class NativeVaultBackend implements VaultBackend {
       }
       if (request.filters) {
         const items = (
-          await this.compactLegacyThumbnailItems(
-            loadAllNativeThumbnails(native, request.categoryId)
-          )
+          includeThumbnailBytes
+            ? await this.compactLegacyThumbnailItems(
+                loadAllNativeThumbnails(native, request.categoryId)
+              )
+            : loadAllNativeThumbnails(native, request.categoryId)
         )
-          .map(mapThumbnail)
+          .map((item) => mapThumbnail(item, includeThumbnailBytes))
           .filter((item) => thumbnailMatchesFilters(item, request.filters ?? {}))
           .sort((a, b) => compareThumbnails(a, b, request.filters?.sort ?? 'newest'))
         const pageItems = items.slice(offset, offset + request.limit)
@@ -537,10 +543,22 @@ export class NativeVaultBackend implements VaultBackend {
           nextOffset: nextOffset < items.length ? nextOffset : undefined
         }
       }
+      if (!includeThumbnailBytes) {
+        const metadataPage = native.loadThumbnailMetadataPage(request.limit, offset, request.categoryId)
+        return {
+          items: metadataPage.items.map((item) => mapThumbnail(item, false)),
+          limit: request.limit,
+          offset,
+          total: metadataPage.total,
+          nextOffset: metadataPage.nextOffset
+        }
+      }
       const page = native.loadThumbnailPage(request.limit, offset, request.categoryId)
-      const items = await this.compactLegacyThumbnailItems(page.items)
+      const items = includeThumbnailBytes
+        ? await this.compactLegacyThumbnailItems(page.items)
+        : page.items
       return {
-        items: items.map(mapThumbnail),
+        items: items.map((item) => mapThumbnail(item, includeThumbnailBytes)),
         limit: request.limit,
         offset,
         total: page.total,
@@ -847,14 +865,17 @@ function mapCategory(category: NativeCategory): Category {
   }
 }
 
-function mapThumbnail(item: NativeThumbnail): ThumbnailPage['items'][number] {
+function mapThumbnail(
+  item: NativeThumbnail,
+  includeThumbnailBytes = true
+): ThumbnailPage['items'][number] {
   return {
     id: item.id,
     imageId: item.id,
     mimeType: 'image/png',
     width: 0,
     height: 0,
-    thumbnail: toUint8Array(item.thumbnail),
+    thumbnail: includeThumbnailBytes ? toUint8Array(item.thumbnail) : new Uint8Array(),
     createdAt: unixSecondsToIso(item.createdAt),
     captions: item.captions.map((caption) => mapCaption(caption, item.id)),
     categories: item.categories.map(mapCategory)

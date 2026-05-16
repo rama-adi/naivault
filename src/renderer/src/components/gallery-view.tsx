@@ -26,8 +26,8 @@ import {
   PointerEvent,
   ReactNode,
   useCallback,
-  useDeferredValue,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState
@@ -41,12 +41,19 @@ import { errorMessage } from '../lib/session-utils'
 import { cn } from '../lib/utils'
 import {
   assignCachedCategory,
-  createGalleryCacheKey,
+  configureGallerySession,
+  defaultGalleryFilters,
   ensureGalleryCache,
   loadNextGalleryCachePage,
   pauseGalleryCacheHydration,
+  setGalleryFilters,
+  setGallerySearch,
   removeCachedThumbnails,
-  useGalleryCache
+  useGalleryCache,
+  useGalleryFilters,
+  useGallerySearch,
+  useGalleryThumbnailById,
+  useVisibleGalleryImageIds
 } from '../stores/gallery-cache'
 import { usePrivacyMode } from '../stores/privacy-mode'
 import {
@@ -61,7 +68,6 @@ import {
 } from './ui/alert-dialog'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
-import { Card, CardContent, CardHeader, CardTitle } from './ui/card'
 import {
   ContextMenu,
   ContextMenuContent,
@@ -123,8 +129,7 @@ const GRID_RESIZE_SETTLE_MS = 80
 const HOVER_PREFETCH_DELAY_MS = 120
 const STRIP_THUMB_SIZE = 96
 const PREFETCH_WINDOW = 2
-const THUMBNAIL_OBJECT_URL_LIMIT = 1500
-const THUMBNAIL_OBJECT_URL_BYTES = 96 * 1024 * 1024
+const THUMBNAIL_HYDRATE_PAGE_SIZE = 200
 const FULL_IMAGE_CACHE_LIMIT = 8
 const INSPECTOR_DEFAULT_WIDTH = 256
 const INSPECTOR_MIN_WIDTH = 256
@@ -156,13 +161,6 @@ interface GalleryViewProps {
   initialFilters?: Partial<GalleryFilters>
 }
 
-const defaultFilters: GalleryFilters = {
-  sort: 'newest',
-  createdWithin: 'any',
-  categoryMode: 'any',
-  categoryIds: []
-}
-
 export function GalleryView({
   title,
   titleBadge,
@@ -175,32 +173,20 @@ export function GalleryView({
   onCategoriesChanged,
   initialFilters
 }: GalleryViewProps): React.JSX.Element {
-  const [filters, setFilters] = useState<GalleryFilters>(() => ({
-    ...defaultFilters,
-    ...initialFilters
-  }))
-  const [search, setSearch] = useState('')
-  const deferredSearch = useDeferredValue(search)
-  const normalizedSearch = deferredSearch.trim().toLowerCase()
-  const requestFilters = useMemo(
-    () => galleryRequestFilters(filters, normalizedSearch, tagFilter),
-    [filters, normalizedSearch, tagFilter]
-  )
+  const filters = useGalleryFilters()
+  const search = useGallerySearch()
+  const setFilters = setGalleryFilters
+  const setSearch = setGallerySearch
+  const visibleImageIds = useVisibleGalleryImageIds()
+  const thumbnailById = useGalleryThumbnailById()
   const thumbnailRequest = useMemo(
     () => ({
       sessionId,
-      limit: 24,
-      categoryId,
-      imageIds,
-      filters: requestFilters
+      limit: THUMBNAIL_HYDRATE_PAGE_SIZE
     }),
-    [categoryId, imageIds, requestFilters, sessionId]
+    [sessionId]
   )
-  const thumbnailCacheKey = useMemo(
-    () => createGalleryCacheKey(sessionId, { categoryId, filters: requestFilters, imageIds }),
-    [categoryId, imageIds, requestFilters, sessionId]
-  )
-  const thumbnailCache = useGalleryCache(thumbnailCacheKey)
+  const thumbnailCache = useGalleryCache(sessionId)
   const [privacyMode, setPrivacyMode] = usePrivacyMode()
   const [mode, setMode] = useState<GalleryMode>('grid')
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
@@ -227,16 +213,20 @@ export function GalleryView({
 
   const items = thumbnailCache.items
   const visibleItems = useMemo(
-    () => applyGalleryFilters(items, filters, normalizedSearch, undefined, tagFilter),
-    [filters, items, normalizedSearch, tagFilter]
+    () =>
+      visibleImageIds.flatMap((imageId) => {
+        const item = thumbnailById.get(imageId)
+        return item ? [item] : []
+      }),
+    [thumbnailById, visibleImageIds]
   )
   const visibleIndexById = useMemo(() => {
     const indexById = new Map<string, number>()
-    for (let index = 0; index < visibleItems.length; index += 1) {
-      indexById.set(visibleItems[index].imageId, index)
+    for (let index = 0; index < visibleImageIds.length; index += 1) {
+      indexById.set(visibleImageIds[index], index)
     }
     return indexById
-  }, [visibleItems])
+  }, [visibleImageIds])
   const loadedIds = useMemo(() => new Set(items.map((item) => item.imageId)), [items])
   const primarySelectionIndex = useMemo(() => {
     if (anchorId && selectedIds.has(anchorId)) {
@@ -252,7 +242,10 @@ export function GalleryView({
   const primarySelection =
     primarySelectionIndex >= 0 ? visibleItems[primarySelectionIndex] : undefined
   const primarySelectionId = primarySelection?.imageId
-  const hasSearch = normalizedSearch.length > 0 || hasActiveFilters(filters) || Boolean(tagFilter)
+  const hasSearch =
+    search.trim().length > 0 ||
+    hasActiveFilters(filters) ||
+    Boolean(categoryId || tagFilter)
   const visibleTotal = thumbnailCache.complete
     ? visibleItems.length
     : Math.max(visibleItems.length, thumbnailCache.total ?? items.length)
@@ -265,12 +258,45 @@ export function GalleryView({
     primarySelectionIndexRef.current = primarySelectionIndex
   }, [primarySelectionIndex])
 
+  useLayoutEffect(() => {
+    configureGallerySession(sessionId, {
+      categoryId,
+      imageIds,
+      tagFilter,
+      initialFilters
+    })
+  }, [
+    categoryId,
+    imageIds,
+    initialFilters?.categoryIds,
+    initialFilters?.categoryMode,
+    initialFilters?.createdWithin,
+    initialFilters?.sort,
+    sessionId,
+    tagFilter?.text,
+    tagFilter?.type
+  ])
+
   useEffect(() => {
-    void ensureGalleryCache(thumbnailCacheKey, {
+    void ensureGalleryCache(sessionId, {
       force: reloadKey > 0,
       request: thumbnailRequest
     })
-  }, [reloadKey, thumbnailCacheKey, thumbnailRequest])
+  }, [reloadKey, sessionId, thumbnailRequest])
+
+  useEffect(() => {
+    if (visibleItems.length > 0) return
+    if (items.length === 0) return
+    if (thumbnailCache.loading || thumbnailCache.complete) return
+    void loadNextGalleryCachePage(sessionId, thumbnailRequest)
+  }, [
+    items.length,
+    sessionId,
+    thumbnailCache.complete,
+    thumbnailCache.loading,
+    thumbnailRequest,
+    visibleItems.length
+  ])
 
   useEffect(() => {
     setSelectedIds(new Set())
@@ -280,7 +306,7 @@ export function GalleryView({
     setFullImageStatus('idle')
     fullImageCache.clear()
     metadataCache.clear()
-  }, [fullImageCache, metadataCache, sessionId, thumbnailCacheKey])
+  }, [fullImageCache, metadataCache, sessionId, categoryId, tagFilter?.text, tagFilter?.type])
 
   useEffect(() => {
     setSelectedIds((current) => {
@@ -308,8 +334,8 @@ export function GalleryView({
 
   useEffect(() => {
     if (mode !== 'gallery') return undefined
-    return pauseGalleryCacheHydration(thumbnailCacheKey)
-  }, [mode, thumbnailCacheKey])
+    return pauseGalleryCacheHydration(sessionId)
+  }, [mode, sessionId])
 
   // Load primary image (cached) + prefetch ±N neighbors
   useEffect(() => {
@@ -731,7 +757,7 @@ export function GalleryView({
           <EmptyContent>
             <Button
               onClick={() =>
-                void ensureGalleryCache(thumbnailCacheKey, {
+                void ensureGalleryCache(sessionId, {
                   force: true,
                   request: thumbnailRequest
                 })
@@ -755,7 +781,7 @@ export function GalleryView({
           </EmptyHeader>
         </Empty>
       )}
-      {items.length > 0 && visibleItems.length === 0 && (
+      {items.length > 0 && visibleItems.length === 0 && thumbnailCache.complete && (
         <Empty className="min-h-80 flex-1 border">
           <EmptyHeader>
             <EmptyMedia variant="icon">
@@ -769,7 +795,7 @@ export function GalleryView({
               variant="outline"
               onClick={() => {
                 setSearch('')
-                setFilters(defaultFilters)
+                setFilters(defaultGalleryFilters)
               }}
             >
               Clear filters
@@ -779,6 +805,7 @@ export function GalleryView({
       )}
       {visibleItems.length > 0 && mode === 'grid' && (
         <VirtualThumbnailGrid
+          sessionId={sessionId}
           items={visibleItems}
           selectedIds={selectedIds}
           onItemClick={handleItemClick}
@@ -786,7 +813,7 @@ export function GalleryView({
           onColumnCountChange={setGridColumnCount}
           loading={thumbnailCache.loading}
           hasMore={!thumbnailCache.complete}
-          onLoadMore={() => void loadNextGalleryCachePage(thumbnailCacheKey, thumbnailRequest)}
+          onLoadMore={() => void loadNextGalleryCachePage(sessionId, thumbnailRequest)}
           privacyMode={privacyMode}
           contextMenu={
             <GalleryActionsMenu
@@ -803,6 +830,7 @@ export function GalleryView({
       )}
       {visibleItems.length > 0 && mode === 'gallery' && (
         <FullImageGallery
+          sessionId={sessionId}
           item={primarySelection ?? visibleItems[0]}
           items={visibleItems}
           selectedIds={selectedIds}
@@ -916,7 +944,7 @@ function ThumbnailHydrationStatus({
 }): React.JSX.Element {
   return (
     <p className="text-xs text-muted-foreground">
-      Loading thumbnail page: {loadedCount}
+      Loading thumbnails: {loadedCount}
       {typeof totalCount === 'number' ? ` of ${totalCount}` : ''} loaded
     </p>
   )
@@ -1022,7 +1050,7 @@ function GalleryToolbar({
                 updateFilters={updateFilters}
                 onReset={() => {
                   setSearch('')
-                  setFilters(defaultFilters)
+                  setFilters(defaultGalleryFilters)
                 }}
               />
             </PopoverContent>
@@ -1268,9 +1296,9 @@ function GalleryHeaderControls({
 
 function countActiveFilters(filters: GalleryFilters): number {
   let count = 0
-  if (filters.sort !== defaultFilters.sort) count += 1
-  if (filters.createdWithin !== defaultFilters.createdWithin) count += 1
-  if (filters.categoryMode !== defaultFilters.categoryMode) count += 1
+  if (filters.sort !== defaultGalleryFilters.sort) count += 1
+  if (filters.createdWithin !== defaultGalleryFilters.createdWithin) count += 1
+  if (filters.categoryMode !== defaultGalleryFilters.categoryMode) count += 1
   if (filters.categoryIds.length > 0) count += filters.categoryIds.length
   return count
 }
@@ -1530,6 +1558,7 @@ function ContextAssignSubmenu({
 }
 
 function VirtualThumbnailGrid({
+  sessionId,
   items,
   selectedIds,
   onItemClick,
@@ -1541,6 +1570,7 @@ function VirtualThumbnailGrid({
   privacyMode,
   contextMenu
 }: {
+  sessionId: string
   items: Thumbnail[]
   selectedIds: Set<string>
   onItemClick: (event: MouseEvent<HTMLButtonElement>, item: Thumbnail) => void
@@ -1698,6 +1728,7 @@ function VirtualThumbnailGrid({
                   {rowItems.map((item) => (
                     <ThumbnailTile
                       key={item.imageId}
+                      sessionId={sessionId}
                       item={item}
                       selected={selectedIds.has(item.imageId)}
                       onClick={onItemClick}
@@ -1719,6 +1750,7 @@ function VirtualThumbnailGrid({
 }
 
 function ThumbnailTile({
+  sessionId,
   item,
   selected,
   onClick,
@@ -1727,6 +1759,7 @@ function ThumbnailTile({
   height,
   privacyMode
 }: {
+  sessionId: string
   item: Thumbnail
   selected: boolean
   onClick: (event: MouseEvent<HTMLButtonElement>, item: Thumbnail) => void
@@ -1752,7 +1785,7 @@ function ThumbnailTile({
     >
       <span className="relative aspect-square w-full overflow-hidden rounded-md bg-muted">
         <img
-          src={thumbnailObjectUrls.get(thumbnailUrlKey(item), item.thumbnail, item.mimeType)}
+          src={thumbnailSourceUrl(sessionId, item)}
           alt=""
           className={cn('size-full object-cover', privacyMode && PRIVATE_THUMBNAIL_IMAGE_CLASS)}
           loading="lazy"
@@ -1773,6 +1806,7 @@ function ThumbnailTile({
 }
 
 function FullImageGallery({
+  sessionId,
   item,
   items,
   selectedIds,
@@ -1785,6 +1819,7 @@ function FullImageGallery({
   onHover,
   privacyMode
 }: {
+  sessionId: string
   item: Thumbnail
   items: Thumbnail[]
   selectedIds: Set<string>
@@ -1846,7 +1881,7 @@ function FullImageGallery({
         </Button>
         {showThumbnailFallback && (
           <img
-            src={thumbnailObjectUrls.get(thumbnailUrlKey(item), item.thumbnail, item.mimeType)}
+            src={thumbnailSourceUrl(sessionId, item)}
             alt={privacyMode ? 'Hidden image' : thumbnailLabel(item)}
             className={cn(
               'max-h-full max-w-full object-contain opacity-80',
@@ -1929,6 +1964,7 @@ function FullImageGallery({
         </Button>
       </div>
       <GalleryStrip
+        sessionId={sessionId}
         items={items}
         selectedIds={selectedIds}
         onSelect={onSelect}
@@ -1940,12 +1976,14 @@ function FullImageGallery({
 }
 
 function GalleryStrip({
+  sessionId,
   items,
   selectedIds,
   onSelect,
   onHover,
   privacyMode
 }: {
+  sessionId: string
   items: Thumbnail[]
   selectedIds: Set<string>
   onSelect: (item: Thumbnail) => void
@@ -2002,11 +2040,7 @@ function GalleryStrip({
               onMouseEnter={() => onHover(stripItem)}
             >
               <img
-                src={thumbnailObjectUrls.get(
-                  thumbnailUrlKey(stripItem),
-                  stripItem.thumbnail,
-                  stripItem.mimeType
-                )}
+                src={thumbnailSourceUrl(sessionId, stripItem)}
                 alt=""
                 className={cn(
                   'size-full object-cover',
@@ -2167,7 +2201,7 @@ function InspectorPanel({
         </div>
       )}
       {item && !privacyMode && (
-        <div className="flex flex-col gap-2">
+        <div className="flex flex-col divide-y divide-sidebar-border">
           <InspectorCard title="Created">
             <p className="text-sm">{formatDate(item.createdAt)}</p>
             <p className="text-xs text-sidebar-foreground/70">{relativeTime(item.createdAt)}</p>
@@ -2231,12 +2265,11 @@ function InspectorPanel({
                 />
                 {displayMetadata.characterPrompts &&
                   displayMetadata.characterPrompts.length > 0 && (
-                    <div className="flex flex-col gap-2">
-                      <p className="text-xs font-medium text-sidebar-foreground/70">Characters</p>
+                    <div className="flex flex-col gap-3">
                       {displayMetadata.characterPrompts.map((character) => (
                         <div
                           key={character.index}
-                          className="flex flex-col gap-1 rounded-md border border-sidebar-border bg-sidebar/60 p-2"
+                          className="flex flex-col gap-2 border-l-2 border-sidebar-border pl-3"
                         >
                           <p className="text-xs font-medium">Character {character.index + 1}</p>
                           <MetadataBlock label="Tags" value={character.prompt} />
@@ -2276,13 +2309,11 @@ function InspectorCard({
   children: React.ReactNode
 }): React.JSX.Element {
   return (
-    <section className="relative w-full min-w-0 px-2 py-2">
-      <Card className="min-w-0 gap-0 overflow-hidden border-sidebar-border bg-sidebar-accent/35 py-2 text-sidebar-foreground shadow-none">
-        <CardHeader className="px-2 pb-1">
-          <CardTitle className="text-xs font-medium text-sidebar-foreground/70">{title}</CardTitle>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-2 px-2 pt-0">{children}</CardContent>
-      </Card>
+    <section className="flex min-w-0 flex-col gap-2 px-3 py-3">
+      <h3 className="text-[10px] font-medium uppercase tracking-wide text-sidebar-foreground/60">
+        {title}
+      </h3>
+      <div className="flex min-w-0 flex-col gap-2">{children}</div>
     </section>
   )
 }
@@ -2313,14 +2344,38 @@ function captionsToMetadata(item: Thumbnail): NovelAIMetadata | null {
 }
 
 function MetadataBlock({ label, value }: { label: string; value?: string }): React.JSX.Element {
+  const tags = splitPromptTags(value)
   return (
     <div className="flex flex-col gap-1">
-      <p className="text-xs font-medium text-sidebar-foreground/70">{label}</p>
-      <p className="max-h-32 select-text overflow-auto whitespace-pre-wrap break-words rounded-md border border-sidebar-border bg-sidebar p-2 text-xs">
-        {value?.trim() || 'Empty'}
+      <p className="text-[10px] font-medium uppercase tracking-wide text-sidebar-foreground/60">
+        {label}
       </p>
+      {tags.length === 0 ? (
+        <p className="text-xs italic text-sidebar-foreground/50">Empty</p>
+      ) : (
+        <div className="flex max-h-40 flex-wrap gap-1 overflow-y-auto">
+          {tags.map((tag, index) => (
+            <Badge
+              key={`${tag}-${index}`}
+              variant="secondary"
+              className="font-normal"
+              asChild
+            >
+              <span className="select-text">{tag}</span>
+            </Badge>
+          ))}
+        </div>
+      )}
     </div>
   )
+}
+
+function splitPromptTags(value: string | undefined): string[] {
+  if (!value) return []
+  return value
+    .split(',')
+    .map((tag) => tag.trim())
+    .filter((tag) => tag.length > 0)
 }
 
 function MetadataValue({
@@ -2342,91 +2397,11 @@ function MetadataValue({
   )
 }
 
-function applyGalleryFilters(
-  items: Thumbnail[],
-  filters: GalleryFilters,
-  query: string,
-  categoryId?: string,
-  tagFilter?: { type: string; text: string }
-): Thumbnail[] {
-  const minimumCreatedAt = createdWithinCutoff(filters.createdWithin)
-  const selectedCategoryIds = new Set(filters.categoryIds)
-  const filtered = items.filter((item) => {
-    if (categoryId && !item.categories.some((category) => category.id === categoryId)) return false
-    if (query && !thumbnailMatches(item, query)) return false
-    if (
-      tagFilter &&
-      !item.captions.some(
-        (caption) =>
-          caption.type === tagFilter.type &&
-          caption.text.trim().toLowerCase() === tagFilter.text.trim().toLowerCase()
-      )
-    ) {
-      return false
-    }
-    if (minimumCreatedAt && new Date(item.createdAt).getTime() < minimumCreatedAt) return false
-    const itemCategoryIds = new Set(item.categories.map((category) => category.id))
-    if (filters.categoryMode === 'categorized' && item.categories.length === 0) return false
-    if (filters.categoryMode === 'uncategorized' && item.categories.length > 0) return false
-    if (
-      filters.categoryMode === 'selected_any' &&
-      !filters.categoryIds.some((categoryId) => itemCategoryIds.has(categoryId))
-    ) {
-      return false
-    }
-    if (
-      filters.categoryMode === 'selected_all' &&
-      (filters.categoryIds.length === 0 ||
-        ![...selectedCategoryIds].every((categoryId) => itemCategoryIds.has(categoryId)))
-    ) {
-      return false
-    }
-    return true
-  })
-
-  return [...filtered].sort((a, b) => compareThumbnails(a, b, filters.sort))
-}
-
-function galleryRequestFilters(
-  filters: GalleryFilters,
-  query: string,
-  tagFilter?: { type: string; text: string }
-): Partial<GalleryFilters> | undefined {
-  if (!query && !tagFilter && !hasActiveFilters(filters)) return undefined
-  return {
-    sort: filters.sort,
-    createdWithin: filters.createdWithin,
-    categoryMode: filters.categoryMode,
-    categoryIds: filters.categoryIds,
-    search: query || undefined,
-    captionType: tagFilter?.type,
-    captionText: tagFilter?.text
-  }
-}
-
-function compareThumbnails(a: Thumbnail, b: Thumbnail, sort: GalleryFilters['sort']): number {
-  if (sort === 'oldest') return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
-  if (sort === 'caption_asc')
-    return (primaryCaption(a) ?? '').localeCompare(primaryCaption(b) ?? '')
-  if (sort === 'caption_desc')
-    return (primaryCaption(b) ?? '').localeCompare(primaryCaption(a) ?? '')
-  return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-}
-
-function createdWithinCutoff(createdWithin: GalleryFilters['createdWithin']): number | null {
-  const now = Date.now()
-  if (createdWithin === '24h') return now - 24 * 60 * 60 * 1000
-  if (createdWithin === '7d') return now - 7 * 24 * 60 * 60 * 1000
-  if (createdWithin === '30d') return now - 30 * 24 * 60 * 60 * 1000
-  if (createdWithin === '365d') return now - 365 * 24 * 60 * 60 * 1000
-  return null
-}
-
 function hasActiveFilters(filters: GalleryFilters): boolean {
   return (
-    filters.sort !== defaultFilters.sort ||
-    filters.createdWithin !== defaultFilters.createdWithin ||
-    filters.categoryMode !== defaultFilters.categoryMode ||
+    filters.sort !== defaultGalleryFilters.sort ||
+    filters.createdWithin !== defaultGalleryFilters.createdWithin ||
+    filters.categoryMode !== defaultGalleryFilters.categoryMode ||
     filters.categoryIds.length > 0
   )
 }
@@ -2462,14 +2437,6 @@ function selectionRange(items: Thumbnail[], anchorId: string, imageId: string): 
   return new Set(items.slice(start, end + 1).map((item) => item.imageId))
 }
 
-function thumbnailMatches(item: Thumbnail, query: string): boolean {
-  return (
-    item.imageId.toLowerCase().includes(query) ||
-    item.categories.some((category) => category.title.toLowerCase().includes(query)) ||
-    item.captions.some((caption) => caption.text.toLowerCase().includes(query))
-  )
-}
-
 function thumbnailLabel(item: Thumbnail): string {
   return primaryCaption(item) ?? `Image ${item.imageId}`
 }
@@ -2485,72 +2452,6 @@ function estimateGridColumnCount(containerWidth: number): number {
 
 function estimateGridRowHeight(): number {
   return GRID_ROW_HEIGHT
-}
-
-function bytesToDataUrl(bytes: Uint8Array, mimeType: string): string {
-  const CHUNK = 8192
-  let binary = ''
-  for (let index = 0; index < bytes.length; index += CHUNK) {
-    binary += String.fromCharCode(...bytes.subarray(index, index + CHUNK))
-  }
-  return `data:${mimeType};base64,${window.btoa(binary)}`
-}
-
-function thumbnailUrlKey(item: Thumbnail): string {
-  return `${item.imageId}:${item.thumbnail.byteLength}:${item.createdAt}`
-}
-
-class BinaryObjectUrlCache {
-  private entries = new Map<string, { url: string; bytes: number }>()
-  private totalBytes = 0
-
-  constructor(
-    private readonly maxEntries: number,
-    private readonly maxBytes: number
-  ) {}
-
-  get(key: string, bytes: Uint8Array, mimeType: string): string {
-    const cached = this.entries.get(key)
-    if (cached) {
-      this.entries.delete(key)
-      this.entries.set(key, cached)
-      return cached.url
-    }
-
-    if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
-      return bytesToDataUrl(bytes, mimeType)
-    }
-
-    const url = URL.createObjectURL(new Blob([toBlobPart(bytes)], { type: mimeType }))
-    const cost = Math.max(1, bytes.byteLength)
-    this.entries.set(key, { url, bytes: cost })
-    this.totalBytes += cost
-    this.evict()
-    return url
-  }
-
-  private evict(): void {
-    while (
-      this.entries.size > this.maxEntries ||
-      (this.totalBytes > this.maxBytes && this.entries.size > 1)
-    ) {
-      const oldest = this.entries.entries().next().value as
-        | [string, { url: string; bytes: number }]
-        | undefined
-      if (!oldest) return
-      const [key, entry] = oldest
-      this.entries.delete(key)
-      this.totalBytes -= entry.bytes
-      URL.revokeObjectURL(entry.url)
-    }
-  }
-}
-
-function toBlobPart(bytes: Uint8Array): BlobPart {
-  if (bytes.buffer instanceof ArrayBuffer) {
-    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  }
-  return bytes.slice()
 }
 
 export class BoundedFullImageSourceCache {
@@ -2708,16 +2609,19 @@ function priorityRank(priority: FullImageLoadPriority): number {
   return priority === 'primary' ? 1 : 0
 }
 
-const thumbnailObjectUrls = new BinaryObjectUrlCache(
-  THUMBNAIL_OBJECT_URL_LIMIT,
-  THUMBNAIL_OBJECT_URL_BYTES
-)
+function thumbnailSourceUrl(sessionId: string, item: Thumbnail): string {
+  const url = new URL('naivault-image://thumbnail')
+  url.searchParams.set('sessionId', sessionId)
+  url.searchParams.set('imageId', item.imageId)
+  url.searchParams.set('v', item.createdAt)
+  return url.toString()
+}
 
 function fullImageSourceUrl(sessionId: string, item: Thumbnail): string {
   const url = new URL('naivault-image://full')
   url.searchParams.set('sessionId', sessionId)
   url.searchParams.set('imageId', item.imageId)
-  url.searchParams.set('v', `${item.createdAt}:${item.thumbnail.byteLength}`)
+  url.searchParams.set('v', item.createdAt)
   return url.toString()
 }
 

@@ -138,6 +138,7 @@ export interface ThumbnailPageRequest {
   categoryId?: string
   imageIds?: string[]
   filters?: Partial<GalleryFilters>
+  includeThumbnailBytes?: boolean
 }
 
 export interface ThumbnailPage {

@@ -605,6 +605,88 @@ impl VaultStore {
         self.build_thumbnail_page(rows_out, total, offset)
     }
 
+    pub fn load_thumbnail_metadata(
+        &self,
+        limit: usize,
+        offset: usize,
+        category_id: Option<&str>,
+    ) -> Result<ThumbnailPage, StoreError> {
+        let limit = limit.clamp(1, MAX_THUMBNAIL_PAGE_SIZE);
+        match category_id {
+            Some(category_id) => {
+                self.load_thumbnail_metadata_by_category_id(category_id, limit, offset)
+            }
+            None => self.load_all_thumbnail_metadata(limit, offset),
+        }
+    }
+
+    fn load_all_thumbnail_metadata(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<ThumbnailPage, StoreError> {
+        let total_i64: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM images", [], |row| row.get(0))?;
+        let total = total_i64.max(0) as usize;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT id, created_at
+             FROM images
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?1 OFFSET ?2",
+        )?;
+        let rows = stmt.query_map(params![limit as i64, offset as i64], |row| {
+            let id: String = row.get(0)?;
+            let created_at: i64 = row.get(1)?;
+            Ok((id, created_at))
+        })?;
+
+        let mut rows_out = Vec::new();
+        for row in rows {
+            rows_out.push(row?);
+        }
+
+        self.build_thumbnail_metadata_page(rows_out, total, offset)
+    }
+
+    fn load_thumbnail_metadata_by_category_id(
+        &self,
+        category_id: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<ThumbnailPage, StoreError> {
+        let total_i64: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
+             FROM category_images
+             WHERE category_id = ?1",
+            params![category_id],
+            |row| row.get(0),
+        )?;
+        let total = total_i64.max(0) as usize;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT i.id, i.created_at
+             FROM images i
+             INNER JOIN category_images ci ON ci.image_id = i.id
+             WHERE ci.category_id = ?1
+             ORDER BY i.created_at DESC, i.id DESC
+             LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt.query_map(params![category_id, limit as i64, offset as i64], |row| {
+            let id: String = row.get(0)?;
+            let created_at: i64 = row.get(1)?;
+            Ok((id, created_at))
+        })?;
+
+        let mut rows_out = Vec::new();
+        for row in rows {
+            rows_out.push(row?);
+        }
+
+        self.build_thumbnail_metadata_page(rows_out, total, offset)
+    }
+
     pub fn load_thumbnails_by_ids(
         &self,
         image_ids: &[String],
@@ -634,12 +716,15 @@ impl VaultStore {
              WHERE id IN ({placeholders})"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(page_ids.iter().map(|id| id.as_str())), |row| {
-            let id: String = row.get(0)?;
-            let thumbnail_encrypted: Vec<u8> = row.get(1)?;
-            let created_at: i64 = row.get(2)?;
-            Ok((id, thumbnail_encrypted, created_at))
-        })?;
+        let rows = stmt.query_map(
+            params_from_iter(page_ids.iter().map(|id| id.as_str())),
+            |row| {
+                let id: String = row.get(0)?;
+                let thumbnail_encrypted: Vec<u8> = row.get(1)?;
+                let created_at: i64 = row.get(2)?;
+                Ok((id, thumbnail_encrypted, created_at))
+            },
+        )?;
 
         let mut rows_by_id = HashMap::new();
         for row in rows {
@@ -741,6 +826,42 @@ impl VaultStore {
             items.push(ThumbnailRecord {
                 id,
                 thumbnail,
+                created_at,
+                captions,
+                categories,
+            });
+        }
+
+        let next_offset = if offset + items.len() < total {
+            Some(offset + items.len())
+        } else {
+            None
+        };
+
+        Ok(ThumbnailPage {
+            items,
+            total,
+            next_offset,
+        })
+    }
+
+    fn build_thumbnail_metadata_page(
+        &self,
+        rows: Vec<(String, i64)>,
+        total: usize,
+        offset: usize,
+    ) -> Result<ThumbnailPage, StoreError> {
+        let image_ids = rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        let mut captions_by_image = self.load_captions_for_images(&image_ids)?;
+        let mut categories_by_image = self.load_categories_for_images(&image_ids)?;
+
+        let mut items = Vec::with_capacity(rows.len());
+        for (id, created_at) in rows {
+            let captions = captions_by_image.remove(&id).unwrap_or_default();
+            let categories = categories_by_image.remove(&id).unwrap_or_default();
+            items.push(ThumbnailRecord {
+                id,
+                thumbnail: Vec::new(),
                 created_at,
                 captions,
                 categories,

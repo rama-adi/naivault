@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react'
+import { create } from 'zustand'
 import type {
   Category,
   GalleryFilters,
@@ -7,10 +7,14 @@ import type {
   ThumbnailPageRequest
 } from '../../../shared'
 
-const HYDRATE_PAGE_SIZE = 24
-const CACHE_KEY_DELIMITER = '\u001f'
-const MAX_CACHE_SCOPES = 1
-const MAX_CACHE_BYTES = 64 * 1024 * 1024
+const HYDRATE_PAGE_SIZE = 200
+
+export const defaultGalleryFilters: GalleryFilters = {
+  sort: 'newest',
+  createdWithin: 'any',
+  categoryMode: 'any',
+  categoryIds: []
+}
 
 export interface GalleryCacheSnapshot {
   items: Thumbnail[]
@@ -22,21 +26,36 @@ export interface GalleryCacheSnapshot {
   nextOffset: number | null
 }
 
-interface GalleryCacheState {
+interface GalleryRouteFilter {
+  categoryId?: string
+  tagFilter?: { type: string; text: string }
+  imageIds?: string[]
+}
+
+interface HydrationControl {
+  requestId: number
+  promise: Promise<void> | null
+  hydrationPauseCount: number
+  hydrationResumeListeners: Set<() => void>
+}
+
+interface GalleryStoreState {
+  sessionId: string | null
+  routeKey: string
   items: Thumbnail[]
   byId: Map<string, Thumbnail>
+  visibleImageIds: string[]
+  filters: GalleryFilters
+  search: string
+  routeFilter: GalleryRouteFilter
   total: number | null
   nextOffset: number | null
   complete: boolean
   loading: boolean
   error: string | null
   generation: number
-  requestId: number
-  promise: Promise<void> | null
+  control: HydrationControl
   snapshot: GalleryCacheSnapshot
-  listeners: Set<() => void>
-  hydrationPauseCount: number
-  hydrationResumeListeners: Set<() => void>
 }
 
 const emptySnapshot: GalleryCacheSnapshot = {
@@ -49,151 +68,245 @@ const emptySnapshot: GalleryCacheSnapshot = {
   nextOffset: null
 }
 
-const caches = new Map<string, GalleryCacheState>()
+const initialControl = (): HydrationControl => ({
+  requestId: 0,
+  promise: null,
+  hydrationPauseCount: 0,
+  hydrationResumeListeners: new Set()
+})
+
+const initialState = (): GalleryStoreState => ({
+  sessionId: null,
+  routeKey: '',
+  items: [],
+  byId: new Map(),
+  visibleImageIds: [],
+  filters: defaultGalleryFilters,
+  search: '',
+  routeFilter: {},
+  total: null,
+  nextOffset: null,
+  complete: false,
+  loading: false,
+  error: null,
+  generation: 0,
+  control: initialControl(),
+  snapshot: emptySnapshot
+})
+
+const useGalleryStore = create<GalleryStoreState>(() => initialState())
 
 export function useGalleryCache(sessionId: string): GalleryCacheSnapshot {
-  return useSyncExternalStore(
-    (listener) => subscribeGalleryCache(sessionId, listener),
-    () => getGalleryCacheSnapshot(sessionId),
-    () => emptySnapshot
+  return useGalleryStore((state) => (state.sessionId === sessionId ? state.snapshot : emptySnapshot))
+}
+
+export function useGalleryFilters(): GalleryFilters {
+  return useGalleryStore((state) => state.filters)
+}
+
+export function useGallerySearch(): string {
+  return useGalleryStore((state) => state.search)
+}
+
+export function useVisibleGalleryImageIds(): string[] {
+  return useGalleryStore((state) => state.visibleImageIds)
+}
+
+export function useGalleryThumbnailById(): Map<string, Thumbnail> {
+  return useGalleryStore((state) => state.byId)
+}
+
+export function configureGallerySession(
+  sessionId: string,
+  options: GalleryRouteFilter & { initialFilters?: Partial<GalleryFilters> } = {}
+): void {
+  const routeKey = galleryRouteKey(sessionId, options)
+  const state = useGalleryStore.getState()
+  if (state.sessionId === sessionId && state.routeKey === routeKey) return
+
+  const nextFilters = {
+    ...defaultGalleryFilters,
+    ...options.initialFilters
+  }
+  const nextRouteFilter = normalizeRouteFilter(options)
+
+  if (state.sessionId !== sessionId) {
+    resumeHydrationWaiters(state.control)
+    const nextState: GalleryStoreState = {
+      ...initialState(),
+      sessionId,
+      routeKey,
+      filters: nextFilters,
+      routeFilter: nextRouteFilter
+    }
+    nextState.visibleImageIds = filterThumbnails(
+      nextState.items,
+      nextState.filters,
+      '',
+      nextState.routeFilter
+    )
+    nextState.snapshot = buildSnapshot(nextState)
+    useGalleryStore.setState(nextState, true)
+    return
+  }
+
+  useGalleryStore.setState((current) =>
+    publish({
+      ...current,
+      routeKey,
+      filters: nextFilters,
+      search: '',
+      routeFilter: nextRouteFilter,
+      visibleImageIds: filterThumbnails(current.items, nextFilters, '', nextRouteFilter)
+    })
   )
 }
 
-export function getGalleryCacheSnapshot(sessionId: string): GalleryCacheSnapshot {
-  return caches.get(sessionId)?.snapshot ?? emptySnapshot
+export function setGallerySearch(search: string): void {
+  useGalleryStore.setState((state) =>
+    publish({
+      ...state,
+      search,
+      visibleImageIds: filterThumbnails(state.items, state.filters, search, state.routeFilter)
+    })
+  )
 }
 
-export function createGalleryCacheKey(
-  sessionId: string,
-  scope: {
-    categoryId?: string | null
-    filters?: Partial<GalleryFilters> | null
-    imageIds?: string[] | null
-  } = {}
-): string {
-  return [
-    sessionId,
-    scope.categoryId ? `category:${scope.categoryId}` : 'all',
-    scope.filters ? stableFilterKey(scope.filters) : 'unfiltered',
-    scope.imageIds ? `ids:${scope.imageIds.join(',')}` : 'all-ids'
-  ].join(CACHE_KEY_DELIMITER)
+export function setGalleryFilters(filters: GalleryFilters): void {
+  useGalleryStore.setState((state) =>
+    publish({
+      ...state,
+      filters,
+      visibleImageIds: filterThumbnails(state.items, filters, state.search, state.routeFilter)
+    })
+  )
+}
+
+export function patchGalleryFilters(patch: Partial<GalleryFilters>): void {
+  const filters = useGalleryStore.getState().filters
+  setGalleryFilters({ ...filters, ...patch })
+}
+
+export function getGalleryCacheSnapshot(sessionId: string): GalleryCacheSnapshot {
+  const state = useGalleryStore.getState()
+  return state.sessionId === sessionId ? state.snapshot : emptySnapshot
 }
 
 export function ensureGalleryCache(
-  cacheKey: string,
+  sessionId: string,
   options: { force?: boolean; request?: ThumbnailPageRequest } = {}
 ): Promise<void> {
-  const cache = getOrCreateCache(cacheKey)
-  if (cache.promise && !options.force) return cache.promise
-  if (cache.complete && !options.force) return Promise.resolve()
-  if (cache.items.length > 0 && !options.force) return Promise.resolve()
+  if (useGalleryStore.getState().sessionId !== sessionId) configureGallerySession(sessionId)
+  const state = useGalleryStore.getState()
+  const control = state.control
+  if (control.promise && !options.force) return control.promise
+  if (state.complete && !options.force) return Promise.resolve()
 
-  const requestId = cache.requestId + 1
-  cache.requestId = requestId
-  cache.loading = true
-  cache.error = null
-  if (options.force) {
-    cache.complete = false
-    cache.items = []
-    cache.byId = new Map()
-    cache.total = null
-    cache.nextOffset = null
-  }
-  publish(cache)
+  const requestId = control.requestId + 1
+  control.requestId = requestId
+
+  useGalleryStore.setState((current) => {
+    const next = options.force
+      ? {
+          ...current,
+          items: [],
+          byId: new Map(),
+          visibleImageIds: [],
+          total: null,
+          nextOffset: null,
+          complete: false
+        }
+      : current
+    return publish({
+      ...next,
+      loading: true,
+      error: null
+    })
+  })
 
   const request = {
-    sessionId: sessionIdFromCacheKey(cacheKey),
-    ...options.request,
-    limit: options.request?.limit ?? HYDRATE_PAGE_SIZE
+    sessionId,
+    limit: options.request?.limit ?? HYDRATE_PAGE_SIZE,
+    includeThumbnailBytes: false
   }
-  const promise = loadThumbnailPage(cache, requestId, { ...request, offset: 0 }, true)
-  cache.promise = promise
+  const replace = Boolean(options.force)
+  const offset = replace ? 0 : (state.nextOffset ?? state.items.length)
+  const promise = hydrateThumbnailCache(requestId, { ...request, offset }, replace)
+  control.promise = promise
   return promise
 }
 
 export function loadNextGalleryCachePage(
-  cacheKey: string,
+  sessionId: string,
   request: ThumbnailPageRequest
 ): Promise<void> {
-  const cache = getOrCreateCache(cacheKey)
-  if (cache.promise) return cache.promise
-  if (cache.complete) return Promise.resolve()
-  if (cache.items.length === 0) return ensureGalleryCache(cacheKey, { request })
-
-  const requestId = cache.requestId + 1
-  cache.requestId = requestId
-  cache.loading = true
-  cache.error = null
-  publish(cache)
-
-  const offset = cache.nextOffset ?? cache.items.length
-  const promise = loadThumbnailPage(
-    cache,
-    requestId,
-    { ...request, limit: request.limit || HYDRATE_PAGE_SIZE, offset },
-    false
-  )
-  cache.promise = promise
-  return promise
+  return ensureGalleryCache(sessionId, { request })
 }
 
-export function clearGalleryCache(sessionIdOrKey?: string): void {
-  if (sessionIdOrKey) {
-    const matching = [...caches.entries()].filter(
-      ([key]) => key === sessionIdOrKey || cacheKeyBelongsToSession(key, sessionIdOrKey)
-    )
-    if (matching.length === 0) return
-    for (const [, cache] of matching) {
-      cache.requestId += 1
-      resumeHydrationWaiters(cache)
-    }
-    for (const [key, cache] of matching) {
-      caches.delete(key)
-      for (const listener of cache.listeners) listener()
-    }
-    return
-  }
-  for (const cache of caches.values()) {
-    cache.requestId += 1
-    resumeHydrationWaiters(cache)
-    for (const listener of cache.listeners) listener()
-  }
-  caches.clear()
+export function clearGalleryCache(sessionId?: string): void {
+  const state = useGalleryStore.getState()
+  if (sessionId && state.sessionId !== sessionId) return
+
+  state.control.requestId += 1
+  resumeHydrationWaiters(state.control)
+  useGalleryStore.setState(initialState(), true)
 }
 
 export function pauseGalleryCacheHydration(sessionId: string): () => void {
-  const cache = getOrCreateCache(sessionId)
-  cache.hydrationPauseCount += 1
-  cache.requestId += 1
-  cache.promise = null
-  cache.loading = false
-  cache.error = null
-  resumeHydrationWaiters(cache)
-  publish(cache)
+  if (useGalleryStore.getState().sessionId !== sessionId) configureGallerySession(sessionId)
+  const state = useGalleryStore.getState()
+  const control = state.control
+  control.hydrationPauseCount += 1
+  control.requestId += 1
+  control.promise = null
+  resumeHydrationWaiters(control)
+  useGalleryStore.setState((current) =>
+    current.sessionId === sessionId
+      ? publish({
+          ...current,
+          loading: false,
+          error: null
+        })
+      : current
+  )
 
   let released = false
   return () => {
     if (released) return
     released = true
-    cache.hydrationPauseCount = Math.max(0, cache.hydrationPauseCount - 1)
-    if (cache.hydrationPauseCount === 0) {
-      resumeHydrationWaiters(cache)
+    control.hydrationPauseCount = Math.max(0, control.hydrationPauseCount - 1)
+    if (control.hydrationPauseCount === 0) {
+      resumeHydrationWaiters(control)
     }
   }
 }
 
 export function removeCachedThumbnails(sessionId: string, imageIds: string[]): void {
   if (imageIds.length === 0) return
+  const state = useGalleryStore.getState()
+  if (state.sessionId !== sessionId) return
+
   const removedIds = new Set(imageIds)
-  for (const [cacheKey, cache] of caches) {
-    if (!cacheKeyBelongsToSession(cacheKey, sessionId)) continue
-    const nextItems = cache.items.filter((item) => !removedIds.has(item.imageId))
-    if (nextItems.length === cache.items.length) continue
-    cache.items = nextItems
-    for (const imageId of removedIds) cache.byId.delete(imageId)
-    if (typeof cache.total === 'number') cache.total = Math.max(0, cache.total - removedIds.size)
-    publish(cache)
-  }
+  const nextItems = state.items.filter((item) => !removedIds.has(item.imageId))
+  if (nextItems.length === state.items.length) return
+
+  const nextById = new Map(state.byId)
+  for (const imageId of removedIds) nextById.delete(imageId)
+
+  useGalleryStore.setState((current) =>
+    publish({
+      ...current,
+      items: nextItems,
+      byId: nextById,
+      visibleImageIds: filterThumbnails(
+        nextItems,
+        current.filters,
+        current.search,
+        current.routeFilter
+      ),
+      total: typeof current.total === 'number' ? Math.max(0, current.total - removedIds.size) : null
+    })
+  )
 }
 
 export function assignCachedCategory(
@@ -202,91 +315,115 @@ export function assignCachedCategory(
   category: Category
 ): void {
   if (imageIds.length === 0) return
+  const state = useGalleryStore.getState()
+  if (state.sessionId !== sessionId) return
 
   const targetIds = new Set(imageIds)
-  for (const [cacheKey, cache] of caches) {
-    if (!cacheKeyBelongsToSession(cacheKey, sessionId)) continue
-    let changed = false
-    const nextItems = cache.items.map((item) => {
-      if (!targetIds.has(item.imageId)) return item
-      if (item.categories.some((candidate) => candidate.id === category.id)) return item
-      changed = true
-      const next = { ...item, categories: [...item.categories, category] }
-      cache.byId.set(item.imageId, next)
-      return next
+  let changed = false
+  const nextById = new Map(state.byId)
+  const nextItems = state.items.map((item) => {
+    if (!targetIds.has(item.imageId)) return item
+    if (item.categories.some((candidate) => candidate.id === category.id)) return item
+    changed = true
+    const next = { ...item, categories: [...item.categories, category] }
+    nextById.set(item.imageId, next)
+    return next
+  })
+
+  if (!changed) return
+  useGalleryStore.setState((current) =>
+    publish({
+      ...current,
+      items: nextItems,
+      byId: nextById,
+      visibleImageIds: filterThumbnails(
+        nextItems,
+        current.filters,
+        current.search,
+        current.routeFilter
+      )
     })
-
-    if (!changed) continue
-    cache.items = nextItems
-    publish(cache)
-  }
+  )
 }
 
-function subscribeGalleryCache(sessionId: string, listener: () => void): () => void {
-  const cache = getOrCreateCache(sessionId)
-  cache.listeners.add(listener)
-  return () => {
-    cache.listeners.delete(listener)
-  }
-}
-
-function getOrCreateCache(sessionId: string): GalleryCacheState {
-  const existing = caches.get(sessionId)
-  if (existing) return existing
-  const cache: GalleryCacheState = {
-    items: [],
-    byId: new Map(),
-    total: null,
-    nextOffset: null,
-    complete: false,
-    loading: false,
-    error: null,
-    generation: 0,
-    requestId: 0,
-    promise: null,
-    snapshot: emptySnapshot,
-    listeners: new Set(),
-    hydrationPauseCount: 0,
-    hydrationResumeListeners: new Set()
-  }
-  publish(cache)
-  caches.set(sessionId, cache)
-  return cache
-}
-
-async function loadThumbnailPage(
-  cache: GalleryCacheState,
+async function hydrateThumbnailCache(
   requestId: number,
   request: ThumbnailPageRequest,
   replace: boolean
 ): Promise<void> {
   try {
-    await waitForHydrationResume(cache, requestId)
-    if (cache.requestId !== requestId) return
-    const page = await window.naivault.loadThumbnailPage({
-      ...request,
-      limit: request.limit || HYDRATE_PAGE_SIZE,
-      offset: request.offset ?? 0
-    })
-    if (cache.requestId !== requestId) return
+    let offset = request.offset ?? 0
+    let replaceNextPage = replace
 
-    const merged = mergeItems(replace ? [] : cache.items, replace ? new Map() : cache.byId, page)
-    cache.items = merged.items
-    cache.byId = merged.byId
-    cache.total = typeof page.total === 'number' ? page.total : cache.total
-    cache.nextOffset = resolveNextOffset(page)
-    cache.complete = cache.nextOffset === null
-    cache.loading = false
-    cache.error = null
-    cache.promise = null
-    publish(cache)
-    evictInactiveCaches()
+    while (useGalleryStore.getState().control.requestId === requestId) {
+      await waitForHydrationResume(requestId)
+      if (useGalleryStore.getState().control.requestId !== requestId) return
+
+      const page = await window.naivault.loadThumbnailPage({
+        sessionId: request.sessionId,
+        limit: request.limit || HYDRATE_PAGE_SIZE,
+        offset
+      })
+      if (useGalleryStore.getState().control.requestId !== requestId) return
+
+      useGalleryStore.setState((current) => {
+        const merged = mergeItems(
+          replaceNextPage ? [] : current.items,
+          replaceNextPage ? new Map() : current.byId,
+          page
+        )
+        const nextOffset = resolveNextOffset(page)
+        const complete = nextOffset === null
+        const newItems = merged.items.slice(replaceNextPage ? 0 : current.items.length)
+        const baseVisible = replaceNextPage ? [] : current.visibleImageIds
+        const incrementalVisible = appendMatchingIds(
+          baseVisible,
+          newItems,
+          current.filters,
+          current.search,
+          current.routeFilter
+        )
+        const visibleImageIds =
+          complete && current.filters.sort !== 'newest'
+            ? filterThumbnails(merged.items, current.filters, current.search, current.routeFilter)
+            : incrementalVisible
+        return publish({
+          ...current,
+          items: merged.items,
+          byId: merged.byId,
+          visibleImageIds,
+          total: typeof page.total === 'number' ? page.total : current.total,
+          nextOffset,
+          complete,
+          loading: !complete,
+          error: null
+        })
+      })
+
+      const current = useGalleryStore.getState()
+      if (current.complete) break
+      offset = current.nextOffset ?? current.items.length
+      replaceNextPage = false
+    }
+
+    if (useGalleryStore.getState().control.requestId !== requestId) return
+    useGalleryStore.setState((current) => {
+      current.control.promise = null
+      return publish({
+        ...current,
+        loading: false
+      })
+    })
   } catch (error) {
-    if (cache.requestId !== requestId) return
-    cache.loading = false
-    cache.error = error instanceof Error ? error.message : String(error)
-    cache.promise = null
-    publish(cache)
+    if (useGalleryStore.getState().control.requestId !== requestId) return
+    useGalleryStore.setState((current) => {
+      current.control.promise = null
+      return publish({
+        ...current,
+        loading: false,
+        error: error instanceof Error ? error.message : String(error)
+      })
+    })
   }
 }
 
@@ -296,16 +433,17 @@ function mergeItems(
   page: ThumbnailPage
 ): { items: Thumbnail[]; byId: Map<string, Thumbnail> } {
   if (page.offset === 0 && current.length === 0) {
-    for (const item of page.items) byId.set(item.imageId, item)
-    return { items: page.items, byId }
+    const nextById = new Map<string, Thumbnail>()
+    for (const item of page.items) nextById.set(item.imageId, item)
+    return { items: page.items, byId: nextById }
   }
 
   const next = page.offset === 0 ? [] : [...current]
-  if (page.offset === 0) byId.clear()
+  const nextById = page.offset === 0 ? new Map<string, Thumbnail>() : new Map(byId)
 
   for (const item of page.items) {
-    const existing = byId.get(item.imageId)
-    byId.set(item.imageId, item)
+    const existing = nextById.get(item.imageId)
+    nextById.set(item.imageId, item)
     if (!existing) {
       next.push(item)
       continue
@@ -314,34 +452,43 @@ function mergeItems(
     if (index >= 0) next[index] = item
   }
 
-  return { items: next, byId }
+  return { items: next, byId: nextById }
 }
 
-function publish(cache: GalleryCacheState): void {
-  cache.generation += 1
-  cache.snapshot = {
-    items: cache.items,
-    total: cache.total,
-    complete: cache.complete,
-    loading: cache.loading,
-    error: cache.error,
-    generation: cache.generation,
-    nextOffset: cache.nextOffset
+function publish(state: GalleryStoreState): GalleryStoreState {
+  const generation = state.generation + 1
+  return {
+    ...state,
+    generation,
+    snapshot: buildSnapshot({ ...state, generation })
   }
-  for (const listener of cache.listeners) listener()
 }
 
-async function waitForHydrationResume(cache: GalleryCacheState, requestId: number): Promise<void> {
-  while (cache.hydrationPauseCount > 0 && cache.requestId === requestId) {
+function buildSnapshot(state: GalleryStoreState): GalleryCacheSnapshot {
+  return {
+    items: state.items,
+    total: state.total,
+    complete: state.complete,
+    loading: state.loading,
+    error: state.error,
+    generation: state.generation,
+    nextOffset: state.nextOffset
+  }
+}
+
+async function waitForHydrationResume(requestId: number): Promise<void> {
+  while (true) {
+    const control = useGalleryStore.getState().control
+    if (control.hydrationPauseCount === 0 || control.requestId !== requestId) return
     await new Promise<void>((resolve) => {
-      cache.hydrationResumeListeners.add(resolve)
+      control.hydrationResumeListeners.add(resolve)
     })
   }
 }
 
-function resumeHydrationWaiters(cache: GalleryCacheState): void {
-  const listeners = [...cache.hydrationResumeListeners]
-  cache.hydrationResumeListeners.clear()
+function resumeHydrationWaiters(control: HydrationControl): void {
+  const listeners = [...control.hydrationResumeListeners]
+  control.hydrationResumeListeners.clear()
   for (const listener of listeners) listener()
 }
 
@@ -353,41 +500,182 @@ function resolveNextOffset(page: ThumbnailPage): number | null {
   return nextOffset
 }
 
-function cacheKeyBelongsToSession(cacheKey: string, sessionId: string): boolean {
-  return cacheKey === sessionId || cacheKey.startsWith(`${sessionId}${CACHE_KEY_DELIMITER}`)
-}
-
-function sessionIdFromCacheKey(cacheKey: string): string {
-  return cacheKey.split(CACHE_KEY_DELIMITER)[0] ?? cacheKey
-}
-
-function stableFilterKey(filters: Partial<GalleryFilters>): string {
-  return JSON.stringify({
-    captionText: filters.captionText ?? '',
-    captionType: filters.captionType ?? '',
-    categoryIds: [...(filters.categoryIds ?? [])].sort(),
-    categoryMode: filters.categoryMode ?? '',
-    createdWithin: filters.createdWithin ?? '',
-    search: filters.search ?? '',
-    sort: filters.sort ?? ''
-  })
-}
-
-function evictInactiveCaches(): void {
-  while (caches.size > MAX_CACHE_SCOPES || totalCachedThumbnailBytes() > MAX_CACHE_BYTES) {
-    const evictable = [...caches.entries()].find(([, cache]) => cache.listeners.size === 0)
-    if (!evictable) return
-    const [cacheKey, cache] = evictable
-    cache.requestId += 1
-    resumeHydrationWaiters(cache)
-    caches.delete(cacheKey)
+function normalizeRouteFilter(options: GalleryRouteFilter): GalleryRouteFilter {
+  return {
+    categoryId: options.categoryId,
+    tagFilter: options.tagFilter
+      ? {
+          type: options.tagFilter.type,
+          text: options.tagFilter.text.trim().toLowerCase()
+        }
+      : undefined,
+    imageIds: options.imageIds
   }
 }
 
-function totalCachedThumbnailBytes(): number {
-  let total = 0
-  for (const cache of caches.values()) {
-    for (const item of cache.items) total += item.thumbnail.byteLength
+function galleryRouteKey(
+  sessionId: string,
+  options: GalleryRouteFilter & { initialFilters?: Partial<GalleryFilters> }
+): string {
+  const tag = options.tagFilter
+    ? `${options.tagFilter.type}:${options.tagFilter.text.trim().toLowerCase()}`
+    : ''
+  const initialFilters = options.initialFilters
+    ? [
+        options.initialFilters.sort ?? '',
+        options.initialFilters.createdWithin ?? '',
+        options.initialFilters.categoryMode ?? '',
+        options.initialFilters.categoryIds?.join('\0') ?? ''
+      ].join('\x02')
+    : ''
+  return [
+    sessionId,
+    options.categoryId ?? '',
+    tag,
+    options.imageIds ? options.imageIds.join('\0') : '',
+    initialFilters
+  ].join('\x01')
+}
+
+interface CompiledFilter {
+  minimumCreatedAt: number | null
+  selectedCategoryIds: Set<string>
+  selectedImageIds: Set<string> | null
+  query: string
+  tagType: string | null
+  tagText: string | null
+  routeCategoryId: string | null
+  categoryMode: GalleryFilters['categoryMode']
+}
+
+function compileFilter(
+  filters: GalleryFilters,
+  search: string,
+  routeFilter: GalleryRouteFilter
+): CompiledFilter {
+  return {
+    minimumCreatedAt: createdWithinCutoff(filters.createdWithin),
+    selectedCategoryIds: new Set(filters.categoryIds),
+    selectedImageIds: routeFilter.imageIds ? new Set(routeFilter.imageIds) : null,
+    query: search.trim().toLowerCase(),
+    tagType: routeFilter.tagFilter?.type ?? null,
+    tagText: routeFilter.tagFilter?.text ?? null,
+    routeCategoryId: routeFilter.categoryId ?? null,
+    categoryMode: filters.categoryMode
   }
-  return total
+}
+
+function matchesCompiled(item: Thumbnail, compiled: CompiledFilter): boolean {
+  if (compiled.selectedImageIds && !compiled.selectedImageIds.has(item.imageId)) return false
+  if (
+    compiled.routeCategoryId &&
+    !item.categories.some((category) => category.id === compiled.routeCategoryId)
+  ) {
+    return false
+  }
+  if (compiled.query && !thumbnailMatchesQuery(item, compiled.query)) return false
+  if (compiled.tagType !== null && compiled.tagText !== null) {
+    const tagType = compiled.tagType
+    const tagText = compiled.tagText
+    if (
+      !item.captions.some(
+        (caption) =>
+          caption.type === tagType &&
+          (caption.normalizedText || caption.text.trim().toLowerCase()) === tagText
+      )
+    ) {
+      return false
+    }
+  }
+  if (
+    compiled.minimumCreatedAt !== null &&
+    new Date(item.createdAt).getTime() < compiled.minimumCreatedAt
+  ) {
+    return false
+  }
+  const categoryCount = item.categories.length
+  if (compiled.categoryMode === 'categorized' && categoryCount === 0) return false
+  if (compiled.categoryMode === 'uncategorized' && categoryCount > 0) return false
+  if (compiled.categoryMode === 'selected_any') {
+    if (!item.categories.some((category) => compiled.selectedCategoryIds.has(category.id))) {
+      return false
+    }
+  }
+  if (compiled.categoryMode === 'selected_all') {
+    if (compiled.selectedCategoryIds.size === 0) return false
+    for (const categoryId of compiled.selectedCategoryIds) {
+      if (!item.categories.some((category) => category.id === categoryId)) return false
+    }
+  }
+  return true
+}
+
+function filterThumbnails(
+  items: Thumbnail[],
+  filters: GalleryFilters,
+  search: string,
+  routeFilter: GalleryRouteFilter
+): string[] {
+  const compiled = compileFilter(filters, search, routeFilter)
+  const matched: Thumbnail[] = []
+  for (const item of items) {
+    if (matchesCompiled(item, compiled)) matched.push(item)
+  }
+  matched.sort((a, b) => compareThumbnails(a, b, filters.sort))
+  return matched.map((item) => item.imageId)
+}
+
+function appendMatchingIds(
+  current: string[],
+  newItems: Thumbnail[],
+  filters: GalleryFilters,
+  search: string,
+  routeFilter: GalleryRouteFilter
+): string[] {
+  if (newItems.length === 0) return current
+  const compiled = compileFilter(filters, search, routeFilter)
+  const additions: string[] = []
+  for (const item of newItems) {
+    if (matchesCompiled(item, compiled)) additions.push(item.imageId)
+  }
+  if (additions.length === 0) return current
+  return current.concat(additions)
+}
+
+function thumbnailMatchesQuery(item: Thumbnail, query: string): boolean {
+  if (item.imageId.toLowerCase().includes(query)) return true
+  for (const category of item.categories) {
+    if (category.title.toLowerCase().includes(query)) return true
+  }
+  for (const caption of item.captions) {
+    const normalized = caption.normalizedText || caption.text.trim().toLowerCase()
+    if (normalized.includes(query)) return true
+  }
+  return false
+}
+
+function compareThumbnails(
+  a: Thumbnail,
+  b: Thumbnail,
+  sort: GalleryFilters['sort']
+): number {
+  if (sort === 'oldest') return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+  if (sort === 'caption_asc')
+    return (primaryCaption(a) ?? '').localeCompare(primaryCaption(b) ?? '')
+  if (sort === 'caption_desc')
+    return (primaryCaption(b) ?? '').localeCompare(primaryCaption(a) ?? '')
+  return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+}
+
+function createdWithinCutoff(createdWithin: GalleryFilters['createdWithin']): number | null {
+  const now = Date.now()
+  if (createdWithin === '24h') return now - 24 * 60 * 60 * 1000
+  if (createdWithin === '7d') return now - 7 * 24 * 60 * 60 * 1000
+  if (createdWithin === '30d') return now - 30 * 24 * 60 * 60 * 1000
+  if (createdWithin === '365d') return now - 365 * 24 * 60 * 60 * 1000
+  return null
+}
+
+function primaryCaption(item: Thumbnail): string | null {
+  return item.captions[0]?.text ?? null
 }

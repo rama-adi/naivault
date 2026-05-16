@@ -177,7 +177,7 @@ describe('tags route', () => {
         })
       )
     )
-    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.imageIds)).toBe(true)
+    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.imageIds)).toBe(false)
 
     await user.type(screen.getByLabelText('Search tags'), 'HERO')
     expect(screen.getAllByText('hero').length).toBeGreaterThan(0)
@@ -205,14 +205,6 @@ describe('tags route', () => {
         }
       ]),
       loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async (request) => {
-        if (request.imageIds?.includes('image-200')) {
-          return {
-            items: [lateTagThumbnail],
-            limit: request.limit,
-            offset: request.offset ?? 0,
-            total: 1
-          }
-        }
         if (request.offset === 200) {
           return {
             items: [lateTagThumbnail],
@@ -236,11 +228,11 @@ describe('tags route', () => {
     await waitFor(() =>
       expect(api.loadThumbnailPage).toHaveBeenCalledWith(
         expect.objectContaining({
-          imageIds: ['image-200'],
-          offset: 0
+          offset: 200
         })
       )
     )
+    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.imageIds)).toBe(false)
     expect(
       await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
     ).toBeInTheDocument()

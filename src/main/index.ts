@@ -98,10 +98,34 @@ app.on('window-all-closed', () => {
 function registerFullImageProtocol(service: NaiVaultSessionService): void {
   protocol.handle(FULL_IMAGE_PROTOCOL, async (request) => {
     const url = new URL(request.url)
-    if (url.hostname !== 'full') return new Response('Not found', { status: 404 })
+    if (url.hostname !== 'full' && url.hostname !== 'thumbnail') {
+      return new Response('Not found', { status: 404 })
+    }
     const sessionId = url.searchParams.get('sessionId')
     const imageId = url.searchParams.get('imageId')
     if (!sessionId || !imageId) return new Response('Bad request', { status: 400 })
+
+    if (url.hostname === 'thumbnail') {
+      const page = await service.loadThumbnailPage({
+        sessionId,
+        imageIds: [imageId],
+        limit: 1,
+        includeThumbnailBytes: true
+      })
+      const thumbnail = page.items[0]
+      if (!thumbnail) return new Response('Not found', { status: 404 })
+      const body = Buffer.from(
+        thumbnail.thumbnail.buffer,
+        thumbnail.thumbnail.byteOffset,
+        thumbnail.thumbnail.byteLength
+      ) as unknown as BodyInit
+      return new Response(body, {
+        headers: {
+          'content-type': thumbnail.mimeType,
+          'cache-control': 'private, max-age=300'
+        }
+      })
+    }
 
     const image = await service.loadFullImage({ sessionId, imageId })
     const body = Buffer.from(

@@ -273,17 +273,14 @@ describe('renderer gallery grid', () => {
 
   it('renders filtered matches returned from outside the first thumbnail page', async () => {
     const user = userEvent.setup()
-    const firstPageItems = Array.from({ length: 50 }, (_, index) =>
+    const firstPageItems = Array.from({ length: 200 }, (_, index) =>
       thumbnail(index, `first ${index}`)
     )
-    const laterMatch = thumbnail(99, 'distant-match')
+    const laterMatch = thumbnail(200, 'distant-match')
     const api = renderApp('/items', {
       loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async (request) => {
-        if (request.filters?.search === 'distant-match') {
-          return page([laterMatch], { total: 1 })
-        }
-        if ((request.offset ?? 0) >= 50) return page([laterMatch], { total: 51, offset: 50 })
-        return page(firstPageItems, { total: 51, nextOffset: 50 })
+        if ((request.offset ?? 0) >= 200) return page([laterMatch], { total: 201, offset: 200 })
+        return page(firstPageItems, { total: 201, nextOffset: 200 })
       })
     })
 
@@ -295,14 +292,14 @@ describe('renderer gallery grid', () => {
     await waitFor(() =>
       expect(api.loadThumbnailPage).toHaveBeenCalledWith(
         expect.objectContaining({
-          filters: expect.objectContaining({ search: 'distant-match' }),
-          offset: 0
+          offset: 200
         })
       )
     )
+    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.filters)).toBe(false)
   })
 
-  it('passes the route category id into thumbnail page requests', async () => {
+  it('filters category routes from the shared session thumbnail cache', async () => {
     const categories: Category[] = [{ id: 'landscapes', title: 'Landscapes', imageCount: 2 }]
     const api = renderApp('/categories/landscapes', {
       loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => categories),
@@ -321,7 +318,7 @@ describe('renderer gallery grid', () => {
         })
       )
     )
-    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.categoryId)).toBe(true)
+    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.categoryId)).toBe(false)
   })
 
   it('keeps hydrated thumbnails visible when switching gallery pages', async () => {
@@ -604,10 +601,10 @@ describe('renderer gallery grid', () => {
     release()
     await hydration
 
-    expect(api.loadThumbnailPage).toHaveBeenCalledTimes(1)
+    expect(api.loadThumbnailPage).toHaveBeenCalledTimes(2)
     expect(getGalleryCacheSnapshot(activeSession.id)).toMatchObject({
       loading: false,
-      complete: false
+      complete: true
     })
   })
 
@@ -655,7 +652,7 @@ describe('renderer gallery grid', () => {
         })
       )
     )
-    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.filters)).toBe(true)
+    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.filters)).toBe(false)
 
     await user.click(await screen.findByRole('button', { name: 'Categories' }))
     await user.click(await screen.findByRole('menuitemcheckbox', { name: 'Favorites' }))

@@ -250,6 +250,39 @@ describe('renderer shell create and open dialogs', () => {
     )
   })
 
+  it('shows a sidebar upgrade action for v1 vaults and confirms before migrating', async () => {
+    const user = userEvent.setup()
+    const migration = deferred<{ schemaVersion: number; migrated: boolean }>()
+    const api = renderApp('/', {
+      openVault: vi.fn<NaiVaultApi['openVault']>(async () => ({
+        ...activeSession,
+        schemaVersion: 1,
+        needsMigration: true
+      })),
+      migrateVaultSchema: vi.fn<NaiVaultApi['migrateVaultSchema']>(() => migration.promise)
+    })
+
+    await user.click(await screen.findByRole('button', { name: /Open Existing Vault/i }))
+    await user.click(await screen.findByRole('button', { name: 'Unlock Vault' }))
+
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+    await user.click(await screen.findByRole('button', { name: 'Upgrade metadata' }))
+
+    expect(
+      await screen.findByRole('alertdialog', { name: 'Upgrade vault metadata storage?' })
+    ).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Upgrade to v2' }))
+    expect(
+      await screen.findByRole('status', { name: 'Upgrading vault metadata' })
+    ).toBeInTheDocument()
+    await waitFor(() =>
+      expect(api.migrateVaultSchema).toHaveBeenCalledWith({ sessionId: 'session-1' })
+    )
+    migration.resolve({ schemaVersion: 2, migrated: true })
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument())
+  })
+
   it('asks for a password only when the first attempt reports missing_password', async () => {
     const user = userEvent.setup()
     const openVault = vi.fn<NaiVaultApi['openVault']>(async (request) => {

@@ -102,7 +102,7 @@ interface RecentPasswordState {
 }
 
 export function LockedSplash(): React.JSX.Element {
-  const { openVault, migrateVaultSchema } = useVaultSession()
+  const { openVault } = useVaultSession()
   const navigate = useNavigate()
   const [showWelcome, setShowWelcome] = useState(() => {
     if (typeof window === 'undefined') return false
@@ -119,26 +119,8 @@ export function LockedSplash(): React.JSX.Element {
     vaultPath: null
   })
   const [pendingRecentPath, setPendingRecentPath] = useState<string | null>(null)
-  const [migrationPromptOpen, setMigrationPromptOpen] = useState(false)
-  const [migrationBusy, setMigrationBusy] = useState(false)
-
-  const continueAfterOpen = (needsMigration?: boolean): void => {
-    if (needsMigration) {
-      setMigrationPromptOpen(true)
-      return
-    }
+  const continueAfterOpen = (): void => {
     navigate('/items', { replace: true })
-  }
-
-  const handleMigrationDecision = async (migrate: boolean): Promise<void> => {
-    setMigrationBusy(true)
-    try {
-      if (migrate) await migrateVaultSchema()
-      setMigrationPromptOpen(false)
-      navigate('/items', { replace: true })
-    } finally {
-      setMigrationBusy(false)
-    }
   }
 
   const dismissWelcome = (): void => {
@@ -162,8 +144,8 @@ export function LockedSplash(): React.JSX.Element {
     if (pendingRecentPath) return
     setPendingRecentPath(vaultPath)
     try {
-      const session = await openVault({ vaultPath, lockMode: 'open', password: '' })
-      continueAfterOpen(session.needsMigration)
+      await openVault({ vaultPath, lockMode: 'open', password: '' })
+      continueAfterOpen()
     } catch (nextError) {
       if (isMissingPasswordError(nextError)) {
         setRecentPasswordState({ open: true, vaultPath })
@@ -222,32 +204,6 @@ export function LockedSplash(): React.JSX.Element {
       />
       <CreateVaultDialog open={createOpen} onOpenChange={setCreateOpen} />
       <WelcomeDialog open={showWelcome} onClose={dismissWelcome} />
-      <AlertDialog open={migrationPromptOpen}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Upgrade vault metadata storage?</AlertDialogTitle>
-            <AlertDialogDescription>
-              This v1 vault can stay open as-is. Upgrading writes schema_version 2 and creates
-              compact encrypted metadata records so future imports preserve per-character tags and
-              undesired content.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel
-              disabled={migrationBusy}
-              onClick={() => void handleMigrationDecision(false)}
-            >
-              Keep v1
-            </AlertDialogCancel>
-            <AlertDialogAction
-              disabled={migrationBusy}
-              onClick={() => void handleMigrationDecision(true)}
-            >
-              {migrationBusy ? 'Upgrading...' : 'Upgrade to v2'}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </main>
   )
 }

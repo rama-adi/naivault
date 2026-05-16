@@ -389,7 +389,7 @@ describe('renderer gallery grid', () => {
     expect(screen.queryByText('first prompt')).not.toBeInTheDocument()
     expect(within(grid).getByText('redac tedxxx')).toHaveClass('blur-[3px]')
     expect(grid.querySelector('span.aspect-square')).toHaveClass('overflow-hidden')
-    expect(grid.querySelector('img')).toHaveClass('blur-md')
+    expect(grid.querySelector('img')).toHaveClass('blur-2xl')
   })
 
   it('blurs category names across gallery surfaces when privacy mode is enabled', async () => {

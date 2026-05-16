@@ -125,6 +125,8 @@ const FULL_IMAGE_CACHE_LIMIT = 8
 const INSPECTOR_DEFAULT_WIDTH = 256
 const INSPECTOR_MIN_WIDTH = 256
 const INSPECTOR_MAX_RATIO = 0.7
+const PRIVATE_THUMBNAIL_IMAGE_CLASS = 'scale-110 blur-2xl brightness-75 saturate-50 contrast-75'
+const PRIVATE_FULL_IMAGE_CLASS = 'scale-110 blur-3xl brightness-75 saturate-50 contrast-75'
 
 type GalleryMode = 'grid' | 'gallery'
 type FullImageStatus = 'idle' | 'loading' | 'ready' | 'error'
@@ -1671,13 +1673,14 @@ function ThumbnailTile({
       style={{ width, height }}
       data-testid="thumbnail-tile"
     >
-      <span className="aspect-square w-full overflow-hidden rounded-md bg-muted">
+      <span className="relative aspect-square w-full overflow-hidden rounded-md bg-muted">
         <img
           src={thumbnailObjectUrls.get(thumbnailUrlKey(item), item.thumbnail, item.mimeType)}
           alt=""
-          className={cn('size-full object-cover', privacyMode && 'scale-105 blur-md')}
+          className={cn('size-full object-cover', privacyMode && PRIVATE_THUMBNAIL_IMAGE_CLASS)}
           draggable={false}
         />
+        {privacyMode && <PrivacyImageNoise />}
       </span>
       <PrivacyText hidden={privacyMode} className="text-xs font-medium">
         {primaryCaption(item) ?? item.imageId}
@@ -1767,7 +1770,7 @@ function FullImageGallery({
             alt={privacyMode ? 'Hidden image' : thumbnailLabel(item)}
             className={cn(
               'max-h-full max-w-full object-contain opacity-80',
-              privacyMode && 'scale-[1.01] blur-md'
+              privacyMode && PRIVATE_FULL_IMAGE_CLASS
             )}
             draggable={false}
           />
@@ -1780,7 +1783,7 @@ function FullImageGallery({
             aria-hidden="true"
             className={cn(
               'absolute max-h-full max-w-full object-contain opacity-100',
-              privacyMode && 'scale-[1.01] blur-md'
+              privacyMode && PRIVATE_FULL_IMAGE_CLASS
             )}
             draggable={false}
           />
@@ -1793,7 +1796,7 @@ function FullImageGallery({
             aria-hidden="true"
             className={cn(
               'absolute max-h-full max-w-full object-contain',
-              privacyMode && 'scale-[1.01] blur-md',
+              privacyMode && PRIVATE_FULL_IMAGE_CLASS,
               holdDisplay ? 'opacity-100' : 'opacity-0'
             )}
             draggable={false}
@@ -1806,7 +1809,7 @@ function FullImageGallery({
             alt={privacyMode ? 'Hidden image' : thumbnailLabel(item)}
             className={cn(
               'absolute max-h-full max-w-full object-contain',
-              privacyMode && 'scale-[1.01] blur-md',
+              privacyMode && PRIVATE_FULL_IMAGE_CLASS,
               frontReadyImageId === activeDisplay.imageId ? 'opacity-100' : 'opacity-0'
             )}
             draggable={false}
@@ -1821,6 +1824,7 @@ function FullImageGallery({
             />
           </div>
         )}
+        {privacyMode && <PrivacyImageNoise className="z-10 rounded-lg" />}
         {status === 'error' && (
           <Empty className="min-h-80 flex-1 border-0 bg-transparent">
             <EmptyHeader>
@@ -1911,7 +1915,7 @@ function GalleryStrip({
                 transform: `translateX(${virtualItem.start}px)`
               }}
               className={cn(
-                'shrink-0 overflow-hidden rounded-md border bg-card focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50',
+                'relative shrink-0 overflow-hidden rounded-md border bg-card focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50',
                 selected && 'border-primary ring-2 ring-ring/40'
               )}
               onClick={() => onSelect(stripItem)}
@@ -1924,9 +1928,13 @@ function GalleryStrip({
                   stripItem.mimeType
                 )}
                 alt=""
-                className={cn('size-full object-cover', privacyMode && 'scale-105 blur-md')}
+                className={cn(
+                  'size-full object-cover',
+                  privacyMode && PRIVATE_THUMBNAIL_IMAGE_CLASS
+                )}
                 draggable={false}
               />
+              {privacyMode && <PrivacyImageNoise />}
             </button>
           )
         })}
@@ -1946,6 +1954,20 @@ function GalleryLoading(): React.JSX.Element {
         </div>
       ))}
     </div>
+  )
+}
+
+function PrivacyImageNoise({ className }: { className?: string }): React.JSX.Element {
+  return (
+    <span
+      aria-hidden
+      className={cn(
+        'pointer-events-none absolute inset-0 bg-background/25 opacity-95 mix-blend-overlay backdrop-blur-[2px]',
+        '[background-image:radial-gradient(circle_at_15%_20%,rgba(255,255,255,0.36)_0_1px,transparent_1.3px),radial-gradient(circle_at_70%_65%,rgba(0,0,0,0.28)_0_1px,transparent_1.4px),linear-gradient(135deg,rgba(255,255,255,0.16),rgba(0,0,0,0.18))]',
+        '[background-size:7px_7px,11px_11px,100%_100%]',
+        className
+      )}
+    />
   )
 }
 

@@ -61,7 +61,7 @@ export function VaultShell(): React.JSX.Element {
   const isWindows = platform === 'win32'
 
   return (
-    <div className="flex h-svh min-w-0 overflow-hidden bg-sidebar">
+    <div className="flex h-svh min-w-0 flex-col overflow-hidden bg-sidebar">
       <header
         className={cn(
           'app-drag-region flex h-12 shrink-0 select-none items-center border-b border-sidebar-border bg-[oklch(0.96_0_0)] text-sidebar-foreground dark:bg-[oklch(0.12_0_0)]'

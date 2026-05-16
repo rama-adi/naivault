@@ -22,6 +22,8 @@ import type {
   ImageMetadataRequest,
   InsertImageRequest,
   InsertImageResponse,
+  MigrateVaultSchemaRequest,
+  MigrateVaultSchemaResponse,
   ImportPreview,
   ImportPreviewRequest,
   ImportImageFileRequest,
@@ -86,6 +88,14 @@ export function registerNaiVaultIpcHandlers(
   )
   ipcMain.handle(naivaultIpcChannels.getSession, () =>
     asResult<[], VaultSession | null>(service.getSession.bind(service), [])
+  )
+  ipcMain.handle(
+    naivaultIpcChannels.migrateVaultSchema,
+    (_event, request: MigrateVaultSchemaRequest) =>
+      asResult<[MigrateVaultSchemaRequest], MigrateVaultSchemaResponse>(
+        service.migrateVaultSchema.bind(service),
+        [request]
+      )
   )
   ipcMain.handle(naivaultIpcChannels.loadThumbnailPage, (_event, request: ThumbnailPageRequest) =>
     asResult<[ThumbnailPageRequest], ThumbnailPage>(service.loadThumbnailPage.bind(service), [

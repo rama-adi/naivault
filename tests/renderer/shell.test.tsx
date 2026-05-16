@@ -6,7 +6,12 @@ import * as React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../../src/renderer/src/App'
 import { defaultVaultPath } from '../../src/renderer/src/lib/session-utils'
-import { NaiVaultApiError, type Category, type NaiVaultApi, type VaultSession } from '../../src/shared'
+import {
+  NaiVaultApiError,
+  type Category,
+  type NaiVaultApi,
+  type VaultSession
+} from '../../src/shared'
 
 const activeSession: VaultSession = {
   id: 'session-1',
@@ -37,6 +42,10 @@ function installNaiVaultApi(overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
     openVault: vi.fn<NaiVaultApi['openVault']>(async () => activeSession),
     closeVault: vi.fn<NaiVaultApi['closeVault']>(async () => ({ closed: true })),
     getSession: vi.fn<NaiVaultApi['getSession']>(async () => null),
+    migrateVaultSchema: vi.fn<NaiVaultApi['migrateVaultSchema']>(async () => ({
+      schemaVersion: 2,
+      migrated: true
+    })),
     loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () => ({
       items: [],
       limit: 50,
@@ -302,6 +311,10 @@ describe('renderer shell category sidebar', () => {
     const categories = deferred<Category[]>()
     renderApp('/items', {
       getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
+      migrateVaultSchema: vi.fn<NaiVaultApi['migrateVaultSchema']>(async () => ({
+        schemaVersion: 2,
+        migrated: true
+      })),
       loadCategories: vi.fn<NaiVaultApi['loadCategories']>(() => categories.promise)
     })
 
@@ -315,6 +328,10 @@ describe('renderer shell category sidebar', () => {
   it('shows category errors', async () => {
     renderApp('/items', {
       getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
+      migrateVaultSchema: vi.fn<NaiVaultApi['migrateVaultSchema']>(async () => ({
+        schemaVersion: 2,
+        migrated: true
+      })),
       loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => {
         throw new Error('category load failed')
       })
@@ -326,6 +343,10 @@ describe('renderer shell category sidebar', () => {
   it('renders dynamic category links and counts', async () => {
     renderApp('/items', {
       getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
+      migrateVaultSchema: vi.fn<NaiVaultApi['migrateVaultSchema']>(async () => ({
+        schemaVersion: 2,
+        migrated: true
+      })),
       loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => [
         { id: 'landscapes', title: 'Landscapes', imageCount: 12 },
         { id: 'portraits', title: 'Portraits', imageCount: 3 }
@@ -347,6 +368,10 @@ describe('renderer shell lock flow', () => {
     const user = userEvent.setup()
     const api = renderApp('/settings', {
       getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
+      migrateVaultSchema: vi.fn<NaiVaultApi['migrateVaultSchema']>(async () => ({
+        schemaVersion: 2,
+        migrated: true
+      })),
       loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => [
         { id: 'landscapes', title: 'Landscapes', imageCount: 12 }
       ])

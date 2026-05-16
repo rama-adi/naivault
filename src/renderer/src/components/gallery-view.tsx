@@ -2096,6 +2096,7 @@ function InspectorPanel({
           <InspectorCard title="Captions">
             <CaptionGroup label="Generic Tags" captions={item.captions} type="generic" />
             <CaptionGroup label="Character Tags" captions={item.captions} type="chara" />
+            <CaptionGroup label="Undesired Content" captions={item.captions} type="undesired" />
           </InspectorCard>
           <InspectorCard title="Categories">
             <div className="flex flex-wrap gap-1">
@@ -2147,9 +2148,27 @@ function InspectorPanel({
               <div className="flex flex-col gap-3">
                 <MetadataBlock label="Prompt" value={metadata.prompt} />
                 <MetadataBlock
-                  label="Negative prompt"
-                  value={metadata.negativePrompt ?? metadata.uc}
+                  label="Undesired content"
+                  value={metadata.undesiredContent ?? metadata.negativePrompt ?? metadata.uc}
                 />
+                {metadata.characterPrompts && metadata.characterPrompts.length > 0 && (
+                  <div className="flex flex-col gap-2">
+                    <p className="text-xs font-medium text-sidebar-foreground/70">Characters</p>
+                    {metadata.characterPrompts.map((character) => (
+                      <div
+                        key={character.index}
+                        className="flex flex-col gap-1 rounded-md border border-sidebar-border bg-sidebar/60 p-2"
+                      >
+                        <p className="text-xs font-medium">Character {character.index + 1}</p>
+                        <MetadataBlock label="Tags" value={character.prompt} />
+                        <MetadataBlock
+                          label="Undesired content"
+                          value={character.undesiredContent}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                )}
                 <div className="grid grid-cols-2 gap-2 text-xs">
                   <MetadataValue label="Seed" value={metadata.seed} />
                   <MetadataValue label="Steps" value={metadata.steps} />

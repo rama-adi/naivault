@@ -2,6 +2,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::StoreError;
 
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+
 pub fn initialize_schema(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(
         "
@@ -48,6 +50,11 @@ pub fn initialize_schema(conn: &Connection) -> Result<(), StoreError> {
             image_id TEXT NOT NULL REFERENCES images(id) ON DELETE CASCADE,
             category_id TEXT NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
             PRIMARY KEY (image_id, category_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS image_metadata (
+            image_id TEXT PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+            metadata_json BLOB NOT NULL
         );
         ",
     )?;
@@ -160,4 +167,22 @@ pub fn read_fixed_meta<const LEN: usize>(
     let mut out = [0_u8; LEN];
     out.copy_from_slice(&bytes);
     Ok(out)
+}
+
+pub fn read_schema_version(conn: &Connection) -> Result<u32, StoreError> {
+    let Some(bytes) = get_meta(conn, "schema_version")? else {
+        return Ok(1);
+    };
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| StoreError::InvalidMetadata("schema_version utf8"))?;
+    text.parse::<u32>()
+        .map_err(|_| StoreError::InvalidMetadata("schema_version parse"))
+}
+
+pub fn write_current_schema_version(conn: &Connection) -> Result<(), StoreError> {
+    set_meta(
+        conn,
+        "schema_version",
+        CURRENT_SCHEMA_VERSION.to_string().as_bytes(),
+    )
 }

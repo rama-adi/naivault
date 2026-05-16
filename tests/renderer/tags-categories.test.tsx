@@ -40,6 +40,10 @@ function installNaiVaultApi(overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
     openVault: vi.fn<NaiVaultApi['openVault']>(async () => activeSession),
     closeVault: vi.fn<NaiVaultApi['closeVault']>(async () => ({ closed: true })),
     getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
+    migrateVaultSchema: vi.fn<NaiVaultApi['migrateVaultSchema']>(async () => ({
+      schemaVersion: 2,
+      migrated: true
+    })),
     loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () => ({
       items: [thumbnail(0), thumbnail(1)],
       limit: 200,

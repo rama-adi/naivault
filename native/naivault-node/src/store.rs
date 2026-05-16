@@ -1,4 +1,4 @@
-use rusqlite::{Connection, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -10,9 +10,13 @@ use crate::crypto::{
 };
 use crate::error::StoreError;
 use crate::metadata::{
-    CommentMetadata, ImageInput, extract_base_caption, extract_chara_payload, split_caption_tokens,
+    CommentMetadata, ImageInput, extract_base_caption, extract_chara_payload,
+    extract_undesired_content, split_caption_tokens,
 };
-use crate::schema::{get_meta, initialize_schema, read_fixed_meta, read_u32_meta, set_meta};
+use crate::schema::{
+    CURRENT_SCHEMA_VERSION, get_meta, initialize_schema, read_fixed_meta, read_schema_version,
+    read_u32_meta, set_meta, write_current_schema_version,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockMode {
@@ -77,8 +81,6 @@ pub struct CategoryRecord {
 #[derive(Debug, Clone, Serialize)]
 pub struct ThumbnailRecord {
     pub id: String,
-    pub base_caption: String,
-    pub charas_caption: String,
     pub thumbnail: Vec<u8>,
     pub created_at: i64,
     pub captions: Vec<CaptionRecord>,
@@ -94,6 +96,7 @@ pub struct ThumbnailPage {
 
 const MAX_THUMBNAIL_PAGE_SIZE: usize = 1000;
 const IN_QUERY_CHUNK_SIZE: usize = 300;
+const METADATA_COMPRESSION_LEVEL: i32 = 1;
 
 impl VaultStore {
     pub fn create(
@@ -119,6 +122,7 @@ impl VaultStore {
         initialize_schema(&conn)?;
         let vault_key = new_vault_key();
 
+        write_current_schema_version(&conn)?;
         set_meta(&conn, "lock_mode", lock_mode.as_str().as_bytes())?;
         match lock_mode {
             LockMode::Open => {
@@ -195,6 +199,49 @@ impl VaultStore {
         Ok(Self { conn, vault_key })
     }
 
+    pub fn schema_version(&self) -> Result<u32, StoreError> {
+        read_schema_version(&self.conn)
+    }
+
+    pub fn needs_schema_migration(&self) -> Result<bool, StoreError> {
+        Ok(self.schema_version()? < CURRENT_SCHEMA_VERSION)
+    }
+
+    pub fn migrate_to_v2(&self) -> Result<u32, StoreError> {
+        if self.schema_version()? >= CURRENT_SCHEMA_VERSION {
+            return Ok(CURRENT_SCHEMA_VERSION);
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT id, base_caption, charas_caption
+             FROM images
+             WHERE id NOT IN (SELECT image_id FROM image_metadata)",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let base_encrypted: Vec<u8> = row.get(1)?;
+            let charas_encrypted: Vec<u8> = row.get(2)?;
+            Ok((id, base_encrypted, charas_encrypted))
+        })?;
+
+        let mut backfill = Vec::new();
+        for row in rows {
+            let (id, base_encrypted, charas_encrypted) = row?;
+            let base_caption = self.decrypt_string(&base_encrypted)?;
+            let charas_caption = self.decrypt_string(&charas_encrypted)?;
+            let metadata_json = legacy_metadata_json(&base_caption, &charas_caption)?;
+            backfill.push((id, metadata_json));
+        }
+        drop(stmt);
+
+        for (id, metadata_json) in backfill {
+            self.store_metadata_json(&id, &metadata_json)?;
+        }
+
+        write_current_schema_version(&self.conn)?;
+        Ok(CURRENT_SCHEMA_VERSION)
+    }
+
     pub fn insert_image(&self, input: ImageInput<'_>) -> Result<String, StoreError> {
         let parsed: CommentMetadata = serde_json::from_str(input.metadata_comment_json)?;
         let image_id = match input.id {
@@ -207,6 +254,7 @@ impl VaultStore {
             .unwrap_or_else(unix_timestamp_now);
 
         let base_caption = extract_base_caption(&parsed);
+        let undesired_content = extract_undesired_content(&parsed);
         let char_payload = extract_chara_payload(&parsed);
         let char_payload_json = serde_json::to_string(&char_payload)?;
 
@@ -215,6 +263,7 @@ impl VaultStore {
         let encrypted_image = self.encrypt_bytes(input.image_bytes)?;
         let encrypted_thumbnail = self.encrypt_bytes(input.thumbnail_bytes)?;
 
+        let tx = self.conn.unchecked_transaction()?;
         self.conn.execute(
             "INSERT INTO images (id, base_caption, charas_caption, type, image, thumbnail, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -228,6 +277,7 @@ impl VaultStore {
                 created_at
             ],
         )?;
+        self.store_metadata_json(&image_id, input.metadata_comment_json)?;
 
         for token in split_caption_tokens(&base_caption) {
             let caption_id = self.find_or_create_caption(&token, "generic")?;
@@ -249,7 +299,51 @@ impl VaultStore {
             }
         }
 
+        for token in split_caption_tokens(&undesired_content) {
+            let caption_id = self.find_or_create_caption(&token, "undesired")?;
+            self.conn.execute(
+                "INSERT OR IGNORE INTO image_captions (image_id, caption_id, chara_idx)
+                 VALUES (?1, ?2, NULL)",
+                params![image_id, caption_id],
+            )?;
+        }
+
+        for (idx, row) in char_payload.iter().enumerate() {
+            if let Some(undesired) = row.undesired_content.as_ref() {
+                for token in split_caption_tokens(undesired) {
+                    let caption_id = self.find_or_create_caption(&token, "chara_undesired")?;
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO image_captions (image_id, caption_id, chara_idx)
+                         VALUES (?1, ?2, ?3)",
+                        params![image_id, caption_id, idx as i64],
+                    )?;
+                }
+            }
+        }
+
+        tx.commit()?;
         Ok(image_id)
+    }
+
+    pub fn load_image_metadata_json(&self, image_id: &str) -> Result<Option<String>, StoreError> {
+        let encrypted: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT metadata_json FROM image_metadata WHERE image_id = ?1",
+                params![image_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let Some(encrypted) = encrypted else {
+            return Ok(None);
+        };
+        let compressed = self.decrypt_bytes(&encrypted)?;
+        let json = zstd::decode_all(compressed.as_slice())
+            .map_err(|_| StoreError::InvalidMetadata("metadata decompress"))?;
+        String::from_utf8(json)
+            .map(Some)
+            .map_err(|_| StoreError::InvalidMetadata("utf8 decode"))
     }
 
     pub fn update_thumbnail(
@@ -337,36 +431,21 @@ impl VaultStore {
         let total = total_i64.max(0) as usize;
 
         let mut stmt = self.conn.prepare(
-            "SELECT id, base_caption, charas_caption, thumbnail, created_at
+            "SELECT id, thumbnail, created_at
              FROM images
              ORDER BY created_at DESC, id DESC
              LIMIT ?1 OFFSET ?2",
         )?;
         let rows = stmt.query_map(params![limit as i64, offset as i64], |row| {
             let id: String = row.get(0)?;
-            let base_encrypted: Vec<u8> = row.get(1)?;
-            let charas_encrypted: Vec<u8> = row.get(2)?;
-            let thumbnail_encrypted: Vec<u8> = row.get(3)?;
-            let created_at: i64 = row.get(4)?;
-            Ok((
-                id,
-                base_encrypted,
-                charas_encrypted,
-                thumbnail_encrypted,
-                created_at,
-            ))
+            let thumbnail_encrypted: Vec<u8> = row.get(1)?;
+            let created_at: i64 = row.get(2)?;
+            Ok((id, thumbnail_encrypted, created_at))
         })?;
 
         let mut rows_out = Vec::new();
         for row in rows {
-            let (id, base_encrypted, charas_encrypted, thumbnail_encrypted, created_at) = row?;
-            rows_out.push((
-                id,
-                base_encrypted,
-                charas_encrypted,
-                thumbnail_encrypted,
-                created_at,
-            ));
+            rows_out.push(row?);
         }
 
         self.build_thumbnail_page(rows_out, total, offset)
@@ -389,7 +468,7 @@ impl VaultStore {
         let total = total_i64.max(0) as usize;
 
         let mut stmt = self.conn.prepare(
-            "SELECT i.id, i.base_caption, i.charas_caption, i.thumbnail, i.created_at
+            "SELECT i.id, i.thumbnail, i.created_at
              FROM images i
              INNER JOIN category_images ci ON ci.image_id = i.id
              WHERE ci.category_id = ?1
@@ -398,29 +477,14 @@ impl VaultStore {
         )?;
         let rows = stmt.query_map(params![category_id, limit as i64, offset as i64], |row| {
             let id: String = row.get(0)?;
-            let base_encrypted: Vec<u8> = row.get(1)?;
-            let charas_encrypted: Vec<u8> = row.get(2)?;
-            let thumbnail_encrypted: Vec<u8> = row.get(3)?;
-            let created_at: i64 = row.get(4)?;
-            Ok((
-                id,
-                base_encrypted,
-                charas_encrypted,
-                thumbnail_encrypted,
-                created_at,
-            ))
+            let thumbnail_encrypted: Vec<u8> = row.get(1)?;
+            let created_at: i64 = row.get(2)?;
+            Ok((id, thumbnail_encrypted, created_at))
         })?;
 
         let mut rows_out = Vec::new();
         for row in rows {
-            let (id, base_encrypted, charas_encrypted, thumbnail_encrypted, created_at) = row?;
-            rows_out.push((
-                id,
-                base_encrypted,
-                charas_encrypted,
-                thumbnail_encrypted,
-                created_at,
-            ));
+            rows_out.push(row?);
         }
 
         self.build_thumbnail_page(rows_out, total, offset)
@@ -493,28 +557,24 @@ impl VaultStore {
 
     fn build_thumbnail_page(
         &self,
-        rows: Vec<(String, Vec<u8>, Vec<u8>, Vec<u8>, i64)>,
+        rows: Vec<(String, Vec<u8>, i64)>,
         total: usize,
         offset: usize,
     ) -> Result<ThumbnailPage, StoreError> {
         let image_ids = rows
             .iter()
-            .map(|(id, _, _, _, _)| id.clone())
+            .map(|(id, _, _)| id.clone())
             .collect::<Vec<_>>();
         let mut captions_by_image = self.load_captions_for_images(&image_ids)?;
         let mut categories_by_image = self.load_categories_for_images(&image_ids)?;
 
         let mut items = Vec::with_capacity(rows.len());
-        for (id, base_encrypted, charas_encrypted, thumbnail_encrypted, created_at) in rows {
-            let base_caption = self.decrypt_string(&base_encrypted)?;
-            let charas_caption = self.decrypt_string(&charas_encrypted)?;
+        for (id, thumbnail_encrypted, created_at) in rows {
             let thumbnail = self.decrypt_bytes(&thumbnail_encrypted)?;
             let captions = captions_by_image.remove(&id).unwrap_or_default();
             let categories = categories_by_image.remove(&id).unwrap_or_default();
             items.push(ThumbnailRecord {
                 id,
-                base_caption,
-                charas_caption,
                 thumbnail,
                 created_at,
                 captions,
@@ -678,6 +738,24 @@ impl VaultStore {
     fn decrypt_bytes(&self, cipher: &[u8]) -> Result<Vec<u8>, StoreError> {
         decrypt_with_key(&self.vault_key, cipher)
     }
+
+    fn store_metadata_json(
+        &self,
+        image_id: &str,
+        metadata_json: &str,
+    ) -> Result<(), StoreError> {
+        let compressed = zstd::encode_all(metadata_json.as_bytes(), METADATA_COMPRESSION_LEVEL)
+            .map_err(|_| StoreError::InvalidMetadata("metadata compress"))?;
+        let encrypted = self.encrypt_bytes(&compressed)?;
+        self.conn.execute(
+            "INSERT INTO image_metadata (image_id, metadata_json)
+             VALUES (?1, ?2)
+             ON CONFLICT(image_id) DO UPDATE SET
+                metadata_json = excluded.metadata_json",
+            params![image_id, encrypted],
+        )?;
+        Ok(())
+    }
 }
 
 fn unix_timestamp_now() -> i64 {
@@ -685,6 +763,45 @@ fn unix_timestamp_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+fn legacy_metadata_json(base_caption: &str, charas_caption: &str) -> Result<String, StoreError> {
+    let charas = serde_json::from_str::<Vec<crate::metadata::CharaCaptionPayload>>(charas_caption)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|row| {
+            serde_json::json!({
+                "char_caption": row.captions,
+                "centers": row.centers.unwrap_or_else(|| serde_json::json!([{ "x": 0.5, "y": 0.5 }]))
+            })
+        })
+        .collect::<Vec<_>>();
+
+    Ok(serde_json::to_string(&serde_json::json!({
+        "prompt": base_caption,
+        "v4_prompt": {
+            "caption": {
+                "base_caption": base_caption,
+                "char_captions": charas
+            },
+            "use_coords": false,
+            "use_order": true,
+            "legacy_uc": false
+        },
+        "v4_negative_prompt": {
+            "caption": {
+                "base_caption": "",
+                "char_captions": []
+            },
+            "use_coords": false,
+            "use_order": false,
+            "legacy_uc": false
+        },
+        "naivault_backfill": {
+            "source_schema_version": 1,
+            "lossy": true
+        }
+    }))?)
 }
 
 #[cfg(test)]
@@ -702,6 +819,44 @@ mod tests {
                         { "char_caption": "sword, blue sky" }
                     ]
                 }
+            }
+        })
+        .to_string()
+    }
+
+    fn sample_v2_metadata() -> String {
+        serde_json::json!({
+            "prompt": "2boys, park, ice cream cart",
+            "uc": "blurry, lowres",
+            "steps": 23,
+            "height": 1216,
+            "width": 832,
+            "scale": 5,
+            "seed": 1799647653_u64,
+            "sampler": "k_euler_ancestral",
+            "v4_prompt": {
+                "caption": {
+                    "base_caption": "2boys, park, ice cream cart",
+                    "char_captions": [
+                        { "char_caption": "kagamine len, mutual#hand holding", "centers": [{ "x": 0.5, "y": 0.5 }] },
+                        { "char_caption": "kaito (vocaloid), holding ice cream, mutual#hand holding", "centers": [{ "x": 0.7, "y": 0.5 }] }
+                    ]
+                },
+                "use_coords": false,
+                "use_order": true,
+                "legacy_uc": false
+            },
+            "v4_negative_prompt": {
+                "caption": {
+                    "base_caption": "blurry, lowres",
+                    "char_captions": [
+                        { "char_caption": "bad hands", "centers": [{ "x": 0.5, "y": 0.5 }] },
+                        { "char_caption": "melted ice cream", "centers": [{ "x": 0.7, "y": 0.5 }] }
+                    ]
+                },
+                "use_coords": false,
+                "use_order": false,
+                "legacy_uc": false
             }
         })
         .to_string()
@@ -735,6 +890,97 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM image_captions", [], |row| row.get(0))
             .expect("count links");
         assert_eq!(links_count, 7);
+    }
+
+    #[test]
+    fn stores_v2_metadata_compactly_and_loads_only_on_request() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+        let metadata = sample_v2_metadata();
+
+        store
+            .insert_image(ImageInput {
+                id: Some("v2-img"),
+                metadata_comment_json: &metadata,
+                image_type: "image/png",
+                image_bytes: b"image",
+                thumbnail_bytes: b"thumb",
+                created_at: Some(100),
+            })
+            .expect("insert v2 image");
+
+        assert_eq!(store.schema_version().expect("schema version"), 2);
+        let metadata_len: i64 = store
+            .conn
+            .query_row(
+                "SELECT length(metadata_json) FROM image_metadata WHERE image_id = 'v2-img'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("metadata length");
+        assert!(
+            metadata_len < metadata.len() as i64,
+            "compressed encrypted metadata should stay smaller than raw JSON"
+        );
+
+        let loaded = store
+            .load_image_metadata_json("v2-img")
+            .expect("load metadata")
+            .expect("metadata row");
+        assert_eq!(loaded, metadata);
+
+        let captions = store.load_captions().expect("captions");
+        assert!(
+            captions
+                .iter()
+                .any(|caption| caption.caption_type == "undesired")
+        );
+        assert!(
+            captions
+                .iter()
+                .any(|caption| caption.caption_type == "chara_undesired")
+        );
+    }
+
+    #[test]
+    fn migrates_v1_vaults_with_lossy_backfilled_metadata() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+        store
+            .insert_image(ImageInput {
+                id: Some("legacy-img"),
+                metadata_comment_json: &sample_metadata(),
+                image_type: "image/png",
+                image_bytes: b"image",
+                thumbnail_bytes: b"thumb",
+                created_at: Some(100),
+            })
+            .expect("insert image");
+        store
+            .conn
+            .execute("DELETE FROM image_metadata", [])
+            .expect("clear metadata");
+        store
+            .conn
+            .execute(
+                "DELETE FROM vault_metadata WHERE key = 'schema_version'",
+                [],
+            )
+            .expect("clear schema version");
+
+        assert_eq!(store.schema_version().expect("schema version"), 1);
+        assert!(store.needs_schema_migration().expect("needs migration"));
+        assert_eq!(store.migrate_to_v2().expect("migrate"), 2);
+        assert!(!store.needs_schema_migration().expect("needs migration"));
+
+        let loaded = store
+            .load_image_metadata_json("legacy-img")
+            .expect("load metadata")
+            .expect("metadata row");
+        let parsed: serde_json::Value = serde_json::from_str(&loaded).expect("json");
+        assert_eq!(parsed["prompt"], "A Cat,  Blue Sky,   soft light");
+        assert_eq!(parsed["naivault_backfill"]["source_schema_version"], 1);
+        assert_eq!(parsed["naivault_backfill"]["lossy"], true);
     }
 
     #[test]

@@ -4,10 +4,14 @@ export declare class NativeVaultStore {
   static createVault(vaultPath: string, lockMode: string, password?: string | undefined | null): NativeVaultStore
   static openVault(vaultPath: string, password?: string | undefined | null): NativeVaultStore
   close(): void
+  schemaVersion(): number
+  needsSchemaMigration(): boolean
+  migrateToV2(): number
   loadThumbnailPage(limit: number, offset: number, categoryId?: string | undefined | null): NativeThumbnailPage
   loadCaptions(): Array<NativeCaption>
   loadCategories(): Array<NativeCategory>
   loadFullImage(imageId: string): NativeFullImage
+  loadImageMetadata(imageId: string): string | null
   insertImage(imageId: string | undefined | null, metadataCommentJson: string, imageType: string, image: Buffer, thumbnail: Buffer, createdAt?: number | undefined | null): string
   updateThumbnail(imageId: string, thumbnail: Buffer): boolean
   deleteImage(imageId: string): boolean

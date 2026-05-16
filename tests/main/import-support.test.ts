@@ -6,13 +6,15 @@ import { Buffer } from 'node:buffer'
 import { describe, expect, it } from 'vitest'
 import {
   cleanupBulkIngestFolder,
+  attachNovelAiMetadataToPng,
   createBulkIngestFolder,
   extractNovelAiMetadataJson,
   generateThumbnailPayload,
   parseNovelAiMetadata,
   parsePng,
   previewImportFile,
-  scanBulkIngestFolder
+  scanBulkIngestFolder,
+  stripNovelAiMetadataFromPng
 } from '../../src/main/naivault/import-support'
 
 describe('import metadata parsing', () => {
@@ -47,6 +49,73 @@ describe('import metadata parsing', () => {
       sampler: 'k_euler',
       cfgScale: 6.5
     })
+  })
+
+  it('preserves NovelAI v4 per-character prompts and undesired content', () => {
+    const metadata = JSON.stringify({
+      prompt: '2boys, park, ice cream cart',
+      uc: 'blurry, lowres',
+      v4_prompt: {
+        caption: {
+          base_caption: '2boys, park, ice cream cart',
+          char_captions: [
+            {
+              char_caption: 'kagamine len, mutual#hand holding',
+              centers: [{ x: 0.5, y: 0.5 }]
+            },
+            {
+              char_caption: 'kaito (vocaloid), holding ice cream, mutual#hand holding',
+              centers: [{ x: 0.7, y: 0.5 }]
+            }
+          ]
+        },
+        use_coords: false,
+        use_order: true,
+        legacy_uc: false
+      },
+      v4_negative_prompt: {
+        caption: {
+          base_caption: 'blurry, lowres',
+          char_captions: [
+            { char_caption: 'bad hands', centers: [{ x: 0.5, y: 0.5 }] },
+            { char_caption: 'melted ice cream', centers: [{ x: 0.7, y: 0.5 }] }
+          ]
+        },
+        use_coords: false,
+        use_order: false,
+        legacy_uc: false
+      }
+    })
+
+    expect(parseNovelAiMetadata(metadata)).toMatchObject({
+      prompt: '2boys, park, ice cream cart',
+      undesiredContent: 'blurry, lowres',
+      characterPrompts: [
+        {
+          index: 0,
+          prompt: 'kagamine len, mutual#hand holding',
+          undesiredContent: 'bad hands'
+        },
+        {
+          index: 1,
+          prompt: 'kaito (vocaloid), holding ice cream, mutual#hand holding',
+          undesiredContent: 'melted ice cream'
+        }
+      ]
+    })
+  })
+
+  it('can strip and reattach PNG NovelAI metadata to avoid duplicate vault storage', () => {
+    const metadata = JSON.stringify({ prompt: 'compact storage', uc: 'low quality' })
+    const png = createPng({ width: 16, height: 16, text: { Comment: metadata } })
+
+    const stripped = stripNovelAiMetadataFromPng(png, metadata)
+    expect(stripped.byteLength).toBeLessThan(png.byteLength)
+    expect(extractNovelAiMetadataJson(parsePng(stripped).text)).toBeNull()
+
+    const restored = attachNovelAiMetadataToPng(stripped, metadata)
+    expect(extractNovelAiMetadataJson(parsePng(restored).text)).toBe(metadata)
+    expect(restored.byteLength).toBe(png.byteLength)
   })
 
   it('previews PNG description JSON and generates a deterministic thumbnail payload', async () => {

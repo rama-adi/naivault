@@ -3,6 +3,7 @@ import type { NaiVaultResult } from './errors'
 export const naivaultIpcChannels = {
   createVault: 'naivault:vault:create',
   openVault: 'naivault:vault:open',
+  migrateVaultSchema: 'naivault:vault:migrate-schema',
   closeVault: 'naivault:vault:close',
   getSession: 'naivault:session:get',
   loadThumbnailPage: 'naivault:thumbnails:page',
@@ -35,6 +36,8 @@ export interface VaultSession {
   vaultPath: string
   lockMode: VaultLockMode
   openedAt: string
+  schemaVersion?: number
+  needsMigration?: boolean
 }
 
 export interface CreateVaultRequest {
@@ -46,6 +49,15 @@ export interface CreateVaultRequest {
 export interface OpenVaultRequest {
   vaultPath: string
   password?: string
+}
+
+export interface MigrateVaultSchemaRequest {
+  sessionId: string
+}
+
+export interface MigrateVaultSchemaResponse {
+  schemaVersion: number
+  migrated: true
 }
 
 export interface SelectVaultPathResponse {
@@ -115,6 +127,7 @@ export interface ThumbnailPage {
 export interface FullImageRequest {
   sessionId: string
   imageId: string
+  includeMetadata?: boolean
 }
 
 export interface FullImage {
@@ -194,9 +207,11 @@ export interface AssignCategoryResponse {
 export interface NovelAIPromptCaption {
   charCaption?: string
   char_caption?: string
+  undesiredContent?: string
+  undesired_content?: string
   caption?: string
   base_caption?: string
-  centers?: number[]
+  centers?: unknown
   characters?: NovelAIPromptCaption[]
   charCaptions?: NovelAIPromptCaption[]
   char_captions?: NovelAIPromptCaption[]
@@ -212,6 +227,8 @@ export interface NovelAIMetadata {
   prompt?: string
   negativePrompt?: string
   uc?: string
+  undesiredContent?: string
+  characterPrompts?: NovelAICharacterPrompt[]
   seed?: number | string
   steps?: number
   width?: number
@@ -230,6 +247,13 @@ export interface NovelAIMetadata {
   loraClipWeights?: unknown[]
   version?: number | string
   extra: Record<string, unknown>
+}
+
+export interface NovelAICharacterPrompt {
+  index: number
+  prompt?: string
+  undesiredContent?: string
+  centers?: unknown
 }
 
 export interface ImportPreviewRequest {
@@ -308,6 +332,7 @@ export interface NaiVaultApi {
   openVault(request: OpenVaultRequest): Promise<VaultSession>
   closeVault(request?: CloseVaultRequest): Promise<CloseVaultResponse>
   getSession(): Promise<VaultSession | null>
+  migrateVaultSchema(request: MigrateVaultSchemaRequest): Promise<MigrateVaultSchemaResponse>
   loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage>
   loadCaptions(sessionId: string): Promise<Caption[]>
   loadCategories(sessionId: string): Promise<Category[]>

@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -164,6 +164,7 @@ describe('NaiVault local performance baseline harness', () => {
         status: 'unavailable',
         note: 'No Swift baseline was produced in T010 because NaiVaultSwift/** is outside this Worker scope.'
       },
+      storageAudit: await storageAudit(fixture),
       electronBaseline: {
         runner: 'vitest node performance.now',
         measurements
@@ -195,6 +196,17 @@ async function measure(
 async function writeResults(results: unknown): Promise<void> {
   await mkdir(dirname(artifactPath), { recursive: true })
   await writeFile(artifactPath, `${JSON.stringify(results, null, 2)}\n`)
+}
+
+async function storageAudit(fixture: LocalVaultFixture): Promise<{
+  vaultFileBytes: number
+  meanVaultBytesPerImage: number
+}> {
+  const vault = await stat(fixture.vaultPath)
+  return {
+    vaultFileBytes: vault.size,
+    meanVaultBytesPerImage: round(vault.size / fixture.imageIds.length)
+  }
 }
 
 function round(value: number): number {

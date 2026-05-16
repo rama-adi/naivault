@@ -32,6 +32,8 @@ import {
   type ImportImageFileResponse,
   type ImportPreview,
   type ImportPreviewRequest,
+  type MigrateVaultSchemaRequest,
+  type MigrateVaultSchemaResponse,
   type NaiVaultApi,
   type NaiVaultResult,
   type NovelAIMetadata,
@@ -65,6 +67,8 @@ export function createNaiVaultPreloadApi(invoke: Invoke): NaiVaultApi {
     closeVault: (request?: CloseVaultRequest) =>
       call<CloseVaultResponse>(naivaultIpcChannels.closeVault, request),
     getSession: () => call<VaultSession | null>(naivaultIpcChannels.getSession),
+    migrateVaultSchema: (request: MigrateVaultSchemaRequest) =>
+      call<MigrateVaultSchemaResponse>(naivaultIpcChannels.migrateVaultSchema, request),
     loadThumbnailPage: (request: ThumbnailPageRequest) =>
       call<ThumbnailPage>(naivaultIpcChannels.loadThumbnailPage, request),
     loadCaptions: (sessionId: string) =>

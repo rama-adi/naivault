@@ -4,8 +4,11 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { createNaiVaultError, type NaiVaultErrorCode } from '../../shared/errors'
 import {
+  attachNovelAiMetadataToPng,
   generateThumbnailPayload,
+  parseNovelAiMetadata,
   parsePng,
+  stripNovelAiMetadataFromPng,
   THUMBNAIL_MAX_BYTES,
   THUMBNAIL_MAX_EDGE
 } from './import-support'
@@ -29,6 +32,8 @@ import type {
   InsertImageResponse,
   ImportPreview,
   ImportPreviewRequest,
+  MigrateVaultSchemaRequest,
+  MigrateVaultSchemaResponse,
   NovelAIMetadata,
   OpenVaultRequest,
   ThumbnailPage,
@@ -40,6 +45,7 @@ export interface VaultBackend {
   createVault(request: CreateVaultRequest): Promise<VaultSession>
   openVault(request: OpenVaultRequest): Promise<VaultSession>
   closeVault(session: VaultSession): Promise<void>
+  migrateVaultSchema(request: MigrateVaultSchemaRequest): Promise<MigrateVaultSchemaResponse>
   loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage>
   loadCaptions(sessionId: string): Promise<Caption[]>
   loadCategories(sessionId: string): Promise<Category[]>
@@ -64,6 +70,10 @@ export class PlaceholderVaultBackend implements VaultBackend {
 
   async closeVault(): Promise<void> {
     return
+  }
+
+  async migrateVaultSchema(): Promise<MigrateVaultSchemaResponse> {
+    throw createNaiVaultError('not_implemented')
   }
 
   async loadThumbnailPage(): Promise<ThumbnailPage> {
@@ -113,10 +123,14 @@ export class PlaceholderVaultBackend implements VaultBackend {
 
 interface NativeVaultStore {
   close(): void
+  schemaVersion(): number
+  needsSchemaMigration(): boolean
+  migrateToV2(): number
   loadThumbnailPage(limit: number, offset: number, categoryId?: string): NativeThumbnailPage
   loadCaptions(): NativeCaption[]
   loadCategories(): NativeCategory[]
   loadFullImage(imageId: string): NativeFullImage
+  loadImageMetadata(imageId: string): string | undefined | null
   insertImage(
     imageId: string | undefined,
     metadataCommentJson: string,
@@ -249,7 +263,10 @@ export class NativeVaultBackend implements VaultBackend {
         request.password
       )
       this.stopLegacyThumbnailRepair()
-      return createSession(request.vaultPath, request.lockMode)
+      const session = createSession(request.vaultPath, request.lockMode)
+      session.schemaVersion = this.native.schemaVersion()
+      session.needsMigration = false
+      return session
     } catch (error) {
       throw mapNativeError(error)
     }
@@ -266,6 +283,8 @@ export class NativeVaultBackend implements VaultBackend {
         request.password
       )
       const session = createSession(request.vaultPath, request.password ? 'password' : 'open')
+      session.schemaVersion = this.native.schemaVersion()
+      session.needsMigration = this.native.needsSchemaMigration()
       this.scheduleLegacyThumbnailRepair()
       return session
     } catch (error) {
@@ -275,6 +294,15 @@ export class NativeVaultBackend implements VaultBackend {
 
   async closeVault(): Promise<void> {
     this.closeCurrent()
+  }
+
+  async migrateVaultSchema(): Promise<MigrateVaultSchemaResponse> {
+    try {
+      const schemaVersion = this.requireNative().migrateToV2()
+      return { schemaVersion, migrated: true }
+    } catch (error) {
+      throw mapNativeError(error)
+    }
   }
 
   async loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage> {
@@ -335,15 +363,22 @@ export class NativeVaultBackend implements VaultBackend {
   async loadFullImage(request: FullImageRequest): Promise<FullImage> {
     try {
       this.markFullImageUrgent()
-      const cached = this.fullImageCache.get(request.imageId)
+      const cached = request.includeMetadata ? null : this.fullImageCache.get(request.imageId)
       if (cached) return cached
       const full = this.requireNative().loadFullImage(request.imageId)
+      const metadataJson = request.includeMetadata
+        ? this.requireNative().loadImageMetadata(request.imageId)
+        : null
+      const data =
+        full.mimeType === 'image/png' && metadataJson
+          ? attachNovelAiMetadataToPng(toUint8Array(full.data), metadataJson)
+          : toUint8Array(full.data)
       const image = {
         imageId: full.imageId,
         mimeType: full.mimeType,
-        data: toUint8Array(full.data)
+        data
       }
-      this.fullImageCache.set(request.imageId, image)
+      if (!request.includeMetadata) this.fullImageCache.set(request.imageId, image)
       this.markFullImageUrgent()
       return image
     } catch (error) {
@@ -351,18 +386,31 @@ export class NativeVaultBackend implements VaultBackend {
     }
   }
 
-  async loadImageMetadata(): Promise<NovelAIMetadata | null> {
-    return null
+  async loadImageMetadata(request: ImageMetadataRequest): Promise<NovelAIMetadata | null> {
+    try {
+      const metadataJson = this.requireNative().loadImageMetadata(request.imageId)
+      return metadataJson ? parseNovelAiMetadata(metadataJson) : null
+    } catch (error) {
+      throw mapNativeError(error)
+    }
   }
 
   async insertImage(request: InsertImageRequest): Promise<InsertImageResponse> {
     try {
+      const image =
+        request.imageType === 'image/png'
+          ? stripNovelAiMetadataFromPng(request.image, request.metadataCommentJson)
+          : request.image
+      const thumbnail =
+        request.imageType === 'image/png'
+          ? stripNovelAiMetadataFromPng(request.thumbnail, request.metadataCommentJson)
+          : request.thumbnail
       const imageId = this.requireNative().insertImage(
         request.imageId,
         request.metadataCommentJson,
         request.imageType,
-        request.image,
-        request.thumbnail,
+        image,
+        thumbnail,
         request.createdAt
       )
       this.fullImageCache.delete(imageId)

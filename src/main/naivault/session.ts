@@ -14,6 +14,8 @@ import type {
   ImportPreviewRequest,
   ImportImageFileRequest,
   ImportImageFileResponse,
+  MigrateVaultSchemaRequest,
+  MigrateVaultSchemaResponse,
   NovelAIMetadata,
   OpenVaultRequest,
   AddCategoryRequest,
@@ -53,6 +55,19 @@ export class NaiVaultSessionService {
     await this.backend.closeVault(session)
     this.activeSession = null
     return { closed: true }
+  }
+
+  async migrateVaultSchema(
+    request: MigrateVaultSchemaRequest
+  ): Promise<MigrateVaultSchemaResponse> {
+    const session = this.requireActiveSession(request.sessionId)
+    const response = await this.backend.migrateVaultSchema(request)
+    this.activeSession = {
+      ...session,
+      schemaVersion: response.schemaVersion,
+      needsMigration: false
+    }
+    return response
   }
 
   getSession(): VaultSession | null {

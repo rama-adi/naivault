@@ -15,14 +15,22 @@ pub struct ImageInput<'a> {
 pub struct CharaCaptionPayload {
     pub chara_id: usize,
     pub captions: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undesired_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub centers: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CommentMetadata {
     #[serde(default)]
     pub prompt: Option<String>,
+    #[serde(default)]
+    pub uc: Option<String>,
     #[serde(default, alias = "v4_prompt")]
     pub prompt_structure: Option<PromptStructure>,
+    #[serde(default, alias = "v4_negative_prompt")]
+    pub negative_prompt_structure: Option<PromptStructure>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -43,6 +51,8 @@ pub struct PromptCaption {
 pub struct CharacterCaption {
     #[serde(default, rename = "char_caption")]
     pub char_caption: Option<String>,
+    #[serde(default)]
+    pub centers: Option<serde_json::Value>,
 }
 
 pub fn extract_base_caption(parsed: &CommentMetadata) -> String {
@@ -56,6 +66,12 @@ pub fn extract_base_caption(parsed: &CommentMetadata) -> String {
 }
 
 pub fn extract_chara_payload(parsed: &CommentMetadata) -> Vec<CharaCaptionPayload> {
+    let negative_rows = parsed
+        .negative_prompt_structure
+        .as_ref()
+        .and_then(|p| p.caption.as_ref())
+        .and_then(|c| c.char_captions.as_ref());
+
     parsed
         .prompt_structure
         .as_ref()
@@ -70,10 +86,25 @@ pub fn extract_chara_payload(parsed: &CommentMetadata) -> Vec<CharaCaptionPayloa
                         .map(|caption| CharaCaptionPayload {
                             chara_id: idx,
                             captions: caption.clone(),
+                            undesired_content: negative_rows
+                                .and_then(|negative| negative.get(idx))
+                                .and_then(|negative| negative.char_caption.clone())
+                                .filter(|value| !value.trim().is_empty()),
+                            centers: row.centers.clone(),
                         })
                 })
                 .collect()
         })
+        .unwrap_or_default()
+}
+
+pub fn extract_undesired_content(parsed: &CommentMetadata) -> String {
+    parsed
+        .negative_prompt_structure
+        .as_ref()
+        .and_then(|p| p.caption.as_ref())
+        .and_then(|c| c.base_caption.clone())
+        .or(parsed.uc.clone())
         .unwrap_or_default()
 }
 

@@ -187,13 +187,20 @@ export async function readImportImageForInsert(filePath: string): Promise<{
 export function parseNovelAiMetadata(commentJson: string): NovelAIMetadata {
   const parsed = JSON.parse(commentJson) as Record<string, unknown>
   const camel = camelizeKeys(parsed) as Record<string, unknown>
-  const negativePrompt = stringValue(camel['negativePrompt']) ?? stringValue(camel['uc'])
+  const promptStructure = objectValue(camel['promptStructure']) ?? objectValue(camel['v4Prompt'])
+  const negativePromptStructure =
+    objectValue(camel['negativePromptStructure']) ?? objectValue(camel['v4NegativePrompt'])
+  const undesiredContent =
+    baseCaptionFromStructure(negativePromptStructure) ?? stringValue(camel['uc'])
+  const negativePrompt = stringValue(camel['negativePrompt']) ?? undesiredContent
   const cfgScale = numberValue(camel['cfgScale']) ?? numberValue(camel['scale'])
 
   return {
     prompt: stringValue(camel['prompt']),
     negativePrompt,
     uc: stringValue(camel['uc']),
+    undesiredContent,
+    characterPrompts: characterPromptsFromStructures(promptStructure, negativePromptStructure),
     seed: numberValue(camel['seed']) ?? stringValue(camel['seed']),
     steps: numberValue(camel['steps']),
     width: numberValue(camel['width']),
@@ -203,7 +210,7 @@ export function parseNovelAiMetadata(commentJson: string): NovelAIMetadata {
     cfgScale,
     requestType: stringValue(camel['requestType']),
     signedHash: stringValue(camel['signedHash']),
-    promptStructure: objectValue(camel['promptStructure']) as NovelAIMetadata['promptStructure'],
+    promptStructure: promptStructure as NovelAIMetadata['promptStructure'],
     referenceInformationExtractedMultiple: arrayValue(
       camel['referenceInformationExtractedMultiple']
     ),
@@ -286,6 +293,38 @@ export function extractNovelAiMetadataJson(text: Map<string, string>): string | 
     }
   }
   return null
+}
+
+export function stripNovelAiMetadataFromPng(image: Uint8Array, metadataJson: string): Uint8Array {
+  return rewritePngTextChunks(image, (type, data) => {
+    if (!isPngTextChunk(type)) return data
+    const entry = pngTextEntry(type, data)
+    if (!entry) return data
+    if (entry.value.trim() !== metadataJson.trim()) return data
+    return null
+  })
+}
+
+export function attachNovelAiMetadataToPng(image: Uint8Array, metadataJson: string): Uint8Array {
+  try {
+    const existing = extractNovelAiMetadataJson(parsePng(image).text)
+    if (existing?.trim() === metadataJson.trim()) return image
+  } catch {
+    return image
+  }
+
+  const commentChunk = pngChunk(
+    'tEXt',
+    Buffer.concat([
+      Buffer.from('Comment', 'latin1'),
+      Buffer.from([0]),
+      Buffer.from(metadataJson, 'utf8')
+    ])
+  )
+  return rewritePngTextChunks(image, (type, data) => {
+    if (type !== 'IEND') return data
+    return Buffer.concat([commentChunk, pngChunk('IEND', data)])
+  })
 }
 
 export async function generateThumbnailPayload(
@@ -457,6 +496,87 @@ function parseInternationalText(data: Buffer): { keyword: string; value: string 
   return { keyword: data.toString('latin1', 0, keywordEnd), value }
 }
 
+function rewritePngTextChunks(
+  image: Uint8Array,
+  visitor: (type: string, data: Buffer) => Buffer | null
+): Uint8Array {
+  const bytes = Buffer.from(image.buffer, image.byteOffset, image.byteLength)
+  if (
+    bytes.length < PNG_SIGNATURE.length ||
+    !bytes.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)
+  ) {
+    return image
+  }
+
+  const chunks: Buffer[] = [PNG_SIGNATURE]
+  let offset = PNG_SIGNATURE.length
+  while (offset + 12 <= bytes.length) {
+    const length = bytes.readUInt32BE(offset)
+    const type = bytes.toString('latin1', offset + 4, offset + 8)
+    const dataStart = offset + 8
+    const dataEnd = dataStart + length
+    if (dataEnd + 4 > bytes.length) return image
+    const data = bytes.subarray(dataStart, dataEnd)
+    const next = visitor(type, data)
+    if (next) {
+      if (type === 'IEND' && next.length > data.length) {
+        chunks.push(next)
+      } else {
+        chunks.push(pngChunk(type, next))
+      }
+    }
+    offset = dataEnd + 4
+    if (type === 'IEND') break
+  }
+
+  return toUint8Array(Buffer.concat(chunks))
+}
+
+function isPngTextChunk(type: string): boolean {
+  return type === 'tEXt' || type === 'zTXt' || type === 'iTXt'
+}
+
+function pngTextEntry(type: string, data: Buffer): { keyword: string; value: string } | null {
+  if (type === 'tEXt') {
+    const separator = data.indexOf(0)
+    if (separator <= 0) return null
+    return {
+      keyword: data.toString('latin1', 0, separator),
+      value: data.toString('utf8', separator + 1)
+    }
+  }
+  if (type === 'zTXt') {
+    const separator = data.indexOf(0)
+    if (separator <= 0 || data[separator + 1] !== 0) return null
+    return {
+      keyword: data.toString('latin1', 0, separator),
+      value: inflateSync(data.subarray(separator + 2)).toString('utf8')
+    }
+  }
+  if (type === 'iTXt') return parseInternationalText(data)
+  return null
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const typeBuffer = Buffer.from(type, 'latin1')
+  const length = Buffer.alloc(4)
+  length.writeUInt32BE(data.length, 0)
+  const crc = Buffer.alloc(4)
+  crc.writeUInt32BE(crc32(Buffer.concat([typeBuffer, data])), 0)
+  return Buffer.concat([length, typeBuffer, data, crc])
+}
+
+function crc32(bytes: Buffer): number {
+  let crc = 0xffffffff
+  for (const byte of bytes) {
+    crc ^= byte
+    for (let bit = 0; bit < 8; bit += 1) {
+      crc = crc & 1 ? 0xedb88320 ^ (crc >>> 1) : crc >>> 1
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+
 function looksLikeJsonObject(value: string): boolean {
   return value.startsWith('{') && value.endsWith('}')
 }
@@ -486,6 +606,44 @@ function captionsFromMetadata(metadata: NovelAIMetadata): Caption[] {
   }
 
   return captions
+}
+
+function baseCaptionFromStructure(
+  structure: Record<string, unknown> | undefined
+): string | undefined {
+  const caption = objectValue(structure?.['caption'])
+  return stringValue(caption?.['baseCaption']) ?? stringValue(caption?.['base_caption'])
+}
+
+function characterPromptsFromStructures(
+  promptStructure: Record<string, unknown> | undefined,
+  negativePromptStructure: Record<string, unknown> | undefined
+): NovelAIMetadata['characterPrompts'] {
+  const promptCharacters = characterRowsFromStructure(promptStructure)
+  const negativeCharacters = characterRowsFromStructure(negativePromptStructure)
+  return promptCharacters.map((character, index) => ({
+    index,
+    prompt: stringValue(character['charCaption']) ?? stringValue(character['char_caption']),
+    undesiredContent:
+      stringValue(negativeCharacters[index]?.['charCaption']) ??
+      stringValue(negativeCharacters[index]?.['char_caption']),
+    centers: character['centers']
+  }))
+}
+
+function characterRowsFromStructure(
+  structure: Record<string, unknown> | undefined
+): Record<string, unknown>[] {
+  const caption = objectValue(structure?.['caption'])
+  const rows =
+    arrayValue(caption?.['charCaptions']) ??
+    arrayValue(caption?.['char_captions']) ??
+    arrayValue(caption?.['characters'])
+  return rows?.filter(isRecord) ?? []
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
 function createCaption(type: string, text: string): Caption {

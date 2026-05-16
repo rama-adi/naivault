@@ -7,6 +7,7 @@ import { deflateSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 import { NativeVaultBackend } from '../../src/main/naivault/backend'
 import {
+  extractNovelAiMetadataJson,
   parsePng,
   THUMBNAIL_MAX_BYTES,
   THUMBNAIL_MAX_EDGE
@@ -22,6 +23,36 @@ function metadata(baseCaption = 'cat, blue sky', charCaption = 'white dress'): s
         base_caption: baseCaption,
         char_captions: [{ char_caption: charCaption }]
       }
+    }
+  })
+}
+
+function v2Metadata(): string {
+  return JSON.stringify({
+    prompt: '2boys, park, ice cream cart',
+    uc: 'blurry, lowres',
+    seed: 1799647653,
+    steps: 23,
+    v4_prompt: {
+      caption: {
+        base_caption: '2boys, park, ice cream cart',
+        char_captions: [
+          { char_caption: 'kagamine len, mutual#hand holding' },
+          { char_caption: 'kaito (vocaloid), holding ice cream, mutual#hand holding' }
+        ]
+      },
+      use_coords: false,
+      use_order: true,
+      legacy_uc: false
+    },
+    v4_negative_prompt: {
+      caption: {
+        base_caption: 'blurry, lowres',
+        char_captions: [{ char_caption: '' }, { char_caption: 'melted ice cream' }]
+      },
+      use_coords: false,
+      use_order: false,
+      legacy_uc: false
     }
   })
 }
@@ -60,6 +91,7 @@ describe('NativeVaultBackend temp vault slice', () => {
     const vaultPath = await tempVaultPath()
     const backend = new NativeVaultBackend()
     const session = await backend.createVault({ vaultPath, lockMode: 'open' })
+    expect(session).toMatchObject({ schemaVersion: 2, needsMigration: false })
 
     const inserted = await backend.insertImage({
       sessionId: session.id,
@@ -122,6 +154,79 @@ describe('NativeVaultBackend temp vault slice', () => {
     ).resolves.toMatchObject({
       total: 0
     })
+  })
+
+  it('loads v2 NovelAI metadata on demand without flattening character prompts', async () => {
+    const vaultPath = await tempVaultPath()
+    const backend = new NativeVaultBackend()
+    const session = await backend.createVault({ vaultPath, lockMode: 'open' })
+
+    await backend.insertImage({
+      sessionId: session.id,
+      imageId: 'v2-metadata',
+      metadataCommentJson: v2Metadata(),
+      imageType: 'image/png',
+      image: new Uint8Array([1, 2, 3, 4]),
+      thumbnail: new Uint8Array([9, 8, 7]),
+      createdAt: 10
+    })
+
+    await expect(
+      backend.loadImageMetadata({ sessionId: session.id, imageId: 'v2-metadata' })
+    ).resolves.toMatchObject({
+      prompt: '2boys, park, ice cream cart',
+      undesiredContent: 'blurry, lowres',
+      characterPrompts: [
+        {
+          index: 0,
+          prompt: 'kagamine len, mutual#hand holding'
+        },
+        {
+          index: 1,
+          prompt: 'kaito (vocaloid), holding ice cream, mutual#hand holding',
+          undesiredContent: 'melted ice cream'
+        }
+      ]
+    })
+
+    const page = await backend.loadThumbnailPage({ sessionId: session.id, limit: 1 })
+    expect(page.items[0]?.captions.some((caption) => caption.type === 'undesired')).toBe(true)
+  })
+
+  it('keeps full-image preview loads metadata-free unless explicitly requested', async () => {
+    const vaultPath = await tempVaultPath()
+    const backend = new NativeVaultBackend()
+    const session = await backend.createVault({ vaultPath, lockMode: 'open' })
+    const metadataJson = v2Metadata()
+    const png = createPngWithComment(metadataJson)
+
+    await backend.insertImage({
+      sessionId: session.id,
+      imageId: 'preview-fast-path',
+      metadataCommentJson: metadataJson,
+      imageType: 'image/png',
+      image: png,
+      thumbnail: png,
+      createdAt: 10
+    })
+
+    const page = await backend.loadThumbnailPage({ sessionId: session.id, limit: 1 })
+    expect(
+      extractNovelAiMetadataJson(parsePng(page.items[0]?.thumbnail ?? new Uint8Array()).text)
+    ).toBeNull()
+
+    const preview = await backend.loadFullImage({
+      sessionId: session.id,
+      imageId: 'preview-fast-path'
+    })
+    expect(extractNovelAiMetadataJson(parsePng(preview.data).text)).toBeNull()
+
+    const withMetadata = await backend.loadFullImage({
+      sessionId: session.id,
+      imageId: 'preview-fast-path',
+      includeMetadata: true
+    })
+    expect(extractNovelAiMetadataJson(parsePng(withMetadata.data).text)).toBe(metadataJson)
   })
 
   it('filters tag details and sorts across the full native result set before pagination', async () => {
@@ -241,6 +346,23 @@ function createNoisyPng(width: number, height: number): Uint8Array {
     signature,
     chunk('IHDR', ihdr),
     chunk('IDAT', deflateSync(pixels)),
+    chunk('IEND', Buffer.alloc(0))
+  ])
+}
+
+function createPngWithComment(comment: string): Uint8Array {
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(1, 0)
+  ihdr.writeUInt32BE(1, 4)
+  ihdr[8] = 8
+  ihdr[9] = 2
+
+  return Buffer.concat([
+    signature,
+    chunk('IHDR', ihdr),
+    chunk('tEXt', Buffer.from(`Comment\0${comment}`, 'utf8')),
+    chunk('IDAT', deflateSync(Buffer.from([0, 0, 0, 0]))),
     chunk('IEND', Buffer.alloc(0))
   ])
 }

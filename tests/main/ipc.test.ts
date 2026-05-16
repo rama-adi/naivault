@@ -52,6 +52,7 @@ function createBackend(session: VaultSession): VaultBackend {
     createVault: vi.fn(async (): Promise<VaultSession> => session),
     openVault: vi.fn(async (): Promise<VaultSession> => session),
     closeVault: vi.fn(async (): Promise<void> => undefined),
+    migrateVaultSchema: vi.fn(async () => ({ schemaVersion: 2, migrated: true })),
     loadThumbnailPage: vi.fn(async (): Promise<ThumbnailPage> => {
       return { items: [], limit: 50, offset: 0 }
     }),

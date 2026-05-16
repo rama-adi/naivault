@@ -62,6 +62,21 @@ impl NativeVaultStore {
     }
 
     #[napi]
+    pub fn schema_version(&self) -> Result<u32> {
+        self.with_store(|store| store.schema_version())
+    }
+
+    #[napi]
+    pub fn needs_schema_migration(&self) -> Result<bool> {
+        self.with_store(|store| store.needs_schema_migration())
+    }
+
+    #[napi]
+    pub fn migrate_to_v2(&self) -> Result<u32> {
+        self.with_store(|store| store.migrate_to_v2())
+    }
+
+    #[napi]
     pub fn load_thumbnail_page(
         &self,
         limit: u32,
@@ -142,6 +157,11 @@ impl NativeVaultStore {
             mime_type,
             data: Buffer::from(data),
         })
+    }
+
+    #[napi]
+    pub fn load_image_metadata(&self, image_id: String) -> Result<Option<String>> {
+        self.with_store(|store| store.load_image_metadata_json(&image_id))
     }
 
     #[napi]

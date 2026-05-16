@@ -32,8 +32,9 @@ interface SessionContextValue {
   categories: Category[]
   categoriesStatus: 'idle' | 'loading' | 'ready' | 'error'
   categoriesError: string | null
-  createVault: (request: CreateVaultFormState) => Promise<void>
-  openVault: (request: OpenVaultFormState) => Promise<void>
+  createVault: (request: CreateVaultFormState) => Promise<VaultSession>
+  openVault: (request: OpenVaultFormState) => Promise<VaultSession>
+  migrateVaultSchema: () => Promise<void>
   lockVault: () => Promise<void>
   reloadCategories: () => Promise<void>
 }
@@ -123,24 +124,26 @@ export function SessionProvider({ children }: { children: ReactNode }): React.JS
   }, [reloadCategories, session, status])
 
   const createVault = useCallback(
-    async (request: CreateVaultFormState): Promise<void> => {
+    async (request: CreateVaultFormState): Promise<VaultSession> => {
       const nextSession = await window.naivault.createVault({
         vaultPath: normalizeVaultPath(request.vaultPath),
         lockMode: request.lockMode,
         password: request.lockMode === 'password' ? request.password : undefined
       })
       activateSession(nextSession)
+      return nextSession
     },
     [activateSession]
   )
 
   const openVault = useCallback(
-    async (request: OpenVaultFormState): Promise<void> => {
+    async (request: OpenVaultFormState): Promise<VaultSession> => {
       const nextSession = await window.naivault.openVault({
         vaultPath: normalizeVaultPath(request.vaultPath),
         password: request.lockMode === 'password' ? request.password : undefined
       })
       activateSession(nextSession)
+      return nextSession
     },
     [activateSession]
   )
@@ -152,6 +155,20 @@ export function SessionProvider({ children }: { children: ReactNode }): React.JS
     await window.naivault.closeVault(currentSessionId ? { sessionId: currentSessionId } : undefined)
   }, [clearSensitiveState, session])
 
+  const migrateVaultSchema = useCallback(async (): Promise<void> => {
+    if (!session) return
+    const response = await window.naivault.migrateVaultSchema({ sessionId: session.id })
+    setSession((current) =>
+      current
+        ? {
+            ...current,
+            schemaVersion: response.schemaVersion,
+            needsMigration: false
+          }
+        : current
+    )
+  }, [session])
+
   const value = useMemo<SessionContextValue>(
     () => ({
       status,
@@ -161,6 +178,7 @@ export function SessionProvider({ children }: { children: ReactNode }): React.JS
       categoriesError,
       createVault,
       openVault,
+      migrateVaultSchema,
       lockVault,
       reloadCategories
     }),
@@ -170,6 +188,7 @@ export function SessionProvider({ children }: { children: ReactNode }): React.JS
       categoriesStatus,
       createVault,
       lockVault,
+      migrateVaultSchema,
       openVault,
       reloadCategories,
       session,

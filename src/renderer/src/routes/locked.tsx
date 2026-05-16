@@ -102,7 +102,7 @@ interface RecentPasswordState {
 }
 
 export function LockedSplash(): React.JSX.Element {
-  const { openVault } = useVaultSession()
+  const { openVault, migrateVaultSchema } = useVaultSession()
   const navigate = useNavigate()
   const [showWelcome, setShowWelcome] = useState(() => {
     if (typeof window === 'undefined') return false
@@ -119,6 +119,27 @@ export function LockedSplash(): React.JSX.Element {
     vaultPath: null
   })
   const [pendingRecentPath, setPendingRecentPath] = useState<string | null>(null)
+  const [migrationPromptOpen, setMigrationPromptOpen] = useState(false)
+  const [migrationBusy, setMigrationBusy] = useState(false)
+
+  const continueAfterOpen = (needsMigration?: boolean): void => {
+    if (needsMigration) {
+      setMigrationPromptOpen(true)
+      return
+    }
+    navigate('/items', { replace: true })
+  }
+
+  const handleMigrationDecision = async (migrate: boolean): Promise<void> => {
+    setMigrationBusy(true)
+    try {
+      if (migrate) await migrateVaultSchema()
+      setMigrationPromptOpen(false)
+      navigate('/items', { replace: true })
+    } finally {
+      setMigrationBusy(false)
+    }
+  }
 
   const dismissWelcome = (): void => {
     try {
@@ -141,8 +162,8 @@ export function LockedSplash(): React.JSX.Element {
     if (pendingRecentPath) return
     setPendingRecentPath(vaultPath)
     try {
-      await openVault({ vaultPath, lockMode: 'open', password: '' })
-      navigate('/items', { replace: true })
+      const session = await openVault({ vaultPath, lockMode: 'open', password: '' })
+      continueAfterOpen(session.needsMigration)
     } catch (nextError) {
       if (isMissingPasswordError(nextError)) {
         setRecentPasswordState({ open: true, vaultPath })
@@ -183,10 +204,7 @@ export function LockedSplash(): React.JSX.Element {
             onClick={() => setCreateOpen(true)}
           />
         </div>
-        <RecentVaultsList
-          onSelect={handleRecentSelect}
-          pendingVaultPath={pendingRecentPath}
-        />
+        <RecentVaultsList onSelect={handleRecentSelect} pendingVaultPath={pendingRecentPath} />
       </section>
       <OpenVaultDialog
         open={openState.open}
@@ -194,14 +212,42 @@ export function LockedSplash(): React.JSX.Element {
         initialVaultPath={openState.vaultPath}
         initialRequirePassword={openState.requirePassword}
         initialError={openState.error ?? null}
+        onOpened={continueAfterOpen}
       />
       <RecentVaultPasswordDialog
         open={recentPasswordState.open}
         vaultPath={recentPasswordState.vaultPath}
         onOpenChange={handleRecentPasswordChange}
+        onOpened={continueAfterOpen}
       />
       <CreateVaultDialog open={createOpen} onOpenChange={setCreateOpen} />
       <WelcomeDialog open={showWelcome} onClose={dismissWelcome} />
+      <AlertDialog open={migrationPromptOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Upgrade vault metadata storage?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This v1 vault can stay open as-is. Upgrading writes schema_version 2 and creates
+              compact encrypted metadata records so future imports preserve per-character tags and
+              undesired content.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel
+              disabled={migrationBusy}
+              onClick={() => void handleMigrationDecision(false)}
+            >
+              Keep v1
+            </AlertDialogCancel>
+            <AlertDialogAction
+              disabled={migrationBusy}
+              onClick={() => void handleMigrationDecision(true)}
+            >
+              {migrationBusy ? 'Upgrading...' : 'Upgrade to v2'}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </main>
   )
 }
@@ -387,23 +433,27 @@ function WelcomeDialog({
 function RecentVaultPasswordDialog({
   open,
   vaultPath,
-  onOpenChange
+  onOpenChange,
+  onOpened
 }: {
   open: boolean
   vaultPath: string | null
   onOpenChange: (open: boolean) => void
+  onOpened: (needsMigration?: boolean) => void
 }): React.JSX.Element {
   const { openVault } = useVaultSession()
-  const navigate = useNavigate()
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
     if (!open) return
-    setPassword('')
-    setError(null)
-    setBusy(false)
+    const resetTimer = window.setTimeout(() => {
+      setPassword('')
+      setError(null)
+      setBusy(false)
+    }, 0)
+    return () => window.clearTimeout(resetTimer)
   }, [open])
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
@@ -412,9 +462,9 @@ function RecentVaultPasswordDialog({
     setBusy(true)
     setError(null)
     try {
-      await openVault({ vaultPath, lockMode: 'password', password })
+      const session = await openVault({ vaultPath, lockMode: 'password', password })
       onOpenChange(false)
-      navigate('/items', { replace: true })
+      onOpened(session.needsMigration)
     } catch (nextError) {
       setError(errorMessage(nextError))
       setPassword('')
@@ -472,21 +522,20 @@ function OpenVaultDialog({
   onOpenChange,
   initialVaultPath,
   initialRequirePassword,
-  initialError
+  initialError,
+  onOpened
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   initialVaultPath?: string
   initialRequirePassword?: boolean
   initialError?: string | null
+  onOpened: (needsMigration?: boolean) => void
 }): React.JSX.Element {
   const { openVault } = useVaultSession()
-  const navigate = useNavigate()
   const [vaultPath, setVaultPath] = useState<string>(initialVaultPath ?? defaultVaultPath)
   const [password, setPassword] = useState('')
-  const [requirePassword, setRequirePassword] = useState<boolean>(
-    initialRequirePassword ?? false
-  )
+  const [requirePassword, setRequirePassword] = useState<boolean>(initialRequirePassword ?? false)
   const [busy, setBusy] = useState(false)
   const [selectingPath, setSelectingPath] = useState(false)
   const [error, setError] = useState<string | null>(initialError ?? null)
@@ -494,13 +543,16 @@ function OpenVaultDialog({
 
   useEffect(() => {
     if (!open) return
-    setVaultPath(initialVaultPath ?? defaultVaultPath)
-    setPassword('')
-    setRequirePassword(initialRequirePassword ?? false)
-    setError(initialError ?? null)
-    setSelectedFileName(null)
-    setBusy(false)
-    setSelectingPath(false)
+    const resetTimer = window.setTimeout(() => {
+      setVaultPath(initialVaultPath ?? defaultVaultPath)
+      setPassword('')
+      setRequirePassword(initialRequirePassword ?? false)
+      setError(initialError ?? null)
+      setSelectedFileName(null)
+      setBusy(false)
+      setSelectingPath(false)
+    }, 0)
+    return () => window.clearTimeout(resetTimer)
   }, [open, initialVaultPath, initialRequirePassword, initialError])
 
   async function handleSelectPath(): Promise<void> {
@@ -524,13 +576,13 @@ function OpenVaultDialog({
     setBusy(true)
     setError(null)
     try {
-      await openVault({
+      const session = await openVault({
         vaultPath,
         lockMode: requirePassword ? 'password' : 'open',
         password: requirePassword ? password : ''
       })
       onOpenChange(false)
-      navigate('/items', { replace: true })
+      onOpened(session.needsMigration)
     } catch (nextError) {
       if (!requirePassword && isMissingPasswordError(nextError)) {
         setRequirePassword(true)
@@ -639,11 +691,14 @@ function CreateVaultDialog({
 
   useEffect(() => {
     if (!open) return
-    setFormState({ vaultPath: defaultVaultPath, lockMode: 'open', password: '' })
-    setError(null)
-    setSelectedFileName(null)
-    setBusy(false)
-    setSelectingPath(false)
+    const resetTimer = window.setTimeout(() => {
+      setFormState({ vaultPath: defaultVaultPath, lockMode: 'open', password: '' })
+      setError(null)
+      setSelectedFileName(null)
+      setBusy(false)
+      setSelectingPath(false)
+    }, 0)
+    return () => window.clearTimeout(resetTimer)
   }, [open])
 
   async function handleSelectPath(): Promise<void> {
@@ -729,9 +784,7 @@ function CreateVaultDialog({
               onLockModeChange={(lockMode) =>
                 setFormState((current) => ({ ...current, lockMode, password: '' }))
               }
-              onPasswordChange={(password) =>
-                setFormState((current) => ({ ...current, password }))
-              }
+              onPasswordChange={(password) => setFormState((current) => ({ ...current, password }))}
             />
             {error && <FieldError>{error}</FieldError>}
           </FieldGroup>

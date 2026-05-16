@@ -4,6 +4,7 @@ export const naivaultIpcChannels = {
   createVault: 'naivault:vault:create',
   openVault: 'naivault:vault:open',
   migrateVaultSchema: 'naivault:vault:migrate-schema',
+  migrateVaultSchemaProgress: 'naivault:vault:migrate-schema:progress',
   closeVault: 'naivault:vault:close',
   getSession: 'naivault:session:get',
   loadThumbnailPage: 'naivault:thumbnails:page',
@@ -61,6 +62,25 @@ export interface MigrateVaultSchemaResponse {
   schemaVersion: number
   backcompatTarget: number | null
   migrated: true
+}
+
+export type MigrationProgressState = 'running' | 'completed' | 'error'
+
+export type MigrationWorkId =
+  | 'prepare'
+  | 'open_worker'
+  | 'backfill_metadata'
+  | 'compatibility'
+  | 'reopen_vault'
+
+export interface MigrationProgressEvent {
+  sessionId: string
+  state: MigrationProgressState
+  workId: MigrationWorkId
+  label: string
+  detail?: string
+  progress: number
+  completedWorkIds: MigrationWorkId[]
 }
 
 export interface SelectVaultPathResponse {
@@ -336,6 +356,7 @@ export interface NaiVaultApi {
   closeVault(request?: CloseVaultRequest): Promise<CloseVaultResponse>
   getSession(): Promise<VaultSession | null>
   migrateVaultSchema(request: MigrateVaultSchemaRequest): Promise<MigrateVaultSchemaResponse>
+  onMigrationProgress(listener: (event: MigrationProgressEvent) => void): () => void
   loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage>
   loadCaptions(sessionId: string): Promise<Caption[]>
   loadCategories(sessionId: string): Promise<Category[]>

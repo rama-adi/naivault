@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, type IpcRenderer } from 'electron'
+import { contextBridge, ipcRenderer, type IpcRenderer, type IpcRendererEvent } from 'electron'
 import { electronAPI } from '@electron-toolkit/preload'
 import {
   NaiVaultApiError,
@@ -34,6 +34,7 @@ import {
   type ImportPreviewRequest,
   type MigrateVaultSchemaRequest,
   type MigrateVaultSchemaResponse,
+  type MigrationProgressEvent,
   type NaiVaultApi,
   type NaiVaultResult,
   type NovelAIMetadata,
@@ -69,6 +70,13 @@ export function createNaiVaultPreloadApi(invoke: Invoke): NaiVaultApi {
     getSession: () => call<VaultSession | null>(naivaultIpcChannels.getSession),
     migrateVaultSchema: (request: MigrateVaultSchemaRequest) =>
       call<MigrateVaultSchemaResponse>(naivaultIpcChannels.migrateVaultSchema, request),
+    onMigrationProgress: (listener: (event: MigrationProgressEvent) => void) => {
+      const handler = (_event: IpcRendererEvent, progress: MigrationProgressEvent): void =>
+        listener(progress)
+      ipcRenderer.on(naivaultIpcChannels.migrateVaultSchemaProgress, handler)
+      return () =>
+        ipcRenderer.removeListener(naivaultIpcChannels.migrateVaultSchemaProgress, handler)
+    },
     loadThumbnailPage: (request: ThumbnailPageRequest) =>
       call<ThumbnailPage>(naivaultIpcChannels.loadThumbnailPage, request),
     loadCaptions: (sessionId: string) =>

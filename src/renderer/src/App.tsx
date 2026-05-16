@@ -4,12 +4,9 @@ import { Toaster } from './components/ui/sonner'
 import { TooltipProvider } from './components/ui/tooltip'
 import { BulkIngestPage } from './routes/bulk-ingest'
 import { ManageCategoriesPage } from './routes/categories'
-import {
-  AllItemsPage,
-  CategoryGalleryPage,
-  UncategorizedGalleryPage
-} from './routes/gallery'
+import { AllItemsPage, CategoryGalleryPage, UncategorizedGalleryPage } from './routes/gallery'
 import { LockedRoute, LockedSplash } from './routes/locked'
+import { MigrationPage } from './routes/migration'
 import { SessionProvider } from './routes/session'
 import { SettingsPage } from './routes/settings'
 import { UnlockedRoute, VaultShell } from './routes/shell'
@@ -26,6 +23,7 @@ function App(): React.JSX.Element {
                 <Route index element={<LockedSplash />} />
               </Route>
               <Route path="/" element={<UnlockedRoute />}>
+                <Route path="migration" element={<MigrationPage />} />
                 <Route element={<VaultShell />}>
                   <Route path="items" element={<AllItemsPage />} />
                   <Route path="bulk-ingest" element={<BulkIngestPage />} />

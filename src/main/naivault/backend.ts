@@ -2,6 +2,7 @@ import { createRequire } from 'node:module'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { Worker } from 'node:worker_threads'
 import { createNaiVaultError, type NaiVaultErrorCode } from '../../shared/errors'
 import {
   attachNovelAiMetadataToPng,
@@ -34,6 +35,8 @@ import type {
   ImportPreviewRequest,
   MigrateVaultSchemaRequest,
   MigrateVaultSchemaResponse,
+  MigrationProgressEvent,
+  MigrationWorkId,
   NovelAIMetadata,
   OpenVaultRequest,
   ThumbnailPage,
@@ -45,7 +48,10 @@ export interface VaultBackend {
   createVault(request: CreateVaultRequest): Promise<VaultSession>
   openVault(request: OpenVaultRequest): Promise<VaultSession>
   closeVault(session: VaultSession): Promise<void>
-  migrateVaultSchema(request: MigrateVaultSchemaRequest): Promise<MigrateVaultSchemaResponse>
+  migrateVaultSchema(
+    request: MigrateVaultSchemaRequest,
+    onProgress?: (event: MigrationProgressEvent) => void
+  ): Promise<MigrateVaultSchemaResponse>
   loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage>
   loadCaptions(sessionId: string): Promise<Caption[]>
   loadCategories(sessionId: string): Promise<Category[]>
@@ -127,6 +133,7 @@ interface NativeVaultStore {
   needsSchemaMigration(): boolean
   backcompatTarget(): number | null
   migrateToV2(backcompatTarget?: number | null): number
+  migrateToV2Batch(backcompatTarget: number | null | undefined, limit: number): NativeMigrationBatch
   loadThumbnailPage(limit: number, offset: number, categoryId?: string): NativeThumbnailPage
   loadCaptions(): NativeCaption[]
   loadCategories(): NativeCategory[]
@@ -181,6 +188,28 @@ interface NativeThumbnailPage {
   nextOffset?: number
 }
 
+interface NativeMigrationBatch {
+  schemaVersion: number
+  processed: number
+  remaining: number
+  total: number
+  finalized: boolean
+}
+
+type WorkerProgressMessage =
+  | { kind: 'opened' }
+  | ({
+      kind: 'batch'
+    } & NativeMigrationBatch)
+
+interface WorkerMigrationRequest {
+  vaultPath: string
+  password?: string
+  backcompatTarget: number | null
+  batchSize: number
+  nativeModuleCandidates: string[]
+}
+
 interface NativeFullImage {
   imageId: string
   mimeType: string
@@ -194,17 +223,12 @@ const LEGACY_THUMBNAIL_THRESHOLD_BYTES = THUMBNAIL_MAX_BYTES
 const LEGACY_THUMBNAIL_REPAIR_PAGE_SIZE = 8
 const LEGACY_THUMBNAIL_REPAIR_DELAY_MS = 75
 const FULL_IMAGE_URGENT_WINDOW_MS = 1000
+const MIGRATION_BATCH_SIZE = 256
 
 const requireNative = createRequire(import.meta.url)
 
 export function loadNativeModule(): NativeModule {
-  const configuredPath = process.env['NAIVAULT_NATIVE_MODULE']
-  const candidates = configuredPath
-    ? [configuredPath]
-    : [
-        join(process.cwd(), 'native/naivault-node'),
-        ...packagedNativeModuleCandidates(process.resourcesPath)
-      ]
+  const candidates = nativeModuleCandidates()
   const errors: unknown[] = []
 
   for (const modulePath of candidates) {
@@ -219,6 +243,16 @@ export function loadNativeModule(): NativeModule {
     `Unable to load NaiVault native module from ${candidates.join(', ')}. ` +
       `Run "pnpm native:build" before tests or app startup. ${formatLoadErrors(errors)}`
   )
+}
+
+function nativeModuleCandidates(): string[] {
+  const configuredPath = process.env['NAIVAULT_NATIVE_MODULE']
+  return configuredPath
+    ? [configuredPath]
+    : [
+        join(process.cwd(), 'native/naivault-node'),
+        ...packagedNativeModuleCandidates(process.resourcesPath)
+      ]
 }
 
 function packagedNativeModuleCandidates(resourcesPath: string | undefined): string[] {
@@ -236,8 +270,73 @@ function formatLoadErrors(errors: unknown[]): string {
     .join(' | ')
 }
 
+function migrateVaultInWorker(
+  request: WorkerMigrationRequest,
+  onProgress: (message: WorkerProgressMessage) => void
+): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(migrationWorkerSource(), {
+      eval: true,
+      workerData: request
+    })
+
+    worker.on(
+      'message',
+      (message: WorkerProgressMessage | { kind: 'done'; schemaVersion: number }) => {
+        if (message.kind === 'done') {
+          resolve(message.schemaVersion)
+          return
+        }
+        onProgress(message)
+      }
+    )
+    worker.on('error', reject)
+    worker.on('exit', (code) => {
+      if (code !== 0) reject(new Error(`Migration worker exited with code ${code}`))
+    })
+  })
+}
+
+function migrationWorkerSource(): string {
+  return `
+    const { parentPort, workerData } = require('node:worker_threads')
+
+    function loadNativeModule(candidates) {
+      const errors = []
+      for (const candidate of candidates) {
+        try {
+          return require(candidate)
+        } catch (error) {
+          errors.push(error && error.message ? error.message : String(error))
+        }
+      }
+      throw new Error('Unable to load NaiVault native module in migration worker: ' + errors.join(' | '))
+    }
+
+    const native = loadNativeModule(workerData.nativeModuleCandidates)
+    const store = native.NativeVaultStore.openVault(workerData.vaultPath, workerData.password)
+    parentPort.postMessage({ kind: 'opened' })
+
+    try {
+      let lastBatch
+      do {
+        lastBatch = store.migrateToV2Batch(workerData.backcompatTarget, workerData.batchSize)
+        parentPort.postMessage({ kind: 'batch', ...lastBatch })
+      } while (!lastBatch.finalized)
+      store.close()
+      parentPort.postMessage({ kind: 'done', schemaVersion: lastBatch.schemaVersion })
+    } catch (error) {
+      try { store.close() } catch {}
+      throw error
+    }
+  `
+}
+
 export class NativeVaultBackend implements VaultBackend {
   private native: NativeVaultStore | null = null
+  private vaultPath: string | null = null
+  private lockMode: VaultSession['lockMode'] | null = null
+  private password: string | undefined
   private legacyRepairGeneration = 0
   private fullImageUrgentUntil = 0
   private readonly fullImageCache = new BackendFullImageCache(
@@ -263,6 +362,9 @@ export class NativeVaultBackend implements VaultBackend {
         request.lockMode,
         request.password
       )
+      this.vaultPath = request.vaultPath
+      this.lockMode = request.lockMode
+      this.password = request.password
       this.stopLegacyThumbnailRepair()
       const session = createSession(request.vaultPath, request.lockMode)
       session.schemaVersion = this.native.schemaVersion()
@@ -284,6 +386,9 @@ export class NativeVaultBackend implements VaultBackend {
         request.vaultPath,
         request.password
       )
+      this.vaultPath = request.vaultPath
+      this.lockMode = request.password ? 'password' : 'open'
+      this.password = request.password
       const session = createSession(request.vaultPath, request.password ? 'password' : 'open')
       session.schemaVersion = this.native.schemaVersion()
       session.backcompatTarget = this.native.backcompatTarget()
@@ -300,13 +405,98 @@ export class NativeVaultBackend implements VaultBackend {
   }
 
   async migrateVaultSchema(
-    request: MigrateVaultSchemaRequest
+    request: MigrateVaultSchemaRequest,
+    onProgress?: (event: MigrationProgressEvent) => void
   ): Promise<MigrateVaultSchemaResponse> {
+    const vaultPath = this.vaultPath
+    const lockMode = this.lockMode
+    if (!vaultPath || !lockMode) throw createNaiVaultError('closed_session')
+
     try {
       const backcompatTarget = request.backcompatTarget
-      const schemaVersion = this.requireNative().migrateToV2(backcompatTarget)
+      const completedWorkIds = new Set<MigrationWorkId>()
+      const emit = (
+        workId: MigrationWorkId,
+        label: string,
+        progress: number,
+        detail?: string,
+        state: MigrationProgressEvent['state'] = 'running'
+      ): void => {
+        if (state === 'completed') completedWorkIds.add(workId)
+        onProgress?.({
+          sessionId: request.sessionId,
+          state,
+          workId,
+          label,
+          detail,
+          progress,
+          completedWorkIds: [...completedWorkIds]
+        })
+      }
+
+      emit('prepare', 'Preparing vault for migration', 0)
+      this.closeNativeHandle()
+      emit('prepare', 'Prepared vault for migration', 0, undefined, 'completed')
+      emit('open_worker', 'Opening migration worker', 0)
+
+      const schemaVersion = await migrateVaultInWorker(
+        {
+          vaultPath,
+          password: lockMode === 'password' ? this.password : undefined,
+          backcompatTarget,
+          batchSize: MIGRATION_BATCH_SIZE,
+          nativeModuleCandidates: nativeModuleCandidates()
+        },
+        (message) => {
+          if (message.kind === 'opened') {
+            emit('open_worker', 'Migration worker opened vault', 0, undefined, 'completed')
+          }
+          if (message.kind === 'batch') {
+            const progress =
+              message.total > 0 ? Math.round((message.processed / message.total) * 100) : 100
+            emit(
+              'backfill_metadata',
+              'Migrating image metadata',
+              progress,
+              `${message.processed.toLocaleString()} of ${message.total.toLocaleString()} images migrated`,
+              message.finalized ? 'completed' : 'running'
+            )
+            if (message.finalized) {
+              emit(
+                'compatibility',
+                backcompatTarget === null
+                  ? 'Discarded legacy v1 metadata'
+                  : 'Preserved v1 compatibility data',
+                100,
+                backcompatTarget === null
+                  ? 'Legacy v1 caption data was cleared and the vault was compacted.'
+                  : 'Legacy v1 caption data is still maintained for older builds.',
+                'completed'
+              )
+            }
+          }
+        }
+      )
+
+      emit('reopen_vault', 'Reopening migrated vault', 100)
+      this.native = this.nativeModule.NativeVaultStore.openVault(vaultPath, this.password)
+      this.vaultPath = vaultPath
+      this.lockMode = lockMode
+      this.clearRuntimeCaches()
+      emit('reopen_vault', 'Reopened migrated vault', 100, undefined, 'completed')
       return { schemaVersion, backcompatTarget, migrated: true }
     } catch (error) {
+      if (!this.native && vaultPath) {
+        try {
+          this.native = this.nativeModule.NativeVaultStore.openVault(vaultPath, this.password)
+          this.vaultPath = vaultPath
+          this.lockMode = lockMode
+        } catch {
+          this.vaultPath = null
+          this.lockMode = null
+          this.password = undefined
+        }
+      }
       throw mapNativeError(error)
     }
   }
@@ -473,9 +663,21 @@ export class NativeVaultBackend implements VaultBackend {
   private closeCurrent(): void {
     this.stopLegacyThumbnailRepair()
     this.fullImageCache.clear()
+    this.closeNativeHandle()
+    this.vaultPath = null
+    this.lockMode = null
+    this.password = undefined
+  }
+
+  private closeNativeHandle(): void {
     if (!this.native) return
     this.native.close()
     this.native = null
+  }
+
+  clearRuntimeCaches(): void {
+    this.stopLegacyThumbnailRepair()
+    this.fullImageCache.clear()
   }
 
   private markFullImageUrgent(): void {

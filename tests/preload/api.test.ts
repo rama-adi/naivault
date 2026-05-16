@@ -1,9 +1,15 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { NaiVaultResult, VaultSession } from '../../src/shared'
 
+const electronMocks = vi.hoisted(() => ({
+  on: vi.fn(),
+  removeListener: vi.fn(),
+  invoke: vi.fn()
+}))
+
 vi.mock('electron', () => ({
   contextBridge: { exposeInMainWorld: vi.fn() },
-  ipcRenderer: { invoke: vi.fn() }
+  ipcRenderer: electronMocks
 }))
 
 vi.mock('@electron-toolkit/preload', () => ({
@@ -87,6 +93,32 @@ describe('NaiVault preload API contract', () => {
     expect(invoke).toHaveBeenCalledWith('naivault:bulk:cleanup-folder', {
       folderPath: '/tmp/naivault-bulk-demo'
     })
+  })
+
+  it('subscribes to migration progress events and returns an unsubscribe handler', async () => {
+    const { createNaiVaultPreloadApi } = await import('../../src/preload/index')
+    const invoke = vi.fn(async (): Promise<NaiVaultResult<unknown>> => ({ ok: true, value: null }))
+    const api = createNaiVaultPreloadApi(invoke)
+    const listener = vi.fn()
+
+    const unsubscribe = api.onMigrationProgress(listener)
+
+    expect(electronMocks.on).toHaveBeenCalledWith(
+      'naivault:vault:migrate-schema:progress',
+      expect.any(Function)
+    )
+    const handler = electronMocks.on.mock.calls.at(-1)?.[1] as (
+      event: unknown,
+      progress: unknown
+    ) => void
+    handler({}, { sessionId: 'session-1', progress: 25 })
+    expect(listener).toHaveBeenCalledWith({ sessionId: 'session-1', progress: 25 })
+
+    unsubscribe()
+    expect(electronMocks.removeListener).toHaveBeenCalledWith(
+      'naivault:vault:migrate-schema:progress',
+      handler
+    )
   })
 
   it('throws NaiVaultApiError with normalized error details for failed results', async () => {

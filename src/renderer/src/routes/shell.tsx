@@ -12,24 +12,11 @@ import {
   UploadIcon,
   type LucideIcon
 } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { useMemo } from 'react'
 import { Navigate, NavLink, Outlet, useLocation, useMatch } from 'react-router-dom'
 import type { Category } from '../../../shared'
 import { InspectorSlot, InspectorSlotProvider } from '../components/inspector-slot'
 import { LockConfirmDialog } from '../components/lock-confirm-dialog'
-import {
-  AlertDialog,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle
-} from '../components/ui/alert-dialog'
-import { Button } from '../components/ui/button'
-import { Checkbox } from '../components/ui/checkbox'
-import { Label } from '../components/ui/label'
-import { Progress } from '../components/ui/progress'
 import {
   Sidebar,
   SidebarContent,
@@ -74,8 +61,7 @@ export function UnlockedRoute(): React.JSX.Element {
 }
 
 export function VaultShell(): React.JSX.Element {
-  const { session, categories, categoriesError, categoriesStatus, migrateVaultSchema } =
-    useVaultSession()
+  const { session, categories, categoriesError, categoriesStatus } = useVaultSession()
   const activeVaultName = vaultName(session?.vaultPath)
   const [privacyMode] = usePrivacyMode()
   const platform = usePlatform()
@@ -90,30 +76,7 @@ export function VaultShell(): React.JSX.Element {
       ),
     [galleryCache.items]
   )
-  const [migrationBusy, setMigrationBusy] = useState(false)
-  const [migrationDialogOpen, setMigrationDialogOpen] = useState(false)
-  const [migrationProgress, setMigrationProgress] = useState(0)
-  const [keepV1Backcompat, setKeepV1Backcompat] = useState(false)
   const canUpgradeMetadata = Boolean(session?.needsMigration)
-
-  const handleUpgradeClick = (): void => {
-    setMigrationProgress(0)
-    setKeepV1Backcompat(false)
-    setMigrationDialogOpen(true)
-  }
-
-  const handleMigrationUpgrade = async (): Promise<void> => {
-    if (!session) return
-    setMigrationBusy(true)
-    setMigrationProgress(35)
-    try {
-      await migrateVaultSchema(keepV1Backcompat ? 1 : null)
-      setMigrationProgress(100)
-      setMigrationDialogOpen(false)
-    } finally {
-      setMigrationBusy(false)
-    }
-  }
 
   return (
     <div className="flex h-svh min-w-0 flex-col overflow-hidden bg-sidebar">
@@ -251,13 +214,11 @@ export function VaultShell(): React.JSX.Element {
             <SidebarMenu>
               {canUpgradeMetadata && (
                 <SidebarMenuItem>
-                  <SidebarMenuButton
-                    variant="outline"
-                    tooltip="Upgrade metadata storage"
-                    onClick={handleUpgradeClick}
-                  >
-                    <ArrowUpCircleIcon />
-                    <span>Upgrade metadata</span>
+                  <SidebarMenuButton asChild variant="outline" tooltip="Upgrade metadata storage">
+                    <NavLink to="/migration">
+                      <ArrowUpCircleIcon />
+                      <span>Upgrade metadata</span>
+                    </NavLink>
                   </SidebarMenuButton>
                   <SidebarMenuBadge>v2</SidebarMenuBadge>
                 </SidebarMenuItem>
@@ -288,59 +249,6 @@ export function VaultShell(): React.JSX.Element {
           </InspectorSlotProvider>
         </SidebarInset>
       </SidebarProvider>
-      <AlertDialog
-        open={migrationDialogOpen}
-        onOpenChange={(open) => {
-          if (!migrationBusy) setMigrationDialogOpen(open)
-        }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Upgrade vault metadata storage?</AlertDialogTitle>
-            <AlertDialogDescription>
-              This v1 vault can stay open as-is. Upgrading writes schema_version 2 and stores
-              compact encrypted v2 metadata records so future imports preserve per-character tags
-              and undesired content.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <div className="flex items-start gap-3 rounded-md border border-border p-3">
-            <Checkbox
-              id="keep-v1-backcompat"
-              checked={keepV1Backcompat}
-              disabled={migrationBusy}
-              onCheckedChange={(checked) => setKeepV1Backcompat(checked === true)}
-            />
-            <div className="grid gap-1.5">
-              <Label htmlFor="keep-v1-backcompat" className="leading-none">
-                Keep v1 compatibility
-              </Label>
-              <p className="text-sm text-muted-foreground">
-                Also maintain v1 caption metadata for older NaiVault builds. Leave this off for the
-                smaller v2-only layout.
-              </p>
-            </div>
-          </div>
-          {migrationBusy && (
-            <div className="grid gap-2" role="status" aria-label="Upgrading vault metadata">
-              <Progress value={migrationProgress} />
-              <p className="text-xs text-muted-foreground">
-                Writing compact metadata records. Keep NaiVault open until this finishes.
-              </p>
-            </div>
-          )}
-          <AlertDialogFooter>
-            <AlertDialogCancel
-              disabled={migrationBusy}
-              onClick={() => setMigrationDialogOpen(false)}
-            >
-              Cancel
-            </AlertDialogCancel>
-            <Button disabled={migrationBusy} onClick={() => void handleMigrationUpgrade()}>
-              {migrationBusy ? 'Upgrading...' : 'Upgrade to v2'}
-            </Button>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </div>
   )
 }

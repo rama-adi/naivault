@@ -14,19 +14,25 @@ v2 is backward-compatible with v1 vaults. If `schema_version` is missing, NaiVau
 v1 forward compatibility is now opt-in per vault:
 
 - `backcompat_target = 1` means v2 also maintains the legacy `images.base_caption`, `images.charas_caption`, `captions`, and `image_captions` data expected by v1 readers.
-- `backcompat_target = null` means v2 writes compact v2 metadata and v2 indexes only. The legacy image columns remain present because the v1 table shape requires them, but they are intentionally not a metadata source.
+- `backcompat_target = null` means v2 writes compact v2 metadata and v2 indexes only. During migration, NaiVault discards old legacy caption/base-caption payloads after backfilling them into v2 storage. The legacy image columns remain present because the v1 table shape requires them, but they are intentionally emptied and no longer a metadata source.
 
 ## Migration
 
-Opening a v1 vault does not silently migrate it. The renderer shows a sidebar footer upgrade action; clicking it opens a confirmation dialog.
+Opening a v1 vault does not silently migrate it. The renderer shows a sidebar footer upgrade action; clicking it opens a dedicated migration page so the gallery is not active while the vault is being rewritten.
 
 Choosing upgrade:
 
 - Creates missing v2 tables if needed.
 - Asks whether to keep v1 compatibility.
-- Backfills `v2_image_metadata` and the v2 caption index for existing images from v1 base and character captions.
+- Confirms before starting and disables the back button while migration is running.
+- Closes the main-process native vault handle, opens the vault in a Node worker, and backfills `v2_image_metadata` plus the v2 caption index in batches.
+- Reports real progress from the worker as `processed / total` migrated image counts.
 - Writes `vault_metadata.schema_version = 2`.
 - Writes `vault_metadata.backcompat_target = 1` when v1 compatibility is requested, otherwise `null`.
+- For `backcompat_target = null`, clears legacy `images.base_caption`, `images.charas_caption`, `captions`, and `image_captions`, then vacuums the database so the discarded v1 metadata can reduce the final `.naivl` file size.
+- Reopens the migrated vault in the main process, clears stale full-image and thumbnail caches, and repopulates the renderer gallery cache while showing actual cached thumbnail counts.
+
+The migration page shows a destructive alert while work is in progress because interrupting the app during schema writes or `VACUUM` can corrupt the vault file.
 
 Backfill is intentionally lossy for old images: v1 did not store the full NovelAI JSON or undesired content, so migration can only preserve the base and character captions that v1 already had. New v2 imports preserve full NovelAI metadata, including v4 per-character prompts, per-character undesired content, centers, sampler/settings, and raw extra fields.
 

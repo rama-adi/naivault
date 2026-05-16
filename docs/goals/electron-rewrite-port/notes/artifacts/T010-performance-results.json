@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-05-16T14:56:28.095Z",
+  "generatedAt": "2026-05-16T15:21:12.107Z",
   "fixture": {
     "imageCount": 160,
     "lockMode": "open",
@@ -20,65 +20,65 @@
       {
         "name": "thumbnail_page_50",
         "iterations": 8,
-        "meanMs": 4.637,
-        "minMs": 3.379,
-        "maxMs": 8.683
+        "meanMs": 3.659,
+        "minMs": 3.339,
+        "maxMs": 4.182
       },
       {
         "name": "filter_caption_search_full_result_set",
         "iterations": 6,
-        "meanMs": 8.519,
-        "minMs": 6.221,
-        "maxMs": 12.986
+        "meanMs": 3.317,
+        "minMs": 3.239,
+        "maxMs": 3.431
       },
       {
         "name": "tag_selection_caption_detail",
         "iterations": 6,
-        "meanMs": 4.283,
-        "minMs": 3.243,
-        "maxMs": 8.17
+        "meanMs": 3.469,
+        "minMs": 3.314,
+        "maxMs": 3.747
       },
       {
         "name": "category_thumbnail_page_50",
         "iterations": 8,
-        "meanMs": 1.079,
-        "minMs": 1.003,
-        "maxMs": 1.28
+        "meanMs": 1.21,
+        "minMs": 1.075,
+        "maxMs": 1.427
       },
       {
         "name": "full_image_load",
         "iterations": 8,
         "meanMs": 0.02,
         "minMs": 0.001,
-        "maxMs": 0.149
+        "maxMs": 0.151
       },
       {
         "name": "category_assignment_loop_20",
         "iterations": 1,
-        "meanMs": 8.902,
-        "minMs": 8.902,
-        "maxMs": 8.902
+        "meanMs": 8.497,
+        "minMs": 8.497,
+        "maxMs": 8.497
       },
       {
         "name": "insert_delete_loop_20",
         "iterations": 1,
-        "meanMs": 32.652,
-        "minMs": 32.652,
-        "maxMs": 32.652
+        "meanMs": 33.806,
+        "minMs": 33.806,
+        "maxMs": 33.806
       },
       {
         "name": "single_import_preview_and_insert",
         "iterations": 4,
-        "meanMs": 4.513,
-        "minMs": 3.232,
-        "maxMs": 6.493
+        "meanMs": 4.63,
+        "minMs": 3.889,
+        "maxMs": 6.439
       },
       {
         "name": "native_backend_create_open_close_temp_vault",
         "iterations": 3,
-        "meanMs": 10.303,
-        "minMs": 9.651,
-        "maxMs": 11.096
+        "meanMs": 11.311,
+        "minMs": 10.1,
+        "maxMs": 12.591
       }
     ]
   }

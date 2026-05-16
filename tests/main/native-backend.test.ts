@@ -324,6 +324,47 @@ describe('NativeVaultBackend temp vault slice', () => {
     const secondLoad = await backend.loadThumbnailPage({ sessionId: session.id, limit: 1 })
     expect(secondLoad.items[0]?.thumbnail.byteLength).toBe(compacted?.byteLength)
   })
+
+  it('runs schema migration in a worker and reports real item counts', async () => {
+    const vaultPath = await tempVaultPath()
+    const backend = new NativeVaultBackend()
+    const session = await backend.createVault({ vaultPath, lockMode: 'password', password: 'pw' })
+
+    await backend.insertImage({
+      sessionId: session.id,
+      imageId: 'image-1',
+      metadataCommentJson: metadata(),
+      imageType: 'image/png',
+      image: new Uint8Array([1]),
+      thumbnail: new Uint8Array([2]),
+      createdAt: 10
+    })
+    await backend.insertImage({
+      sessionId: session.id,
+      imageId: 'image-2',
+      metadataCommentJson: metadata('park', 'hero'),
+      imageType: 'image/png',
+      image: new Uint8Array([3]),
+      thumbnail: new Uint8Array([4]),
+      createdAt: 20
+    })
+
+    const progress: string[] = []
+    await expect(
+      backend.migrateVaultSchema({ sessionId: session.id, backcompatTarget: null }, (event) => {
+        if (event.detail) progress.push(event.detail)
+      })
+    ).resolves.toMatchObject({
+      schemaVersion: 2,
+      backcompatTarget: null,
+      migrated: true
+    })
+
+    expect(progress).toContain('2 of 2 images migrated')
+    await expect(
+      backend.loadThumbnailPage({ sessionId: session.id, limit: 10 })
+    ).resolves.toMatchObject({ total: 2 })
+  })
 })
 
 function createNoisyPng(width: number, height: number): Uint8Array {

@@ -16,7 +16,7 @@ mod store;
 
 use error::StoreError;
 use metadata::ImageInput;
-use store::{LockMode, VaultStore};
+use store::{LockMode, MigrationBatch, VaultStore};
 
 #[napi]
 pub struct NativeVaultStore {
@@ -79,6 +79,17 @@ impl NativeVaultStore {
     #[napi]
     pub fn migrate_to_v2(&self, backcompat_target: Option<u32>) -> Result<u32> {
         self.with_store(|store| store.migrate_to_v2(backcompat_target))
+    }
+
+    #[napi(js_name = "migrateToV2Batch")]
+    pub fn migrate_to_v2_batch(
+        &self,
+        backcompat_target: Option<u32>,
+        limit: u32,
+    ) -> Result<NativeMigrationBatch> {
+        let batch =
+            self.with_store(|store| store.migrate_to_v2_batch(backcompat_target, limit as usize))?;
+        Ok(batch.into())
     }
 
     #[napi]
@@ -261,6 +272,27 @@ pub struct NativeThumbnailPage {
     pub items: Vec<NativeThumbnail>,
     pub total: u32,
     pub next_offset: Option<u32>,
+}
+
+#[napi(object)]
+pub struct NativeMigrationBatch {
+    pub schema_version: u32,
+    pub processed: u32,
+    pub remaining: u32,
+    pub total: u32,
+    pub finalized: bool,
+}
+
+impl From<MigrationBatch> for NativeMigrationBatch {
+    fn from(batch: MigrationBatch) -> Self {
+        Self {
+            schema_version: batch.schema_version,
+            processed: batch.processed,
+            remaining: batch.remaining,
+            total: batch.total,
+            finalized: batch.finalized,
+        }
+    }
 }
 
 #[napi(object)]

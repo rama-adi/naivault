@@ -95,6 +95,15 @@ pub struct ThumbnailPage {
     pub next_offset: Option<usize>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct MigrationBatch {
+    pub schema_version: u32,
+    pub processed: u32,
+    pub remaining: u32,
+    pub total: u32,
+    pub finalized: bool,
+}
+
 const MAX_THUMBNAIL_PAGE_SIZE: usize = 1000;
 const IN_QUERY_CHUNK_SIZE: usize = 300;
 const METADATA_COMPRESSION_LEVEL: i32 = 1;
@@ -214,17 +223,40 @@ impl VaultStore {
     }
 
     pub fn migrate_to_v2(&self, backcompat_target: Option<u32>) -> Result<u32, StoreError> {
+        while !self.migrate_to_v2_batch(backcompat_target, 256)?.finalized {}
+        Ok(CURRENT_SCHEMA_VERSION)
+    }
+
+    pub fn migrate_to_v2_batch(
+        &self,
+        backcompat_target: Option<u32>,
+        limit: usize,
+    ) -> Result<MigrationBatch, StoreError> {
+        let total = self.count_images()? as u32;
         if self.schema_version()? >= CURRENT_SCHEMA_VERSION {
             write_backcompat_target(&self.conn, backcompat_target)?;
-            return Ok(CURRENT_SCHEMA_VERSION);
+            if backcompat_target.is_none() {
+                self.discard_legacy_v1_metadata()?;
+            }
+            return Ok(MigrationBatch {
+                schema_version: CURRENT_SCHEMA_VERSION,
+                processed: total,
+                remaining: 0,
+                total,
+                finalized: true,
+            });
         }
 
+        let remaining_before = self.count_pending_v2_metadata()? as u32;
+        let batch_limit = limit.max(1) as i64;
         let mut stmt = self.conn.prepare(
             "SELECT id, base_caption, charas_caption
              FROM images
-             WHERE id NOT IN (SELECT image_id FROM v2_image_metadata)",
+             WHERE id NOT IN (SELECT image_id FROM v2_image_metadata)
+             ORDER BY created_at DESC
+             LIMIT ?1",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![batch_limit], |row| {
             let id: String = row.get(0)?;
             let base_encrypted: Vec<u8> = row.get(1)?;
             let charas_encrypted: Vec<u8> = row.get(2)?;
@@ -239,6 +271,7 @@ impl VaultStore {
             let metadata_json = legacy_metadata_json(&base_caption, &charas_caption)?;
             backfill.push((id, metadata_json));
         }
+        let batch_len = backfill.len() as u32;
         drop(stmt);
 
         for (id, metadata_json) in backfill {
@@ -263,9 +296,26 @@ impl VaultStore {
             }
         }
 
-        write_current_schema_version(&self.conn)?;
-        write_backcompat_target(&self.conn, backcompat_target)?;
-        Ok(CURRENT_SCHEMA_VERSION)
+        let remaining = remaining_before.saturating_sub(batch_len);
+        if remaining == 0 {
+            write_current_schema_version(&self.conn)?;
+            write_backcompat_target(&self.conn, backcompat_target)?;
+            if backcompat_target.is_none() {
+                self.discard_legacy_v1_metadata()?;
+            }
+        }
+
+        Ok(MigrationBatch {
+            schema_version: if remaining == 0 {
+                CURRENT_SCHEMA_VERSION
+            } else {
+                self.schema_version()?
+            },
+            processed: total.saturating_sub(remaining),
+            remaining,
+            total,
+            finalized: remaining == 0,
+        })
     }
 
     pub fn insert_image(&self, input: ImageInput<'_>) -> Result<String, StoreError> {
@@ -463,6 +513,24 @@ impl VaultStore {
             .conn
             .execute("DELETE FROM categories WHERE id = ?1", params![category_id])?;
         Ok(deleted_categories > 0)
+    }
+
+    fn count_images(&self) -> Result<i64, StoreError> {
+        let count = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM images", [], |row| row.get(0))?;
+        Ok(count)
+    }
+
+    fn count_pending_v2_metadata(&self) -> Result<i64, StoreError> {
+        let count = self.conn.query_row(
+            "SELECT COUNT(*)
+             FROM images
+             WHERE id NOT IN (SELECT image_id FROM v2_image_metadata)",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count)
     }
 
     pub fn load_thumbnails(
@@ -779,6 +847,19 @@ impl VaultStore {
         for token in split_caption_tokens(caption) {
             self.insert_caption_link(image_id, &token, caption_type, chara_idx, false)?;
         }
+        Ok(())
+    }
+
+    fn discard_legacy_v1_metadata(&self) -> Result<(), StoreError> {
+        let encrypted_base = self.encrypt_string("")?;
+        let encrypted_chara = self.encrypt_string("[]")?;
+        self.conn.execute(
+            "UPDATE images SET base_caption = ?1, charas_caption = ?2",
+            params![encrypted_base, encrypted_chara],
+        )?;
+        self.conn.execute("DELETE FROM image_captions", [])?;
+        self.conn.execute("DELETE FROM captions", [])?;
+        self.conn.execute_batch("VACUUM")?;
         Ok(())
     }
 
@@ -1106,6 +1187,93 @@ mod tests {
         assert_eq!(parsed["prompt"], "A Cat,  Blue Sky,   soft light");
         assert_eq!(parsed["naivault_backfill"]["source_schema_version"], 1);
         assert_eq!(parsed["naivault_backfill"]["lossy"], true);
+    }
+
+    #[test]
+    fn no_backcompat_migration_discards_legacy_v1_metadata() {
+        let conn = Connection::open_in_memory().expect("in-memory db");
+        let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+        crate::schema::write_backcompat_target(&store.conn, Some(1))
+            .expect("enable v1-compatible legacy writes");
+        store
+            .insert_image(ImageInput {
+                id: Some("legacy-img"),
+                metadata_comment_json: &sample_metadata(),
+                image_type: "image/png",
+                image_bytes: b"image",
+                thumbnail_bytes: b"thumb",
+                created_at: Some(100),
+            })
+            .expect("insert image");
+        store
+            .conn
+            .execute("DELETE FROM v2_image_metadata", [])
+            .expect("clear metadata");
+        store
+            .conn
+            .execute("DELETE FROM v2_image_captions", [])
+            .expect("clear v2 caption links");
+        store
+            .conn
+            .execute("DELETE FROM v2_captions", [])
+            .expect("clear v2 captions");
+        store
+            .conn
+            .execute(
+                "DELETE FROM vault_metadata WHERE key = 'schema_version'",
+                [],
+            )
+            .expect("clear schema version");
+
+        assert_eq!(store.migrate_to_v2(None).expect("migrate"), 2);
+        assert_eq!(store.backcompat_target().expect("backcompat target"), None);
+        assert_eq!(store.load_captions().expect("v2 captions").len(), 6);
+        assert!(
+            store
+                .load_image_metadata_json("legacy-img")
+                .expect("metadata")
+                .is_some()
+        );
+
+        let legacy_base: String = store
+            .conn
+            .query_row(
+                "SELECT base_caption FROM images WHERE id = 'legacy-img'",
+                [],
+                |row| {
+                    let encrypted: Vec<u8> = row.get(0)?;
+                    Ok(store
+                        .decrypt_string(&encrypted)
+                        .expect("decrypt base caption"))
+                },
+            )
+            .expect("legacy base caption");
+        let legacy_charas: String = store
+            .conn
+            .query_row(
+                "SELECT charas_caption FROM images WHERE id = 'legacy-img'",
+                [],
+                |row| {
+                    let encrypted: Vec<u8> = row.get(0)?;
+                    Ok(store
+                        .decrypt_string(&encrypted)
+                        .expect("decrypt charas caption"))
+                },
+            )
+            .expect("legacy charas caption");
+        let legacy_caption_count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM captions", [], |row| row.get(0))
+            .expect("legacy captions count");
+        let legacy_link_count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM image_captions", [], |row| row.get(0))
+            .expect("legacy links count");
+
+        assert_eq!(legacy_base, "");
+        assert_eq!(legacy_charas, "[]");
+        assert_eq!(legacy_caption_count, 0);
+        assert_eq!(legacy_link_count, 0);
     }
 
     #[test]

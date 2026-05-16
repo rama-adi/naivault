@@ -16,6 +16,7 @@ import type {
   ImportImageFileResponse,
   MigrateVaultSchemaRequest,
   MigrateVaultSchemaResponse,
+  MigrationProgressEvent,
   NovelAIMetadata,
   OpenVaultRequest,
   AddCategoryRequest,
@@ -58,10 +59,11 @@ export class NaiVaultSessionService {
   }
 
   async migrateVaultSchema(
-    request: MigrateVaultSchemaRequest
+    request: MigrateVaultSchemaRequest,
+    onProgress?: (event: MigrationProgressEvent) => void
   ): Promise<MigrateVaultSchemaResponse> {
     const session = this.requireActiveSession(request.sessionId)
-    const response = await this.backend.migrateVaultSchema(request)
+    const response = await this.backend.migrateVaultSchema(request, onProgress)
     this.activeSession = {
       ...session,
       schemaVersion: response.schemaVersion,

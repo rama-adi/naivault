@@ -91,9 +91,12 @@ export function registerNaiVaultIpcHandlers(
   )
   ipcMain.handle(
     naivaultIpcChannels.migrateVaultSchema,
-    (_event, request: MigrateVaultSchemaRequest) =>
+    (event, request: MigrateVaultSchemaRequest) =>
       asResult<[MigrateVaultSchemaRequest], MigrateVaultSchemaResponse>(
-        service.migrateVaultSchema.bind(service),
+        (migrationRequest) =>
+          service.migrateVaultSchema(migrationRequest, (progress) => {
+            event.sender.send(naivaultIpcChannels.migrateVaultSchemaProgress, progress)
+          }),
         [request]
       )
   )

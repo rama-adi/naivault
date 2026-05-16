@@ -73,19 +73,23 @@ export function LockedRoute(): React.JSX.Element {
 
 export function BootScreen(): React.JSX.Element {
   return (
-    <main className="flex min-h-svh items-center justify-center bg-background p-6">
-      <section className="flex w-full max-w-3xl flex-col gap-5">
-        <div className="flex flex-col gap-2">
-          <Skeleton className="size-12 rounded-xl" />
-          <Skeleton className="h-8 w-40" />
-          <Skeleton className="h-4 w-80" />
+    <LockedPageChrome>
+      <main className="min-h-0 flex-1 overflow-y-auto p-6">
+        <div className="flex min-h-full items-center justify-center">
+          <section className="flex w-full max-w-3xl flex-col gap-5">
+            <div className="flex flex-col gap-2">
+              <Skeleton className="size-12 rounded-xl" />
+              <Skeleton className="h-8 w-40" />
+              <Skeleton className="h-4 w-80" />
+            </div>
+            <div className="grid gap-3 md:grid-cols-2">
+              <Skeleton className="h-32 rounded-xl" />
+              <Skeleton className="h-32 rounded-xl" />
+            </div>
+          </section>
         </div>
-        <div className="grid gap-3 md:grid-cols-2">
-          <Skeleton className="h-32 rounded-xl" />
-          <Skeleton className="h-32 rounded-xl" />
-        </div>
-      </section>
-    </main>
+      </main>
+    </LockedPageChrome>
   )
 }
 
@@ -158,36 +162,41 @@ export function LockedSplash(): React.JSX.Element {
   }
 
   return (
-    <main className="flex min-h-svh items-center justify-center bg-background p-6">
-      <section className="flex w-full max-w-3xl flex-col gap-6">
-        <div className="flex flex-col items-start gap-3">
-          <span
-            aria-hidden
-            className="flex size-14 items-center justify-center rounded-2xl bg-gradient-to-br from-blue-500 to-cyan-400 text-white shadow-md"
-          >
-            <ShieldCheckIcon className="size-7" />
-          </span>
-          <h1 className="text-3xl font-semibold tracking-tight">NaiVault</h1>
-          <p className="max-w-xl text-sm text-muted-foreground">
-            Open an existing encrypted image vault or create a new `.naivl` vault to start browsing.
-          </p>
+    <LockedPageChrome>
+      <main className="min-h-0 flex-1 overflow-y-auto p-6">
+        <div className="flex min-h-full items-center justify-center py-4">
+          <section className="flex w-full max-w-3xl flex-col gap-6">
+            <div className="flex flex-col items-start gap-3">
+              <span
+                aria-hidden
+                className="flex size-14 items-center justify-center rounded-2xl bg-gradient-to-br from-blue-500 to-cyan-400 text-white shadow-md"
+              >
+                <ShieldCheckIcon className="size-7" />
+              </span>
+              <h1 className="text-3xl font-semibold tracking-tight">NaiVault</h1>
+              <p className="max-w-xl text-sm text-muted-foreground">
+                Open an existing encrypted image vault or create a new `.naivl` vault to start
+                browsing.
+              </p>
+            </div>
+            <div className="grid gap-3 md:grid-cols-2">
+              <SplashActionCard
+                icon={FolderOpenIcon}
+                title="Open Existing Vault"
+                description="Unlock a `.naivl` file from disk."
+                onClick={() => setOpenState({ open: true })}
+              />
+              <SplashActionCard
+                icon={PlusIcon}
+                title="Create New Vault"
+                description="Set a vault path and choose the lock mode."
+                onClick={() => setCreateOpen(true)}
+              />
+            </div>
+            <RecentVaultsList onSelect={handleRecentSelect} pendingVaultPath={pendingRecentPath} />
+          </section>
         </div>
-        <div className="grid gap-3 md:grid-cols-2">
-          <SplashActionCard
-            icon={FolderOpenIcon}
-            title="Open Existing Vault"
-            description="Unlock a `.naivl` file from disk."
-            onClick={() => setOpenState({ open: true })}
-          />
-          <SplashActionCard
-            icon={PlusIcon}
-            title="Create New Vault"
-            description="Set a vault path and choose the lock mode."
-            onClick={() => setCreateOpen(true)}
-          />
-        </div>
-        <RecentVaultsList onSelect={handleRecentSelect} pendingVaultPath={pendingRecentPath} />
-      </section>
+      </main>
       <OpenVaultDialog
         open={openState.open}
         onOpenChange={handleOpenDialogChange}
@@ -204,7 +213,19 @@ export function LockedSplash(): React.JSX.Element {
       />
       <CreateVaultDialog open={createOpen} onOpenChange={setCreateOpen} />
       <WelcomeDialog open={showWelcome} onClose={dismissWelcome} />
-    </main>
+    </LockedPageChrome>
+  )
+}
+
+function LockedPageChrome({ children }: { children: React.ReactNode }): React.JSX.Element {
+  return (
+    <div className="flex h-svh min-w-0 flex-col overflow-hidden bg-background">
+      <header
+        aria-hidden
+        className="app-drag-region h-12 shrink-0 border-b border-sidebar-border bg-[oklch(0.96_0_0)] dark:bg-[oklch(0.12_0_0)]"
+      />
+      {children}
+    </div>
   )
 }
 

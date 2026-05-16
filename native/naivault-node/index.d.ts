@@ -8,6 +8,7 @@ export declare class NativeVaultStore {
   needsSchemaMigration(): boolean
   backcompatTarget(): number | null
   migrateToV2(backcompatTarget?: number | undefined | null): number
+  migrateToV2Batch(backcompatTarget: number | undefined | null, limit: number): NativeMigrationBatch
   loadThumbnailPage(limit: number, offset: number, categoryId?: string | undefined | null): NativeThumbnailPage
   loadCaptions(): Array<NativeCaption>
   loadCategories(): Array<NativeCategory>
@@ -36,6 +37,14 @@ export interface NativeFullImage {
   imageId: string
   mimeType: string
   data: Buffer
+}
+
+export interface NativeMigrationBatch {
+  schemaVersion: number
+  processed: number
+  remaining: number
+  total: number
+  finalized: boolean
 }
 
 export interface NativeThumbnail {

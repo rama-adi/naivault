@@ -47,6 +47,7 @@ function installNaiVaultApi(overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
       backcompatTarget: null,
       migrated: true
     })),
+    onMigrationProgress: vi.fn<NaiVaultApi['onMigrationProgress']>(() => () => undefined),
     loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () => ({
       items: [],
       limit: 50,
@@ -251,44 +252,68 @@ describe('renderer shell create and open dialogs', () => {
     )
   })
 
-  it('shows a sidebar upgrade action for v1 vaults and confirms before migrating', async () => {
+  it('opens a dedicated migration page and confirms before migrating', async () => {
     const user = userEvent.setup()
     const migration = deferred<{
       schemaVersion: number
       backcompatTarget: number | null
       migrated: true
     }>()
+    let progressListener: Parameters<NaiVaultApi['onMigrationProgress']>[0] | null = null
     const api = renderApp('/', {
       openVault: vi.fn<NaiVaultApi['openVault']>(async () => ({
         ...activeSession,
         schemaVersion: 1,
         needsMigration: true
       })),
-      migrateVaultSchema: vi.fn<NaiVaultApi['migrateVaultSchema']>(() => migration.promise)
+      migrateVaultSchema: vi.fn<NaiVaultApi['migrateVaultSchema']>(() => migration.promise),
+      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () => ({
+        items: [],
+        limit: 128,
+        offset: 0,
+        total: 0
+      })),
+      onMigrationProgress: vi.fn<NaiVaultApi['onMigrationProgress']>((listener) => {
+        progressListener = listener
+        return () => undefined
+      })
     })
 
     await user.click(await screen.findByRole('button', { name: /Open Existing Vault/i }))
     await user.click(await screen.findByRole('button', { name: 'Unlock Vault' }))
 
-    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
-    await user.click(await screen.findByRole('button', { name: 'Upgrade metadata' }))
+    await user.click(await screen.findByRole('link', { name: 'Upgrade metadata' }))
 
     expect(
-      await screen.findByRole('alertdialog', { name: 'Upgrade vault metadata storage?' })
+      await screen.findByRole('heading', { name: 'Upgrade Metadata Storage' })
     ).toBeInTheDocument()
 
-    await user.click(screen.getByRole('button', { name: 'Upgrade to v2' }))
+    await user.click(screen.getByRole('button', { name: 'Migrate to v2' }))
     expect(
-      await screen.findByRole('status', { name: 'Upgrading vault metadata' })
+      await screen.findByRole('alertdialog', { name: 'Start vault migration?' })
     ).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Start migration' }))
+
+    expect(await screen.findByText('Do not close NaiVault')).toBeInTheDocument()
     await waitFor(() =>
       expect(api.migrateVaultSchema).toHaveBeenCalledWith({
         sessionId: 'session-1',
         backcompatTarget: null
       })
     )
+    progressListener?.({
+      sessionId: 'session-1',
+      state: 'running',
+      workId: 'backfill_metadata',
+      label: 'Migrating image metadata',
+      detail: '128 of 256 images migrated',
+      progress: 50,
+      completedWorkIds: ['prepare', 'open_worker']
+    })
+    expect(await screen.findByText('128 of 256 images migrated')).toBeInTheDocument()
     migration.resolve({ schemaVersion: 2, backcompatTarget: null, migrated: true })
-    await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument())
+    await screen.findByText('0 of 0 thumbnails cached')
+    expect(screen.getByRole('button', { name: 'Migration complete' })).toBeDisabled()
   })
 
   it('asks for a password only when the first attempt reports missing_password', async () => {

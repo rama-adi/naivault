@@ -82,6 +82,7 @@ function installNaiVaultApi(overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
       backcompatTarget: null,
       migrated: true
     })),
+    onMigrationProgress: vi.fn<NaiVaultApi['onMigrationProgress']>(() => () => undefined),
     loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
       page(Array.from({ length: 12 }, (_, index) => thumbnail(index)))
     ),

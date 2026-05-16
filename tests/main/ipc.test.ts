@@ -92,14 +92,17 @@ async function invoke<T>(
 ): Promise<T> {
   const handler = handlers.get(channel)
   if (!handler) throw new Error(`Missing handler ${channel}`)
-  return (await handler({}, ...args)) as T
+  return (await handler({ sender: { send: vi.fn() } }, ...args)) as T
 }
 
 describe('NaiVault main IPC contract', () => {
   it('registers the stable NaiVault channel surface', () => {
     const handlers = createIpcHarness()
+    const handledChannels = Object.values(naivaultIpcChannels).filter(
+      (channel) => channel !== naivaultIpcChannels.migrateVaultSchemaProgress
+    )
 
-    expect([...handlers.keys()].sort()).toEqual(Object.values(naivaultIpcChannels).sort())
+    expect([...handlers.keys()].sort()).toEqual(handledChannels.sort())
   })
 
   it('normalizes placeholder backend calls as not_implemented', async () => {

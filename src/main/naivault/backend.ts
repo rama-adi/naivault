@@ -166,6 +166,9 @@ interface NativeFullImage {
   createdAt: number
 }
 
+const BACKEND_FULL_IMAGE_CACHE_LIMIT = 12
+const BACKEND_FULL_IMAGE_CACHE_BYTES = 768 * 1024 * 1024
+
 const requireNative = createRequire(import.meta.url)
 
 export function loadNativeModule(): NativeModule {
@@ -209,6 +212,10 @@ function formatLoadErrors(errors: unknown[]): string {
 
 export class NativeVaultBackend implements VaultBackend {
   private native: NativeVaultStore | null = null
+  private readonly fullImageCache = new BackendFullImageCache(
+    BACKEND_FULL_IMAGE_CACHE_LIMIT,
+    BACKEND_FULL_IMAGE_CACHE_BYTES
+  )
 
   constructor(private readonly nativeModule: NativeModule = loadNativeModule()) {}
 
@@ -306,12 +313,16 @@ export class NativeVaultBackend implements VaultBackend {
 
   async loadFullImage(request: FullImageRequest): Promise<FullImage> {
     try {
+      const cached = this.fullImageCache.get(request.imageId)
+      if (cached) return cached
       const full = this.requireNative().loadFullImage(request.imageId)
-      return {
+      const image = {
         imageId: full.imageId,
         mimeType: full.mimeType,
         data: toUint8Array(full.data)
       }
+      this.fullImageCache.set(request.imageId, image)
+      return image
     } catch (error) {
       throw mapNativeError(error)
     }
@@ -331,6 +342,7 @@ export class NativeVaultBackend implements VaultBackend {
         request.thumbnail,
         request.createdAt
       )
+      this.fullImageCache.delete(imageId)
       return { imageId }
     } catch (error) {
       throw mapNativeError(error)
@@ -339,7 +351,9 @@ export class NativeVaultBackend implements VaultBackend {
 
   async deleteImage(request: DeleteImageRequest): Promise<DeleteImageResponse> {
     try {
-      return { deleted: this.requireNative().deleteImage(request.imageId) }
+      const deleted = this.requireNative().deleteImage(request.imageId)
+      if (deleted) this.fullImageCache.delete(request.imageId)
+      return { deleted }
     } catch (error) {
       throw mapNativeError(error)
     }
@@ -380,9 +394,63 @@ export class NativeVaultBackend implements VaultBackend {
   }
 
   private closeCurrent(): void {
+    this.fullImageCache.clear()
     if (!this.native) return
     this.native.close()
     this.native = null
+  }
+}
+
+class BackendFullImageCache {
+  private entries = new Map<string, { image: FullImage; bytes: number }>()
+  private totalBytes = 0
+
+  constructor(
+    private readonly maxEntries: number,
+    private readonly maxBytes: number
+  ) {}
+
+  get(imageId: string): FullImage | null {
+    const entry = this.entries.get(imageId)
+    if (!entry) return null
+    this.entries.delete(imageId)
+    this.entries.set(imageId, entry)
+    return entry.image
+  }
+
+  set(imageId: string, image: FullImage): void {
+    const existing = this.entries.get(imageId)
+    if (existing) this.totalBytes -= existing.bytes
+    const bytes = Math.max(1, image.data.byteLength)
+    this.entries.set(imageId, { image, bytes })
+    this.totalBytes += bytes
+    this.evict()
+  }
+
+  delete(imageId: string): void {
+    const entry = this.entries.get(imageId)
+    if (!entry) return
+    this.entries.delete(imageId)
+    this.totalBytes -= entry.bytes
+  }
+
+  clear(): void {
+    this.entries.clear()
+    this.totalBytes = 0
+  }
+
+  private evict(): void {
+    while (
+      this.entries.size > this.maxEntries ||
+      (this.totalBytes > this.maxBytes && this.entries.size > 1)
+    ) {
+      const oldest = this.entries.entries().next().value as
+        | [string, { image: FullImage; bytes: number }]
+        | undefined
+      if (!oldest) return
+      this.entries.delete(oldest[0])
+      this.totalBytes -= oldest[1].bytes
+    }
   }
 }
 
@@ -540,7 +608,7 @@ function isNativeCode(error: unknown, code: NaiVaultErrorCode): boolean {
 }
 
 function toUint8Array(value: Uint8Array): Uint8Array {
-  return new Uint8Array(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength))
+  return new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
 }
 
 function unixSecondsToIso(value: number): string {

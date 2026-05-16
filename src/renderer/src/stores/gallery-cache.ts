@@ -1,7 +1,8 @@
 import { useSyncExternalStore } from 'react'
 import type { Category, Thumbnail, ThumbnailPage } from '../../../shared'
 
-const HYDRATE_PAGE_SIZE = 300
+const HYDRATE_PAGE_SIZE = 120
+const HYDRATE_PAGE_YIELD_MS = 16
 const HYDRATE_SAFETY_CAP = 100_000
 
 export interface GalleryCacheSnapshot {
@@ -25,6 +26,8 @@ interface GalleryCacheState {
   promise: Promise<void> | null
   snapshot: GalleryCacheSnapshot
   listeners: Set<() => void>
+  hydrationPauseCount: number
+  hydrationResumeListeners: Set<() => void>
 }
 
 const emptySnapshot: GalleryCacheSnapshot = {
@@ -77,15 +80,29 @@ export function clearGalleryCache(sessionId?: string): void {
     const cache = caches.get(sessionId)
     if (!cache) return
     cache.requestId += 1
+    resumeHydrationWaiters(cache)
     caches.delete(sessionId)
     for (const listener of cache.listeners) listener()
     return
   }
   for (const cache of caches.values()) {
     cache.requestId += 1
+    resumeHydrationWaiters(cache)
     for (const listener of cache.listeners) listener()
   }
   caches.clear()
+}
+
+export function pauseGalleryCacheHydration(sessionId: string): () => void {
+  const cache = getOrCreateCache(sessionId)
+  cache.hydrationPauseCount += 1
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    cache.hydrationPauseCount = Math.max(0, cache.hydrationPauseCount - 1)
+    if (cache.hydrationPauseCount === 0) resumeHydrationWaiters(cache)
+  }
 }
 
 export function removeCachedThumbnails(sessionId: string, imageIds: string[]): void {
@@ -146,7 +163,9 @@ function getOrCreateCache(sessionId: string): GalleryCacheState {
     requestId: 0,
     promise: null,
     snapshot: emptySnapshot,
-    listeners: new Set()
+    listeners: new Set(),
+    hydrationPauseCount: 0,
+    hydrationResumeListeners: new Set()
   }
   publish(cache)
   caches.set(sessionId, cache)
@@ -186,6 +205,9 @@ async function hydrateThumbnails(
       const nextOffset = resolveNextOffset(page)
       if (nextOffset === null) break
       offset = nextOffset
+      await yieldToInteractiveWork()
+      await waitForHydrationResume(cache, requestId)
+      if (cache.requestId !== requestId) return
     }
 
     if (cache.requestId !== requestId) return
@@ -241,6 +263,26 @@ function publish(cache: GalleryCacheState): void {
     generation: cache.generation
   }
   for (const listener of cache.listeners) listener()
+}
+
+function yieldToInteractiveWork(): Promise<void> {
+  return new Promise((resolve) => {
+    globalThis.setTimeout(resolve, HYDRATE_PAGE_YIELD_MS)
+  })
+}
+
+async function waitForHydrationResume(cache: GalleryCacheState, requestId: number): Promise<void> {
+  while (cache.hydrationPauseCount > 0 && cache.requestId === requestId) {
+    await new Promise<void>((resolve) => {
+      cache.hydrationResumeListeners.add(resolve)
+    })
+  }
+}
+
+function resumeHydrationWaiters(cache: GalleryCacheState): void {
+  const listeners = [...cache.hydrationResumeListeners]
+  cache.hydrationResumeListeners.clear()
+  for (const listener of listeners) listener()
 }
 
 function resolveNextOffset(page: ThumbnailPage): number | null {

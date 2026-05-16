@@ -4,11 +4,16 @@ import { cleanup, render, screen, waitFor, within } from '@testing-library/react
 import userEvent from '@testing-library/user-event'
 import * as React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { BoundedFullImageCache } from '../../src/renderer/src/components/gallery-view'
+import { BoundedFullImageSourceCache } from '../../src/renderer/src/components/gallery-view'
+import {
+  clearGalleryCache,
+  ensureGalleryCache,
+  getGalleryCacheSnapshot,
+  pauseGalleryCacheHydration
+} from '../../src/renderer/src/stores/gallery-cache'
 import App from '../../src/renderer/src/App'
 import type {
   Category,
-  FullImage,
   NaiVaultApi,
   Thumbnail,
   ThumbnailPage,
@@ -55,6 +60,14 @@ class IntersectionObserverMock {
   constructor(_callback: IntersectionObserverCallback) {
     void _callback
   }
+}
+
+class ImmediateImageMock {
+  decoding = 'auto'
+  src = ''
+  onload: (() => void) | null = null
+  onerror: (() => void) | null = null
+  decode = vi.fn(async () => undefined)
 }
 
 function installNaiVaultApi(overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
@@ -164,6 +177,14 @@ beforeEach(() => {
     configurable: true,
     value: IntersectionObserverMock
   })
+  Object.defineProperty(window, 'Image', {
+    configurable: true,
+    value: ImmediateImageMock
+  })
+  Object.defineProperty(globalThis, 'Image', {
+    configurable: true,
+    value: ImmediateImageMock
+  })
   window.HTMLElement.prototype.scrollIntoView = vi.fn()
   window.HTMLElement.prototype.hasPointerCapture = vi.fn(() => false)
   window.HTMLElement.prototype.releasePointerCapture = vi.fn()
@@ -172,6 +193,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  clearGalleryCache()
   vi.restoreAllMocks()
   window.localStorage.clear()
 })
@@ -283,7 +305,7 @@ describe('renderer gallery grid', () => {
       expect(api.loadThumbnailPage).toHaveBeenCalledWith(
         expect.objectContaining({
           sessionId: activeSession.id,
-          limit: 300,
+          limit: 120,
           offset: 0
         })
       )
@@ -331,7 +353,7 @@ describe('renderer gallery grid', () => {
     expect(screen.getByText('6 selected')).toBeInTheDocument()
   })
 
-  it('loads the selected full image in gallery mode and navigates with arrow keys', async () => {
+  it('loads the selected full image through the protocol URL without full-image IPC', async () => {
     const user = userEvent.setup()
     const api = renderApp('/items', {
       loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
@@ -340,29 +362,81 @@ describe('renderer gallery grid', () => {
     })
 
     const grid = await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
-    await user.click(within(grid).getAllByTestId('thumbnail-tile')[0])
+    await user.click(within(grid).getByRole('gridcell', { name: 'first prompt' }))
     await user.click(screen.getByRole('radio', { name: 'Gallery mode' }))
 
     await waitFor(() =>
-      expect(api.loadFullImage).toHaveBeenCalledWith({
-        sessionId: activeSession.id,
-        imageId: 'image-1'
-      })
+      expect(
+        [...document.images].some(
+          (image) =>
+            image.src.startsWith('naivault-image://full') && image.src.includes('imageId=image-0')
+        )
+      ).toBe(true)
     )
 
+    expect(api.loadFullImage).not.toHaveBeenCalled()
     expect(screen.getByRole('button', { name: 'Previous image' })).toBeInTheDocument()
   })
 
-  it('deduplicates in-flight full-image loads before caching the result', async () => {
-    const cache = new BoundedFullImageCache(5, 1024 * 1024)
-    const pending = deferred<FullImage>()
-    const image: FullImage = {
-      imageId: 'image-1',
-      mimeType: 'image/png',
-      width: 1200,
-      height: 900,
-      data: new Uint8Array([137, 80, 78, 71])
+  it('does not start neighbor protocol prefetch while the selected image is still decoding', async () => {
+    const user = userEvent.setup()
+    const selectedDecode = deferred<void>()
+    const decodedSources: string[] = []
+    const ImageMock = class {
+      decoding = 'auto'
+      src = ''
+      onload: (() => void) | null = null
+      onerror: (() => void) | null = null
+      decode = vi.fn(async () => {
+        decodedSources.push(this.src)
+        if (this.src.includes('imageId=image-0')) return selectedDecode.promise
+        return undefined
+      })
     }
+    Object.defineProperty(window, 'Image', {
+      configurable: true,
+      value: ImageMock
+    })
+    Object.defineProperty(globalThis, 'Image', {
+      configurable: true,
+      value: ImageMock
+    })
+
+    const api = renderApp('/items', {
+      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
+        page(
+          [
+            thumbnail(0, 'first prompt'),
+            thumbnail(1, 'second prompt'),
+            thumbnail(2, 'third prompt')
+          ],
+          { total: 3 }
+        )
+      )
+    })
+
+    const grid = await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
+    await user.click(within(grid).getByRole('gridcell', { name: 'first prompt' }))
+    await user.click(screen.getByRole('radio', { name: 'Gallery mode' }))
+
+    await waitFor(() =>
+      expect(decodedSources.some((src) => src.includes('imageId=image-0'))).toBe(true)
+    )
+
+    await new Promise((resolve) => setTimeout(resolve, 180))
+    expect(decodedSources.some((src) => src.includes('imageId=image-1'))).toBe(false)
+
+    selectedDecode.resolve()
+    await waitFor(() =>
+      expect(decodedSources.some((src) => src.includes('imageId=image-1'))).toBe(true)
+    )
+    expect(api.loadFullImage).not.toHaveBeenCalled()
+  })
+
+  it('deduplicates in-flight full-image loads before caching the result', async () => {
+    const cache = new BoundedFullImageSourceCache(5)
+    const pending = deferred<{ imageId: string; src: string }>()
+    const image = fullImageSource('image-1')
     const loader = vi.fn(() => pending.promise)
     const unusedLoader = vi.fn(async () => image)
 
@@ -375,6 +449,68 @@ describe('renderer gallery grid', () => {
     await expect(second).resolves.toBe(image)
     await expect(cache.load('image-1', unusedLoader)).resolves.toBe(image)
     expect(unusedLoader).not.toHaveBeenCalled()
+  })
+
+  it('prioritizes selected full-image loads ahead of queued prefetches', async () => {
+    const cache = new BoundedFullImageSourceCache(10)
+    const activePrefetch = deferred<{ imageId: string; src: string }>()
+    const calls: string[] = []
+    const activeLoader = vi.fn(() => {
+      calls.push('active-prefetch')
+      return activePrefetch.promise
+    })
+    const queuedPrefetchLoader = vi.fn(async () => {
+      calls.push('queued-prefetch')
+      return fullImageSource('queued-prefetch')
+    })
+    const selectedLoader = vi.fn(async () => {
+      calls.push('selected')
+      return fullImageSource('selected')
+    })
+
+    void cache.load('active-prefetch', activeLoader, 'prefetch')
+    const queuedPrefetch = cache.load('queued-prefetch', queuedPrefetchLoader, 'prefetch')
+    const selected = cache.load('selected', selectedLoader, 'primary')
+
+    expect(calls).toEqual(['active-prefetch'])
+    activePrefetch.resolve(fullImageSource('active-prefetch'))
+
+    await waitFor(() => expect(calls.length).toBeGreaterThanOrEqual(2))
+    expect(calls[1]).toBe('selected')
+    await expect(selected).resolves.toMatchObject({ imageId: 'selected' })
+    await expect(queuedPrefetch).resolves.toMatchObject({ imageId: 'queued-prefetch' })
+    expect(calls).toEqual(['active-prefetch', 'selected', 'queued-prefetch'])
+  })
+
+  it('pauses background thumbnail hydration while gallery interaction owns the session', async () => {
+    const api = installNaiVaultApi({
+      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async (request) => {
+        if ((request.offset ?? 0) === 0) {
+          return page([thumbnail(0), thumbnail(1)], { total: 4, nextOffset: 2 })
+        }
+        return page([thumbnail(2), thumbnail(3)], { total: 4, offset: 2 })
+      })
+    })
+    const release = pauseGalleryCacheHydration(activeSession.id)
+
+    const hydration = ensureGalleryCache(activeSession.id, { force: true })
+
+    await waitFor(() => expect(api.loadThumbnailPage).toHaveBeenCalledTimes(1))
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(api.loadThumbnailPage).toHaveBeenCalledTimes(1)
+    expect(getGalleryCacheSnapshot(activeSession.id)).toMatchObject({
+      loading: true,
+      complete: false
+    })
+
+    release()
+    await hydration
+
+    expect(api.loadThumbnailPage).toHaveBeenCalledTimes(2)
+    expect(getGalleryCacheSnapshot(activeSession.id)).toMatchObject({
+      loading: false,
+      complete: true
+    })
   })
 
   it('applies gallery filters, copies full-size image, and clears selection after delete', async () => {
@@ -535,5 +671,12 @@ function thumbnail(
           }
         ],
     categories: options.categories ?? []
+  }
+}
+
+function fullImageSource(imageId: string): { imageId: string; src: string } {
+  return {
+    imageId,
+    src: `naivault-image://full?sessionId=${activeSession.id}&imageId=${imageId}`
   }
 }

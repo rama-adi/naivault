@@ -32,18 +32,13 @@ import {
 } from 'react'
 import { createPortal } from 'react-dom'
 import { toast } from 'sonner'
-import type {
-  Category,
-  FullImage,
-  GalleryFilters,
-  NovelAIMetadata,
-  Thumbnail
-} from '../../../shared'
+import type { Category, GalleryFilters, NovelAIMetadata, Thumbnail } from '../../../shared'
 import { errorMessage } from '../lib/session-utils'
 import { cn } from '../lib/utils'
 import {
   assignCachedCategory,
   ensureGalleryCache,
+  pauseGalleryCacheHydration,
   removeCachedThumbnails,
   useGalleryCache
 } from '../stores/gallery-cache'
@@ -117,20 +112,26 @@ const GRID_TILE_WIDTH = 172
 const GRID_TILE_HEIGHT =
   GRID_TILE_WIDTH - TILE_PADDING * 2 + TILE_GAP * 2 + TILE_TEXT_HEIGHT * 2 + TILE_PADDING * 2
 const GRID_ROW_HEIGHT = GRID_TILE_HEIGHT + GRID_PADDING * 2
-const PRIMARY_LOAD_DELAY_MS = 90
-const PREFETCH_DELAY_MS = 75
+const NEIGHBOR_PREFETCH_DELAY_MS = 16
+const HOVER_PREFETCH_DELAY_MS = 120
 const STRIP_THUMB_SIZE = 96
 const PREFETCH_WINDOW = 2
 const THUMBNAIL_OBJECT_URL_LIMIT = 1500
 const THUMBNAIL_OBJECT_URL_BYTES = 96 * 1024 * 1024
 const FULL_IMAGE_CACHE_LIMIT = 5
-const FULL_IMAGE_CACHE_BYTES = 384 * 1024 * 1024
 const INSPECTOR_DEFAULT_WIDTH = 360
 const INSPECTOR_MIN_WIDTH = 280
 const INSPECTOR_MAX_RATIO = 0.7
 
 type GalleryMode = 'grid' | 'gallery'
 type FullImageStatus = 'idle' | 'loading' | 'ready' | 'error'
+type Direction = -1 | 1
+type FullImageLoadPriority = 'primary' | 'prefetch'
+
+interface FullImageSource {
+  imageId: string
+  src: string
+}
 
 interface GalleryViewProps {
   title: string
@@ -166,7 +167,7 @@ export function GalleryView({
   const [anchorId, setAnchorId] = useState<string | null>(null)
   const [search, setSearch] = useState('')
   const deferredSearch = useDeferredValue(search)
-  const [fullImage, setFullImage] = useState<FullImage | null>(null)
+  const [fullImageSource, setFullImageSource] = useState<FullImageSource | null>(null)
   const [fullImageStatus, setFullImageStatus] = useState<FullImageStatus>('idle')
   const [fullImageError, setFullImageError] = useState<string | null>(null)
   const [filters, setFilters] = useState<GalleryFilters>(defaultFilters)
@@ -175,13 +176,14 @@ export function GalleryView({
   const [deleteConfirm, setDeleteConfirm] = useState<{ count: number } | null>(null)
 
   const sectionRef = useRef<HTMLElement | null>(null)
-  const [fullImageCache] = useState(
-    () => new BoundedFullImageCache(FULL_IMAGE_CACHE_LIMIT, FULL_IMAGE_CACHE_BYTES)
-  )
+  const [fullImageCache] = useState(() => new BoundedFullImageSourceCache(FULL_IMAGE_CACHE_LIMIT))
   const [metadataCache] = useState(() => new Map<string, NovelAIMetadata | null>())
   const fullImageRequestIdRef = useRef(0)
+  const hoverPrefetchTimerRef = useRef<number | null>(null)
   const inspectorPanelRef = useRef<HTMLDivElement | null>(null)
   const primarySelectionIndexRef = useRef(-1)
+  const visibleItemsRef = useRef<Thumbnail[]>([])
+  const lastGalleryMoveDirectionRef = useRef<Direction>(1)
 
   const items = thumbnailCache.items
   const normalizedSearch = deferredSearch.trim().toLowerCase()
@@ -210,10 +212,15 @@ export function GalleryView({
   }, [anchorId, selectedIds, visibleIndexById])
   const primarySelection =
     primarySelectionIndex >= 0 ? visibleItems[primarySelectionIndex] : undefined
+  const primarySelectionId = primarySelection?.imageId
   const hasSearch = normalizedSearch.length > 0 || hasActiveFilters(filters) || Boolean(tagFilter)
   const visibleTotal = thumbnailCache.complete
     ? visibleItems.length
     : Math.max(visibleItems.length, thumbnailCache.total ?? items.length)
+
+  useEffect(() => {
+    visibleItemsRef.current = visibleItems
+  }, [visibleItems])
 
   useEffect(() => {
     primarySelectionIndexRef.current = primarySelectionIndex
@@ -227,7 +234,7 @@ export function GalleryView({
     setSelectedIds(new Set())
     setAnchorId(null)
     primarySelectionIndexRef.current = -1
-    setFullImage(null)
+    setFullImageSource(null)
     setFullImageStatus('idle')
     fullImageCache.clear()
     metadataCache.clear()
@@ -257,18 +264,23 @@ export function GalleryView({
     sectionRef.current?.focus()
   }, [mode])
 
+  useEffect(() => {
+    if (mode !== 'gallery') return undefined
+    return pauseGalleryCacheHydration(sessionId)
+  }, [mode, sessionId])
+
   // Load primary image (cached) + prefetch ±N neighbors
   useEffect(() => {
-    if (mode !== 'gallery' || !primarySelection) {
-      setFullImage(null)
+    if (mode !== 'gallery' || !primarySelectionId) {
+      setFullImageSource(null)
       setFullImageStatus('idle')
       setFullImageError(null)
       return
     }
 
-    const cached = fullImageCache.get(primarySelection.imageId)
+    const cached = fullImageCache.get(primarySelectionId)
     if (cached) {
-      setFullImage(cached)
+      setFullImageSource(cached)
       setFullImageStatus('ready')
       setFullImageError(null)
     } else {
@@ -280,49 +292,61 @@ export function GalleryView({
     const requestId = fullImageRequestIdRef.current + 1
     fullImageRequestIdRef.current = requestId
 
-    const ensureLoaded = async (imageId: string, primary: boolean): Promise<void> => {
-      try {
-        const image = await fullImageCache.load(imageId, () =>
-          window.naivault.loadFullImage({ sessionId, imageId })
-        )
-        warmFullImageDisplay(image)
-        if (cancelled || fullImageRequestIdRef.current !== requestId) return
-        if (primary) {
-          setFullImage(image)
-          setFullImageStatus('ready')
+    let prefetchTimer: number | null = null
+    const loadImage = async (
+      item: Thumbnail,
+      priority: FullImageLoadPriority
+    ): Promise<FullImageSource> => {
+      return fullImageCache.load(item.imageId, () => loadFullImageSource(sessionId, item), priority)
+    }
+
+    const prefetchImage = (item: Thumbnail): void => {
+      void loadImage(item, 'prefetch').catch(() => undefined)
+    }
+
+    const itemAtOffset = (originIndex: number, offset: number): Thumbnail | undefined => {
+      return visibleItemsRef.current[originIndex + offset]
+    }
+
+    const prefetchNeighbors = (): void => {
+      if (cancelled || fullImageRequestIdRef.current !== requestId) return
+      const originIndex = primarySelectionIndexRef.current
+      if (originIndex < 0) return
+      const firstDirection = lastGalleryMoveDirectionRef.current
+      const directions: Direction[] = firstDirection === -1 ? [-1, 1] : [1, -1]
+      for (let offset = 1; offset <= PREFETCH_WINDOW; offset += 1) {
+        for (const direction of directions) {
+          const neighbor = itemAtOffset(originIndex, direction * offset)
+          if (neighbor) prefetchImage(neighbor)
         }
+      }
+    }
+
+    const loadSelectedThenPrefetch = async (): Promise<void> => {
+      try {
+        const selectedItem = visibleItemsRef.current[primarySelectionIndexRef.current]
+        const source =
+          cached ?? (selectedItem ? await loadImage(selectedItem, 'primary') : undefined)
+        if (!source) return
+        if (cancelled || fullImageRequestIdRef.current !== requestId) return
+        setFullImageSource(source)
+        setFullImageStatus('ready')
+        setFullImageError(null)
+        prefetchTimer = window.setTimeout(prefetchNeighbors, NEIGHBOR_PREFETCH_DELAY_MS)
       } catch (loadError) {
-        if (cancelled || !primary || fullImageRequestIdRef.current !== requestId) return
+        if (cancelled || fullImageRequestIdRef.current !== requestId) return
         setFullImageError(errorMessage(loadError))
         setFullImageStatus('error')
       }
     }
 
-    const loadPrimary = (): void => {
-      void ensureLoaded(primarySelection.imageId, true)
-    }
-    const primaryTimer =
-      cached || PRIMARY_LOAD_DELAY_MS <= 0
-        ? undefined
-        : window.setTimeout(loadPrimary, PRIMARY_LOAD_DELAY_MS)
-    if (cached || PRIMARY_LOAD_DELAY_MS <= 0) loadPrimary()
-
-    const prefetchTimer = window.setTimeout(() => {
-      if (cancelled || fullImageRequestIdRef.current !== requestId) return
-      for (let offset = 1; offset <= PREFETCH_WINDOW; offset += 1) {
-        const before = visibleItems[primarySelectionIndex - offset]
-        const after = visibleItems[primarySelectionIndex + offset]
-        if (before) void ensureLoaded(before.imageId, false)
-        if (after) void ensureLoaded(after.imageId, false)
-      }
-    }, PREFETCH_DELAY_MS)
+    void loadSelectedThenPrefetch()
 
     return () => {
       cancelled = true
-      if (primaryTimer !== undefined) window.clearTimeout(primaryTimer)
-      window.clearTimeout(prefetchTimer)
+      if (prefetchTimer !== null) window.clearTimeout(prefetchTimer)
     }
-  }, [fullImageCache, mode, primarySelection, primarySelectionIndex, sessionId, visibleItems])
+  }, [fullImageCache, mode, primarySelectionId, sessionId])
 
   const selectOnly = useCallback(
     (item: Thumbnail, index?: number): void => {
@@ -446,23 +470,29 @@ export function GalleryView({
   )
 
   const moveSelection = useCallback(
-    (direction: -1 | 1): void => {
+    (direction: Direction): void => {
       const currentIndex = primarySelectionIndexRef.current
       if (currentIndex < 0) return
       const nextIndex = currentIndex + direction
       const nextItem = visibleItems[nextIndex]
-      if (nextItem) selectOnly(nextItem, nextIndex)
+      if (nextItem) {
+        lastGalleryMoveDirectionRef.current = direction
+        selectOnly(nextItem, nextIndex)
+      }
     },
     [selectOnly, visibleItems]
   )
 
   const moveSelectionByRow = useCallback(
-    (direction: -1 | 1, columnCount: number): void => {
+    (direction: Direction, columnCount: number): void => {
       const currentIndex = primarySelectionIndexRef.current
       if (currentIndex < 0) return
       const nextIndex = currentIndex + direction * columnCount
       const nextItem = visibleItems[nextIndex]
-      if (nextItem) selectOnly(nextItem, nextIndex)
+      if (nextItem) {
+        lastGalleryMoveDirectionRef.current = direction
+        selectOnly(nextItem, nextIndex)
+      }
     },
     [selectOnly, visibleItems]
   )
@@ -535,15 +565,30 @@ export function GalleryView({
   )
 
   const handleGalleryHoverPrefetch = useCallback(
-    (imageId: string): void => {
-      if (fullImageCache.get(imageId)) return
-      void fullImageCache
-        .load(imageId, () => window.naivault.loadFullImage({ sessionId, imageId }))
-        .then(warmFullImageDisplay)
-        .catch(() => undefined)
+    (item: Thumbnail): void => {
+      if (fullImageCache.get(item.imageId)) return
+      if (hoverPrefetchTimerRef.current !== null) {
+        window.clearTimeout(hoverPrefetchTimerRef.current)
+      }
+      hoverPrefetchTimerRef.current = window.setTimeout(() => {
+        hoverPrefetchTimerRef.current = null
+        if (fullImageCache.get(item.imageId)) return
+        void fullImageCache
+          .load(item.imageId, () => loadFullImageSource(sessionId, item), 'prefetch')
+          .catch(() => undefined)
+      }, HOVER_PREFETCH_DELAY_MS)
     },
     [fullImageCache, sessionId]
   )
+
+  useEffect(() => {
+    return () => {
+      if (hoverPrefetchTimerRef.current !== null) {
+        window.clearTimeout(hoverPrefetchTimerRef.current)
+        hoverPrefetchTimerRef.current = null
+      }
+    }
+  }, [sessionId])
 
   const startInspectorResize = useCallback(
     (event: PointerEvent<HTMLDivElement>): void => {
@@ -682,7 +727,7 @@ export function GalleryView({
           item={primarySelection ?? visibleItems[0]}
           items={visibleItems}
           selectedIds={selectedIds}
-          fullImage={fullImage}
+          fullImageSource={fullImageSource}
           status={fullImageStatus}
           error={fullImageError}
           onPrevious={() => moveSelection(-1)}
@@ -1555,7 +1600,7 @@ function FullImageGallery({
   item,
   items,
   selectedIds,
-  fullImage,
+  fullImageSource,
   status,
   error,
   onPrevious,
@@ -1566,17 +1611,18 @@ function FullImageGallery({
   item: Thumbnail
   items: Thumbnail[]
   selectedIds: Set<string>
-  fullImage: FullImage | null
+  fullImageSource: FullImageSource | null
   status: FullImageStatus
   error: string | null
   onPrevious: () => void
   onNext: () => void
   onSelect: (item: Thumbnail) => void
-  onHover: (imageId: string) => void
+  onHover: (item: Thumbnail) => void
 }): React.JSX.Element {
-  const fullImageMatchesSelection = status === 'ready' && fullImage?.imageId === item.imageId
+  const fullImageMatchesSelection = status === 'ready' && fullImageSource?.imageId === item.imageId
   const showLoadingOverlay =
-    status === 'loading' || (status === 'ready' && Boolean(fullImage) && !fullImageMatchesSelection)
+    status === 'loading' ||
+    (status === 'ready' && Boolean(fullImageSource) && !fullImageMatchesSelection)
 
   return (
     <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)_auto] gap-3">
@@ -1619,13 +1665,9 @@ function FullImageGallery({
             </EmptyHeader>
           </Empty>
         )}
-        {fullImageMatchesSelection && fullImage && (
+        {fullImageMatchesSelection && fullImageSource && (
           <img
-            src={fullImageObjectUrls.get(
-              fullImageUrlKey(fullImage),
-              fullImage.data,
-              fullImage.mimeType
-            )}
+            src={fullImageSource.src}
             alt={thumbnailLabel(item)}
             className="max-h-full max-w-full object-contain"
             draggable={false}
@@ -1655,7 +1697,7 @@ function GalleryStrip({
   items: Thumbnail[]
   selectedIds: Set<string>
   onSelect: (item: Thumbnail) => void
-  onHover: (imageId: string) => void
+  onHover: (item: Thumbnail) => void
 }): React.JSX.Element {
   const parentRef = useRef<HTMLDivElement | null>(null)
   // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative instance methods that React Compiler cannot memoize.
@@ -1704,7 +1746,7 @@ function GalleryStrip({
                 selected && 'border-primary ring-2 ring-ring/40'
               )}
               onClick={() => onSelect(stripItem)}
-              onMouseEnter={() => onHover(stripItem.imageId)}
+              onMouseEnter={() => onHover(stripItem)}
             >
               <img
                 src={thumbnailObjectUrls.get(
@@ -2131,10 +2173,6 @@ function thumbnailUrlKey(item: Thumbnail): string {
   return `${item.imageId}:${item.thumbnail.byteLength}:${item.createdAt}`
 }
 
-function fullImageUrlKey(image: FullImage): string {
-  return `${image.imageId}:${image.data.byteLength}:${image.mimeType}`
-}
-
 class BinaryObjectUrlCache {
   private entries = new Map<string, { url: string; bytes: number }>()
   private totalBytes = 0
@@ -2156,7 +2194,7 @@ class BinaryObjectUrlCache {
       return bytesToDataUrl(bytes, mimeType)
     }
 
-    const url = URL.createObjectURL(new Blob([toArrayBuffer(bytes)], { type: mimeType }))
+    const url = URL.createObjectURL(new Blob([toBlobPart(bytes)], { type: mimeType }))
     const cost = Math.max(1, bytes.byteLength)
     this.entries.set(key, { url, bytes: cost })
     this.totalBytes += cost
@@ -2181,100 +2219,181 @@ class BinaryObjectUrlCache {
   }
 }
 
-function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
+function toBlobPart(bytes: Uint8Array): BlobPart {
+  if (bytes.buffer instanceof ArrayBuffer) {
+    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  }
+  return bytes.slice()
 }
 
-export class BoundedFullImageCache {
-  private entries = new Map<string, { image: FullImage; bytes: number }>()
-  private inflight = new Map<string, Promise<FullImage>>()
-  private totalBytes = 0
+export class BoundedFullImageSourceCache {
+  private entries = new Map<string, FullImageSource>()
+  private inflight = new Map<string, PendingFullImageSourceLoad>()
+  private queue: PendingFullImageSourceLoad[] = []
+  private activeLoads = 0
+  private sequence = 0
+  private generation = 0
 
   constructor(
     private readonly maxEntries: number,
-    private readonly maxBytes: number
+    private readonly maxConcurrentLoads = 1
   ) {}
 
-  get(imageId: string): FullImage | null {
-    const entry = this.entries.get(imageId)
-    if (!entry) return null
+  get(imageId: string): FullImageSource | null {
+    const source = this.entries.get(imageId)
+    if (!source) return null
     this.entries.delete(imageId)
-    this.entries.set(imageId, entry)
-    return entry.image
+    this.entries.set(imageId, source)
+    return source
   }
 
-  set(imageId: string, image: FullImage): void {
-    const existing = this.entries.get(imageId)
-    if (existing) this.totalBytes -= existing.bytes
-    const bytes = Math.max(1, image.data.byteLength)
-    this.entries.set(imageId, { image, bytes })
-    this.totalBytes += bytes
+  set(imageId: string, source: FullImageSource): void {
+    this.entries.set(imageId, source)
     this.evict()
   }
 
-  load(imageId: string, loader: () => Promise<FullImage>): Promise<FullImage> {
+  load(
+    imageId: string,
+    loader: () => Promise<FullImageSource>,
+    priority: FullImageLoadPriority = 'primary'
+  ): Promise<FullImageSource> {
     const cached = this.get(imageId)
     if (cached) return Promise.resolve(cached)
 
     const pending = this.inflight.get(imageId)
-    if (pending) return pending
+    if (pending) {
+      if (priorityRank(priority) > priorityRank(pending.priority)) {
+        pending.priority = priority
+        this.sortQueue()
+      }
+      return pending.promise
+    }
 
-    const promise = loader()
-      .then((image) => {
-        this.set(imageId, image)
-        return image
-      })
-      .finally(() => {
-        this.inflight.delete(imageId)
-      })
+    const requestGeneration = this.generation
+    let resolvePromise: (source: FullImageSource) => void = () => undefined
+    let rejectPromise: (error: unknown) => void = () => undefined
+    const promise = new Promise<FullImageSource>((resolve, reject) => {
+      resolvePromise = resolve
+      rejectPromise = reject
+    })
+    const request: PendingFullImageSourceLoad = {
+      imageId,
+      loader,
+      priority,
+      sequence: this.sequence,
+      generation: requestGeneration,
+      promise,
+      resolve: resolvePromise,
+      reject: rejectPromise
+    }
+    this.sequence += 1
 
-    this.inflight.set(imageId, promise)
+    this.inflight.set(imageId, request)
+    this.queue.push(request)
+    this.sortQueue()
+    this.pump()
     return promise
   }
 
   clear(): void {
+    this.generation += 1
     this.entries.clear()
+    for (const request of this.queue) {
+      request.reject(new Error('full image source load cancelled'))
+      this.inflight.delete(request.imageId)
+    }
+    this.queue = []
     this.inflight.clear()
-    this.totalBytes = 0
+  }
+
+  private pump(): void {
+    while (this.activeLoads < this.maxConcurrentLoads && this.queue.length > 0) {
+      const request = this.queue.shift()
+      if (!request || request.generation !== this.generation) continue
+      this.activeLoads += 1
+      request
+        .loader()
+        .then((source) => {
+          if (request.generation === this.generation) {
+            this.set(request.imageId, source)
+          }
+          request.resolve(source)
+        })
+        .catch((error) => {
+          request.reject(error)
+        })
+        .finally(() => {
+          this.activeLoads -= 1
+          if (this.inflight.get(request.imageId) === request) {
+            this.inflight.delete(request.imageId)
+          }
+          this.pump()
+        })
+    }
+  }
+
+  private sortQueue(): void {
+    this.queue.sort(
+      (a, b) => priorityRank(b.priority) - priorityRank(a.priority) || a.sequence - b.sequence
+    )
   }
 
   private evict(): void {
-    while (
-      this.entries.size > this.maxEntries ||
-      (this.totalBytes > this.maxBytes && this.entries.size > 1)
-    ) {
-      const oldest = this.entries.entries().next().value as
-        | [string, { image: FullImage; bytes: number }]
-        | undefined
+    while (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value as string | undefined
       if (!oldest) return
-      this.entries.delete(oldest[0])
-      this.totalBytes -= oldest[1].bytes
+      this.entries.delete(oldest)
     }
   }
+}
+
+interface PendingFullImageSourceLoad {
+  imageId: string
+  loader: () => Promise<FullImageSource>
+  priority: FullImageLoadPriority
+  sequence: number
+  generation: number
+  promise: Promise<FullImageSource>
+  resolve: (source: FullImageSource) => void
+  reject: (error: unknown) => void
+}
+
+function priorityRank(priority: FullImageLoadPriority): number {
+  return priority === 'primary' ? 1 : 0
 }
 
 const thumbnailObjectUrls = new BinaryObjectUrlCache(
   THUMBNAIL_OBJECT_URL_LIMIT,
   THUMBNAIL_OBJECT_URL_BYTES
 )
-const fullImageObjectUrls = new BinaryObjectUrlCache(FULL_IMAGE_CACHE_LIMIT, FULL_IMAGE_CACHE_BYTES)
 
-const warmedFullImageKeys = new Set<string>()
+function fullImageSourceUrl(sessionId: string, item: Thumbnail): string {
+  const url = new URL('naivault-image://full')
+  url.searchParams.set('sessionId', sessionId)
+  url.searchParams.set('imageId', item.imageId)
+  url.searchParams.set('v', `${item.createdAt}:${item.thumbnail.byteLength}`)
+  return url.toString()
+}
 
-function warmFullImageDisplay(image: FullImage): void {
-  try {
-    const key = fullImageUrlKey(image)
-    if (warmedFullImageKeys.has(key)) return
-    warmedFullImageKeys.add(key)
-    const url = fullImageObjectUrls.get(key, image.data, image.mimeType)
-    if (typeof Image === 'undefined') return
-    const preview = new Image()
-    preview.decoding = 'async'
-    preview.src = url
-    void preview.decode?.().catch(() => undefined)
-  } catch {
-    // Display warming is opportunistic; loading should still succeed if it fails.
+async function loadFullImageSource(sessionId: string, item: Thumbnail): Promise<FullImageSource> {
+  const source = { imageId: item.imageId, src: fullImageSourceUrl(sessionId, item) }
+  await decodeImageSource(source.src)
+  return source
+}
+
+function decodeImageSource(src: string): Promise<void> {
+  if (typeof Image === 'undefined') return Promise.resolve()
+  const image = new Image()
+  image.decoding = 'async'
+  if (typeof image.decode === 'function') {
+    image.src = src
+    return image.decode()
   }
+  return new Promise((resolve, reject) => {
+    image.onload = () => resolve()
+    image.onerror = () => reject(new Error('full image failed to load'))
+    image.src = src
+  })
 }
 
 function formatDate(value: string): string {

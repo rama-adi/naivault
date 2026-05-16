@@ -1,9 +1,23 @@
-import { app, shell, BrowserWindow, ipcMain, nativeTheme } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, nativeTheme, protocol } from 'electron'
 import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
 import { NativeVaultBackend } from './naivault/backend'
 import { registerNaiVaultIpcHandlers } from './naivault/ipc'
+import type { NaiVaultSessionService } from './naivault/session'
+
+const FULL_IMAGE_PROTOCOL = 'naivault-image'
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: FULL_IMAGE_PROTOCOL,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true
+    }
+  }
+])
 
 function createWindow(): void {
   // Create the browser window.
@@ -57,7 +71,8 @@ app.whenReady().then(() => {
 
   // IPC test
   ipcMain.on('ping', () => console.log('pong'))
-  registerNaiVaultIpcHandlers(ipcMain, new NativeVaultBackend())
+  const sessionService = registerNaiVaultIpcHandlers(ipcMain, new NativeVaultBackend())
+  registerFullImageProtocol(sessionService)
 
   createWindow()
 
@@ -79,3 +94,26 @@ app.on('window-all-closed', () => {
 
 // In this file you can include the rest of your app's specific main process
 // code. You can also put them in separate files and require them here.
+
+function registerFullImageProtocol(service: NaiVaultSessionService): void {
+  protocol.handle(FULL_IMAGE_PROTOCOL, async (request) => {
+    const url = new URL(request.url)
+    if (url.hostname !== 'full') return new Response('Not found', { status: 404 })
+    const sessionId = url.searchParams.get('sessionId')
+    const imageId = url.searchParams.get('imageId')
+    if (!sessionId || !imageId) return new Response('Bad request', { status: 400 })
+
+    const image = await service.loadFullImage({ sessionId, imageId })
+    const body = Buffer.from(
+      image.data.buffer,
+      image.data.byteOffset,
+      image.data.byteLength
+    ) as unknown as BodyInit
+    return new Response(body, {
+      headers: {
+        'content-type': image.mimeType,
+        'cache-control': 'no-store'
+      }
+    })
+  })
+}

@@ -107,6 +107,9 @@ describe('NativeVaultBackend temp vault slice', () => {
       backend.deleteImage({ sessionId: session.id, imageId: inserted.imageId })
     ).resolves.toEqual({ deleted: true })
     await expect(
+      backend.loadFullImage({ sessionId: session.id, imageId: inserted.imageId })
+    ).rejects.toMatchObject({ code: 'native_failure' })
+    await expect(
       backend.loadThumbnailPage({ sessionId: session.id, limit: 10 })
     ).resolves.toMatchObject({
       total: 0

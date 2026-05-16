@@ -27,6 +27,8 @@ import {
   AlertDialogTitle
 } from '../components/ui/alert-dialog'
 import { Button } from '../components/ui/button'
+import { Checkbox } from '../components/ui/checkbox'
+import { Label } from '../components/ui/label'
 import { Progress } from '../components/ui/progress'
 import {
   Sidebar,
@@ -91,10 +93,12 @@ export function VaultShell(): React.JSX.Element {
   const [migrationBusy, setMigrationBusy] = useState(false)
   const [migrationDialogOpen, setMigrationDialogOpen] = useState(false)
   const [migrationProgress, setMigrationProgress] = useState(0)
+  const [keepV1Backcompat, setKeepV1Backcompat] = useState(false)
   const canUpgradeMetadata = Boolean(session?.needsMigration)
 
   const handleUpgradeClick = (): void => {
     setMigrationProgress(0)
+    setKeepV1Backcompat(false)
     setMigrationDialogOpen(true)
   }
 
@@ -103,7 +107,7 @@ export function VaultShell(): React.JSX.Element {
     setMigrationBusy(true)
     setMigrationProgress(35)
     try {
-      await migrateVaultSchema()
+      await migrateVaultSchema(keepV1Backcompat ? 1 : null)
       setMigrationProgress(100)
       setMigrationDialogOpen(false)
     } finally {
@@ -294,11 +298,28 @@ export function VaultShell(): React.JSX.Element {
           <AlertDialogHeader>
             <AlertDialogTitle>Upgrade vault metadata storage?</AlertDialogTitle>
             <AlertDialogDescription>
-              This v1 vault can stay open as-is. Upgrading writes schema_version 2 and creates
-              compact encrypted metadata records so future imports preserve per-character tags and
-              undesired content.
+              This v1 vault can stay open as-is. Upgrading writes schema_version 2 and stores
+              compact encrypted v2 metadata records so future imports preserve per-character tags
+              and undesired content.
             </AlertDialogDescription>
           </AlertDialogHeader>
+          <div className="flex items-start gap-3 rounded-md border border-border p-3">
+            <Checkbox
+              id="keep-v1-backcompat"
+              checked={keepV1Backcompat}
+              disabled={migrationBusy}
+              onCheckedChange={(checked) => setKeepV1Backcompat(checked === true)}
+            />
+            <div className="grid gap-1.5">
+              <Label htmlFor="keep-v1-backcompat" className="leading-none">
+                Keep v1 compatibility
+              </Label>
+              <p className="text-sm text-muted-foreground">
+                Also maintain v1 caption metadata for older NaiVault builds. Leave this off for the
+                smaller v2-only layout.
+              </p>
+            </div>
+          </div>
           {migrationBusy && (
             <div className="grid gap-2" role="status" aria-label="Upgrading vault metadata">
               <Progress value={migrationProgress} />

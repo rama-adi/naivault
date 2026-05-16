@@ -42,6 +42,7 @@ function installNaiVaultApi(overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
     getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
     migrateVaultSchema: vi.fn<NaiVaultApi['migrateVaultSchema']>(async () => ({
       schemaVersion: 2,
+      backcompatTarget: null,
       migrated: true
     })),
     loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () => ({

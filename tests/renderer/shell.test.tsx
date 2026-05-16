@@ -44,6 +44,7 @@ function installNaiVaultApi(overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
     getSession: vi.fn<NaiVaultApi['getSession']>(async () => null),
     migrateVaultSchema: vi.fn<NaiVaultApi['migrateVaultSchema']>(async () => ({
       schemaVersion: 2,
+      backcompatTarget: null,
       migrated: true
     })),
     loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () => ({
@@ -252,7 +253,11 @@ describe('renderer shell create and open dialogs', () => {
 
   it('shows a sidebar upgrade action for v1 vaults and confirms before migrating', async () => {
     const user = userEvent.setup()
-    const migration = deferred<{ schemaVersion: number; migrated: boolean }>()
+    const migration = deferred<{
+      schemaVersion: number
+      backcompatTarget: number | null
+      migrated: true
+    }>()
     const api = renderApp('/', {
       openVault: vi.fn<NaiVaultApi['openVault']>(async () => ({
         ...activeSession,
@@ -277,9 +282,12 @@ describe('renderer shell create and open dialogs', () => {
       await screen.findByRole('status', { name: 'Upgrading vault metadata' })
     ).toBeInTheDocument()
     await waitFor(() =>
-      expect(api.migrateVaultSchema).toHaveBeenCalledWith({ sessionId: 'session-1' })
+      expect(api.migrateVaultSchema).toHaveBeenCalledWith({
+        sessionId: 'session-1',
+        backcompatTarget: null
+      })
     )
-    migration.resolve({ schemaVersion: 2, migrated: true })
+    migration.resolve({ schemaVersion: 2, backcompatTarget: null, migrated: true })
     await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument())
   })
 
@@ -346,6 +354,7 @@ describe('renderer shell category sidebar', () => {
       getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
       migrateVaultSchema: vi.fn<NaiVaultApi['migrateVaultSchema']>(async () => ({
         schemaVersion: 2,
+        backcompatTarget: null,
         migrated: true
       })),
       loadCategories: vi.fn<NaiVaultApi['loadCategories']>(() => categories.promise)
@@ -363,6 +372,7 @@ describe('renderer shell category sidebar', () => {
       getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
       migrateVaultSchema: vi.fn<NaiVaultApi['migrateVaultSchema']>(async () => ({
         schemaVersion: 2,
+        backcompatTarget: null,
         migrated: true
       })),
       loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => {
@@ -378,6 +388,7 @@ describe('renderer shell category sidebar', () => {
       getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
       migrateVaultSchema: vi.fn<NaiVaultApi['migrateVaultSchema']>(async () => ({
         schemaVersion: 2,
+        backcompatTarget: null,
         migrated: true
       })),
       loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => [
@@ -403,6 +414,7 @@ describe('renderer shell lock flow', () => {
       getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
       migrateVaultSchema: vi.fn<NaiVaultApi['migrateVaultSchema']>(async () => ({
         schemaVersion: 2,
+        backcompatTarget: null,
         migrated: true
       })),
       loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => [

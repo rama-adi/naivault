@@ -65,6 +65,7 @@ export class NaiVaultSessionService {
     this.activeSession = {
       ...session,
       schemaVersion: response.schemaVersion,
+      backcompatTarget: response.backcompatTarget,
       needsMigration: false
     }
     return response

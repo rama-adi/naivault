@@ -6,7 +6,8 @@ export declare class NativeVaultStore {
   close(): void
   schemaVersion(): number
   needsSchemaMigration(): boolean
-  migrateToV2(): number
+  backcompatTarget(): number | null
+  migrateToV2(backcompatTarget?: number | undefined | null): number
   loadThumbnailPage(limit: number, offset: number, categoryId?: string | undefined | null): NativeThumbnailPage
   loadCaptions(): Array<NativeCaption>
   loadCategories(): Array<NativeCategory>

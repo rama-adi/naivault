@@ -34,7 +34,7 @@ interface SessionContextValue {
   categoriesError: string | null
   createVault: (request: CreateVaultFormState) => Promise<VaultSession>
   openVault: (request: OpenVaultFormState) => Promise<VaultSession>
-  migrateVaultSchema: () => Promise<void>
+  migrateVaultSchema: (backcompatTarget: number | null) => Promise<void>
   lockVault: () => Promise<void>
   reloadCategories: () => Promise<void>
 }
@@ -155,19 +155,26 @@ export function SessionProvider({ children }: { children: ReactNode }): React.JS
     await window.naivault.closeVault(currentSessionId ? { sessionId: currentSessionId } : undefined)
   }, [clearSensitiveState, session])
 
-  const migrateVaultSchema = useCallback(async (): Promise<void> => {
-    if (!session) return
-    const response = await window.naivault.migrateVaultSchema({ sessionId: session.id })
-    setSession((current) =>
-      current
-        ? {
-            ...current,
-            schemaVersion: response.schemaVersion,
-            needsMigration: false
-          }
-        : current
-    )
-  }, [session])
+  const migrateVaultSchema = useCallback(
+    async (backcompatTarget: number | null): Promise<void> => {
+      if (!session) return
+      const response = await window.naivault.migrateVaultSchema({
+        sessionId: session.id,
+        backcompatTarget
+      })
+      setSession((current) =>
+        current
+          ? {
+              ...current,
+              schemaVersion: response.schemaVersion,
+              backcompatTarget: response.backcompatTarget,
+              needsMigration: false
+            }
+          : current
+      )
+    },
+    [session]
+  )
 
   const value = useMemo<SessionContextValue>(
     () => ({

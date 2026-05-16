@@ -72,8 +72,13 @@ impl NativeVaultStore {
     }
 
     #[napi]
-    pub fn migrate_to_v2(&self) -> Result<u32> {
-        self.with_store(|store| store.migrate_to_v2())
+    pub fn backcompat_target(&self) -> Result<Option<u32>> {
+        self.with_store(|store| store.backcompat_target())
+    }
+
+    #[napi]
+    pub fn migrate_to_v2(&self, backcompat_target: Option<u32>) -> Result<u32> {
+        self.with_store(|store| store.migrate_to_v2(backcompat_target))
     }
 
     #[napi]

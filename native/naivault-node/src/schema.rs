@@ -52,9 +52,25 @@ pub fn initialize_schema(conn: &Connection) -> Result<(), StoreError> {
             PRIMARY KEY (image_id, category_id)
         );
 
-        CREATE TABLE IF NOT EXISTS image_metadata (
+        CREATE TABLE IF NOT EXISTS v2_image_metadata (
             image_id TEXT PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
             metadata_json BLOB NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS v2_captions (
+            id TEXT PRIMARY KEY,
+            text BLOB NOT NULL,
+            type TEXT NOT NULL,
+            parent_id TEXT NULL REFERENCES v2_captions(id) ON DELETE SET NULL,
+            lookup_hash BLOB NOT NULL UNIQUE,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS v2_image_captions (
+            image_id TEXT NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+            caption_id TEXT NOT NULL REFERENCES v2_captions(id) ON DELETE CASCADE,
+            chara_idx INTEGER NULL,
+            PRIMARY KEY (image_id, caption_id, chara_idx)
         );
         ",
     )?;
@@ -67,6 +83,8 @@ pub fn initialize_schema(conn: &Connection) -> Result<(), StoreError> {
         CREATE INDEX IF NOT EXISTS idx_captions_created_at ON captions(created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_categories_created_at ON categories(created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_category_images_category_id_image_id ON category_images(category_id, image_id);
+        CREATE INDEX IF NOT EXISTS idx_v2_captions_created_at ON v2_captions(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_v2_image_captions_image_id ON v2_image_captions(image_id);
         ",
     )?;
     Ok(())
@@ -185,4 +203,28 @@ pub fn write_current_schema_version(conn: &Connection) -> Result<(), StoreError>
         "schema_version",
         CURRENT_SCHEMA_VERSION.to_string().as_bytes(),
     )
+}
+
+pub fn read_backcompat_target(conn: &Connection) -> Result<Option<u32>, StoreError> {
+    let Some(bytes) = get_meta(conn, "backcompat_target")? else {
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| StoreError::InvalidMetadata("backcompat_target utf8"))?;
+    if text == "null" {
+        return Ok(None);
+    }
+    text.parse::<u32>()
+        .map(Some)
+        .map_err(|_| StoreError::InvalidMetadata("backcompat_target parse"))
+}
+
+pub fn write_backcompat_target(
+    conn: &Connection,
+    backcompat_target: Option<u32>,
+) -> Result<(), StoreError> {
+    let value = backcompat_target
+        .map(|target| target.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    set_meta(conn, "backcompat_target", value.as_bytes())
 }

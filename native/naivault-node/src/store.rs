@@ -14,8 +14,9 @@ use crate::metadata::{
     extract_undesired_content, split_caption_tokens,
 };
 use crate::schema::{
-    CURRENT_SCHEMA_VERSION, get_meta, initialize_schema, read_fixed_meta, read_schema_version,
-    read_u32_meta, set_meta, write_current_schema_version,
+    CURRENT_SCHEMA_VERSION, get_meta, initialize_schema, read_backcompat_target, read_fixed_meta,
+    read_schema_version, read_u32_meta, set_meta, write_backcompat_target,
+    write_current_schema_version,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +124,7 @@ impl VaultStore {
         let vault_key = new_vault_key();
 
         write_current_schema_version(&conn)?;
+        write_backcompat_target(&conn, None)?;
         set_meta(&conn, "lock_mode", lock_mode.as_str().as_bytes())?;
         match lock_mode {
             LockMode::Open => {
@@ -207,15 +209,20 @@ impl VaultStore {
         Ok(self.schema_version()? < CURRENT_SCHEMA_VERSION)
     }
 
-    pub fn migrate_to_v2(&self) -> Result<u32, StoreError> {
+    pub fn backcompat_target(&self) -> Result<Option<u32>, StoreError> {
+        read_backcompat_target(&self.conn)
+    }
+
+    pub fn migrate_to_v2(&self, backcompat_target: Option<u32>) -> Result<u32, StoreError> {
         if self.schema_version()? >= CURRENT_SCHEMA_VERSION {
+            write_backcompat_target(&self.conn, backcompat_target)?;
             return Ok(CURRENT_SCHEMA_VERSION);
         }
 
         let mut stmt = self.conn.prepare(
             "SELECT id, base_caption, charas_caption
              FROM images
-             WHERE id NOT IN (SELECT image_id FROM image_metadata)",
+             WHERE id NOT IN (SELECT image_id FROM v2_image_metadata)",
         )?;
         let rows = stmt.query_map([], |row| {
             let id: String = row.get(0)?;
@@ -236,9 +243,28 @@ impl VaultStore {
 
         for (id, metadata_json) in backfill {
             self.store_metadata_json(&id, &metadata_json)?;
+            let parsed: serde_json::Value = serde_json::from_str(&metadata_json)?;
+            let base_caption = parsed
+                .get("prompt")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
+            self.index_v2_caption_tokens(&id, base_caption, "generic", None)?;
+            if let Some(charas) = parsed
+                .pointer("/v4_prompt/caption/char_captions")
+                .and_then(|value| value.as_array())
+            {
+                for (idx, chara) in charas.iter().enumerate() {
+                    let caption = chara
+                        .get("char_caption")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or_default();
+                    self.index_v2_caption_tokens(&id, caption, "chara", Some(idx as i64))?;
+                }
+            }
         }
 
         write_current_schema_version(&self.conn)?;
+        write_backcompat_target(&self.conn, backcompat_target)?;
         Ok(CURRENT_SCHEMA_VERSION)
     }
 
@@ -256,10 +282,17 @@ impl VaultStore {
         let base_caption = extract_base_caption(&parsed);
         let undesired_content = extract_undesired_content(&parsed);
         let char_payload = extract_chara_payload(&parsed);
+        let legacy_backcompat =
+            self.schema_version()? < CURRENT_SCHEMA_VERSION || self.backcompat_target()? == Some(1);
         let char_payload_json = serde_json::to_string(&char_payload)?;
 
-        let encrypted_base = self.encrypt_string(&base_caption)?;
-        let encrypted_chara = self.encrypt_string(&char_payload_json)?;
+        let encrypted_base =
+            self.encrypt_string(if legacy_backcompat { &base_caption } else { "" })?;
+        let encrypted_chara = self.encrypt_string(if legacy_backcompat {
+            &char_payload_json
+        } else {
+            "[]"
+        })?;
         let encrypted_image = self.encrypt_bytes(input.image_bytes)?;
         let encrypted_thumbnail = self.encrypt_bytes(input.thumbnail_bytes)?;
 
@@ -280,43 +313,47 @@ impl VaultStore {
         self.store_metadata_json(&image_id, input.metadata_comment_json)?;
 
         for token in split_caption_tokens(&base_caption) {
-            let caption_id = self.find_or_create_caption(&token, "generic")?;
-            self.conn.execute(
-                "INSERT OR IGNORE INTO image_captions (image_id, caption_id, chara_idx)
-                 VALUES (?1, ?2, NULL)",
-                params![image_id, caption_id],
-            )?;
+            self.insert_caption_link(&image_id, &token, "generic", None, false)?;
+            if legacy_backcompat {
+                self.insert_caption_link(&image_id, &token, "generic", None, true)?;
+            }
         }
 
         for (idx, row) in char_payload.iter().enumerate() {
             for token in split_caption_tokens(&row.captions) {
-                let caption_id = self.find_or_create_caption(&token, "chara")?;
-                self.conn.execute(
-                    "INSERT OR IGNORE INTO image_captions (image_id, caption_id, chara_idx)
-                     VALUES (?1, ?2, ?3)",
-                    params![image_id, caption_id, idx as i64],
-                )?;
+                self.insert_caption_link(&image_id, &token, "chara", Some(idx as i64), false)?;
+                if legacy_backcompat {
+                    self.insert_caption_link(&image_id, &token, "chara", Some(idx as i64), true)?;
+                }
             }
         }
 
         for token in split_caption_tokens(&undesired_content) {
-            let caption_id = self.find_or_create_caption(&token, "undesired")?;
-            self.conn.execute(
-                "INSERT OR IGNORE INTO image_captions (image_id, caption_id, chara_idx)
-                 VALUES (?1, ?2, NULL)",
-                params![image_id, caption_id],
-            )?;
+            self.insert_caption_link(&image_id, &token, "undesired", None, false)?;
+            if legacy_backcompat {
+                self.insert_caption_link(&image_id, &token, "undesired", None, true)?;
+            }
         }
 
         for (idx, row) in char_payload.iter().enumerate() {
             if let Some(undesired) = row.undesired_content.as_ref() {
                 for token in split_caption_tokens(undesired) {
-                    let caption_id = self.find_or_create_caption(&token, "chara_undesired")?;
-                    self.conn.execute(
-                        "INSERT OR IGNORE INTO image_captions (image_id, caption_id, chara_idx)
-                         VALUES (?1, ?2, ?3)",
-                        params![image_id, caption_id, idx as i64],
+                    self.insert_caption_link(
+                        &image_id,
+                        &token,
+                        "chara_undesired",
+                        Some(idx as i64),
+                        false,
                     )?;
+                    if legacy_backcompat {
+                        self.insert_caption_link(
+                            &image_id,
+                            &token,
+                            "chara_undesired",
+                            Some(idx as i64),
+                            true,
+                        )?;
+                    }
                 }
             }
         }
@@ -329,7 +366,7 @@ impl VaultStore {
         let encrypted: Option<Vec<u8>> = self
             .conn
             .query_row(
-                "SELECT metadata_json FROM image_metadata WHERE image_id = ?1",
+                "SELECT metadata_json FROM v2_image_metadata WHERE image_id = ?1",
                 params![image_id],
                 |row| row.get(0),
             )
@@ -376,6 +413,10 @@ impl VaultStore {
             params![image_id],
         )?;
         self.conn.execute(
+            "DELETE FROM v2_image_captions WHERE image_id = ?1",
+            params![image_id],
+        )?;
+        self.conn.execute(
             "DELETE FROM image_captions WHERE image_id = ?1",
             params![image_id],
         )?;
@@ -386,6 +427,11 @@ impl VaultStore {
             return Ok(false);
         }
 
+        self.conn.execute(
+            "DELETE FROM v2_captions
+             WHERE id NOT IN (SELECT DISTINCT caption_id FROM v2_image_captions)",
+            [],
+        )?;
         self.conn.execute(
             "DELETE FROM captions
              WHERE id NOT IN (SELECT DISTINCT caption_id FROM image_captions)",
@@ -514,12 +560,13 @@ impl VaultStore {
     }
 
     pub fn load_captions(&self) -> Result<Vec<CaptionRecord>, StoreError> {
-        let mut stmt = self.conn.prepare(
+        let (captions_table, image_captions_table) = self.caption_read_tables()?;
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT DISTINCT c.id, c.text, c.type, c.created_at
-             FROM captions c
-             INNER JOIN image_captions ic ON ic.caption_id = c.id
-             ORDER BY c.type ASC, c.created_at DESC, c.rowid DESC",
-        )?;
+                 FROM {captions_table} c
+                 INNER JOIN {image_captions_table} ic ON ic.caption_id = c.id
+                 ORDER BY c.type ASC, c.created_at DESC, c.rowid DESC"
+        ))?;
         let rows = stmt.query_map([], |row| {
             let id: String = row.get(0)?;
             let encrypted_text: Vec<u8> = row.get(1)?;
@@ -561,10 +608,7 @@ impl VaultStore {
         total: usize,
         offset: usize,
     ) -> Result<ThumbnailPage, StoreError> {
-        let image_ids = rows
-            .iter()
-            .map(|(id, _, _)| id.clone())
-            .collect::<Vec<_>>();
+        let image_ids = rows.iter().map(|(id, _, _)| id.clone()).collect::<Vec<_>>();
         let mut captions_by_image = self.load_captions_for_images(&image_ids)?;
         let mut categories_by_image = self.load_categories_for_images(&image_ids)?;
 
@@ -603,6 +647,7 @@ impl VaultStore {
         if image_ids.is_empty() {
             return Ok(grouped);
         }
+        let (captions_table, image_captions_table) = self.caption_read_tables()?;
 
         let mut text_cache: HashMap<String, String> = HashMap::new();
         for chunk in image_ids.chunks(IN_QUERY_CHUNK_SIZE) {
@@ -612,8 +657,8 @@ impl VaultStore {
                 .join(",");
             let sql = format!(
                 "SELECT DISTINCT ic.image_id, c.id, c.text, c.type, c.created_at
-                 FROM image_captions ic
-                 INNER JOIN captions c ON c.id = ic.caption_id
+                 FROM {image_captions_table} ic
+                 INNER JOIN {captions_table} c ON c.id = ic.caption_id
                  WHERE ic.image_id IN ({placeholders})
                  ORDER BY ic.image_id ASC, c.type ASC, c.created_at DESC, c.rowid DESC"
             );
@@ -643,6 +688,14 @@ impl VaultStore {
         }
 
         Ok(grouped)
+    }
+
+    fn caption_read_tables(&self) -> Result<(&'static str, &'static str), StoreError> {
+        if self.schema_version()? < CURRENT_SCHEMA_VERSION {
+            Ok(("captions", "image_captions"))
+        } else {
+            Ok(("v2_captions", "v2_image_captions"))
+        }
     }
 
     fn load_categories_for_images(
@@ -693,25 +746,69 @@ impl VaultStore {
         Ok(grouped)
     }
 
-    fn find_or_create_caption(&self, text: &str, caption_type: &str) -> Result<String, StoreError> {
+    fn insert_caption_link(
+        &self,
+        image_id: &str,
+        text: &str,
+        caption_type: &str,
+        chara_idx: Option<i64>,
+        legacy: bool,
+    ) -> Result<(), StoreError> {
+        let caption_id = self.find_or_create_caption(text, caption_type, legacy)?;
+        let table = if legacy {
+            "image_captions"
+        } else {
+            "v2_image_captions"
+        };
+        let sql = format!(
+            "INSERT OR IGNORE INTO {table} (image_id, caption_id, chara_idx)
+             VALUES (?1, ?2, ?3)"
+        );
+        self.conn
+            .execute(&sql, params![image_id, caption_id, chara_idx])?;
+        Ok(())
+    }
+
+    fn index_v2_caption_tokens(
+        &self,
+        image_id: &str,
+        caption: &str,
+        caption_type: &str,
+        chara_idx: Option<i64>,
+    ) -> Result<(), StoreError> {
+        for token in split_caption_tokens(caption) {
+            self.insert_caption_link(image_id, &token, caption_type, chara_idx, false)?;
+        }
+        Ok(())
+    }
+
+    fn find_or_create_caption(
+        &self,
+        text: &str,
+        caption_type: &str,
+        legacy: bool,
+    ) -> Result<String, StoreError> {
         let lookup = self.caption_lookup_hash(text);
         let id = Uuid::new_v4().to_string();
         let encrypted = self.encrypt_string(text)?;
         let created_at = unix_timestamp_now();
-        self.conn.execute(
-            "INSERT INTO captions (id, text, type, parent_id, lookup_hash, created_at)
+        let table = if legacy { "captions" } else { "v2_captions" };
+        let sql = format!(
+            "INSERT INTO {table} (id, text, type, parent_id, lookup_hash, created_at)
              VALUES (?1, ?2, ?3, NULL, ?4, ?5)
              ON CONFLICT(lookup_hash) DO UPDATE SET
                 text = excluded.text,
-                type = excluded.type",
+                type = excluded.type"
+        );
+        self.conn.execute(
+            &sql,
             params![id, encrypted, caption_type, lookup, created_at],
         )?;
 
-        let resolved_id: String = self.conn.query_row(
-            "SELECT id FROM captions WHERE lookup_hash = ?1",
-            params![lookup],
-            |row| row.get(0),
-        )?;
+        let select_sql = format!("SELECT id FROM {table} WHERE lookup_hash = ?1");
+        let resolved_id: String = self
+            .conn
+            .query_row(&select_sql, params![lookup], |row| row.get(0))?;
         Ok(resolved_id)
     }
 
@@ -739,16 +836,12 @@ impl VaultStore {
         decrypt_with_key(&self.vault_key, cipher)
     }
 
-    fn store_metadata_json(
-        &self,
-        image_id: &str,
-        metadata_json: &str,
-    ) -> Result<(), StoreError> {
+    fn store_metadata_json(&self, image_id: &str, metadata_json: &str) -> Result<(), StoreError> {
         let compressed = zstd::encode_all(metadata_json.as_bytes(), METADATA_COMPRESSION_LEVEL)
             .map_err(|_| StoreError::InvalidMetadata("metadata compress"))?;
         let encrypted = self.encrypt_bytes(&compressed)?;
         self.conn.execute(
-            "INSERT INTO image_metadata (image_id, metadata_json)
+            "INSERT INTO v2_image_metadata (image_id, metadata_json)
              VALUES (?1, ?2)
              ON CONFLICT(image_id) DO UPDATE SET
                 metadata_json = excluded.metadata_json",
@@ -863,9 +956,10 @@ mod tests {
     }
 
     #[test]
-    fn creates_open_vault_and_indexes_captions() {
+    fn creates_open_vault_and_indexes_v2_captions_without_legacy_backcompat() {
         let conn = Connection::open_in_memory().expect("in-memory db");
         let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+        assert_eq!(store.backcompat_target().expect("backcompat target"), None);
 
         let image_id = store
             .insert_image(ImageInput {
@@ -881,15 +975,23 @@ mod tests {
 
         let captions_count: i64 = store
             .conn
-            .query_row("SELECT COUNT(*) FROM captions", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM v2_captions", [], |row| row.get(0))
             .expect("count captions");
         assert_eq!(captions_count, 6);
 
         let links_count: i64 = store
             .conn
-            .query_row("SELECT COUNT(*) FROM image_captions", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM v2_image_captions", [], |row| {
+                row.get(0)
+            })
             .expect("count links");
         assert_eq!(links_count, 7);
+
+        let legacy_captions_count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM captions", [], |row| row.get(0))
+            .expect("count legacy captions");
+        assert_eq!(legacy_captions_count, 0);
     }
 
     #[test]
@@ -913,7 +1015,7 @@ mod tests {
         let metadata_len: i64 = store
             .conn
             .query_row(
-                "SELECT length(metadata_json) FROM image_metadata WHERE image_id = 'v2-img'",
+                "SELECT length(metadata_json) FROM v2_image_metadata WHERE image_id = 'v2-img'",
                 [],
                 |row| row.get(0),
             )
@@ -946,6 +1048,8 @@ mod tests {
     fn migrates_v1_vaults_with_lossy_backfilled_metadata() {
         let conn = Connection::open_in_memory().expect("in-memory db");
         let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+        crate::schema::write_backcompat_target(&store.conn, Some(1))
+            .expect("enable v1-compatible legacy writes");
         store
             .insert_image(ImageInput {
                 id: Some("legacy-img"),
@@ -958,8 +1062,16 @@ mod tests {
             .expect("insert image");
         store
             .conn
-            .execute("DELETE FROM image_metadata", [])
+            .execute("DELETE FROM v2_image_metadata", [])
             .expect("clear metadata");
+        store
+            .conn
+            .execute("DELETE FROM v2_image_captions", [])
+            .expect("clear v2 caption links");
+        store
+            .conn
+            .execute("DELETE FROM v2_captions", [])
+            .expect("clear v2 captions");
         store
             .conn
             .execute(
@@ -967,11 +1079,24 @@ mod tests {
                 [],
             )
             .expect("clear schema version");
+        store
+            .conn
+            .execute(
+                "DELETE FROM vault_metadata WHERE key = 'backcompat_target'",
+                [],
+            )
+            .expect("clear backcompat target");
 
         assert_eq!(store.schema_version().expect("schema version"), 1);
+        assert_eq!(store.load_captions().expect("legacy captions").len(), 6);
         assert!(store.needs_schema_migration().expect("needs migration"));
-        assert_eq!(store.migrate_to_v2().expect("migrate"), 2);
+        assert_eq!(store.migrate_to_v2(Some(1)).expect("migrate"), 2);
+        assert_eq!(
+            store.backcompat_target().expect("backcompat target"),
+            Some(1)
+        );
         assert!(!store.needs_schema_migration().expect("needs migration"));
+        assert_eq!(store.load_captions().expect("v2 captions").len(), 6);
 
         let loaded = store
             .load_image_metadata_json("legacy-img")
@@ -1131,7 +1256,7 @@ mod tests {
 
         store
             .conn
-            .execute("DELETE FROM image_captions", [])
+            .execute("DELETE FROM v2_image_captions", [])
             .expect("delete all caption links");
 
         let captions = store.load_captions().expect("load captions");
@@ -1166,11 +1291,13 @@ mod tests {
 
         let captions_count: i64 = store
             .conn
-            .query_row("SELECT COUNT(*) FROM captions", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM v2_captions", [], |row| row.get(0))
             .expect("count captions");
         let links_count: i64 = store
             .conn
-            .query_row("SELECT COUNT(*) FROM image_captions", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM v2_image_captions", [], |row| {
+                row.get(0)
+            })
             .expect("count links");
 
         assert_eq!(captions_count, 6);

@@ -125,7 +125,8 @@ interface NativeVaultStore {
   close(): void
   schemaVersion(): number
   needsSchemaMigration(): boolean
-  migrateToV2(): number
+  backcompatTarget(): number | null
+  migrateToV2(backcompatTarget?: number | null): number
   loadThumbnailPage(limit: number, offset: number, categoryId?: string): NativeThumbnailPage
   loadCaptions(): NativeCaption[]
   loadCategories(): NativeCategory[]
@@ -265,6 +266,7 @@ export class NativeVaultBackend implements VaultBackend {
       this.stopLegacyThumbnailRepair()
       const session = createSession(request.vaultPath, request.lockMode)
       session.schemaVersion = this.native.schemaVersion()
+      session.backcompatTarget = this.native.backcompatTarget()
       session.needsMigration = false
       return session
     } catch (error) {
@@ -284,6 +286,7 @@ export class NativeVaultBackend implements VaultBackend {
       )
       const session = createSession(request.vaultPath, request.password ? 'password' : 'open')
       session.schemaVersion = this.native.schemaVersion()
+      session.backcompatTarget = this.native.backcompatTarget()
       session.needsMigration = this.native.needsSchemaMigration()
       this.scheduleLegacyThumbnailRepair()
       return session
@@ -296,10 +299,13 @@ export class NativeVaultBackend implements VaultBackend {
     this.closeCurrent()
   }
 
-  async migrateVaultSchema(): Promise<MigrateVaultSchemaResponse> {
+  async migrateVaultSchema(
+    request: MigrateVaultSchemaRequest
+  ): Promise<MigrateVaultSchemaResponse> {
     try {
-      const schemaVersion = this.requireNative().migrateToV2()
-      return { schemaVersion, migrated: true }
+      const backcompatTarget = request.backcompatTarget
+      const schemaVersion = this.requireNative().migrateToV2(backcompatTarget)
+      return { schemaVersion, backcompatTarget, migrated: true }
     } catch (error) {
       throw mapNativeError(error)
     }

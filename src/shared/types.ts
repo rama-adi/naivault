@@ -37,6 +37,7 @@ export interface VaultSession {
   lockMode: VaultLockMode
   openedAt: string
   schemaVersion?: number
+  backcompatTarget?: number | null
   needsMigration?: boolean
 }
 
@@ -53,10 +54,12 @@ export interface OpenVaultRequest {
 
 export interface MigrateVaultSchemaRequest {
   sessionId: string
+  backcompatTarget: number | null
 }
 
 export interface MigrateVaultSchemaResponse {
   schemaVersion: number
+  backcompatTarget: number | null
   migrated: true
 }
 

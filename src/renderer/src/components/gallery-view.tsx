@@ -114,10 +114,10 @@ const GRID_TILE_HEIGHT =
 const GRID_ROW_HEIGHT = GRID_TILE_HEIGHT + GRID_PADDING * 2
 const HOVER_PREFETCH_DELAY_MS = 120
 const STRIP_THUMB_SIZE = 96
-const PREFETCH_WINDOW = 3
+const PREFETCH_WINDOW = 2
 const THUMBNAIL_OBJECT_URL_LIMIT = 1500
 const THUMBNAIL_OBJECT_URL_BYTES = 96 * 1024 * 1024
-const FULL_IMAGE_CACHE_LIMIT = 24
+const FULL_IMAGE_CACHE_LIMIT = 8
 const INSPECTOR_DEFAULT_WIDTH = 360
 const INSPECTOR_MIN_WIDTH = 280
 const INSPECTOR_MAX_RATIO = 0.7
@@ -320,6 +320,7 @@ export function GalleryView({
         }
       }
       fullImageCache.cancelQueuedPrefetchesExcept(keepIds)
+      fullImageCache.pruneExcept(keepIds)
       for (const imageId of keepIds) {
         if (imageId === primarySelectionId) continue
         const neighbor = visibleItemsRef.current.find((item) => item.imageId === imageId)
@@ -1625,9 +1626,39 @@ function FullImageGallery({
   onHover: (item: Thumbnail) => void
 }): React.JSX.Element {
   const fullImageMatchesSelection = status === 'ready' && fullImageSource?.imageId === item.imageId
-  const showLoadingOverlay =
-    status === 'loading' ||
-    (status === 'ready' && Boolean(fullImageSource) && !fullImageMatchesSelection)
+  const [displayStack, setDisplayStack] = useState<{
+    current: FullImageSource | null
+    previous: FullImageSource | null
+  }>({ current: null, previous: null })
+  const [frontReadyImageId, setFrontReadyImageId] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!fullImageMatchesSelection || !fullImageSource) return
+    setDisplayStack((stack) => {
+      if (stack.current?.imageId === fullImageSource.imageId) return stack
+      setFrontReadyImageId(null)
+      return {
+        current: fullImageSource,
+        previous: stack.current
+      }
+    })
+  }, [fullImageMatchesSelection, fullImageSource])
+
+  useEffect(() => {
+    if (!displayStack.previous) return undefined
+    const timeout = window.setTimeout(() => {
+      setDisplayStack((stack) => ({ ...stack, previous: null }))
+    }, 220)
+    return () => window.clearTimeout(timeout)
+  }, [displayStack.previous])
+
+  const activeDisplay = displayStack.current?.imageId === item.imageId ? displayStack.current : null
+  const waitingDisplay =
+    !activeDisplay && displayStack.current ? displayStack.current : displayStack.previous
+  const holdDisplay =
+    activeDisplay && frontReadyImageId !== activeDisplay.imageId ? displayStack.previous : null
+  const showThumbnailFallback = !waitingDisplay && !activeDisplay && status !== 'error'
+  const showLoadingOverlay = status === 'loading' && !activeDisplay
 
   return (
     <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)_auto] gap-3">
@@ -1635,24 +1666,60 @@ function FullImageGallery({
         <Button
           variant="outline"
           size="icon"
-          className="absolute left-3"
+          className="absolute left-3 z-20"
           onClick={onPrevious}
           aria-label="Previous image"
         >
           <ChevronLeftIcon />
         </Button>
-        {!fullImageMatchesSelection && status !== 'error' && (
+        {showThumbnailFallback && (
           <img
             src={thumbnailObjectUrls.get(thumbnailUrlKey(item), item.thumbnail, item.mimeType)}
             alt={thumbnailLabel(item)}
-            className="max-h-full max-w-full object-contain"
+            className="max-h-full max-w-full object-contain opacity-80"
             draggable={false}
           />
         )}
+        {waitingDisplay && (
+          <img
+            key={`waiting-${waitingDisplay.imageId}`}
+            src={waitingDisplay.src}
+            alt=""
+            aria-hidden="true"
+            className="absolute max-h-full max-w-full object-contain opacity-100"
+            draggable={false}
+          />
+        )}
+        {displayStack.previous && activeDisplay && (
+          <img
+            key={`previous-${displayStack.previous.imageId}`}
+            src={displayStack.previous.src}
+            alt=""
+            aria-hidden="true"
+            className={cn(
+              'absolute max-h-full max-w-full object-contain',
+              holdDisplay ? 'opacity-100' : 'opacity-0'
+            )}
+            draggable={false}
+          />
+        )}
+        {activeDisplay && (
+          <img
+            key={`active-${activeDisplay.imageId}`}
+            src={activeDisplay.src}
+            alt={thumbnailLabel(item)}
+            className={cn(
+              'absolute max-h-full max-w-full object-contain',
+              frontReadyImageId === activeDisplay.imageId ? 'opacity-100' : 'opacity-0'
+            )}
+            draggable={false}
+            onLoad={() => setFrontReadyImageId(activeDisplay.imageId)}
+          />
+        )}
         {showLoadingOverlay && (
-          <div className="absolute inset-0 flex items-center justify-center bg-background/10">
+          <div className="absolute inset-0 z-10 flex items-center justify-center bg-background/10">
             <Loader2Icon
-              className="size-12 animate-spin text-muted-foreground drop-shadow-sm"
+              className="size-8 animate-spin text-muted-foreground drop-shadow-sm"
               aria-label="Loading full image"
             />
           </div>
@@ -1670,18 +1737,10 @@ function FullImageGallery({
             </EmptyHeader>
           </Empty>
         )}
-        {fullImageMatchesSelection && fullImageSource && (
-          <img
-            src={fullImageSource.src}
-            alt={thumbnailLabel(item)}
-            className="max-h-full max-w-full object-contain"
-            draggable={false}
-          />
-        )}
         <Button
           variant="outline"
           size="icon"
-          className="absolute right-3"
+          className="absolute right-3 z-20"
           onClick={onNext}
           aria-label="Next image"
         >
@@ -2322,6 +2381,12 @@ export class BoundedFullImageSourceCache {
       request.reject(new Error('full image source prefetch cancelled'))
     }
     this.queue = keptQueue
+  }
+
+  pruneExcept(keepIds: Set<string>): void {
+    for (const imageId of this.entries.keys()) {
+      if (!keepIds.has(imageId)) this.entries.delete(imageId)
+    }
   }
 
   private pump(): void {

@@ -479,6 +479,24 @@ describe('renderer gallery grid', () => {
     expect(calls).toEqual(['active-prefetch', 'selected', 'queued-prefetch'])
   })
 
+  it('prunes cached full-image sources outside the active gallery window', async () => {
+    const cache = new BoundedFullImageSourceCache(10)
+    await cache.load('image-0', async () => fullImageSource('image-0'), 'primary')
+    await cache.load('image-1', async () => fullImageSource('image-1'), 'prefetch')
+    await cache.load('image-2', async () => fullImageSource('image-2'), 'prefetch')
+
+    cache.pruneExcept(new Set(['image-1', 'image-2']))
+
+    const reload = vi.fn(async () => fullImageSource('image-0-reloaded'))
+    await expect(cache.load('image-0', reload, 'primary')).resolves.toMatchObject({
+      imageId: 'image-0-reloaded'
+    })
+    expect(reload).toHaveBeenCalledTimes(1)
+    await expect(cache.load('image-1', reload, 'primary')).resolves.toMatchObject({
+      imageId: 'image-1'
+    })
+  })
+
   it('pauses background thumbnail hydration while gallery interaction owns the session', async () => {
     const api = installNaiVaultApi({
       loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async (request) => {

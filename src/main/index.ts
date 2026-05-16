@@ -112,7 +112,7 @@ function registerFullImageProtocol(service: NaiVaultSessionService): void {
     return new Response(body, {
       headers: {
         'content-type': image.mimeType,
-        'cache-control': 'no-store'
+        'cache-control': 'private, max-age=20'
       }
     })
   })

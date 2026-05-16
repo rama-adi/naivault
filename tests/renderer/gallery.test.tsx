@@ -11,6 +11,7 @@ import {
   getGalleryCacheSnapshot,
   pauseGalleryCacheHydration
 } from '../../src/renderer/src/stores/gallery-cache'
+import { setPrivacyMode } from '../../src/renderer/src/stores/privacy-mode'
 import App from '../../src/renderer/src/App'
 import type {
   Category,
@@ -194,6 +195,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   clearGalleryCache()
+  setPrivacyMode(false)
   vi.restoreAllMocks()
   window.localStorage.clear()
 })
@@ -353,6 +355,60 @@ describe('renderer gallery grid', () => {
     expect(screen.getByText('6 selected')).toBeInTheDocument()
   })
 
+  it('copies the selected grid image with Ctrl+C', async () => {
+    const user = userEvent.setup()
+    const api = renderApp('/items', {
+      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
+        page([thumbnail(0, 'first prompt'), thumbnail(1, 'second prompt')], { total: 2 })
+      )
+    })
+
+    const grid = await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
+    await user.click(within(grid).getByRole('gridcell', { name: 'first prompt' }))
+    await user.keyboard('{Control>}c{/Control}')
+
+    expect(api.copyFullImage).toHaveBeenCalledWith({
+      sessionId: activeSession.id,
+      imageId: 'image-0'
+    })
+  })
+
+  it('blurs gallery text and clips thumbnail blur from the header privacy toggle', async () => {
+    const user = userEvent.setup()
+    renderApp('/items', {
+      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
+        page([thumbnail(0, 'first prompt'), thumbnail(1, 'second prompt')], { total: 2 })
+      )
+    })
+
+    const grid = await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
+    expect(within(grid).getByText('first prompt')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Hide private gallery details' }))
+
+    expect(screen.queryByText('first prompt')).not.toBeInTheDocument()
+    expect(within(grid).getByText('redac tedxxx')).toHaveClass('blur-[3px]')
+    expect(grid.querySelector('span.aspect-square')).toHaveClass('overflow-hidden')
+    expect(grid.querySelector('img')).toHaveClass('blur-md')
+  })
+
+  it('blurs category names across gallery surfaces when privacy mode is enabled', async () => {
+    setPrivacyMode(true)
+    const categories: Category[] = [{ id: 'landscapes', title: 'Landscapes', imageCount: 1 }]
+    renderApp('/categories/landscapes', {
+      loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => categories),
+      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
+        page([thumbnail(1, 'landscape prompt', { categories })], { total: 1 })
+      )
+    })
+
+    await screen.findByText('redactedx xxxxxx')
+    expect(screen.queryByText('Landscapes')).not.toBeInTheDocument()
+    expect(screen.getAllByText('redactedxx').some((node) => node.className.includes('blur'))).toBe(
+      true
+    )
+  })
+
   it('loads the selected full image through the protocol URL without full-image IPC', async () => {
     const user = userEvent.setup()
     const api = renderApp('/items', {
@@ -376,6 +432,25 @@ describe('renderer gallery grid', () => {
 
     expect(api.loadFullImage).not.toHaveBeenCalled()
     expect(screen.getByRole('button', { name: 'Previous image' })).toBeInTheDocument()
+  })
+
+  it('copies the selected gallery image with Ctrl+C', async () => {
+    const user = userEvent.setup()
+    const api = renderApp('/items', {
+      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
+        page([thumbnail(0, 'first prompt'), thumbnail(1, 'second prompt')], { total: 2 })
+      )
+    })
+
+    const grid = await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
+    await user.click(within(grid).getByRole('gridcell', { name: 'first prompt' }))
+    await user.click(screen.getByRole('radio', { name: 'Gallery mode' }))
+    await user.keyboard('{Control>}c{/Control}')
+
+    expect(api.copyFullImage).toHaveBeenCalledWith({
+      sessionId: activeSession.id,
+      imageId: 'image-0'
+    })
   })
 
   it('starts neighbor protocol prefetch while the selected image is still decoding', async () => {

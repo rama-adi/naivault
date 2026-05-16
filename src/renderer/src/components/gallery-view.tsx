@@ -4,6 +4,8 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
   CopyIcon,
+  EyeIcon,
+  EyeOffIcon,
   FilterIcon,
   Grid2X2Icon,
   ImageIcon,
@@ -33,6 +35,7 @@ import {
 import { createPortal } from 'react-dom'
 import { toast } from 'sonner'
 import type { Category, GalleryFilters, NovelAIMetadata, Thumbnail } from '../../../shared'
+import { PrivacyText } from './privacy-text'
 import { errorMessage } from '../lib/session-utils'
 import { cn } from '../lib/utils'
 import {
@@ -42,6 +45,7 @@ import {
   removeCachedThumbnails,
   useGalleryCache
 } from '../stores/gallery-cache'
+import { usePrivacyMode } from '../stores/privacy-mode'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -118,8 +122,8 @@ const PREFETCH_WINDOW = 2
 const THUMBNAIL_OBJECT_URL_LIMIT = 1500
 const THUMBNAIL_OBJECT_URL_BYTES = 96 * 1024 * 1024
 const FULL_IMAGE_CACHE_LIMIT = 8
-const INSPECTOR_DEFAULT_WIDTH = 360
-const INSPECTOR_MIN_WIDTH = 280
+const INSPECTOR_DEFAULT_WIDTH = 256
+const INSPECTOR_MIN_WIDTH = 256
 const INSPECTOR_MAX_RATIO = 0.7
 
 type GalleryMode = 'grid' | 'gallery'
@@ -161,6 +165,7 @@ export function GalleryView({
   onCategoriesChanged
 }: GalleryViewProps): React.JSX.Element {
   const thumbnailCache = useGalleryCache(sessionId)
+  const [privacyMode, setPrivacyMode] = usePrivacyMode()
   const [mode, setMode] = useState<GalleryMode>('grid')
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [anchorId, setAnchorId] = useState<string | null>(null)
@@ -514,6 +519,13 @@ export function GalleryView({
         return
       }
 
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'c') {
+        if (selectedIds.size === 0) return
+        event.preventDefault()
+        void copySelection()
+        return
+      }
+
       if ((event.metaKey || event.ctrlKey) && event.key === 'Backspace') {
         event.preventDefault()
         requestDelete()
@@ -561,6 +573,7 @@ export function GalleryView({
     [
       gridColumnCount,
       mode,
+      copySelection,
       moveSelection,
       moveSelectionByRow,
       requestDelete,
@@ -634,12 +647,15 @@ export function GalleryView({
       <GalleryHeaderControls
         mode={mode}
         setMode={setMode}
+        privacyMode={privacyMode}
+        setPrivacyMode={setPrivacyMode}
         onInspect={() => setInspectorOpen((open) => !open)}
         inspectorDisabled={selectedIds.size === 0}
         inspectorOpen={inspectorOpen}
       />
       <GalleryToolbar
         title={title}
+        privacyTitle={Boolean(categoryId || tagFilter)}
         titleBadge={titleBadge}
         search={search}
         setSearch={setSearch}
@@ -647,6 +663,7 @@ export function GalleryView({
         totalCount={visibleTotal}
         loadedCount={visibleItems.length}
         categories={categories}
+        privacyMode={privacyMode}
         onCopy={() => void copySelection()}
         onDelete={requestDelete}
         onAssign={(nextCategoryId) => void assignSelection(nextCategoryId)}
@@ -716,10 +733,12 @@ export function GalleryView({
           onItemClick={handleItemClick}
           onItemContextMenu={handleItemContextMenu}
           onColumnCountChange={setGridColumnCount}
+          privacyMode={privacyMode}
           contextMenu={
             <GalleryActionsMenu
               selectedCount={selectedIds.size}
               categories={categories}
+              privacyMode={privacyMode}
               onCopy={() => void copySelection()}
               onDelete={requestDelete}
               onAssign={(nextCategoryId) => void assignSelection(nextCategoryId)}
@@ -740,6 +759,7 @@ export function GalleryView({
           onNext={() => moveSelection(1)}
           onSelect={selectOnly}
           onHover={handleGalleryHoverPrefetch}
+          privacyMode={privacyMode}
         />
       )}
 
@@ -779,14 +799,17 @@ export function GalleryView({
   return (
     <section
       ref={sectionRef}
-      className="flex h-[calc(100svh-6rem)] min-w-0 flex-col gap-3 outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+      className={cn(
+        'flex min-w-0 flex-col outline-none focus-visible:ring-2 focus-visible:ring-ring/40',
+        inspectorOpen ? '-my-4 -mr-4 h-[calc(100svh-3rem)]' : 'h-[calc(100svh-6rem)] gap-3'
+      )}
       aria-label={`${title} gallery`}
       tabIndex={0}
       onKeyDown={handleKeyDown}
     >
       {inspectorOpen ? (
         <div className="flex min-h-0 flex-1">
-          <div className="flex min-w-0 flex-1 flex-col gap-3 pr-1">{galleryBody}</div>
+          <div className="flex min-w-0 flex-1 flex-col gap-3 p-4 pr-3">{galleryBody}</div>
           <div
             role="separator"
             aria-orientation="vertical"
@@ -796,13 +819,18 @@ export function GalleryView({
             className="group relative mx-0 flex w-2 shrink-0 cursor-col-resize items-center justify-center"
             onPointerDown={startInspectorResize}
           >
-            <span className="h-8 w-1 rounded-full bg-border transition-colors group-hover:bg-primary/40" />
+            <span className="h-8 w-1 rounded-full bg-sidebar-border transition-colors group-hover:bg-sidebar-ring/60" />
           </div>
-          <div ref={inspectorPanelRef} className="min-w-0 pl-1" style={{ width: inspectorWidth }}>
+          <div
+            ref={inspectorPanelRef}
+            className="min-w-0 shrink-0"
+            style={{ width: inspectorWidth }}
+          >
             <InspectorPanel
               sessionId={sessionId}
               item={primarySelection ?? null}
               categories={categories}
+              privacyMode={privacyMode}
               onClose={() => setInspectorOpen(false)}
               onAssigned={async () => {
                 await onCategoriesChanged?.()
@@ -835,6 +863,7 @@ function ThumbnailHydrationStatus({
 
 function GalleryToolbar({
   title,
+  privacyTitle,
   titleBadge,
   search,
   setSearch,
@@ -842,6 +871,7 @@ function GalleryToolbar({
   loadedCount,
   totalCount,
   categories,
+  privacyMode,
   onCopy,
   onDelete,
   onAssign,
@@ -850,6 +880,7 @@ function GalleryToolbar({
   hasActiveFilters
 }: {
   title: string
+  privacyTitle: boolean
   titleBadge?: ReactNode
   search: string
   setSearch: (search: string) => void
@@ -857,6 +888,7 @@ function GalleryToolbar({
   loadedCount: number
   totalCount: number
   categories: Category[]
+  privacyMode: boolean
   onCopy: () => void
   onDelete: () => void
   onAssign: (categoryId: string) => void
@@ -874,7 +906,9 @@ function GalleryToolbar({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <h1 className="truncate text-xl font-semibold">{title}</h1>
+            <h1 className="truncate text-xl font-semibold">
+              <PrivacyText hidden={privacyMode && privacyTitle}>{title}</PrivacyText>
+            </h1>
             {titleBadge}
           </div>
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -922,6 +956,7 @@ function GalleryToolbar({
               <FilterPopoverContent
                 filters={filters}
                 categories={categories}
+                privacyMode={privacyMode}
                 hasAnyActive={hasAnyActive}
                 updateFilters={updateFilters}
                 onReset={() => {
@@ -945,6 +980,7 @@ function GalleryToolbar({
             <GalleryActionsMenu
               selectedCount={selectedCount}
               categories={categories}
+              privacyMode={privacyMode}
               onCopy={onCopy}
               onDelete={onDelete}
               onAssign={onAssign}
@@ -956,6 +992,7 @@ function GalleryToolbar({
       <ActiveFilterBadges
         filters={filters}
         categories={categories}
+        privacyMode={privacyMode}
         search={search}
         onClearSearch={() => setSearch('')}
         onPatchFilters={updateFilters}
@@ -972,12 +1009,14 @@ function GalleryToolbar({
 function FilterPopoverContent({
   filters,
   categories,
+  privacyMode,
   hasAnyActive,
   updateFilters,
   onReset
 }: {
   filters: GalleryFilters
   categories: Category[]
+  privacyMode: boolean
   hasAnyActive: boolean
   updateFilters: (patch: Partial<GalleryFilters>) => void
   onReset: () => void
@@ -1056,6 +1095,7 @@ function FilterPopoverContent({
         <CategoryFilterMenu
           categories={categories}
           selectedIds={filters.categoryIds}
+          privacyMode={privacyMode}
           onChange={(categoryIds) => updateFilters({ categoryIds })}
         />
       </FilterField>
@@ -1083,12 +1123,16 @@ function FilterField({
 function GalleryHeaderControls({
   mode,
   setMode,
+  privacyMode,
+  setPrivacyMode,
   onInspect,
   inspectorDisabled,
   inspectorOpen
 }: {
   mode: GalleryMode
   setMode: (mode: GalleryMode) => void
+  privacyMode: boolean
+  setPrivacyMode: (enabled: boolean) => void
   onInspect: () => void
   inspectorDisabled: boolean
   inspectorOpen: boolean
@@ -1117,6 +1161,24 @@ function GalleryHeaderControls({
           Gallery
         </ToggleGroupItem>
       </ToggleGroup>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            variant={privacyMode ? 'secondary' : 'ghost'}
+            size="icon"
+            onClick={() => setPrivacyMode(!privacyMode)}
+            aria-pressed={privacyMode}
+            aria-label={
+              privacyMode ? 'Show private gallery details' : 'Hide private gallery details'
+            }
+          >
+            {privacyMode ? <EyeOffIcon /> : <EyeIcon />}
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent>
+          {privacyMode ? 'Show private gallery details' : 'Hide private gallery details'}
+        </TooltipContent>
+      </Tooltip>
       <div aria-hidden role="separator" className="my-auto h-6 w-px shrink-0 bg-sidebar-border" />
       <Tooltip>
         <TooltipTrigger asChild>
@@ -1155,6 +1217,7 @@ function countActiveFilters(filters: GalleryFilters): number {
 function GalleryActionsMenu({
   selectedCount,
   categories,
+  privacyMode,
   onCopy,
   onDelete,
   onAssign,
@@ -1163,6 +1226,7 @@ function GalleryActionsMenu({
 }: {
   selectedCount: number
   categories: Category[]
+  privacyMode: boolean
   onCopy: () => void
   onDelete: () => void
   onAssign: (categoryId: string) => void
@@ -1180,6 +1244,7 @@ function GalleryActionsMenu({
           </ContextMenuItem>
           <ContextAssignSubmenu
             categories={categories}
+            privacyMode={privacyMode}
             disabled={selectedCount === 0 || categories.length === 0}
             onAssign={onAssign}
           />
@@ -1203,6 +1268,7 @@ function GalleryActionsMenu({
         </DropdownMenuItem>
         <DropdownAssignSubmenu
           categories={categories}
+          privacyMode={privacyMode}
           disabled={selectedCount === 0 || categories.length === 0}
           onAssign={onAssign}
         />
@@ -1219,11 +1285,13 @@ function GalleryActionsMenu({
 function CategoryFilterMenu({
   categories,
   selectedIds,
-  onChange
+  onChange,
+  privacyMode = false
 }: {
   categories: Category[]
   selectedIds: string[]
   onChange: (categoryIds: string[]) => void
+  privacyMode?: boolean
 }): React.JSX.Element {
   const selected = new Set(selectedIds)
 
@@ -1251,7 +1319,7 @@ function CategoryFilterMenu({
               }}
               onSelect={(event) => event.preventDefault()}
             >
-              {category.title}
+              <PrivacyText hidden={privacyMode}>{category.title}</PrivacyText>
             </DropdownMenuCheckboxItem>
           ))}
         </DropdownMenuGroup>
@@ -1278,7 +1346,8 @@ function ActiveFilterBadges({
   search,
   onClearSearch,
   onPatchFilters,
-  onRemoveCategory
+  onRemoveCategory,
+  privacyMode = false
 }: {
   filters: GalleryFilters
   categories: Category[]
@@ -1286,6 +1355,7 @@ function ActiveFilterBadges({
   onClearSearch: () => void
   onPatchFilters: (patch: Partial<GalleryFilters>) => void
   onRemoveCategory: (categoryId: string) => void
+  privacyMode?: boolean
 }): React.JSX.Element | null {
   const badges: ActiveFilter[] = []
   if (search.trim()) {
@@ -1325,7 +1395,9 @@ function ActiveFilterBadges({
     <div className="flex flex-wrap items-center gap-1">
       {badges.map((badge) => (
         <Badge key={badge.key} variant="secondary" className="pl-2 pr-1">
-          <span className="select-text">{badge.label}</span>
+          <PrivacyText hidden={privacyMode && badge.key.startsWith('cat:')}>
+            {badge.label}
+          </PrivacyText>
           <button
             type="button"
             aria-label={`Remove filter ${badge.label}`}
@@ -1343,11 +1415,13 @@ function ActiveFilterBadges({
 function DropdownAssignSubmenu({
   categories,
   disabled,
-  onAssign
+  onAssign,
+  privacyMode
 }: {
   categories: Category[]
   disabled: boolean
   onAssign: (categoryId: string) => void
+  privacyMode: boolean
 }): React.JSX.Element {
   return (
     <DropdownMenuSub>
@@ -1358,7 +1432,7 @@ function DropdownAssignSubmenu({
       <DropdownMenuSubContent>
         {categories.map((category) => (
           <DropdownMenuItem key={category.id} onSelect={() => onAssign(category.id)}>
-            {category.title}
+            <PrivacyText hidden={privacyMode}>{category.title}</PrivacyText>
           </DropdownMenuItem>
         ))}
       </DropdownMenuSubContent>
@@ -1369,11 +1443,13 @@ function DropdownAssignSubmenu({
 function ContextAssignSubmenu({
   categories,
   disabled,
-  onAssign
+  onAssign,
+  privacyMode
 }: {
   categories: Category[]
   disabled: boolean
   onAssign: (categoryId: string) => void
+  privacyMode: boolean
 }): React.JSX.Element {
   return (
     <ContextMenuSub>
@@ -1384,7 +1460,7 @@ function ContextAssignSubmenu({
       <ContextMenuSubContent>
         {categories.map((category) => (
           <ContextMenuItem key={category.id} onSelect={() => onAssign(category.id)}>
-            {category.title}
+            <PrivacyText hidden={privacyMode}>{category.title}</PrivacyText>
           </ContextMenuItem>
         ))}
       </ContextMenuSubContent>
@@ -1398,6 +1474,7 @@ function VirtualThumbnailGrid({
   onItemClick,
   onItemContextMenu,
   onColumnCountChange,
+  privacyMode,
   contextMenu
 }: {
   items: Thumbnail[]
@@ -1405,6 +1482,7 @@ function VirtualThumbnailGrid({
   onItemClick: (event: MouseEvent<HTMLButtonElement>, item: Thumbnail) => void
   onItemContextMenu: (item: Thumbnail) => void
   onColumnCountChange: (count: number) => void
+  privacyMode: boolean
   contextMenu: React.JSX.Element
 }): React.JSX.Element {
   const parentRef = useRef<HTMLDivElement | null>(null)
@@ -1547,6 +1625,7 @@ function VirtualThumbnailGrid({
                       onContextMenu={onItemContextMenu}
                       width={GRID_TILE_WIDTH}
                       height={GRID_TILE_HEIGHT}
+                      privacyMode={privacyMode}
                     />
                   ))}
                 </div>
@@ -1566,7 +1645,8 @@ function ThumbnailTile({
   onClick,
   onContextMenu,
   width,
-  height
+  height,
+  privacyMode
 }: {
   item: Thumbnail
   selected: boolean
@@ -1574,13 +1654,14 @@ function ThumbnailTile({
   onContextMenu: (item: Thumbnail) => void
   width: number
   height: number
+  privacyMode: boolean
 }): React.JSX.Element {
   return (
     <button
       type="button"
       role="gridcell"
       aria-selected={selected}
-      aria-label={thumbnailLabel(item)}
+      aria-label={privacyMode ? 'Hidden image' : thumbnailLabel(item)}
       className={cn(
         'group flex min-w-0 flex-col gap-2 rounded-lg border bg-card p-2 text-left text-card-foreground transition hover:bg-accent focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50',
         selected && 'border-primary ring-2 ring-ring/40'
@@ -1590,14 +1671,20 @@ function ThumbnailTile({
       style={{ width, height }}
       data-testid="thumbnail-tile"
     >
-      <img
-        src={thumbnailObjectUrls.get(thumbnailUrlKey(item), item.thumbnail, item.mimeType)}
-        alt=""
-        className="aspect-square w-full rounded-md bg-muted object-cover"
-        draggable={false}
-      />
-      <span className="truncate text-xs font-medium">{primaryCaption(item) ?? item.imageId}</span>
-      <span className="truncate text-xs text-muted-foreground">{formatDate(item.createdAt)}</span>
+      <span className="aspect-square w-full overflow-hidden rounded-md bg-muted">
+        <img
+          src={thumbnailObjectUrls.get(thumbnailUrlKey(item), item.thumbnail, item.mimeType)}
+          alt=""
+          className={cn('size-full object-cover', privacyMode && 'scale-105 blur-md')}
+          draggable={false}
+        />
+      </span>
+      <PrivacyText hidden={privacyMode} className="text-xs font-medium">
+        {primaryCaption(item) ?? item.imageId}
+      </PrivacyText>
+      <PrivacyText hidden={privacyMode} className="text-xs text-muted-foreground">
+        {formatDate(item.createdAt)}
+      </PrivacyText>
     </button>
   )
 }
@@ -1612,7 +1699,8 @@ function FullImageGallery({
   onPrevious,
   onNext,
   onSelect,
-  onHover
+  onHover,
+  privacyMode
 }: {
   item: Thumbnail
   items: Thumbnail[]
@@ -1624,6 +1712,7 @@ function FullImageGallery({
   onNext: () => void
   onSelect: (item: Thumbnail) => void
   onHover: (item: Thumbnail) => void
+  privacyMode: boolean
 }): React.JSX.Element {
   const fullImageMatchesSelection = status === 'ready' && fullImageSource?.imageId === item.imageId
   const [displayStack, setDisplayStack] = useState<{
@@ -1675,8 +1764,11 @@ function FullImageGallery({
         {showThumbnailFallback && (
           <img
             src={thumbnailObjectUrls.get(thumbnailUrlKey(item), item.thumbnail, item.mimeType)}
-            alt={thumbnailLabel(item)}
-            className="max-h-full max-w-full object-contain opacity-80"
+            alt={privacyMode ? 'Hidden image' : thumbnailLabel(item)}
+            className={cn(
+              'max-h-full max-w-full object-contain opacity-80',
+              privacyMode && 'scale-[1.01] blur-md'
+            )}
             draggable={false}
           />
         )}
@@ -1686,7 +1778,10 @@ function FullImageGallery({
             src={waitingDisplay.src}
             alt=""
             aria-hidden="true"
-            className="absolute max-h-full max-w-full object-contain opacity-100"
+            className={cn(
+              'absolute max-h-full max-w-full object-contain opacity-100',
+              privacyMode && 'scale-[1.01] blur-md'
+            )}
             draggable={false}
           />
         )}
@@ -1698,6 +1793,7 @@ function FullImageGallery({
             aria-hidden="true"
             className={cn(
               'absolute max-h-full max-w-full object-contain',
+              privacyMode && 'scale-[1.01] blur-md',
               holdDisplay ? 'opacity-100' : 'opacity-0'
             )}
             draggable={false}
@@ -1707,9 +1803,10 @@ function FullImageGallery({
           <img
             key={`active-${activeDisplay.imageId}`}
             src={activeDisplay.src}
-            alt={thumbnailLabel(item)}
+            alt={privacyMode ? 'Hidden image' : thumbnailLabel(item)}
             className={cn(
               'absolute max-h-full max-w-full object-contain',
+              privacyMode && 'scale-[1.01] blur-md',
               frontReadyImageId === activeDisplay.imageId ? 'opacity-100' : 'opacity-0'
             )}
             draggable={false}
@@ -1747,7 +1844,13 @@ function FullImageGallery({
           <ChevronRightIcon />
         </Button>
       </div>
-      <GalleryStrip items={items} selectedIds={selectedIds} onSelect={onSelect} onHover={onHover} />
+      <GalleryStrip
+        items={items}
+        selectedIds={selectedIds}
+        onSelect={onSelect}
+        onHover={onHover}
+        privacyMode={privacyMode}
+      />
     </div>
   )
 }
@@ -1756,12 +1859,14 @@ function GalleryStrip({
   items,
   selectedIds,
   onSelect,
-  onHover
+  onHover,
+  privacyMode
 }: {
   items: Thumbnail[]
   selectedIds: Set<string>
   onSelect: (item: Thumbnail) => void
   onHover: (item: Thumbnail) => void
+  privacyMode: boolean
 }): React.JSX.Element {
   const parentRef = useRef<HTMLDivElement | null>(null)
   // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative instance methods that React Compiler cannot memoize.
@@ -1795,7 +1900,7 @@ function GalleryStrip({
             <button
               key={stripItem.imageId}
               type="button"
-              aria-label={`Select ${thumbnailLabel(stripItem)}`}
+              aria-label={`Select ${privacyMode ? 'hidden image' : thumbnailLabel(stripItem)}`}
               aria-current={selected}
               style={{
                 position: 'absolute',
@@ -1819,7 +1924,7 @@ function GalleryStrip({
                   stripItem.mimeType
                 )}
                 alt=""
-                className="size-full object-cover"
+                className={cn('size-full object-cover', privacyMode && 'scale-105 blur-md')}
                 draggable={false}
               />
             </button>
@@ -1848,6 +1953,7 @@ function InspectorPanel({
   sessionId,
   item,
   categories,
+  privacyMode,
   onClose,
   onAssigned,
   metadataCache
@@ -1855,6 +1961,7 @@ function InspectorPanel({
   sessionId: string
   item: Thumbnail | null
   categories: Category[]
+  privacyMode: boolean
   onClose: () => void
   onAssigned: () => Promise<void>
   metadataCache: Map<string, NovelAIMetadata | null>
@@ -1918,15 +2025,12 @@ function InspectorPanel({
 
   return (
     <aside
-      className="flex h-full min-h-0 min-w-0 flex-col gap-3 overflow-y-auto border-l bg-background px-3 pb-4"
+      className="flex h-full min-h-0 min-w-0 flex-col overflow-y-auto border-l border-sidebar-border bg-sidebar pb-2 text-sidebar-foreground"
       aria-label="Inspector"
     >
-      <header className="sticky top-0 z-10 -mx-3 flex min-w-0 items-center justify-between gap-2 border-b bg-background px-3 py-2">
+      <header className="sticky top-0 z-10 flex min-w-0 items-center justify-between gap-2 border-b border-sidebar-border bg-sidebar p-2">
         <div className="flex min-w-0 flex-col gap-0.5">
-          <h2 className="text-base font-semibold leading-tight">Inspector</h2>
-          <p className="select-text truncate text-xs text-muted-foreground">
-            {item ? (primaryCaption(item) ?? item.imageId) : 'Select an image to inspect.'}
-          </p>
+          <h2 className="text-sm font-medium leading-tight">Inspector</h2>
         </div>
         <Button variant="ghost" size="icon" aria-label="Close inspector" onClick={onClose}>
           <XIcon />
@@ -1944,11 +2048,16 @@ function InspectorPanel({
           </EmptyHeader>
         </Empty>
       )}
-      {item && (
-        <div className="flex flex-col gap-3">
+      {item && privacyMode && (
+        <div className="flex flex-1 items-center justify-center px-4 text-center text-sm text-sidebar-foreground/70">
+          Inspector details are hidden.
+        </div>
+      )}
+      {item && !privacyMode && (
+        <div className="flex flex-col gap-2">
           <InspectorCard title="Created">
             <p className="text-sm">{formatDate(item.createdAt)}</p>
-            <p className="text-xs text-muted-foreground">{relativeTime(item.createdAt)}</p>
+            <p className="text-xs text-sidebar-foreground/70">{relativeTime(item.createdAt)}</p>
           </InspectorCard>
           <InspectorCard title="Captions">
             <CaptionGroup label="Generic Tags" captions={item.captions} type="generic" />
@@ -1963,10 +2072,10 @@ function InspectorPanel({
                 </Badge>
               ))}
             </div>
-            <Separator className="my-2" />
-            <p className="text-xs font-medium text-muted-foreground">Assign</p>
+            <Separator className="my-2 bg-sidebar-border" />
+            <p className="text-xs font-medium text-sidebar-foreground/70">Assign</p>
             {availableCategories.length === 0 ? (
-              <p className="text-xs text-muted-foreground">All categories are assigned.</p>
+              <p className="text-xs text-sidebar-foreground/70">All categories are assigned.</p>
             ) : (
               <div className="flex flex-col gap-1">
                 {availableCategories.map((category) => {
@@ -1995,10 +2104,10 @@ function InspectorPanel({
           <InspectorCard title="NovelAI Metadata">
             {metadataStatus === 'loading' && <Skeleton className="h-20 rounded-md" />}
             {metadataStatus === 'error' && (
-              <p className="text-sm text-muted-foreground">Metadata could not be loaded.</p>
+              <p className="text-sm text-sidebar-foreground/70">Metadata could not be loaded.</p>
             )}
             {metadataStatus === 'ready' && !metadata && (
-              <p className="text-sm text-muted-foreground">No prompt metadata is available.</p>
+              <p className="text-sm text-sidebar-foreground/70">No prompt metadata is available.</p>
             )}
             {metadata && (
               <div className="flex flex-col gap-3">
@@ -2032,12 +2141,14 @@ function InspectorCard({
   children: React.ReactNode
 }): React.JSX.Element {
   return (
-    <Card className="min-w-0 overflow-hidden">
-      <CardHeader className="pb-2">
-        <CardTitle className="text-sm">{title}</CardTitle>
-      </CardHeader>
-      <CardContent className="flex flex-col gap-2 pt-0">{children}</CardContent>
-    </Card>
+    <section className="relative w-full min-w-0 px-2 py-2">
+      <Card className="min-w-0 gap-0 overflow-hidden border-sidebar-border bg-sidebar-accent/35 py-2 text-sidebar-foreground shadow-none">
+        <CardHeader className="px-2 pb-1">
+          <CardTitle className="text-xs font-medium text-sidebar-foreground/70">{title}</CardTitle>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-2 px-2 pt-0">{children}</CardContent>
+      </Card>
+    </section>
   )
 }
 
@@ -2053,7 +2164,7 @@ function CaptionGroup({
   const matches = captions.filter((caption) => caption.type === type)
   return (
     <div className="flex flex-col gap-1">
-      <p className="text-xs font-medium text-muted-foreground">{label}</p>
+      <p className="text-xs font-medium text-sidebar-foreground/70">{label}</p>
       <div className="flex flex-wrap gap-1">
         {matches.length === 0 && <Badge variant="outline">None</Badge>}
         {matches.map((caption) => (
@@ -2069,8 +2180,8 @@ function CaptionGroup({
 function MetadataBlock({ label, value }: { label: string; value?: string }): React.JSX.Element {
   return (
     <div className="flex flex-col gap-1">
-      <p className="text-xs font-medium text-muted-foreground">{label}</p>
-      <p className="max-h-32 select-text overflow-auto whitespace-pre-wrap break-words rounded-md border bg-muted/30 p-2 text-xs">
+      <p className="text-xs font-medium text-sidebar-foreground/70">{label}</p>
+      <p className="max-h-32 select-text overflow-auto whitespace-pre-wrap break-words rounded-md border border-sidebar-border bg-sidebar p-2 text-xs">
         {value?.trim() || 'Empty'}
       </p>
     </div>
@@ -2086,7 +2197,7 @@ function MetadataValue({
 }): React.JSX.Element {
   return (
     <div className="flex flex-col gap-0.5">
-      <span className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+      <span className="text-[10px] font-medium uppercase tracking-wide text-sidebar-foreground/70">
         {label}
       </span>
       <span className="select-text truncate text-xs">

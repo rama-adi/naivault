@@ -5,6 +5,7 @@ import userEvent from '@testing-library/user-event'
 import * as React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../../src/renderer/src/App'
+import { setPrivacyMode } from '../../src/renderer/src/stores/privacy-mode'
 import type { Caption, Category, NaiVaultApi, Thumbnail, VaultSession } from '../../src/shared'
 
 const activeSession: VaultSession = {
@@ -149,6 +150,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  setPrivacyMode(false)
   vi.restoreAllMocks()
   window.localStorage.clear()
 })
@@ -229,6 +231,19 @@ describe('tags route', () => {
     expect(
       await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
     ).toBeInTheDocument()
+  })
+
+  it('blurs tag names when privacy mode is enabled', async () => {
+    setPrivacyMode(true)
+    renderApp('/tags')
+
+    expect(await screen.findByText('Generic Tags')).toBeInTheDocument()
+    expect(screen.queryByText('landscape')).not.toBeInTheDocument()
+    expect(screen.queryByText('hero')).not.toBeInTheDocument()
+    expect(screen.getAllByText('redactedx').some((node) => node.className.includes('blur'))).toBe(
+      true
+    )
+    expect(screen.getAllByText('reda').some((node) => node.className.includes('blur'))).toBe(true)
   })
 })
 

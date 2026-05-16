@@ -29,9 +29,11 @@ import {
   SidebarMenuSkeleton
 } from '../components/ui/sidebar'
 import { Skeleton } from '../components/ui/skeleton'
+import { PrivacyText } from '../components/privacy-text'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/tooltip'
 import { errorMessage } from '../lib/session-utils'
 import { ensureGalleryCache, getGalleryCacheSnapshot } from '../stores/gallery-cache'
+import { usePrivacyMode } from '../stores/privacy-mode'
 import { useVaultSession } from './session'
 
 interface TagSummary {
@@ -53,6 +55,7 @@ export function TagsPage(): React.JSX.Element {
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const [reloadKey, setReloadKey] = useState(0)
   const [capped, setCapped] = useState(false)
+  const [privacyMode] = usePrivacyMode()
 
   const loadTags = useCallback(async (): Promise<void> => {
     if (!session) return
@@ -219,7 +222,7 @@ export function TagsPage(): React.JSX.Element {
                           isActive={tagKey(tag) === selectedTagKey}
                           onClick={() => setSelectedTagKey(tagKey(tag))}
                         >
-                          <span className="min-w-0 truncate">{tag.text}</span>
+                          <PrivacyText hidden={privacyMode}>{tag.text}</PrivacyText>
                         </SidebarMenuButton>
                         <SidebarMenuBadge>{tag.imageCount}</SidebarMenuBadge>
                       </SidebarMenuItem>

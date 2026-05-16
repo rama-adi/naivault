@@ -29,10 +29,12 @@ import {
   SidebarProvider,
   SidebarSeparator
 } from '../components/ui/sidebar'
+import { PrivacyText } from '../components/privacy-text'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/tooltip'
 import { usePlatform } from '../hooks/use-platform'
 import { cn } from '../lib/utils'
 import { vaultName } from '../lib/session-utils'
+import { usePrivacyMode } from '../stores/privacy-mode'
 import { BootScreen } from './locked'
 import { useVaultSession } from './session'
 
@@ -56,6 +58,7 @@ export function UnlockedRoute(): React.JSX.Element {
 export function VaultShell(): React.JSX.Element {
   const { session, categories, categoriesError, categoriesStatus } = useVaultSession()
   const activeVaultName = vaultName(session?.vaultPath)
+  const [privacyMode] = usePrivacyMode()
   const platform = usePlatform()
   const isMac = platform === 'darwin'
   const isWindows = platform === 'win32'
@@ -87,7 +90,7 @@ export function VaultShell(): React.JSX.Element {
         </div>
         <div aria-hidden role="separator" className="my-auto h-6 w-px shrink-0 bg-sidebar-border" />
         <div className="flex min-w-0 flex-1 items-center gap-2 px-4">
-          <HeaderBreadcrumb categories={categories} />
+          <HeaderBreadcrumb categories={categories} privacyMode={privacyMode} />
         </div>
         <div
           id="naivault-header-right-slot"
@@ -151,6 +154,7 @@ export function VaultShell(): React.JSX.Element {
                       key={category.id}
                       to={`/categories/${category.id}`}
                       label={category.title}
+                      privacyMode={privacyMode}
                       icon={FolderIcon}
                       badge={category.imageCount}
                     />
@@ -222,6 +226,7 @@ export function VaultShell(): React.JSX.Element {
 interface Crumb {
   label: string
   icon?: LucideIcon
+  private?: boolean
 }
 
 function resolveCrumbs(pathname: string, categories: Category[]): Crumb[] {
@@ -241,14 +246,20 @@ function resolveCrumbs(pathname: string, categories: Category[]): Crumb[] {
       const base: Crumb = { label: 'Categories', icon: BoxesIcon }
       if (!sub) return [base]
       const category = categories.find((entry) => entry.id === sub)
-      return [base, { label: category?.title ?? sub, icon: FolderIcon }]
+      return [base, { label: category?.title ?? sub, icon: FolderIcon, private: true }]
     }
     default:
       return [{ label: 'NaiVault', icon: ArchiveIcon }]
   }
 }
 
-function HeaderBreadcrumb({ categories }: { categories: Category[] }): React.JSX.Element {
+function HeaderBreadcrumb({
+  categories,
+  privacyMode
+}: {
+  categories: Category[]
+  privacyMode: boolean
+}): React.JSX.Element {
   const { pathname } = useLocation()
   const crumbs = resolveCrumbs(pathname, categories)
 
@@ -274,14 +285,15 @@ function HeaderBreadcrumb({ categories }: { categories: Category[] }): React.JSX
                 )}
               />
             )}
-            <span
+            <PrivacyText
+              hidden={privacyMode && Boolean(crumb.private)}
               className={cn(
                 'truncate',
                 isLast ? 'font-medium text-foreground' : 'text-muted-foreground'
               )}
             >
               {crumb.label}
-            </span>
+            </PrivacyText>
           </span>
         )
       })}
@@ -294,12 +306,14 @@ function ShellNavItem({
   label,
   icon: Icon,
   badge,
+  privacyMode = false,
   end = true
 }: {
   to: string
   label: string
   icon: LucideIcon
   badge?: number
+  privacyMode?: boolean
   end?: boolean
 }): React.JSX.Element {
   const match = useMatch(end ? to : `${to}/*`)
@@ -307,10 +321,14 @@ function ShellNavItem({
 
   return (
     <SidebarMenuItem>
-      <SidebarMenuButton asChild isActive={isActive} tooltip={label}>
+      <SidebarMenuButton
+        asChild
+        isActive={isActive}
+        tooltip={privacyMode ? 'Hidden category' : label}
+      >
         <NavLink to={to} end={end}>
           <Icon />
-          <span>{label}</span>
+          <PrivacyText hidden={privacyMode}>{label}</PrivacyText>
         </NavLink>
       </SidebarMenuButton>
       {typeof badge === 'number' && <SidebarMenuBadge>{badge}</SidebarMenuBadge>}

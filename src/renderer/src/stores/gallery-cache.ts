@@ -1,11 +1,16 @@
 import { useSyncExternalStore } from 'react'
-import type { Category, Thumbnail, ThumbnailPage } from '../../../shared'
+import type {
+  Category,
+  GalleryFilters,
+  Thumbnail,
+  ThumbnailPage,
+  ThumbnailPageRequest
+} from '../../../shared'
 
-const HYDRATE_PAGE_SIZE = 128
-const HYDRATE_PAGE_YIELD_MS = 16
-const HYDRATE_PUBLISH_BATCH_SIZE = 512
-const HYDRATE_PUBLISH_INTERVAL_MS = 250
-const HYDRATE_SAFETY_CAP = 100_000
+const HYDRATE_PAGE_SIZE = 24
+const CACHE_KEY_DELIMITER = '\u001f'
+const MAX_CACHE_SCOPES = 1
+const MAX_CACHE_BYTES = 64 * 1024 * 1024
 
 export interface GalleryCacheSnapshot {
   items: Thumbnail[]
@@ -14,12 +19,14 @@ export interface GalleryCacheSnapshot {
   loading: boolean
   error: string | null
   generation: number
+  nextOffset: number | null
 }
 
 interface GalleryCacheState {
   items: Thumbnail[]
   byId: Map<string, Thumbnail>
   total: number | null
+  nextOffset: number | null
   complete: boolean
   loading: boolean
   error: string | null
@@ -38,7 +45,8 @@ const emptySnapshot: GalleryCacheSnapshot = {
   complete: false,
   loading: false,
   error: null,
-  generation: 0
+  generation: 0,
+  nextOffset: null
 }
 
 const caches = new Map<string, GalleryCacheState>()
@@ -55,13 +63,30 @@ export function getGalleryCacheSnapshot(sessionId: string): GalleryCacheSnapshot
   return caches.get(sessionId)?.snapshot ?? emptySnapshot
 }
 
-export function ensureGalleryCache(
+export function createGalleryCacheKey(
   sessionId: string,
-  options: { force?: boolean } = {}
+  scope: {
+    categoryId?: string | null
+    filters?: Partial<GalleryFilters> | null
+    imageIds?: string[] | null
+  } = {}
+): string {
+  return [
+    sessionId,
+    scope.categoryId ? `category:${scope.categoryId}` : 'all',
+    scope.filters ? stableFilterKey(scope.filters) : 'unfiltered',
+    scope.imageIds ? `ids:${scope.imageIds.join(',')}` : 'all-ids'
+  ].join(CACHE_KEY_DELIMITER)
+}
+
+export function ensureGalleryCache(
+  cacheKey: string,
+  options: { force?: boolean; request?: ThumbnailPageRequest } = {}
 ): Promise<void> {
-  const cache = getOrCreateCache(sessionId)
+  const cache = getOrCreateCache(cacheKey)
   if (cache.promise && !options.force) return cache.promise
   if (cache.complete && !options.force) return Promise.resolve()
+  if (cache.items.length > 0 && !options.force) return Promise.resolve()
 
   const requestId = cache.requestId + 1
   cache.requestId = requestId
@@ -69,23 +94,63 @@ export function ensureGalleryCache(
   cache.error = null
   if (options.force) {
     cache.complete = false
-    cache.total = cache.items.length > 0 ? cache.items.length : null
+    cache.items = []
+    cache.byId = new Map()
+    cache.total = null
+    cache.nextOffset = null
   }
   publish(cache)
 
-  const promise = hydrateThumbnails(sessionId, cache, requestId)
+  const request = {
+    sessionId: sessionIdFromCacheKey(cacheKey),
+    ...options.request,
+    limit: options.request?.limit ?? HYDRATE_PAGE_SIZE
+  }
+  const promise = loadThumbnailPage(cache, requestId, { ...request, offset: 0 }, true)
   cache.promise = promise
   return promise
 }
 
-export function clearGalleryCache(sessionId?: string): void {
-  if (sessionId) {
-    const cache = caches.get(sessionId)
-    if (!cache) return
-    cache.requestId += 1
-    resumeHydrationWaiters(cache)
-    caches.delete(sessionId)
-    for (const listener of cache.listeners) listener()
+export function loadNextGalleryCachePage(
+  cacheKey: string,
+  request: ThumbnailPageRequest
+): Promise<void> {
+  const cache = getOrCreateCache(cacheKey)
+  if (cache.promise) return cache.promise
+  if (cache.complete) return Promise.resolve()
+  if (cache.items.length === 0) return ensureGalleryCache(cacheKey, { request })
+
+  const requestId = cache.requestId + 1
+  cache.requestId = requestId
+  cache.loading = true
+  cache.error = null
+  publish(cache)
+
+  const offset = cache.nextOffset ?? cache.items.length
+  const promise = loadThumbnailPage(
+    cache,
+    requestId,
+    { ...request, limit: request.limit || HYDRATE_PAGE_SIZE, offset },
+    false
+  )
+  cache.promise = promise
+  return promise
+}
+
+export function clearGalleryCache(sessionIdOrKey?: string): void {
+  if (sessionIdOrKey) {
+    const matching = [...caches.entries()].filter(
+      ([key]) => key === sessionIdOrKey || cacheKeyBelongsToSession(key, sessionIdOrKey)
+    )
+    if (matching.length === 0) return
+    for (const [, cache] of matching) {
+      cache.requestId += 1
+      resumeHydrationWaiters(cache)
+    }
+    for (const [key, cache] of matching) {
+      caches.delete(key)
+      for (const listener of cache.listeners) listener()
+    }
     return
   }
   for (const cache of caches.values()) {
@@ -113,21 +178,22 @@ export function pauseGalleryCacheHydration(sessionId: string): () => void {
     cache.hydrationPauseCount = Math.max(0, cache.hydrationPauseCount - 1)
     if (cache.hydrationPauseCount === 0) {
       resumeHydrationWaiters(cache)
-      if (!cache.complete) void ensureGalleryCache(sessionId)
     }
   }
 }
 
 export function removeCachedThumbnails(sessionId: string, imageIds: string[]): void {
-  const cache = caches.get(sessionId)
-  if (!cache || imageIds.length === 0) return
+  if (imageIds.length === 0) return
   const removedIds = new Set(imageIds)
-  const nextItems = cache.items.filter((item) => !removedIds.has(item.imageId))
-  if (nextItems.length === cache.items.length) return
-  cache.items = nextItems
-  for (const imageId of removedIds) cache.byId.delete(imageId)
-  if (typeof cache.total === 'number') cache.total = Math.max(0, cache.total - removedIds.size)
-  publish(cache)
+  for (const [cacheKey, cache] of caches) {
+    if (!cacheKeyBelongsToSession(cacheKey, sessionId)) continue
+    const nextItems = cache.items.filter((item) => !removedIds.has(item.imageId))
+    if (nextItems.length === cache.items.length) continue
+    cache.items = nextItems
+    for (const imageId of removedIds) cache.byId.delete(imageId)
+    if (typeof cache.total === 'number') cache.total = Math.max(0, cache.total - removedIds.size)
+    publish(cache)
+  }
 }
 
 export function assignCachedCategory(
@@ -135,23 +201,25 @@ export function assignCachedCategory(
   imageIds: string[],
   category: Category
 ): void {
-  const cache = caches.get(sessionId)
-  if (!cache || imageIds.length === 0) return
+  if (imageIds.length === 0) return
 
   const targetIds = new Set(imageIds)
-  let changed = false
-  const nextItems = cache.items.map((item) => {
-    if (!targetIds.has(item.imageId)) return item
-    if (item.categories.some((candidate) => candidate.id === category.id)) return item
-    changed = true
-    const next = { ...item, categories: [...item.categories, category] }
-    cache.byId.set(item.imageId, next)
-    return next
-  })
+  for (const [cacheKey, cache] of caches) {
+    if (!cacheKeyBelongsToSession(cacheKey, sessionId)) continue
+    let changed = false
+    const nextItems = cache.items.map((item) => {
+      if (!targetIds.has(item.imageId)) return item
+      if (item.categories.some((candidate) => candidate.id === category.id)) return item
+      changed = true
+      const next = { ...item, categories: [...item.categories, category] }
+      cache.byId.set(item.imageId, next)
+      return next
+    })
 
-  if (!changed) return
-  cache.items = nextItems
-  publish(cache)
+    if (!changed) continue
+    cache.items = nextItems
+    publish(cache)
+  }
 }
 
 function subscribeGalleryCache(sessionId: string, listener: () => void): () => void {
@@ -169,6 +237,7 @@ function getOrCreateCache(sessionId: string): GalleryCacheState {
     items: [],
     byId: new Map(),
     total: null,
+    nextOffset: null,
     complete: false,
     loading: false,
     error: null,
@@ -185,67 +254,33 @@ function getOrCreateCache(sessionId: string): GalleryCacheState {
   return cache
 }
 
-async function hydrateThumbnails(
-  sessionId: string,
+async function loadThumbnailPage(
   cache: GalleryCacheState,
-  requestId: number
+  requestId: number,
+  request: ThumbnailPageRequest,
+  replace: boolean
 ): Promise<void> {
-  let offset = 0
-  let total: number | null = null
-  let items: Thumbnail[] = []
-  const byId = new Map<string, Thumbnail>()
-  let lastPublishedCount = 0
-  let lastPublishedAt = 0
-
   try {
-    for (let pageIndex = 0; pageIndex < HYDRATE_SAFETY_CAP; pageIndex += 1) {
-      await waitForHydrationResume(cache, requestId)
-      if (cache.requestId !== requestId) return
-
-      const page = await window.naivault.loadThumbnailPage({
-        sessionId,
-        limit: HYDRATE_PAGE_SIZE,
-        offset
-      })
-      if (cache.requestId !== requestId) return
-
-      total = typeof page.total === 'number' ? page.total : total
-      const merged = mergeItems(items, byId, page)
-      items = merged.items
-
-      const shouldPublishProgress =
-        lastPublishedCount === 0 ||
-        items.length - lastPublishedCount >= HYDRATE_PUBLISH_BATCH_SIZE ||
-        Date.now() - lastPublishedAt >= HYDRATE_PUBLISH_INTERVAL_MS
-
-      if (shouldPublishProgress) {
-        cache.items = items
-        cache.byId = byId
-        cache.total = total
-        cache.loading = true
-        cache.error = null
-        publish(cache)
-        lastPublishedCount = items.length
-        lastPublishedAt = Date.now()
-      }
-
-      const nextOffset = resolveNextOffset(page)
-      if (nextOffset === null) break
-      offset = nextOffset
-      await yieldToInteractiveWork()
-      await waitForHydrationResume(cache, requestId)
-      if (cache.requestId !== requestId) return
-    }
-
+    await waitForHydrationResume(cache, requestId)
     if (cache.requestId !== requestId) return
-    cache.items = items
-    cache.byId = byId
-    cache.total = total
-    cache.complete = true
+    const page = await window.naivault.loadThumbnailPage({
+      ...request,
+      limit: request.limit || HYDRATE_PAGE_SIZE,
+      offset: request.offset ?? 0
+    })
+    if (cache.requestId !== requestId) return
+
+    const merged = mergeItems(replace ? [] : cache.items, replace ? new Map() : cache.byId, page)
+    cache.items = merged.items
+    cache.byId = merged.byId
+    cache.total = typeof page.total === 'number' ? page.total : cache.total
+    cache.nextOffset = resolveNextOffset(page)
+    cache.complete = cache.nextOffset === null
     cache.loading = false
     cache.error = null
     cache.promise = null
     publish(cache)
+    evictInactiveCaches()
   } catch (error) {
     if (cache.requestId !== requestId) return
     cache.loading = false
@@ -259,10 +294,10 @@ function mergeItems(
   current: Thumbnail[],
   byId: Map<string, Thumbnail>,
   page: ThumbnailPage
-): { items: Thumbnail[] } {
+): { items: Thumbnail[]; byId: Map<string, Thumbnail> } {
   if (page.offset === 0 && current.length === 0) {
     for (const item of page.items) byId.set(item.imageId, item)
-    return { items: page.items }
+    return { items: page.items, byId }
   }
 
   const next = page.offset === 0 ? [] : [...current]
@@ -279,7 +314,7 @@ function mergeItems(
     if (index >= 0) next[index] = item
   }
 
-  return { items: next }
+  return { items: next, byId }
 }
 
 function publish(cache: GalleryCacheState): void {
@@ -290,15 +325,10 @@ function publish(cache: GalleryCacheState): void {
     complete: cache.complete,
     loading: cache.loading,
     error: cache.error,
-    generation: cache.generation
+    generation: cache.generation,
+    nextOffset: cache.nextOffset
   }
   for (const listener of cache.listeners) listener()
-}
-
-function yieldToInteractiveWork(): Promise<void> {
-  return new Promise((resolve) => {
-    globalThis.setTimeout(resolve, HYDRATE_PAGE_YIELD_MS)
-  })
 }
 
 async function waitForHydrationResume(cache: GalleryCacheState, requestId: number): Promise<void> {
@@ -321,4 +351,43 @@ function resolveNextOffset(page: ThumbnailPage): number | null {
   if (page.items.length < page.limit) return null
   if (typeof page.total === 'number' && nextOffset >= page.total) return null
   return nextOffset
+}
+
+function cacheKeyBelongsToSession(cacheKey: string, sessionId: string): boolean {
+  return cacheKey === sessionId || cacheKey.startsWith(`${sessionId}${CACHE_KEY_DELIMITER}`)
+}
+
+function sessionIdFromCacheKey(cacheKey: string): string {
+  return cacheKey.split(CACHE_KEY_DELIMITER)[0] ?? cacheKey
+}
+
+function stableFilterKey(filters: Partial<GalleryFilters>): string {
+  return JSON.stringify({
+    captionText: filters.captionText ?? '',
+    captionType: filters.captionType ?? '',
+    categoryIds: [...(filters.categoryIds ?? [])].sort(),
+    categoryMode: filters.categoryMode ?? '',
+    createdWithin: filters.createdWithin ?? '',
+    search: filters.search ?? '',
+    sort: filters.sort ?? ''
+  })
+}
+
+function evictInactiveCaches(): void {
+  while (caches.size > MAX_CACHE_SCOPES || totalCachedThumbnailBytes() > MAX_CACHE_BYTES) {
+    const evictable = [...caches.entries()].find(([, cache]) => cache.listeners.size === 0)
+    if (!evictable) return
+    const [cacheKey, cache] = evictable
+    cache.requestId += 1
+    resumeHydrationWaiters(cache)
+    caches.delete(cacheKey)
+  }
+}
+
+function totalCachedThumbnailBytes(): number {
+  let total = 0
+  for (const cache of caches.values()) {
+    for (const item of cache.items) total += item.thumbnail.byteLength
+  }
+  return total
 }

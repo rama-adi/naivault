@@ -32,7 +32,7 @@ import { Progress } from '../components/ui/progress'
 import { usePlatform } from '../hooks/use-platform'
 import { errorMessage, vaultName } from '../lib/session-utils'
 import { cn } from '../lib/utils'
-import { clearGalleryCache, ensureGalleryCache, useGalleryCache } from '../stores/gallery-cache'
+import { clearGalleryCache } from '../stores/gallery-cache'
 import { useVaultSession } from './session'
 
 type LocalWorkId = MigrationProgressEvent['workId'] | 'cache_cleanup' | 'cache_refill'
@@ -51,12 +51,11 @@ const WORK_ITEMS: WorkItem[] = [
   { id: 'compatibility', label: 'Apply the selected v1 compatibility policy' },
   { id: 'reopen_vault', label: 'Reopen the migrated vault in the app' },
   { id: 'cache_cleanup', label: 'Clear stale thumbnail and image caches' },
-  { id: 'cache_refill', label: 'Refill the gallery thumbnail cache' }
+  { id: 'cache_refill', label: 'Prepare gallery pages for fresh loading' }
 ]
 
 export function MigrationPage(): React.JSX.Element {
   const { session, migrateVaultSchema, reloadCategories } = useVaultSession()
-  const galleryCache = useGalleryCache(session?.id ?? '')
   const navigate = useNavigate()
   const platform = usePlatform()
   const isMac = platform === 'darwin'
@@ -80,29 +79,18 @@ export function MigrationPage(): React.JSX.Element {
 
   const progress = useMemo(() => {
     if (phase === 'cache_cleanup') return 100
-    if (phase === 'cache_refill') {
-      if (galleryCache.complete) return 100
-      if (!galleryCache.total || galleryCache.total <= 0) return 0
-      return Math.min(100, Math.round((galleryCache.items.length / galleryCache.total) * 100))
-    }
+    if (phase === 'cache_refill') return 100
     return progressEvent?.progress ?? (phase === 'done' ? 100 : 0)
-  }, [galleryCache.complete, galleryCache.items.length, galleryCache.total, phase, progressEvent])
+  }, [phase, progressEvent])
 
   const progressLabel = useMemo(() => {
     if (phase === 'cache_refill') {
-      const total = galleryCache.total
-      if (typeof total === 'number') {
-        return `${galleryCache.items.length.toLocaleString()} of ${total.toLocaleString()} thumbnails cached`
-      }
-      return `${galleryCache.items.length.toLocaleString()} thumbnails cached`
+      return 'Gallery thumbnails will load on demand'
     }
     if (phase === 'cache_cleanup') return 'Stale caches cleared'
-    if (phase === 'done' && typeof galleryCache.total === 'number') {
-      return `${galleryCache.items.length.toLocaleString()} of ${galleryCache.total.toLocaleString()} thumbnails cached`
-    }
     if (phase === 'done') return 'Migration finished'
     return progressEvent?.detail ?? 'Ready to migrate'
-  }, [galleryCache.items.length, galleryCache.total, phase, progressEvent])
+  }, [phase, progressEvent])
 
   if (!session) return <Navigate to="/" replace />
   if (!session.needsMigration && phase === 'idle') return <Navigate to="/items" replace />
@@ -125,7 +113,6 @@ export function MigrationPage(): React.JSX.Element {
       clearGalleryCache(session.id)
       await reloadCategories()
       setPhase('cache_refill')
-      await ensureGalleryCache(session.id, { force: true })
       setCompletedWorkIds((current) => new Set([...current, 'cache_refill']))
       setPhase('done')
     } catch (caught) {

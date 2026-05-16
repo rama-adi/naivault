@@ -41,7 +41,9 @@ import { errorMessage } from '../lib/session-utils'
 import { cn } from '../lib/utils'
 import {
   assignCachedCategory,
+  createGalleryCacheKey,
   ensureGalleryCache,
+  loadNextGalleryCachePage,
   pauseGalleryCacheHydration,
   removeCachedThumbnails,
   useGalleryCache
@@ -117,6 +119,7 @@ const GRID_TILE_WIDTH = 172
 const GRID_TILE_HEIGHT =
   GRID_TILE_WIDTH - TILE_PADDING * 2 + TILE_GAP * 2 + TILE_TEXT_HEIGHT * 2 + TILE_PADDING * 2
 const GRID_ROW_HEIGHT = GRID_TILE_HEIGHT + GRID_PADDING * 2
+const GRID_RESIZE_SETTLE_MS = 80
 const HOVER_PREFETCH_DELAY_MS = 120
 const STRIP_THUMB_SIZE = 96
 const PREFETCH_WINDOW = 2
@@ -145,6 +148,7 @@ interface GalleryViewProps {
   titleBadge?: ReactNode
   sessionId: string
   categoryId?: string
+  imageIds?: string[]
   tagFilter?: { type: string; text: string }
   reloadKey?: number
   categories: Category[]
@@ -164,26 +168,46 @@ export function GalleryView({
   titleBadge,
   sessionId,
   categoryId,
+  imageIds,
   tagFilter,
   reloadKey = 0,
   categories,
   onCategoriesChanged,
   initialFilters
 }: GalleryViewProps): React.JSX.Element {
-  const thumbnailCache = useGalleryCache(sessionId)
-  const [privacyMode, setPrivacyMode] = usePrivacyMode()
-  const [mode, setMode] = useState<GalleryMode>('grid')
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
-  const [anchorId, setAnchorId] = useState<string | null>(null)
-  const [search, setSearch] = useState('')
-  const deferredSearch = useDeferredValue(search)
-  const [fullImageSource, setFullImageSource] = useState<FullImageSource | null>(null)
-  const [fullImageStatus, setFullImageStatus] = useState<FullImageStatus>('idle')
-  const [fullImageError, setFullImageError] = useState<string | null>(null)
   const [filters, setFilters] = useState<GalleryFilters>(() => ({
     ...defaultFilters,
     ...initialFilters
   }))
+  const [search, setSearch] = useState('')
+  const deferredSearch = useDeferredValue(search)
+  const normalizedSearch = deferredSearch.trim().toLowerCase()
+  const requestFilters = useMemo(
+    () => galleryRequestFilters(filters, normalizedSearch, tagFilter),
+    [filters, normalizedSearch, tagFilter]
+  )
+  const thumbnailRequest = useMemo(
+    () => ({
+      sessionId,
+      limit: 24,
+      categoryId,
+      imageIds,
+      filters: requestFilters
+    }),
+    [categoryId, imageIds, requestFilters, sessionId]
+  )
+  const thumbnailCacheKey = useMemo(
+    () => createGalleryCacheKey(sessionId, { categoryId, filters: requestFilters, imageIds }),
+    [categoryId, imageIds, requestFilters, sessionId]
+  )
+  const thumbnailCache = useGalleryCache(thumbnailCacheKey)
+  const [privacyMode, setPrivacyMode] = usePrivacyMode()
+  const [mode, setMode] = useState<GalleryMode>('grid')
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
+  const [anchorId, setAnchorId] = useState<string | null>(null)
+  const [fullImageSource, setFullImageSource] = useState<FullImageSource | null>(null)
+  const [fullImageStatus, setFullImageStatus] = useState<FullImageStatus>('idle')
+  const [fullImageError, setFullImageError] = useState<string | null>(null)
   const [inspectorOpen, setInspectorOpen] = useState(false)
   const [inspectorWidth, setInspectorWidth] = useState(INSPECTOR_DEFAULT_WIDTH)
   const [inspectorResizing, setInspectorResizing] = useState(false)
@@ -202,10 +226,9 @@ export function GalleryView({
   const lastGalleryMoveDirectionRef = useRef<Direction>(1)
 
   const items = thumbnailCache.items
-  const normalizedSearch = deferredSearch.trim().toLowerCase()
   const visibleItems = useMemo(
-    () => applyGalleryFilters(items, filters, normalizedSearch, categoryId, tagFilter),
-    [categoryId, filters, items, normalizedSearch, tagFilter]
+    () => applyGalleryFilters(items, filters, normalizedSearch, undefined, tagFilter),
+    [filters, items, normalizedSearch, tagFilter]
   )
   const visibleIndexById = useMemo(() => {
     const indexById = new Map<string, number>()
@@ -243,8 +266,11 @@ export function GalleryView({
   }, [primarySelectionIndex])
 
   useEffect(() => {
-    void ensureGalleryCache(sessionId, { force: reloadKey > 0 })
-  }, [reloadKey, sessionId])
+    void ensureGalleryCache(thumbnailCacheKey, {
+      force: reloadKey > 0,
+      request: thumbnailRequest
+    })
+  }, [reloadKey, thumbnailCacheKey, thumbnailRequest])
 
   useEffect(() => {
     setSelectedIds(new Set())
@@ -254,7 +280,7 @@ export function GalleryView({
     setFullImageStatus('idle')
     fullImageCache.clear()
     metadataCache.clear()
-  }, [fullImageCache, metadataCache, sessionId])
+  }, [fullImageCache, metadataCache, sessionId, thumbnailCacheKey])
 
   useEffect(() => {
     setSelectedIds((current) => {
@@ -282,8 +308,8 @@ export function GalleryView({
 
   useEffect(() => {
     if (mode !== 'gallery') return undefined
-    return pauseGalleryCacheHydration(sessionId)
-  }, [mode, sessionId])
+    return pauseGalleryCacheHydration(thumbnailCacheKey)
+  }, [mode, thumbnailCacheKey])
 
   // Load primary image (cached) + prefetch ±N neighbors
   useEffect(() => {
@@ -703,7 +729,14 @@ export function GalleryView({
             </EmptyDescription>
           </EmptyHeader>
           <EmptyContent>
-            <Button onClick={() => void ensureGalleryCache(sessionId, { force: true })}>
+            <Button
+              onClick={() =>
+                void ensureGalleryCache(thumbnailCacheKey, {
+                  force: true,
+                  request: thumbnailRequest
+                })
+              }
+            >
               Retry
             </Button>
           </EmptyContent>
@@ -751,6 +784,9 @@ export function GalleryView({
           onItemClick={handleItemClick}
           onItemContextMenu={handleItemContextMenu}
           onColumnCountChange={setGridColumnCount}
+          loading={thumbnailCache.loading}
+          hasMore={!thumbnailCache.complete}
+          onLoadMore={() => void loadNextGalleryCachePage(thumbnailCacheKey, thumbnailRequest)}
           privacyMode={privacyMode}
           contextMenu={
             <GalleryActionsMenu
@@ -880,7 +916,7 @@ function ThumbnailHydrationStatus({
 }): React.JSX.Element {
   return (
     <p className="text-xs text-muted-foreground">
-      Hydrating thumbnails in memory: {loadedCount}
+      Loading thumbnail page: {loadedCount}
       {typeof totalCount === 'number' ? ` of ${totalCount}` : ''} loaded
     </p>
   )
@@ -1499,6 +1535,9 @@ function VirtualThumbnailGrid({
   onItemClick,
   onItemContextMenu,
   onColumnCountChange,
+  loading,
+  hasMore,
+  onLoadMore,
   privacyMode,
   contextMenu
 }: {
@@ -1507,6 +1546,9 @@ function VirtualThumbnailGrid({
   onItemClick: (event: MouseEvent<HTMLButtonElement>, item: Thumbnail) => void
   onItemContextMenu: (item: Thumbnail) => void
   onColumnCountChange: (count: number) => void
+  loading: boolean
+  hasMore: boolean
+  onLoadMore: () => void
   privacyMode: boolean
   contextMenu: React.JSX.Element
 }): React.JSX.Element {
@@ -1519,11 +1561,18 @@ function VirtualThumbnailGrid({
   const { columnCount, rowHeight } = gridMetrics
   const rowCount = Math.ceil(items.length / columnCount)
 
+  const requestMoreIfNearEnd = useCallback((): void => {
+    const element = parentRef.current
+    if (!element || loading || !hasMore) return
+    const remaining = element.scrollHeight - element.scrollTop - element.clientHeight
+    if (remaining <= rowHeight * 4) onLoadMore()
+  }, [hasMore, loading, onLoadMore, rowHeight])
+
   useEffect(() => {
     const element = parentRef.current
     if (!element) return
 
-    let frame: number | null = null
+    let timer: number | null = null
     const updateColumns = (): void => {
       const width = element.clientWidth || 960
       const nextColumnCount = estimateGridColumnCount(width)
@@ -1542,18 +1591,18 @@ function VirtualThumbnailGrid({
       }
     }
     const scheduleUpdate = (): void => {
-      if (frame !== null) return
-      frame = window.requestAnimationFrame(() => {
-        frame = null
+      if (timer !== null) window.clearTimeout(timer)
+      timer = window.setTimeout(() => {
+        timer = null
         updateColumns()
-      })
+      }, GRID_RESIZE_SETTLE_MS)
     }
 
     updateColumns()
     const observer = new ResizeObserver(scheduleUpdate)
     observer.observe(element)
     return () => {
-      if (frame !== null) window.cancelAnimationFrame(frame)
+      if (timer !== null) window.clearTimeout(timer)
       observer.disconnect()
     }
   }, [onColumnCountChange])
@@ -1566,7 +1615,7 @@ function VirtualThumbnailGrid({
     observeElementRect: (instance, callback) => {
       const element = instance.scrollElement
       if (!element) return undefined
-      let frame: number | null = null
+      let timer: number | null = null
       let lastWidthBucket = 0
       let lastHeight = 0
       const measure = (): void => {
@@ -1582,17 +1631,17 @@ function VirtualThumbnailGrid({
         })
       }
       const scheduleMeasure = (): void => {
-        if (frame !== null) return
-        frame = window.requestAnimationFrame(() => {
-          frame = null
+        if (timer !== null) window.clearTimeout(timer)
+        timer = window.setTimeout(() => {
+          timer = null
           measure()
-        })
+        }, GRID_RESIZE_SETTLE_MS)
       }
       measure()
       const observer = new ResizeObserver(scheduleMeasure)
       observer.observe(element)
       return () => {
-        if (frame !== null) window.cancelAnimationFrame(frame)
+        if (timer !== null) window.clearTimeout(timer)
         observer.disconnect()
       }
     },
@@ -1608,6 +1657,10 @@ function VirtualThumbnailGrid({
     initialRect: { width: 960, height: 720 }
   })
 
+  useEffect(() => {
+    requestMoreIfNearEnd()
+  }, [items.length, requestMoreIfNearEnd])
+
   return (
     <ContextMenu>
       <ContextMenuTrigger asChild>
@@ -1617,6 +1670,7 @@ function VirtualThumbnailGrid({
           aria-label="Virtualized thumbnail grid"
           className="min-h-0 flex-1 overflow-auto rounded-lg border bg-background"
           data-testid="virtual-thumbnail-grid"
+          onScroll={requestMoreIfNearEnd}
         >
           <div
             className="relative"
@@ -2054,6 +2108,14 @@ function InspectorPanel({
     }
   }, [item, metadataCache, sessionId])
 
+  const captionFallback = useMemo(
+    () => (item ? captionsToMetadata(item) : null),
+    [item]
+  )
+  const displayMetadata = metadata ?? captionFallback
+  const showLoadingSkeleton = metadataStatus === 'loading' && !displayMetadata
+  const showEmptyState = metadataStatus !== 'loading' && !displayMetadata
+
   const assigned = new Set(item?.categories.map((category) => category.id) ?? [])
   const availableCategories = categories.filter((category) => !assigned.has(category.id))
 
@@ -2110,11 +2172,6 @@ function InspectorPanel({
             <p className="text-sm">{formatDate(item.createdAt)}</p>
             <p className="text-xs text-sidebar-foreground/70">{relativeTime(item.createdAt)}</p>
           </InspectorCard>
-          <InspectorCard title="Captions">
-            <CaptionGroup label="Generic Tags" captions={item.captions} type="generic" />
-            <CaptionGroup label="Character Tags" captions={item.captions} type="chara" />
-            <CaptionGroup label="Undesired Content" captions={item.captions} type="undesired" />
-          </InspectorCard>
           <InspectorCard title="Categories">
             <div className="flex flex-wrap gap-1">
               {item.categories.length === 0 && <Badge variant="outline">Uncategorized</Badge>}
@@ -2154,45 +2211,53 @@ function InspectorPanel({
             )}
           </InspectorCard>
           <InspectorCard title="NovelAI Metadata">
-            {metadataStatus === 'loading' && <Skeleton className="h-20 rounded-md" />}
-            {metadataStatus === 'error' && (
+            {showLoadingSkeleton && <Skeleton className="h-20 rounded-md" />}
+            {metadataStatus === 'error' && !displayMetadata && (
               <p className="text-sm text-sidebar-foreground/70">Metadata could not be loaded.</p>
             )}
-            {metadataStatus === 'ready' && !metadata && (
+            {showEmptyState && (
               <p className="text-sm text-sidebar-foreground/70">No prompt metadata is available.</p>
             )}
-            {metadata && (
+            {displayMetadata && (
               <div className="flex flex-col gap-3">
-                <MetadataBlock label="Prompt" value={metadata.prompt} />
+                <MetadataBlock label="Prompt" value={displayMetadata.prompt} />
                 <MetadataBlock
                   label="Undesired content"
-                  value={metadata.undesiredContent ?? metadata.negativePrompt ?? metadata.uc}
+                  value={
+                    displayMetadata.undesiredContent ??
+                    displayMetadata.negativePrompt ??
+                    displayMetadata.uc
+                  }
                 />
-                {metadata.characterPrompts && metadata.characterPrompts.length > 0 && (
-                  <div className="flex flex-col gap-2">
-                    <p className="text-xs font-medium text-sidebar-foreground/70">Characters</p>
-                    {metadata.characterPrompts.map((character) => (
-                      <div
-                        key={character.index}
-                        className="flex flex-col gap-1 rounded-md border border-sidebar-border bg-sidebar/60 p-2"
-                      >
-                        <p className="text-xs font-medium">Character {character.index + 1}</p>
-                        <MetadataBlock label="Tags" value={character.prompt} />
-                        <MetadataBlock
-                          label="Undesired content"
-                          value={character.undesiredContent}
-                        />
-                      </div>
-                    ))}
-                  </div>
-                )}
+                {displayMetadata.characterPrompts &&
+                  displayMetadata.characterPrompts.length > 0 && (
+                    <div className="flex flex-col gap-2">
+                      <p className="text-xs font-medium text-sidebar-foreground/70">Characters</p>
+                      {displayMetadata.characterPrompts.map((character) => (
+                        <div
+                          key={character.index}
+                          className="flex flex-col gap-1 rounded-md border border-sidebar-border bg-sidebar/60 p-2"
+                        >
+                          <p className="text-xs font-medium">Character {character.index + 1}</p>
+                          <MetadataBlock label="Tags" value={character.prompt} />
+                          <MetadataBlock
+                            label="Undesired content"
+                            value={character.undesiredContent}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 <div className="grid grid-cols-2 gap-2 text-xs">
-                  <MetadataValue label="Seed" value={metadata.seed} />
-                  <MetadataValue label="Steps" value={metadata.steps} />
-                  <MetadataValue label="Width" value={metadata.width ?? item.width} />
-                  <MetadataValue label="Height" value={metadata.height ?? item.height} />
-                  <MetadataValue label="Sampler" value={metadata.sampler} />
-                  <MetadataValue label="CFG scale" value={metadata.cfgScale ?? metadata.scale} />
+                  <MetadataValue label="Seed" value={displayMetadata.seed} />
+                  <MetadataValue label="Steps" value={displayMetadata.steps} />
+                  <MetadataValue label="Width" value={displayMetadata.width ?? item.width} />
+                  <MetadataValue label="Height" value={displayMetadata.height ?? item.height} />
+                  <MetadataValue label="Sampler" value={displayMetadata.sampler} />
+                  <MetadataValue
+                    label="CFG scale"
+                    value={displayMetadata.cfgScale ?? displayMetadata.scale}
+                  />
                 </div>
               </div>
             )}
@@ -2222,29 +2287,29 @@ function InspectorCard({
   )
 }
 
-function CaptionGroup({
-  label,
-  captions,
-  type
-}: {
-  label: string
-  captions: Thumbnail['captions']
-  type: string
-}): React.JSX.Element {
-  const matches = captions.filter((caption) => caption.type === type)
-  return (
-    <div className="flex flex-col gap-1">
-      <p className="text-xs font-medium text-sidebar-foreground/70">{label}</p>
-      <div className="flex flex-wrap gap-1">
-        {matches.length === 0 && <Badge variant="outline">None</Badge>}
-        {matches.map((caption) => (
-          <Badge key={`${caption.type}-${caption.text}`} variant="secondary" asChild>
-            <span className="select-text">{caption.text}</span>
-          </Badge>
-        ))}
-      </div>
-    </div>
-  )
+function captionsToMetadata(item: Thumbnail): NovelAIMetadata | null {
+  if (item.captions.length === 0) return null
+  const join = (type: string): string | undefined => {
+    const matches = item.captions
+      .filter((caption) => caption.type === type)
+      .map((caption) => caption.text)
+    return matches.length > 0 ? matches.join(', ') : undefined
+  }
+  const prompt = join('generic')
+  const undesiredContent = join('undesired')
+  const charaPrompt = join('chara')
+  const charaUndesired = join('chara_undesired')
+  const characterPrompts =
+    charaPrompt !== undefined || charaUndesired !== undefined
+      ? [{ index: 0, prompt: charaPrompt, undesiredContent: charaUndesired }]
+      : undefined
+  if (!prompt && !undesiredContent && !characterPrompts) return null
+  return {
+    prompt,
+    undesiredContent,
+    characterPrompts,
+    extra: {}
+  }
 }
 
 function MetadataBlock({ label, value }: { label: string; value?: string }): React.JSX.Element {
@@ -2320,6 +2385,23 @@ function applyGalleryFilters(
   })
 
   return [...filtered].sort((a, b) => compareThumbnails(a, b, filters.sort))
+}
+
+function galleryRequestFilters(
+  filters: GalleryFilters,
+  query: string,
+  tagFilter?: { type: string; text: string }
+): Partial<GalleryFilters> | undefined {
+  if (!query && !tagFilter && !hasActiveFilters(filters)) return undefined
+  return {
+    sort: filters.sort,
+    createdWithin: filters.createdWithin,
+    categoryMode: filters.categoryMode,
+    categoryIds: filters.categoryIds,
+    search: query || undefined,
+    captionType: tagFilter?.type,
+    captionText: tagFilter?.text
+  }
 }
 
 function compareThumbnails(a: Thumbnail, b: Thumbnail, sort: GalleryFilters['sort']): number {

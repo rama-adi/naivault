@@ -136,6 +136,7 @@ export interface ThumbnailPageRequest {
   limit: number
   offset?: number
   categoryId?: string
+  imageIds?: string[]
   filters?: Partial<GalleryFilters>
 }
 

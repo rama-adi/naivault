@@ -169,7 +169,7 @@ describe('tags route', () => {
     expect(await screen.findByText('Generic Tags')).toBeInTheDocument()
     expect(screen.getByText('Character Tags')).toBeInTheDocument()
     expect(screen.getAllByText('landscape').length).toBeGreaterThan(0)
-    expect(screen.getAllByText('2').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('1').length).toBeGreaterThan(0)
     await waitFor(() =>
       expect(api.loadThumbnailPage).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -177,11 +177,10 @@ describe('tags route', () => {
         })
       )
     )
-    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.filters)).toBe(false)
+    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.imageIds)).toBe(true)
 
     await user.type(screen.getByLabelText('Search tags'), 'HERO')
     expect(screen.getAllByText('hero').length).toBeGreaterThan(0)
-    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.filters)).toBe(false)
 
     await user.click(screen.getByRole('button', { name: 'Hide tag sidebar' }))
     expect(screen.queryByLabelText('Search tags')).not.toBeInTheDocument()
@@ -206,6 +205,14 @@ describe('tags route', () => {
         }
       ]),
       loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async (request) => {
+        if (request.imageIds?.includes('image-200')) {
+          return {
+            items: [lateTagThumbnail],
+            limit: request.limit,
+            offset: request.offset ?? 0,
+            total: 1
+          }
+        }
         if (request.offset === 200) {
           return {
             items: [lateTagThumbnail],
@@ -229,11 +236,11 @@ describe('tags route', () => {
     await waitFor(() =>
       expect(api.loadThumbnailPage).toHaveBeenCalledWith(
         expect.objectContaining({
-          offset: 200
+          imageIds: ['image-200'],
+          offset: 0
         })
       )
     )
-    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.filters)).toBe(false)
     expect(
       await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
     ).toBeInTheDocument()

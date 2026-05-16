@@ -135,6 +135,7 @@ interface NativeVaultStore {
   migrateToV2(backcompatTarget?: number | null): number
   migrateToV2Batch(backcompatTarget: number | null | undefined, limit: number): NativeMigrationBatch
   loadThumbnailPage(limit: number, offset: number, categoryId?: string): NativeThumbnailPage
+  loadThumbnailsByIds(imageIds: string[], limit: number, offset: number): NativeThumbnailPage
   loadCaptions(): NativeCaption[]
   loadCategories(): NativeCategory[]
   loadFullImage(imageId: string): NativeFullImage
@@ -165,6 +166,7 @@ interface NativeModule {
 
 interface NativeCaption {
   id: string
+  imageId?: string
   text: string
   captionType: string
 }
@@ -505,6 +507,17 @@ export class NativeVaultBackend implements VaultBackend {
     try {
       const native = this.requireNative()
       const offset = request.offset ?? 0
+      if (request.imageIds) {
+        const page = native.loadThumbnailsByIds(request.imageIds, request.limit, offset)
+        const items = await this.compactLegacyThumbnailItems(page.items)
+        return {
+          items: items.map(mapThumbnail),
+          limit: request.limit,
+          offset,
+          total: page.total,
+          nextOffset: page.nextOffset
+        }
+      }
       if (request.filters) {
         const items = (
           await this.compactLegacyThumbnailItems(
@@ -820,7 +833,7 @@ function createSession(vaultPath: string, lockMode: VaultSession['lockMode']): V
 function mapCaption(caption: NativeCaption, imageId = ''): Caption {
   return {
     id: caption.id,
-    imageId,
+    imageId: caption.imageId ?? imageId,
     type: caption.captionType,
     text: caption.text,
     normalizedText: caption.text.trim().toLowerCase()

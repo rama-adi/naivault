@@ -10,6 +10,7 @@ export declare class NativeVaultStore {
   migrateToV2(backcompatTarget?: number | undefined | null): number
   migrateToV2Batch(backcompatTarget: number | undefined | null, limit: number): NativeMigrationBatch
   loadThumbnailPage(limit: number, offset: number, categoryId?: string | undefined | null): NativeThumbnailPage
+  loadThumbnailsByIds(imageIds: Array<string>, limit: number, offset: number): NativeThumbnailPage
   loadCaptions(): Array<NativeCaption>
   loadCategories(): Array<NativeCategory>
   loadFullImage(imageId: string): NativeFullImage
@@ -24,6 +25,7 @@ export declare class NativeVaultStore {
 
 export interface NativeCaption {
   id: string
+  imageId: string
   text: string
   captionType: string
 }

@@ -279,6 +279,9 @@ describe('renderer gallery grid', () => {
     const laterMatch = thumbnail(99, 'distant-match')
     const api = renderApp('/items', {
       loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async (request) => {
+        if (request.filters?.search === 'distant-match') {
+          return page([laterMatch], { total: 1 })
+        }
         if ((request.offset ?? 0) >= 50) return page([laterMatch], { total: 51, offset: 50 })
         return page(firstPageItems, { total: 51, nextOffset: 50 })
       })
@@ -292,11 +295,11 @@ describe('renderer gallery grid', () => {
     await waitFor(() =>
       expect(api.loadThumbnailPage).toHaveBeenCalledWith(
         expect.objectContaining({
-          offset: 50
+          filters: expect.objectContaining({ search: 'distant-match' }),
+          offset: 0
         })
       )
     )
-    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.filters)).toBe(false)
   })
 
   it('passes the route category id into thumbnail page requests', async () => {
@@ -318,7 +321,7 @@ describe('renderer gallery grid', () => {
         })
       )
     )
-    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.categoryId)).toBe(false)
+    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.categoryId)).toBe(true)
   })
 
   it('keeps hydrated thumbnails visible when switching gallery pages', async () => {
@@ -601,10 +604,10 @@ describe('renderer gallery grid', () => {
     release()
     await hydration
 
-    expect(api.loadThumbnailPage).toHaveBeenCalledTimes(2)
+    expect(api.loadThumbnailPage).toHaveBeenCalledTimes(1)
     expect(getGalleryCacheSnapshot(activeSession.id)).toMatchObject({
       loading: false,
-      complete: true
+      complete: false
     })
   })
 
@@ -652,7 +655,7 @@ describe('renderer gallery grid', () => {
         })
       )
     )
-    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.filters)).toBe(false)
+    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.filters)).toBe(true)
 
     await user.click(await screen.findByRole('button', { name: 'Categories' }))
     await user.click(await screen.findByRole('menuitemcheckbox', { name: 'Favorites' }))
@@ -689,8 +692,6 @@ describe('renderer gallery grid', () => {
     await user.click(screen.getByRole('button', { name: 'Inspector' }))
 
     expect(await screen.findByRole('heading', { name: 'Inspector' })).toBeInTheDocument()
-    expect(await screen.findByText('Generic Tags')).toBeInTheDocument()
-    expect(screen.getByText('Character Tags')).toBeInTheDocument()
     expect(await screen.findByText('full prompt')).toBeInTheDocument()
     expect(screen.getByText('bad hands')).toBeInTheDocument()
 

@@ -7,7 +7,7 @@ import {
   TagsIcon
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import type { Caption, Thumbnail } from '../../../shared'
+import type { Caption } from '../../../shared'
 import { GalleryView } from '../components/gallery-view'
 import { Alert, AlertDescription, AlertTitle } from '../components/ui/alert'
 import { Badge } from '../components/ui/badge'
@@ -32,7 +32,6 @@ import { Skeleton } from '../components/ui/skeleton'
 import { PrivacyText } from '../components/privacy-text'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/tooltip'
 import { errorMessage } from '../lib/session-utils'
-import { ensureGalleryCache, getGalleryCacheSnapshot } from '../stores/gallery-cache'
 import { usePrivacyMode } from '../stores/privacy-mode'
 import { useVaultSession } from './session'
 
@@ -41,6 +40,7 @@ interface TagSummary {
   text: string
   normalizedText: string
   imageCount: number
+  imageIds: string[]
 }
 
 type TagsStatus = 'idle' | 'loading' | 'ready' | 'error'
@@ -62,12 +62,9 @@ export function TagsPage(): React.JSX.Element {
     setStatus('loading')
     setError(null)
     try {
-      const [captions, scan] = await Promise.all([
-        window.naivault.loadCaptions(session.id),
-        loadAllThumbnails(session.id)
-      ])
-      setTags(buildTagSummaries(captions, scan.items))
-      setCapped(scan.capped)
+      const captions = await window.naivault.loadCaptions(session.id)
+      setTags(buildTagSummaries(captions))
+      setCapped(false)
       setStatus('ready')
     } catch (loadError) {
       setError(errorMessage(loadError))
@@ -250,6 +247,7 @@ export function TagsPage(): React.JSX.Element {
               sessionId={session.id}
               categories={categories}
               onCategoriesChanged={reloadCategories}
+              imageIds={selectedTag.imageIds}
               tagFilter={{ type: selectedTag.type, text: selectedTag.text }}
               reloadKey={reloadKey}
             />
@@ -270,38 +268,23 @@ export function TagsPage(): React.JSX.Element {
   )
 }
 
-interface TagScanResult {
-  items: Thumbnail[]
-  capped: boolean
-}
-
-async function loadAllThumbnails(sessionId: string): Promise<TagScanResult> {
-  await ensureGalleryCache(sessionId)
-  const snapshot = getGalleryCacheSnapshot(sessionId)
-  return { items: snapshot.items, capped: !snapshot.complete }
-}
-
-function buildTagSummaries(captions: Caption[], thumbnails: Thumbnail[]): TagSummary[] {
+function buildTagSummaries(captions: Caption[]): TagSummary[] {
   const imageIdsByTag = new Map<string, Set<string>>()
   const textByTag = new Map<string, { type: string; text: string; normalizedText: string }>()
   for (const caption of captions) {
     const normalizedText = caption.normalizedText || caption.text.trim().toLowerCase()
     const key = `${caption.type}:${normalizedText}`
     textByTag.set(key, { type: caption.type, text: caption.text, normalizedText })
-  }
-  for (const thumbnail of thumbnails) {
-    for (const caption of thumbnail.captions) {
-      const normalizedText = caption.normalizedText || caption.text.trim().toLowerCase()
-      const key = `${caption.type}:${normalizedText}`
+    if (caption.imageId) {
       if (!imageIdsByTag.has(key)) imageIdsByTag.set(key, new Set())
-      imageIdsByTag.get(key)?.add(thumbnail.imageId)
-      textByTag.set(key, { type: caption.type, text: caption.text, normalizedText })
+      imageIdsByTag.get(key)?.add(caption.imageId)
     }
   }
   return [...textByTag.entries()]
     .map(([key, tag]) => ({
       ...tag,
-      imageCount: imageIdsByTag.get(key)?.size ?? 0
+      imageCount: imageIdsByTag.get(key)?.size ?? 0,
+      imageIds: [...(imageIdsByTag.get(key) ?? [])]
     }))
     .filter((tag) => tag.imageCount > 0)
     .sort((a, b) => tagTypeOrder(a.type) - tagTypeOrder(b.type) || a.text.localeCompare(b.text))

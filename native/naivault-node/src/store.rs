@@ -67,6 +67,7 @@ pub struct VaultStore {
 #[derive(Debug, Clone, Serialize)]
 pub struct CaptionRecord {
     pub id: String,
+    pub image_id: String,
     pub text: String,
     pub caption_type: String,
     pub created_at: i64,
@@ -604,6 +605,56 @@ impl VaultStore {
         self.build_thumbnail_page(rows_out, total, offset)
     }
 
+    pub fn load_thumbnails_by_ids(
+        &self,
+        image_ids: &[String],
+        limit: usize,
+        offset: usize,
+    ) -> Result<ThumbnailPage, StoreError> {
+        let limit = limit.clamp(1, MAX_THUMBNAIL_PAGE_SIZE);
+        let total = image_ids.len();
+        let page_ids = image_ids
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .cloned()
+            .collect::<Vec<_>>();
+
+        if page_ids.is_empty() {
+            return self.build_thumbnail_page(Vec::new(), total, offset);
+        }
+
+        let placeholders = std::iter::repeat("?")
+            .take(page_ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT id, thumbnail, created_at
+             FROM images
+             WHERE id IN ({placeholders})"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(page_ids.iter().map(|id| id.as_str())), |row| {
+            let id: String = row.get(0)?;
+            let thumbnail_encrypted: Vec<u8> = row.get(1)?;
+            let created_at: i64 = row.get(2)?;
+            Ok((id, thumbnail_encrypted, created_at))
+        })?;
+
+        let mut rows_by_id = HashMap::new();
+        for row in rows {
+            let (id, thumbnail, created_at) = row?;
+            rows_by_id.insert(id.clone(), (id, thumbnail, created_at));
+        }
+
+        let rows_out = page_ids
+            .into_iter()
+            .filter_map(|id| rows_by_id.remove(&id))
+            .collect::<Vec<_>>();
+
+        self.build_thumbnail_page(rows_out, total, offset)
+    }
+
     pub fn load_categories(&self) -> Result<Vec<CategoryRecord>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, title, created_at FROM categories ORDER BY created_at DESC, rowid DESC",
@@ -630,24 +681,26 @@ impl VaultStore {
     pub fn load_captions(&self) -> Result<Vec<CaptionRecord>, StoreError> {
         let (captions_table, image_captions_table) = self.caption_read_tables()?;
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT DISTINCT c.id, c.text, c.type, c.created_at
+            "SELECT DISTINCT ic.image_id, c.id, c.text, c.type, c.created_at
                  FROM {captions_table} c
                  INNER JOIN {image_captions_table} ic ON ic.caption_id = c.id
                  ORDER BY c.type ASC, c.created_at DESC, c.rowid DESC"
         ))?;
         let rows = stmt.query_map([], |row| {
-            let id: String = row.get(0)?;
-            let encrypted_text: Vec<u8> = row.get(1)?;
-            let caption_type: String = row.get(2)?;
-            let created_at: i64 = row.get(3)?;
-            Ok((id, encrypted_text, caption_type, created_at))
+            let image_id: String = row.get(0)?;
+            let id: String = row.get(1)?;
+            let encrypted_text: Vec<u8> = row.get(2)?;
+            let caption_type: String = row.get(3)?;
+            let created_at: i64 = row.get(4)?;
+            Ok((image_id, id, encrypted_text, caption_type, created_at))
         })?;
 
         let mut out = Vec::new();
         for row in rows {
-            let (id, encrypted_text, caption_type, created_at) = row?;
+            let (image_id, id, encrypted_text, caption_type, created_at) = row?;
             out.push(CaptionRecord {
                 id,
+                image_id,
                 text: self.decrypt_string(&encrypted_text)?,
                 caption_type,
                 created_at,
@@ -748,6 +801,7 @@ impl VaultStore {
                 };
                 grouped.entry(image_id).or_default().push(CaptionRecord {
                     id: caption_id,
+                    image_id: String::new(),
                     text,
                     caption_type,
                     created_at,

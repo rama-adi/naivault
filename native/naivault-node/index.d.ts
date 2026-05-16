@@ -36,6 +36,7 @@ export interface NativeCaption {
 export interface NativeCategory {
   id: string
   title: string
+  imageCount?: number
 }
 
 export interface NativeFullImage {

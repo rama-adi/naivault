@@ -16,7 +16,7 @@ mod store;
 
 use error::StoreError;
 use metadata::ImageInput;
-use store::{LockMode, MigrationBatch, VaultStore};
+use store::{CategoryRecord, LockMode, MigrationBatch, VaultStore};
 
 #[napi]
 pub struct NativeVaultStore {
@@ -33,6 +33,7 @@ impl NativeVaultStore {
     ) -> Result<Self> {
         let mode = parse_lock_mode(&lock_mode)?;
         let conn = Connection::open(vault_path).map_err(map_db_open_error)?;
+        configure_connection(&conn).map_err(map_db_open_error)?;
         let store = VaultStore::create(conn, mode, password.as_deref()).map_err(map_store_error)?;
         Ok(Self {
             inner: Mutex::new(Some(store)),
@@ -45,6 +46,7 @@ impl NativeVaultStore {
             return Err(code_error("missing_file", "vault file does not exist"));
         }
         let conn = Connection::open(vault_path).map_err(map_db_open_error)?;
+        configure_connection(&conn).map_err(map_db_open_error)?;
         let store = VaultStore::unlock(conn, password.as_deref()).map_err(map_store_error)?;
         Ok(Self {
             inner: Mutex::new(Some(store)),
@@ -122,14 +124,7 @@ impl NativeVaultStore {
                         caption_type: caption.caption_type,
                     })
                     .collect(),
-                categories: item
-                    .categories
-                    .into_iter()
-                    .map(|category| NativeCategory {
-                        id: category.id,
-                        title: category.title,
-                    })
-                    .collect(),
+                categories: item.categories.into_iter().map(native_category).collect(),
             });
         }
 
@@ -158,14 +153,7 @@ impl NativeVaultStore {
                 created_at: item.created_at,
                 primary_caption: item.primary_caption,
                 search_text: item.search_text,
-                categories: item
-                    .categories
-                    .into_iter()
-                    .map(|category| NativeCategory {
-                        id: category.id,
-                        title: category.title,
-                    })
-                    .collect(),
+                categories: item.categories.into_iter().map(native_category).collect(),
             });
         }
 
@@ -226,14 +214,7 @@ impl NativeVaultStore {
                         caption_type: caption.caption_type,
                     })
                     .collect(),
-                categories: item
-                    .categories
-                    .into_iter()
-                    .map(|category| NativeCategory {
-                        id: category.id,
-                        title: category.title,
-                    })
-                    .collect(),
+                categories: item.categories.into_iter().map(native_category).collect(),
             });
         }
 
@@ -261,13 +242,7 @@ impl NativeVaultStore {
     #[napi]
     pub fn load_categories(&self) -> Result<Vec<NativeCategory>> {
         let categories = self.with_store(|store| store.load_categories())?;
-        Ok(categories
-            .into_iter()
-            .map(|category| NativeCategory {
-                id: category.id,
-                title: category.title,
-            })
-            .collect())
+        Ok(categories.into_iter().map(native_category).collect())
     }
 
     #[napi]
@@ -363,6 +338,7 @@ pub struct NativeCaption {
 pub struct NativeCategory {
     pub id: String,
     pub title: String,
+    pub image_count: Option<u32>,
 }
 
 #[napi(object)]
@@ -423,6 +399,22 @@ pub struct NativeFullImage {
     pub image_id: String,
     pub mime_type: String,
     pub data: Buffer,
+}
+
+fn configure_connection(conn: &Connection) -> rusqlite::Result<()> {
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.pragma_update(None, "cache_size", -65536)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "mmap_size", 268_435_456_i64)?;
+    Ok(())
+}
+
+fn native_category(category: CategoryRecord) -> NativeCategory {
+    NativeCategory {
+        id: category.id,
+        title: category.title,
+        image_count: category.image_count,
+    }
 }
 
 fn parse_lock_mode(value: &str) -> Result<LockMode> {
@@ -540,6 +532,8 @@ mod tests {
                 .assign_category(image_id.clone(), category_id.clone())
                 .unwrap()
         );
+        let categories = vault.load_categories().unwrap();
+        assert_eq!(categories[0].image_count, Some(1));
 
         let page = vault.load_thumbnail_page(1, 0, None).unwrap();
         assert_eq!(page.items.len(), 1);

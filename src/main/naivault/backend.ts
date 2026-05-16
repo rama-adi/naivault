@@ -135,7 +135,11 @@ interface NativeVaultStore {
   migrateToV2(backcompatTarget?: number | null): number
   migrateToV2Batch(backcompatTarget: number | null | undefined, limit: number): NativeMigrationBatch
   loadThumbnailPage(limit: number, offset: number, categoryId?: string): NativeThumbnailPage
-  loadThumbnailSummaryPage(limit: number, offset: number, categoryId?: string): NativeThumbnailSummaryPage
+  loadThumbnailSummaryPage(
+    limit: number,
+    offset: number,
+    categoryId?: string
+  ): NativeThumbnailSummaryPage
   findImageIdsByCaption(captionType: string, normalizedText: string): string[]
   loadImageCaptions(imageId: string): NativeCaption[]
   loadThumbnailsByIds(imageIds: string[], limit: number, offset: number): NativeThumbnailPage
@@ -177,6 +181,7 @@ interface NativeCaption {
 interface NativeCategory {
   id: string
   title: string
+  imageCount?: number
 }
 
 interface NativeThumbnail {
@@ -600,7 +605,11 @@ export class NativeVaultBackend implements VaultBackend {
         }
       }
       if (!includeThumbnailBytes) {
-        const summaryPage = native.loadThumbnailSummaryPage(request.limit, offset, request.categoryId)
+        const summaryPage = native.loadThumbnailSummaryPage(
+          request.limit,
+          offset,
+          request.categoryId
+        )
         return {
           items: summaryPage.items.map(mapThumbnailSummary),
           limit: request.limit,
@@ -947,7 +956,8 @@ function mapCaption(caption: NativeCaption, imageId = ''): Caption {
 function mapCategory(category: NativeCategory): Category {
   return {
     id: category.id,
-    title: category.title
+    title: category.title,
+    imageCount: category.imageCount
   }
 }
 

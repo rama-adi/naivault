@@ -126,9 +126,8 @@ const GRID_TILE_HEIGHT =
   GRID_TILE_WIDTH - TILE_PADDING * 2 + TILE_GAP * 2 + TILE_TEXT_HEIGHT * 2 + TILE_PADDING * 2
 const GRID_ROW_HEIGHT = GRID_TILE_HEIGHT + GRID_PADDING * 2
 const GRID_RESIZE_SETTLE_MS = 80
-const HOVER_PREFETCH_DELAY_MS = 120
 const STRIP_THUMB_SIZE = 96
-const PREFETCH_WINDOW = 2
+const PREFETCH_WINDOW = 0
 const THUMBNAIL_HYDRATE_PAGE_SIZE = 200
 const FULL_IMAGE_CACHE_LIMIT = 8
 const INSPECTOR_DEFAULT_WIDTH = 256
@@ -245,9 +244,7 @@ export function GalleryView({
     primarySelectionIndex >= 0 ? visibleItems[primarySelectionIndex] : undefined
   const primarySelectionId = primarySelection?.imageId
   const hasSearch =
-    search.trim().length > 0 ||
-    hasActiveFilters(filters) ||
-    Boolean(categoryId || tagFilter)
+    search.trim().length > 0 || hasActiveFilters(filters) || Boolean(categoryId || tagFilter)
   const visibleTotal = thumbnailCache.complete
     ? visibleItems.length
     : Math.max(visibleItems.length, thumbnailCache.total ?? items.length)
@@ -339,7 +336,8 @@ export function GalleryView({
     return pauseGalleryCacheHydration(sessionId)
   }, [mode, sessionId])
 
-  // Load primary image (cached) + prefetch ±N neighbors
+  // Load the selected full image. Keep full-image reads demand-driven; external HDD vaults are
+  // noticeably slower when adjacent images are decoded speculatively.
   useEffect(() => {
     if (mode !== 'gallery' || !primarySelectionId) {
       setFullImageSource(null)
@@ -650,6 +648,7 @@ export function GalleryView({
 
   const handleGalleryHoverPrefetch = useCallback(
     (item: Thumbnail): void => {
+      if (PREFETCH_WINDOW === 0) return
       if (item.imageId === primarySelectionId) return
       if (fullImageCache.get(item.imageId)) return
       if (hoverPrefetchTimerRef.current !== null) {
@@ -661,7 +660,7 @@ export function GalleryView({
         void fullImageCache
           .load(item.imageId, () => loadFullImageSource(sessionId, item), 'prefetch')
           .catch(() => undefined)
-      }, HOVER_PREFETCH_DELAY_MS)
+      }, 120)
     },
     [fullImageCache, primarySelectionId, sessionId]
   )
@@ -2147,10 +2146,7 @@ function InspectorPanel({
     }
   }, [item, metadataCache, sessionId])
 
-  const captionFallback = useMemo(
-    () => (item ? captionsToMetadata(item) : null),
-    [item]
-  )
+  const captionFallback = useMemo(() => (item ? captionsToMetadata(item) : null), [item])
   const displayMetadata = metadata ?? captionFallback
   const showLoadingSkeleton = metadataStatus === 'loading' && !displayMetadata
   const showEmptyState = metadataStatus !== 'loading' && !displayMetadata
@@ -2381,12 +2377,7 @@ function MetadataBlock({ label, value }: { label: string; value?: string }): Rea
       ) : (
         <div className="flex max-h-40 flex-wrap gap-1 overflow-y-auto">
           {tags.map((tag, index) => (
-            <Badge
-              key={`${tag}-${index}`}
-              variant="secondary"
-              className="font-normal"
-              asChild
-            >
+            <Badge key={`${tag}-${index}`} variant="secondary" className="font-normal" asChild>
               <span className="select-text">{tag}</span>
             </Badge>
           ))}

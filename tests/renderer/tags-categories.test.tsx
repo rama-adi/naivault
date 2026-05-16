@@ -8,6 +8,22 @@ import App from '../../src/renderer/src/App'
 import { setPrivacyMode } from '../../src/renderer/src/stores/privacy-mode'
 import type { Caption, Category, NaiVaultApi, Thumbnail, VaultSession } from '../../src/shared'
 
+interface Deferred<T> {
+  promise: Promise<T>
+  resolve: (value: T) => void
+  reject: (error: unknown) => void
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void
+  let reject!: (error: unknown) => void
+  const promise = new Promise<T>((promiseResolve, promiseReject) => {
+    resolve = promiseResolve
+    reject = promiseReject
+  })
+  return { promise, resolve, reject }
+}
+
 const activeSession: VaultSession = {
   id: 'session-1',
   vaultPath: '/vaults/main.naivl',
@@ -187,6 +203,28 @@ describe('tags route', () => {
     await user.click(screen.getByRole('button', { name: 'Tags' }))
     await user.click(screen.getByRole('button', { name: 'Resync' }))
     await waitFor(() => expect(api.loadCaptions).toHaveBeenCalledTimes(2))
+  })
+
+  it('keeps the current tag list visible while resyncing tags', async () => {
+    const user = userEvent.setup()
+    const resync = deferred<Caption[]>()
+    const loadCaptions = vi
+      .fn<NaiVaultApi['loadCaptions']>()
+      .mockResolvedValueOnce(captions())
+      .mockReturnValueOnce(resync.promise)
+    renderApp('/tags', { loadCaptions })
+
+    expect(await screen.findByText('Generic Tags')).toBeInTheDocument()
+    expect(screen.getAllByText('landscape').length).toBeGreaterThan(0)
+
+    await user.click(screen.getByRole('button', { name: 'Resync' }))
+
+    expect(screen.queryByLabelText('Loading tags')).not.toBeInTheDocument()
+    expect(screen.getByText('Generic Tags')).toBeInTheDocument()
+    expect(screen.getAllByText('landscape').length).toBeGreaterThan(0)
+
+    resync.resolve(captions())
+    await waitFor(() => expect(loadCaptions).toHaveBeenCalledTimes(2))
   })
 
   it('counts and opens tag matches that are absent from the first thumbnail page', async () => {

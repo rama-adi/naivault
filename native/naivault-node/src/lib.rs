@@ -141,32 +141,23 @@ impl NativeVaultStore {
     }
 
     #[napi]
-    pub fn load_thumbnail_metadata_page(
+    pub fn load_thumbnail_summary_page(
         &self,
         limit: u32,
         offset: u32,
         category_id: Option<String>,
-    ) -> Result<NativeThumbnailPage> {
+    ) -> Result<NativeThumbnailSummaryPage> {
         let page = self.with_store(|store| {
-            store.load_thumbnail_metadata(limit as usize, offset as usize, category_id.as_deref())
+            store.load_thumbnail_summary(limit as usize, offset as usize, category_id.as_deref())
         })?;
 
         let mut items = Vec::with_capacity(page.items.len());
         for item in page.items {
-            items.push(NativeThumbnail {
+            items.push(NativeThumbnailSummary {
                 id: item.id,
-                thumbnail: Buffer::from(Vec::new()),
                 created_at: item.created_at,
-                captions: item
-                    .captions
-                    .into_iter()
-                    .map(|caption| NativeCaption {
-                        id: caption.id,
-                        image_id: String::new(),
-                        text: caption.text,
-                        caption_type: caption.caption_type,
-                    })
-                    .collect(),
+                primary_caption: item.primary_caption,
+                search_text: item.search_text,
                 categories: item
                     .categories
                     .into_iter()
@@ -178,11 +169,34 @@ impl NativeVaultStore {
             });
         }
 
-        Ok(NativeThumbnailPage {
+        Ok(NativeThumbnailSummaryPage {
             items,
             total: page.total as u32,
             next_offset: page.next_offset.map(|value| value as u32),
         })
+    }
+
+    #[napi]
+    pub fn find_image_ids_by_caption(
+        &self,
+        caption_type: String,
+        normalized_text: String,
+    ) -> Result<Vec<String>> {
+        self.with_store(|store| store.find_image_ids_by_caption(&caption_type, &normalized_text))
+    }
+
+    #[napi]
+    pub fn load_image_captions(&self, image_id: String) -> Result<Vec<NativeCaption>> {
+        let captions = self.with_store(|store| store.load_image_captions(&image_id))?;
+        Ok(captions
+            .into_iter()
+            .map(|caption| NativeCaption {
+                id: caption.id,
+                image_id: String::new(),
+                text: caption.text,
+                caption_type: caption.caption_type,
+            })
+            .collect())
     }
 
     #[napi]
@@ -363,6 +377,22 @@ pub struct NativeThumbnail {
 #[napi(object)]
 pub struct NativeThumbnailPage {
     pub items: Vec<NativeThumbnail>,
+    pub total: u32,
+    pub next_offset: Option<u32>,
+}
+
+#[napi(object)]
+pub struct NativeThumbnailSummary {
+    pub id: String,
+    pub created_at: i64,
+    pub primary_caption: Option<String>,
+    pub search_text: String,
+    pub categories: Vec<NativeCategory>,
+}
+
+#[napi(object)]
+pub struct NativeThumbnailSummaryPage {
+    pub items: Vec<NativeThumbnailSummary>,
     pub total: u32,
     pub next_offset: Option<u32>,
 }

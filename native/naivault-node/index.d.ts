@@ -10,7 +10,9 @@ export declare class NativeVaultStore {
   migrateToV2(backcompatTarget?: number | undefined | null): number
   migrateToV2Batch(backcompatTarget: number | undefined | null, limit: number): NativeMigrationBatch
   loadThumbnailPage(limit: number, offset: number, categoryId?: string | undefined | null): NativeThumbnailPage
-  loadThumbnailMetadataPage(limit: number, offset: number, categoryId?: string | undefined | null): NativeThumbnailPage
+  loadThumbnailSummaryPage(limit: number, offset: number, categoryId?: string | undefined | null): NativeThumbnailSummaryPage
+  findImageIdsByCaption(captionType: string, normalizedText: string): Array<string>
+  loadImageCaptions(imageId: string): Array<NativeCaption>
   loadThumbnailsByIds(imageIds: Array<string>, limit: number, offset: number): NativeThumbnailPage
   loadCaptions(): Array<NativeCaption>
   loadCategories(): Array<NativeCategory>
@@ -60,6 +62,20 @@ export interface NativeThumbnail {
 
 export interface NativeThumbnailPage {
   items: Array<NativeThumbnail>
+  total: number
+  nextOffset?: number
+}
+
+export interface NativeThumbnailSummary {
+  id: string
+  createdAt: number
+  primaryCaption?: string
+  searchText: string
+  categories: Array<NativeCategory>
+}
+
+export interface NativeThumbnailSummaryPage {
+  items: Array<NativeThumbnailSummary>
   total: number
   nextOffset?: number
 }

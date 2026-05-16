@@ -251,7 +251,9 @@ describe('NativeVaultBackend temp vault slice', () => {
     })
     expect(metadataPage.items[0]).toMatchObject({
       imageId: 'metadata-only',
-      captions: expect.any(Array)
+      primaryCaption: 'blue sky',
+      searchText: expect.stringContaining('blue sky'),
+      captions: []
     })
     expect(metadataPage.items[0]?.thumbnail.byteLength).toBe(0)
 
@@ -288,11 +290,12 @@ describe('NativeVaultBackend temp vault slice', () => {
         sessionId: session.id,
         limit: 1,
         offset: 0,
-        filters: { search: 'distant-match', sort: 'newest' }
+        filters: { search: 'distant-match', sort: 'newest' },
+        includeThumbnailBytes: false
       })
     ).resolves.toMatchObject({
       total: 1,
-      items: [{ imageId: 'later-page' }]
+      items: [{ imageId: 'later-page', captions: [] }]
     })
 
     await expect(
@@ -304,11 +307,12 @@ describe('NativeVaultBackend temp vault slice', () => {
           captionType: 'generic',
           captionText: 'distant-match',
           sort: 'newest'
-        }
+        },
+        includeThumbnailBytes: false
       })
     ).resolves.toMatchObject({
       total: 1,
-      items: [{ imageId: 'later-page' }]
+      items: [{ imageId: 'later-page', captions: [] }]
     })
 
     await expect(
@@ -316,11 +320,12 @@ describe('NativeVaultBackend temp vault slice', () => {
         sessionId: session.id,
         limit: 1,
         offset: 0,
-        filters: { sort: 'caption_asc' }
+        filters: { sort: 'caption_asc' },
+        includeThumbnailBytes: false
       })
     ).resolves.toMatchObject({
       total: 2,
-      items: [{ imageId: 'later-page' }],
+      items: [{ imageId: 'later-page', captions: [] }],
       nextOffset: 1
     })
   })

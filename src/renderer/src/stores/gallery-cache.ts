@@ -362,7 +362,8 @@ async function hydrateThumbnailCache(
       const page = await window.naivault.loadThumbnailPage({
         sessionId: request.sessionId,
         limit: request.limit || HYDRATE_PAGE_SIZE,
-        offset
+        offset,
+        includeThumbnailBytes: request.includeThumbnailBytes
       })
       if (useGalleryStore.getState().control.requestId !== requestId) return
 
@@ -575,6 +576,7 @@ function matchesCompiled(item: Thumbnail, compiled: CompiledFilter): boolean {
   }
   if (compiled.query && !thumbnailMatchesQuery(item, compiled.query)) return false
   if (compiled.tagType !== null && compiled.tagText !== null) {
+    if (compiled.selectedImageIds && item.captions.length === 0) return true
     const tagType = compiled.tagType
     const tagText = compiled.tagText
     if (
@@ -643,6 +645,7 @@ function appendMatchingIds(
 }
 
 function thumbnailMatchesQuery(item: Thumbnail, query: string): boolean {
+  if (item.searchText?.includes(query)) return true
   if (item.imageId.toLowerCase().includes(query)) return true
   for (const category of item.categories) {
     if (category.title.toLowerCase().includes(query)) return true
@@ -677,5 +680,5 @@ function createdWithinCutoff(createdWithin: GalleryFilters['createdWithin']): nu
 }
 
 function primaryCaption(item: Thumbnail): string | null {
-  return item.captions[0]?.text ?? null
+  return item.primaryCaption ?? item.captions[0]?.text ?? null
 }

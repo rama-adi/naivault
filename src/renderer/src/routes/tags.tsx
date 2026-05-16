@@ -53,7 +53,7 @@ export function TagsPage(): React.JSX.Element {
   const [search, setSearch] = useState('')
   const [selectedTagKey, setSelectedTagKey] = useState<string | null>(null)
   const [sidebarOpen, setSidebarOpen] = useState(true)
-  const [reloadKey, setReloadKey] = useState(0)
+  const [tagReloadKey, setTagReloadKey] = useState(0)
   const [capped, setCapped] = useState(false)
   const [privacyMode] = usePrivacyMode()
 
@@ -74,7 +74,7 @@ export function TagsPage(): React.JSX.Element {
 
   useEffect(() => {
     void loadTags()
-  }, [loadTags, reloadKey])
+  }, [loadTags, tagReloadKey])
 
   const filteredTags = useMemo(() => {
     const query = search.trim().toLowerCase()
@@ -99,6 +99,7 @@ export function TagsPage(): React.JSX.Element {
     filteredTags.find((tag) => tagKey(tag) === selectedTagKey) ?? filteredTags[0] ?? null
   const groupedTags = useMemo(() => groupTags(filteredTags), [filteredTags])
   const hasSearch = search.trim().length > 0
+  const isInitialLoading = status === 'loading' && tags.length === 0
 
   if (!session) {
     return (
@@ -115,7 +116,7 @@ export function TagsPage(): React.JSX.Element {
   }
 
   return (
-    <section className="flex min-h-[calc(100svh-6rem)] flex-col gap-3">
+    <section className="flex h-[calc(100svh-6rem)] min-h-0 flex-col gap-3 overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Tooltip>
@@ -141,10 +142,13 @@ export function TagsPage(): React.JSX.Element {
             <Button
               variant="outline"
               size="sm"
-              onClick={() => setReloadKey((current) => current + 1)}
+              onClick={() => setTagReloadKey((current) => current + 1)}
               disabled={status === 'loading'}
             >
-              <RefreshCwIcon data-icon="inline-start" />
+              <RefreshCwIcon
+                data-icon="inline-start"
+                className={status === 'loading' ? 'animate-spin' : undefined}
+              />
               Resync
             </Button>
           </TooltipTrigger>
@@ -169,7 +173,7 @@ export function TagsPage(): React.JSX.Element {
         }
       >
         {sidebarOpen && (
-          <aside className="flex min-h-0 flex-col gap-3 rounded-lg border p-3">
+          <aside className="flex h-full min-h-0 min-w-0 flex-col gap-3 overflow-hidden rounded-lg border p-3">
             <div className="relative w-full min-w-0">
               <SearchIcon className="pointer-events-none absolute left-2 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
               <Input
@@ -180,7 +184,7 @@ export function TagsPage(): React.JSX.Element {
                 aria-label="Search tags"
               />
             </div>
-            {status === 'loading' && (
+            {isInitialLoading && (
               <div role="status" aria-label="Loading tags" className="flex flex-col gap-1">
                 {Array.from({ length: 6 }).map((_, index) => (
                   <Skeleton key={index} className="h-8 rounded-md" />
@@ -193,7 +197,7 @@ export function TagsPage(): React.JSX.Element {
                 <AlertDescription>{error}</AlertDescription>
               </Alert>
             )}
-            {status === 'ready' && filteredTags.length === 0 && (
+            {status !== 'loading' && filteredTags.length === 0 && (
               <Empty className="min-h-40 border">
                 <EmptyHeader>
                   <EmptyMedia variant="icon">
@@ -208,25 +212,28 @@ export function TagsPage(): React.JSX.Element {
                 </EmptyHeader>
               </Empty>
             )}
-            <ScrollArea className="min-h-0 flex-1">
+            <ScrollArea className="min-h-0 flex-1 overflow-hidden [&_[data-slot=scroll-area-viewport]]:overflow-x-hidden">
               <SidebarMenu className="pr-3">
                 {groupedTags.map(([label, groupTagsValue]) => (
                   <div key={label} className="mb-3 flex flex-col gap-1">
                     <p className="px-2 text-xs font-medium text-muted-foreground">{label}</p>
                     {groupTagsValue.map((tag) => (
-                      <SidebarMenuItem key={tagKey(tag)}>
+                      <SidebarMenuItem key={tagKey(tag)} className="min-w-0">
                         <SidebarMenuButton
                           isActive={tagKey(tag) === selectedTagKey}
+                          className="min-w-0 pr-8"
                           onClick={() => setSelectedTagKey(tagKey(tag))}
                         >
-                          <PrivacyText hidden={privacyMode}>{tag.text}</PrivacyText>
+                          <PrivacyText hidden={privacyMode} className="min-w-0">
+                            {tag.text}
+                          </PrivacyText>
                         </SidebarMenuButton>
                         <SidebarMenuBadge>{tag.imageCount}</SidebarMenuBadge>
                       </SidebarMenuItem>
                     ))}
                   </div>
                 ))}
-                {status === 'loading' && groupedTags.length === 0 && (
+                {isInitialLoading && groupedTags.length === 0 && (
                   <>
                     <SidebarMenuSkeleton />
                     <SidebarMenuSkeleton />
@@ -241,7 +248,7 @@ export function TagsPage(): React.JSX.Element {
         <div className="min-w-0">
           {selectedTag ? (
             <GalleryView
-              key={`${tagKey(selectedTag)}-${reloadKey}`}
+              key={tagKey(selectedTag)}
               title={selectedTag.text}
               titleBadge={<Badge variant="secondary">{selectedTag.imageCount} tagged</Badge>}
               sessionId={session.id}
@@ -249,7 +256,6 @@ export function TagsPage(): React.JSX.Element {
               onCategoriesChanged={reloadCategories}
               imageIds={selectedTag.imageIds}
               tagFilter={{ type: selectedTag.type, text: selectedTag.text }}
-              reloadKey={reloadKey}
             />
           ) : (
             <Empty className="min-h-[calc(100svh-6rem)] border">

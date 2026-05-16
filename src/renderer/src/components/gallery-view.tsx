@@ -2442,7 +2442,7 @@ function thumbnailLabel(item: Thumbnail): string {
 }
 
 function primaryCaption(item: Thumbnail): string | null {
-  return item.captions.at(0)?.text ?? null
+  return item.primaryCaption ?? item.captions.at(0)?.text ?? null
 }
 
 function estimateGridColumnCount(containerWidth: number): number {

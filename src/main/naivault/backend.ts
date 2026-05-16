@@ -135,7 +135,9 @@ interface NativeVaultStore {
   migrateToV2(backcompatTarget?: number | null): number
   migrateToV2Batch(backcompatTarget: number | null | undefined, limit: number): NativeMigrationBatch
   loadThumbnailPage(limit: number, offset: number, categoryId?: string): NativeThumbnailPage
-  loadThumbnailMetadataPage(limit: number, offset: number, categoryId?: string): NativeThumbnailPage
+  loadThumbnailSummaryPage(limit: number, offset: number, categoryId?: string): NativeThumbnailSummaryPage
+  findImageIdsByCaption(captionType: string, normalizedText: string): string[]
+  loadImageCaptions(imageId: string): NativeCaption[]
   loadThumbnailsByIds(imageIds: string[], limit: number, offset: number): NativeThumbnailPage
   loadCaptions(): NativeCaption[]
   loadCategories(): NativeCategory[]
@@ -187,6 +189,20 @@ interface NativeThumbnail {
 
 interface NativeThumbnailPage {
   items: NativeThumbnail[]
+  total: number
+  nextOffset?: number
+}
+
+interface NativeThumbnailSummary {
+  id: string
+  createdAt: number
+  primaryCaption?: string
+  searchText: string
+  categories: NativeCategory[]
+}
+
+interface NativeThumbnailSummaryPage {
+  items: NativeThumbnailSummary[]
   total: number
   nextOffset?: number
 }
@@ -523,15 +539,29 @@ export class NativeVaultBackend implements VaultBackend {
         }
       }
       if (request.filters) {
+        const captionImageIds =
+          request.filters.captionText && request.filters.captionType && !includeThumbnailBytes
+            ? new Set(
+                native.findImageIdsByCaption(
+                  request.filters.captionType,
+                  request.filters.captionText.trim().toLowerCase()
+                )
+              )
+            : null
         const items = (
           includeThumbnailBytes
             ? await this.compactLegacyThumbnailItems(
                 loadAllNativeThumbnails(native, request.categoryId)
               )
-            : loadAllNativeThumbnails(native, request.categoryId)
+            : loadAllNativeThumbnailSummaries(native, request.categoryId)
         )
-          .map((item) => mapThumbnail(item, includeThumbnailBytes))
+          .map((item) =>
+            includeThumbnailBytes
+              ? mapThumbnail(item as NativeThumbnail, true)
+              : mapThumbnailSummary(item as NativeThumbnailSummary)
+          )
           .filter((item) => thumbnailMatchesFilters(item, request.filters ?? {}))
+          .filter((item) => !captionImageIds || captionImageIds.has(item.imageId))
           .sort((a, b) => compareThumbnails(a, b, request.filters?.sort ?? 'newest'))
         const pageItems = items.slice(offset, offset + request.limit)
         const nextOffset = offset + pageItems.length
@@ -544,13 +574,13 @@ export class NativeVaultBackend implements VaultBackend {
         }
       }
       if (!includeThumbnailBytes) {
-        const metadataPage = native.loadThumbnailMetadataPage(request.limit, offset, request.categoryId)
+        const summaryPage = native.loadThumbnailSummaryPage(request.limit, offset, request.categoryId)
         return {
-          items: metadataPage.items.map((item) => mapThumbnail(item, false)),
+          items: summaryPage.items.map(mapThumbnailSummary),
           limit: request.limit,
           offset,
-          total: metadataPage.total,
-          nextOffset: metadataPage.nextOffset
+          total: summaryPage.total,
+          nextOffset: summaryPage.nextOffset
         }
       }
       const page = native.loadThumbnailPage(request.limit, offset, request.categoryId)
@@ -869,6 +899,9 @@ function mapThumbnail(
   item: NativeThumbnail,
   includeThumbnailBytes = true
 ): ThumbnailPage['items'][number] {
+  const captions = item.captions.map((caption) => mapCaption(caption, item.id))
+  const primaryCaption =
+    captions.find((caption) => caption.type === 'generic')?.text ?? captions[0]?.text
   return {
     id: item.id,
     imageId: item.id,
@@ -877,9 +910,40 @@ function mapThumbnail(
     height: 0,
     thumbnail: includeThumbnailBytes ? toUint8Array(item.thumbnail) : new Uint8Array(),
     createdAt: unixSecondsToIso(item.createdAt),
-    captions: item.captions.map((caption) => mapCaption(caption, item.id)),
+    primaryCaption,
+    searchText: buildSearchText(
+      item.id,
+      captions.map((caption) => caption.text),
+      item.categories.map((category) => category.title)
+    ),
+    captions,
     categories: item.categories.map(mapCategory)
   }
+}
+
+function mapThumbnailSummary(item: NativeThumbnailSummary): ThumbnailPage['items'][number] {
+  const categories = item.categories.map(mapCategory)
+  return {
+    id: item.id,
+    imageId: item.id,
+    mimeType: 'image/png',
+    width: 0,
+    height: 0,
+    thumbnail: new Uint8Array(),
+    createdAt: unixSecondsToIso(item.createdAt),
+    primaryCaption: item.primaryCaption,
+    searchText: buildSearchText(
+      item.id,
+      item.searchText ? [item.searchText] : [],
+      categories.map((category) => category.title)
+    ),
+    captions: [],
+    categories
+  }
+}
+
+function buildSearchText(imageId: string, captions: string[], categories: string[]): string {
+  return [imageId, ...captions, ...categories].join('\n').toLowerCase()
 }
 
 function loadAllNativeThumbnails(native: NativeVaultStore, categoryId?: string): NativeThumbnail[] {
@@ -900,6 +964,27 @@ function loadAllNativeThumbnails(native: NativeVaultStore, categoryId?: string):
   return items
 }
 
+function loadAllNativeThumbnailSummaries(
+  native: NativeVaultStore,
+  categoryId?: string
+): NativeThumbnailSummary[] {
+  const items: NativeThumbnailSummary[] = []
+  let offset = 0
+  const limit = 500
+  for (let index = 0; index < 200; index += 1) {
+    const page = native.loadThumbnailSummaryPage(limit, offset, categoryId)
+    items.push(...page.items)
+    if (typeof page.nextOffset === 'number') {
+      offset = page.nextOffset
+      continue
+    }
+    const nextOffset = offset + page.items.length
+    if (page.items.length < limit || nextOffset >= page.total) break
+    offset = nextOffset
+  }
+  return items
+}
+
 function thumbnailMatchesFilters(
   item: ThumbnailPage['items'][number],
   filters: Partial<GalleryFilters>
@@ -908,14 +993,18 @@ function thumbnailMatchesFilters(
   if (search && !thumbnailMatchesSearch(item, search)) return false
   if (filters.captionText) {
     const captionText = filters.captionText.trim().toLowerCase()
-    if (
-      !item.captions.some(
-        (caption) =>
-          (!filters.captionType || caption.type === filters.captionType) &&
-          caption.text.trim().toLowerCase() === captionText
-      )
-    ) {
-      return false
+    if (item.captions.length === 0) {
+      if (!item.searchText?.includes(captionText)) return false
+    } else {
+      if (
+        !item.captions.some(
+          (caption) =>
+            (!filters.captionType || caption.type === filters.captionType) &&
+            caption.text.trim().toLowerCase() === captionText
+        )
+      ) {
+        return false
+      }
     }
   }
   const minimumCreatedAt = createdWithinCutoff(filters.createdWithin)
@@ -944,6 +1033,7 @@ function thumbnailMatchesFilters(
 
 function thumbnailMatchesSearch(item: ThumbnailPage['items'][number], search: string): boolean {
   return (
+    item.searchText?.includes(search) ||
     item.imageId.toLowerCase().includes(search) ||
     item.categories.some((category) => category.title.toLowerCase().includes(search)) ||
     item.captions.some((caption) => caption.text.toLowerCase().includes(search))
@@ -964,7 +1054,7 @@ function compareThumbnails(
 }
 
 function primaryCaption(item: ThumbnailPage['items'][number]): string | null {
-  return item.captions.at(0)?.text ?? null
+  return item.primaryCaption ?? item.captions.at(0)?.text ?? null
 }
 
 function createdWithinCutoff(

@@ -97,6 +97,22 @@ pub struct ThumbnailPage {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ThumbnailSummaryRecord {
+    pub id: String,
+    pub created_at: i64,
+    pub primary_caption: Option<String>,
+    pub search_text: String,
+    pub categories: Vec<CategoryRecord>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ThumbnailSummaryPage {
+    pub items: Vec<ThumbnailSummaryRecord>,
+    pub total: usize,
+    pub next_offset: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct MigrationBatch {
     pub schema_version: u32,
     pub processed: u32,
@@ -605,26 +621,26 @@ impl VaultStore {
         self.build_thumbnail_page(rows_out, total, offset)
     }
 
-    pub fn load_thumbnail_metadata(
+    pub fn load_thumbnail_summary(
         &self,
         limit: usize,
         offset: usize,
         category_id: Option<&str>,
-    ) -> Result<ThumbnailPage, StoreError> {
+    ) -> Result<ThumbnailSummaryPage, StoreError> {
         let limit = limit.clamp(1, MAX_THUMBNAIL_PAGE_SIZE);
         match category_id {
             Some(category_id) => {
-                self.load_thumbnail_metadata_by_category_id(category_id, limit, offset)
+                self.load_thumbnail_summary_by_category_id(category_id, limit, offset)
             }
-            None => self.load_all_thumbnail_metadata(limit, offset),
+            None => self.load_all_thumbnail_summary(limit, offset),
         }
     }
 
-    fn load_all_thumbnail_metadata(
+    fn load_all_thumbnail_summary(
         &self,
         limit: usize,
         offset: usize,
-    ) -> Result<ThumbnailPage, StoreError> {
+    ) -> Result<ThumbnailSummaryPage, StoreError> {
         let total_i64: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM images", [], |row| row.get(0))?;
@@ -647,15 +663,15 @@ impl VaultStore {
             rows_out.push(row?);
         }
 
-        self.build_thumbnail_metadata_page(rows_out, total, offset)
+        self.build_thumbnail_summary_page(rows_out, total, offset)
     }
 
-    fn load_thumbnail_metadata_by_category_id(
+    fn load_thumbnail_summary_by_category_id(
         &self,
         category_id: &str,
         limit: usize,
         offset: usize,
-    ) -> Result<ThumbnailPage, StoreError> {
+    ) -> Result<ThumbnailSummaryPage, StoreError> {
         let total_i64: i64 = self.conn.query_row(
             "SELECT COUNT(*)
              FROM category_images
@@ -684,7 +700,34 @@ impl VaultStore {
             rows_out.push(row?);
         }
 
-        self.build_thumbnail_metadata_page(rows_out, total, offset)
+        self.build_thumbnail_summary_page(rows_out, total, offset)
+    }
+
+    pub fn find_image_ids_by_caption(
+        &self,
+        caption_type: &str,
+        normalized_text: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let lookup = self.caption_lookup_hash(normalized_text);
+        let (captions_table, image_captions_table) = self.caption_read_tables()?;
+        let sql = format!(
+            "SELECT DISTINCT ic.image_id
+             FROM {image_captions_table} ic
+             INNER JOIN {captions_table} c ON c.id = ic.caption_id
+             WHERE c.lookup_hash = ?1 AND c.type = ?2"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(params![lookup, caption_type])?;
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next()? {
+            ids.push(row.get(0)?);
+        }
+        Ok(ids)
+    }
+
+    pub fn load_image_captions(&self, image_id: &str) -> Result<Vec<CaptionRecord>, StoreError> {
+        let mut map = self.load_captions_for_images(std::slice::from_ref(&image_id.to_string()))?;
+        Ok(map.remove(image_id).unwrap_or_default())
     }
 
     pub fn load_thumbnails_by_ids(
@@ -845,12 +888,12 @@ impl VaultStore {
         })
     }
 
-    fn build_thumbnail_metadata_page(
+    fn build_thumbnail_summary_page(
         &self,
         rows: Vec<(String, i64)>,
         total: usize,
         offset: usize,
-    ) -> Result<ThumbnailPage, StoreError> {
+    ) -> Result<ThumbnailSummaryPage, StoreError> {
         let image_ids = rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
         let mut captions_by_image = self.load_captions_for_images(&image_ids)?;
         let mut categories_by_image = self.load_categories_for_images(&image_ids)?;
@@ -859,11 +902,33 @@ impl VaultStore {
         for (id, created_at) in rows {
             let captions = captions_by_image.remove(&id).unwrap_or_default();
             let categories = categories_by_image.remove(&id).unwrap_or_default();
-            items.push(ThumbnailRecord {
+            let primary_caption = captions
+                .iter()
+                .find(|caption| caption.caption_type == "generic")
+                .or_else(|| captions.first())
+                .map(|caption| caption.text.clone());
+            let mut search_text = String::new();
+            for caption in &captions {
+                if !search_text.is_empty() {
+                    search_text.push('\n');
+                }
+                for ch in caption.text.chars().flat_map(char::to_lowercase) {
+                    search_text.push(ch);
+                }
+            }
+            for category in &categories {
+                if !search_text.is_empty() {
+                    search_text.push('\n');
+                }
+                for ch in category.title.chars().flat_map(char::to_lowercase) {
+                    search_text.push(ch);
+                }
+            }
+            items.push(ThumbnailSummaryRecord {
                 id,
-                thumbnail: Vec::new(),
                 created_at,
-                captions,
+                primary_caption,
+                search_text,
                 categories,
             });
         }
@@ -874,7 +939,7 @@ impl VaultStore {
             None
         };
 
-        Ok(ThumbnailPage {
+        Ok(ThumbnailSummaryPage {
             items,
             total,
             next_offset,

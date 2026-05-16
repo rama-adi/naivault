@@ -127,6 +127,8 @@ export interface Thumbnail {
   height: number
   thumbnail: Uint8Array
   createdAt: string
+  primaryCaption?: string
+  searchText?: string
   captions: Caption[]
   categories: Category[]
 }

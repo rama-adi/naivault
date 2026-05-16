@@ -20,6 +20,7 @@ export const naivaultIpcChannels = {
   assignCategory: 'naivault:categories:assign',
   selectCreateVaultPath: 'naivault:vault:select-create-path',
   selectOpenVaultPath: 'naivault:vault:select-open-path',
+  checkVaultPathsExist: 'naivault:vault:check-paths-exist',
   selectImportFile: 'naivault:import:select-file',
   previewImport: 'naivault:import:preview',
   importImageFile: 'naivault:import:image-file',
@@ -85,6 +86,14 @@ export interface MigrationProgressEvent {
 
 export interface SelectVaultPathResponse {
   vaultPath: string | null
+}
+
+export interface CheckVaultPathsExistRequest {
+  vaultPaths: string[]
+}
+
+export interface CheckVaultPathsExistResponse {
+  existing: string[]
 }
 
 export interface CloseVaultRequest {
@@ -256,6 +265,7 @@ export interface NovelAIMetadata {
   uc?: string
   undesiredContent?: string
   characterPrompts?: NovelAICharacterPrompt[]
+  legacyUnifiedCharacters?: boolean
   seed?: number | string
   steps?: number
   width?: number
@@ -374,6 +384,7 @@ export interface NaiVaultApi {
   assignCategory(request: AssignCategoryRequest): Promise<AssignCategoryResponse>
   selectCreateVaultPath(): Promise<SelectVaultPathResponse>
   selectOpenVaultPath(): Promise<SelectVaultPathResponse>
+  checkVaultPathsExist(request: CheckVaultPathsExistRequest): Promise<CheckVaultPathsExistResponse>
   selectImportFile(): Promise<SelectImportFileResponse>
   previewImport(request: ImportPreviewRequest): Promise<ImportPreview>
   importImageFile(request: ImportImageFileRequest): Promise<ImportImageFileResponse>

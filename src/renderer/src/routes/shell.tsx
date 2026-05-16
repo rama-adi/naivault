@@ -76,6 +76,15 @@ export function VaultShell(): React.JSX.Element {
       ),
     [galleryCache.items]
   )
+  const categoryCounts = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const item of galleryCache.items) {
+      for (const category of item.categories) {
+        counts.set(category.id, (counts.get(category.id) ?? 0) + 1)
+      }
+    }
+    return counts
+  }, [galleryCache.items])
   const canUpgradeMetadata = Boolean(session?.needsMigration)
 
   return (
@@ -177,7 +186,7 @@ export function VaultShell(): React.JSX.Element {
                       label={category.title}
                       privacyMode={privacyMode}
                       icon={FolderIcon}
-                      badge={category.imageCount}
+                      badge={category.imageCount ?? categoryCounts.get(category.id) ?? 0}
                     />
                   ))}
                 </SidebarMenu>

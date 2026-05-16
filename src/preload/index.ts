@@ -23,6 +23,8 @@ import {
   type BulkIngestFolderRequest,
   type BulkIngestScanRequest,
   type BulkIngestScanResponse,
+  type CheckVaultPathsExistRequest,
+  type CheckVaultPathsExistResponse,
   type FullImage,
   type FullImageRequest,
   type ImageMetadataRequest,
@@ -104,6 +106,8 @@ export function createNaiVaultPreloadApi(invoke: Invoke): NaiVaultApi {
     selectOpenVaultPath: () =>
       call<SelectVaultPathResponse>(naivaultIpcChannels.selectOpenVaultPath),
     selectImportFile: () => call<SelectImportFileResponse>(naivaultIpcChannels.selectImportFile),
+    checkVaultPathsExist: (request: CheckVaultPathsExistRequest) =>
+      call<CheckVaultPathsExistResponse>(naivaultIpcChannels.checkVaultPathsExist, request),
     previewImport: (request: ImportPreviewRequest) =>
       call<ImportPreview>(naivaultIpcChannels.previewImport, request),
     importImageFile: (request: ImportImageFileRequest) =>

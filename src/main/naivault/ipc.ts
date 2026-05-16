@@ -1,5 +1,6 @@
 import { clipboard, dialog, nativeImage } from 'electron'
 import type { IpcMain } from 'electron'
+import { existsSync } from 'node:fs'
 import { normalizeNaiVaultError } from '../../shared/errors'
 import type {
   Caption,
@@ -35,6 +36,8 @@ import type {
   BulkIngestFolderRequest,
   BulkIngestScanRequest,
   BulkIngestScanResponse,
+  CheckVaultPathsExistRequest,
+  CheckVaultPathsExistResponse,
   SelectImportFileResponse,
   SelectVaultPathResponse,
   NaiVaultResult,
@@ -170,6 +173,13 @@ export function registerNaiVaultIpcHandlers(
   ipcMain.handle(naivaultIpcChannels.selectImportFile, () =>
     asResult<[], SelectImportFileResponse>(selectImportFile, [])
   )
+  ipcMain.handle(
+    naivaultIpcChannels.checkVaultPathsExist,
+    (_event, request: CheckVaultPathsExistRequest) =>
+      asResult<[CheckVaultPathsExistRequest], CheckVaultPathsExistResponse>(checkVaultPathsExist, [
+        request
+      ])
+  )
   ipcMain.handle(naivaultIpcChannels.previewImport, (_event, request: ImportPreviewRequest) =>
     asResult<[ImportPreviewRequest], ImportPreview>(service.previewImport.bind(service), [request])
   )
@@ -228,6 +238,15 @@ async function selectOpenVaultPath(): Promise<SelectVaultPathResponse> {
     filters: [{ name: 'NaiVault vaults', extensions: ['naivl'] }]
   })
   return { vaultPath: result.canceled ? null : (result.filePaths[0] ?? null) }
+}
+
+function checkVaultPathsExist(
+  request: CheckVaultPathsExistRequest
+): CheckVaultPathsExistResponse {
+  const existing = request.vaultPaths.filter(
+    (vaultPath) => typeof vaultPath === 'string' && vaultPath.length > 0 && existsSync(vaultPath)
+  )
+  return { existing }
 }
 
 async function selectImportFile(): Promise<SelectImportFileResponse> {

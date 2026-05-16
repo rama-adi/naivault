@@ -50,6 +50,7 @@ import {
 import {
   clearRecentVaults,
   loadRecentVaults,
+  persistRecentVaults,
   type CreateVaultFormState,
   type RecentVault,
   useVaultSession
@@ -237,6 +238,30 @@ function RecentVaultsList({
   pendingVaultPath: string | null
 }): React.JSX.Element | null {
   const [recent, setRecent] = useState<RecentVault[]>(() => loadRecentVaults())
+
+  useEffect(() => {
+    if (recent.length === 0) return
+    let cancelled = false
+    const vaultPaths = recent.map((entry) => entry.vaultPath)
+    window.naivault
+      .checkVaultPathsExist({ vaultPaths })
+      .then(({ existing }) => {
+        if (cancelled) return
+        if (existing.length === vaultPaths.length) return
+        const existingSet = new Set(existing)
+        const next = recent.filter((entry) => existingSet.has(entry.vaultPath))
+        persistRecentVaults(next)
+        setRecent(next)
+      })
+      .catch(() => {
+        // ignore — keep the current list rather than dropping entries on a transient failure
+      })
+    return () => {
+      cancelled = true
+    }
+    // Only run once on mount; subsequent changes to `recent` are driven by this effect itself.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   if (recent.length === 0) return null
 

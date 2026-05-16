@@ -1,5 +1,7 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 import {
+  ArrowDown01Icon,
+  ArrowDownAZIcon,
   PanelLeftCloseIcon,
   PanelLeftOpenIcon,
   RefreshCwIcon,
@@ -44,6 +46,7 @@ interface TagSummary {
 }
 
 type TagsStatus = 'idle' | 'loading' | 'ready' | 'error'
+type TagSortMode = 'alpha' | 'count'
 
 export function TagsPage(): React.JSX.Element {
   const { session, categories, reloadCategories } = useVaultSession()
@@ -55,6 +58,7 @@ export function TagsPage(): React.JSX.Element {
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const [tagReloadKey, setTagReloadKey] = useState(0)
   const [capped, setCapped] = useState(false)
+  const [sortMode, setSortMode] = useState<TagSortMode>('alpha')
   const [privacyMode] = usePrivacyMode()
 
   const loadTags = useCallback(async (): Promise<void> => {
@@ -85,19 +89,29 @@ export function TagsPage(): React.JSX.Element {
     )
   }, [search, tags])
 
+  const sortedTags = useMemo(() => {
+    if (sortMode === 'alpha') return filteredTags
+    return [...filteredTags].sort(
+      (a, b) =>
+        tagTypeOrder(a.type) - tagTypeOrder(b.type) ||
+        b.imageCount - a.imageCount ||
+        a.text.localeCompare(b.text)
+    )
+  }, [filteredTags, sortMode])
+
   useEffect(() => {
     if (status !== 'ready') return
-    if (filteredTags.length === 0) {
+    if (sortedTags.length === 0) {
       if (selectedTagKey !== null) setSelectedTagKey(null)
       return
     }
-    const hasSelected = filteredTags.some((tag) => tagKey(tag) === selectedTagKey)
-    if (!hasSelected) setSelectedTagKey(tagKey(filteredTags[0]))
-  }, [filteredTags, selectedTagKey, status])
+    const hasSelected = sortedTags.some((tag) => tagKey(tag) === selectedTagKey)
+    if (!hasSelected) setSelectedTagKey(tagKey(sortedTags[0]))
+  }, [sortedTags, selectedTagKey, status])
 
   const selectedTag =
-    filteredTags.find((tag) => tagKey(tag) === selectedTagKey) ?? filteredTags[0] ?? null
-  const groupedTags = useMemo(() => groupTags(filteredTags), [filteredTags])
+    sortedTags.find((tag) => tagKey(tag) === selectedTagKey) ?? sortedTags[0] ?? null
+  const groupedTags = useMemo(() => groupTags(sortedTags), [sortedTags])
   const hasSearch = search.trim().length > 0
   const isInitialLoading = status === 'loading' && tags.length === 0
 
@@ -174,15 +188,37 @@ export function TagsPage(): React.JSX.Element {
       >
         {sidebarOpen && (
           <aside className="flex h-full min-h-0 min-w-0 flex-col gap-3 overflow-hidden rounded-lg border p-3">
-            <div className="relative w-full min-w-0">
-              <SearchIcon className="pointer-events-none absolute left-2 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-                className="w-full pl-8"
-                placeholder="Search tags"
-                aria-label="Search tags"
-              />
+            <div className="flex w-full min-w-0 items-center gap-2">
+              <div className="relative min-w-0 flex-1">
+                <SearchIcon className="pointer-events-none absolute left-2 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                  className="w-full pl-8"
+                  placeholder="Search tags"
+                  aria-label="Search tags"
+                />
+              </div>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="outline"
+                    size="icon"
+                    className="shrink-0"
+                    onClick={() =>
+                      setSortMode((current) => (current === 'alpha' ? 'count' : 'alpha'))
+                    }
+                    aria-label={
+                      sortMode === 'alpha' ? 'Sort tags by image count' : 'Sort tags alphabetically'
+                    }
+                  >
+                    {sortMode === 'alpha' ? <ArrowDownAZIcon /> : <ArrowDown01Icon />}
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>
+                  {sortMode === 'alpha' ? 'Sort by image count' : 'Sort alphabetically'}
+                </TooltipContent>
+              </Tooltip>
             </div>
             {isInitialLoading && (
               <div role="status" aria-label="Loading tags" className="flex flex-col gap-1">
@@ -212,19 +248,19 @@ export function TagsPage(): React.JSX.Element {
                 </EmptyHeader>
               </Empty>
             )}
-            <ScrollArea className="min-h-0 flex-1 overflow-hidden [&_[data-slot=scroll-area-viewport]]:overflow-x-hidden">
+            <ScrollArea className="min-h-0 flex-1 overflow-hidden [&_[data-slot=scroll-area-viewport]]:overflow-x-hidden [&_[data-slot=scroll-area-viewport]>div]:!block [&_[data-slot=scroll-area-viewport]>div]:!w-full [&_[data-slot=scroll-area-viewport]>div]:min-w-0">
               <SidebarMenu className="pr-3">
                 {groupedTags.map(([label, groupTagsValue]) => (
-                  <div key={label} className="mb-3 flex flex-col gap-1">
+                  <div key={label} className="mb-3 flex min-w-0 flex-col gap-1">
                     <p className="px-2 text-xs font-medium text-muted-foreground">{label}</p>
                     {groupTagsValue.map((tag) => (
                       <SidebarMenuItem key={tagKey(tag)} className="min-w-0">
                         <SidebarMenuButton
                           isActive={tagKey(tag) === selectedTagKey}
-                          className="min-w-0 pr-8"
+                          className="w-full min-w-0 pr-8"
                           onClick={() => setSelectedTagKey(tagKey(tag))}
                         >
-                          <PrivacyText hidden={privacyMode} className="min-w-0">
+                          <PrivacyText hidden={privacyMode} className="min-w-0 flex-1">
                             {tag.text}
                           </PrivacyText>
                         </SidebarMenuButton>
@@ -245,7 +281,7 @@ export function TagsPage(): React.JSX.Element {
           </aside>
         )}
 
-        <div className="min-w-0">
+        <div className="flex min-h-0 min-w-0 flex-col">
           {selectedTag ? (
             <GalleryView
               key={tagKey(selectedTag)}
@@ -256,6 +292,7 @@ export function TagsPage(): React.JSX.Element {
               onCategoriesChanged={reloadCategories}
               imageIds={selectedTag.imageIds}
               tagFilter={{ type: selectedTag.type, text: selectedTag.text }}
+              className="h-full"
             />
           ) : (
             <Empty className="min-h-[calc(100svh-6rem)] border">

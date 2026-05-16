@@ -264,3 +264,16 @@ export function clearRecentVaults(): void {
     // ignore storage errors
   }
 }
+
+export function persistRecentVaults(entries: RecentVault[]): void {
+  if (typeof window === 'undefined') return
+  try {
+    if (entries.length === 0) {
+      window.localStorage.removeItem(RECENT_VAULTS_KEY)
+    } else {
+      window.localStorage.setItem(RECENT_VAULTS_KEY, JSON.stringify(entries))
+    }
+  } catch {
+    // ignore storage errors
+  }
+}

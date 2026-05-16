@@ -159,6 +159,7 @@ interface GalleryViewProps {
   categories: Category[]
   onCategoriesChanged?: () => Promise<void>
   initialFilters?: Partial<GalleryFilters>
+  className?: string
 }
 
 export function GalleryView({
@@ -171,7 +172,8 @@ export function GalleryView({
   reloadKey = 0,
   categories,
   onCategoriesChanged,
-  initialFilters
+  initialFilters,
+  className
 }: GalleryViewProps): React.JSX.Element {
   const filters = useGalleryFilters()
   const search = useGallerySearch()
@@ -881,7 +883,10 @@ export function GalleryView({
   return (
     <section
       ref={sectionRef}
-      className="flex h-[calc(100svh-6rem)] min-w-0 flex-col gap-3 outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+      className={cn(
+        'flex h-[calc(100svh-6rem)] min-w-0 flex-col gap-3 outline-none focus-visible:ring-2 focus-visible:ring-ring/40',
+        className
+      )}
       aria-label={`${title} gallery`}
       tabIndex={0}
       onKeyDown={handleKeyDown}
@@ -2266,19 +2271,39 @@ function InspectorPanel({
                 {displayMetadata.characterPrompts &&
                   displayMetadata.characterPrompts.length > 0 && (
                     <div className="flex flex-col gap-3">
-                      {displayMetadata.characterPrompts.map((character) => (
-                        <div
-                          key={character.index}
-                          className="flex flex-col gap-2 border-l-2 border-sidebar-border pl-3"
-                        >
-                          <p className="text-xs font-medium">Character {character.index + 1}</p>
-                          <MetadataBlock label="Tags" value={character.prompt} />
+                      {displayMetadata.legacyUnifiedCharacters ? (
+                        <div className="flex flex-col gap-2 border-l-2 border-sidebar-border pl-3">
+                          <p className="text-xs font-medium">Character</p>
+                          <MetadataBlock
+                            label="Tags"
+                            value={displayMetadata.characterPrompts
+                              .map((character) => character.prompt)
+                              .filter((value): value is string => Boolean(value))
+                              .join(', ')}
+                          />
                           <MetadataBlock
                             label="Undesired content"
-                            value={character.undesiredContent}
+                            value={displayMetadata.characterPrompts
+                              .map((character) => character.undesiredContent)
+                              .filter((value): value is string => Boolean(value))
+                              .join(', ')}
                           />
                         </div>
-                      ))}
+                      ) : (
+                        displayMetadata.characterPrompts.map((character) => (
+                          <div
+                            key={character.index}
+                            className="flex flex-col gap-2 border-l-2 border-sidebar-border pl-3"
+                          >
+                            <p className="text-xs font-medium">Character {character.index + 1}</p>
+                            <MetadataBlock label="Tags" value={character.prompt} />
+                            <MetadataBlock
+                              label="Undesired content"
+                              value={character.undesiredContent}
+                            />
+                          </div>
+                        ))
+                      )}
                     </div>
                   )}
                 <div className="grid grid-cols-2 gap-2 text-xs">
@@ -2339,6 +2364,7 @@ function captionsToMetadata(item: Thumbnail): NovelAIMetadata | null {
     prompt,
     undesiredContent,
     characterPrompts,
+    legacyUnifiedCharacters: characterPrompts !== undefined,
     extra: {}
   }
 }

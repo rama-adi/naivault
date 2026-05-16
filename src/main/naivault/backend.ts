@@ -645,8 +645,12 @@ export class NativeVaultBackend implements VaultBackend {
 
   async loadImageMetadata(request: ImageMetadataRequest): Promise<NovelAIMetadata | null> {
     try {
-      const metadataJson = this.requireNative().loadImageMetadata(request.imageId)
-      return metadataJson ? parseNovelAiMetadata(metadataJson) : null
+      const native = this.requireNative()
+      const metadataJson = native.loadImageMetadata(request.imageId)
+      if (metadataJson) return parseNovelAiMetadata(metadataJson)
+      // V1 vaults have no v2_image_metadata row; reconstruct from captions.
+      const captions = native.loadImageCaptions(request.imageId)
+      return metadataFromNativeCaptions(captions)
     } catch (error) {
       throw mapNativeError(error)
     }
@@ -875,6 +879,32 @@ function createSession(vaultPath: string, lockMode: VaultSession['lockMode']): V
     vaultPath,
     lockMode,
     openedAt: new Date().toISOString()
+  }
+}
+
+function metadataFromNativeCaptions(captions: NativeCaption[]): NovelAIMetadata | null {
+  if (captions.length === 0) return null
+  const join = (type: string): string | undefined => {
+    const matches = captions
+      .filter((caption) => caption.captionType === type)
+      .map((caption) => caption.text)
+    return matches.length > 0 ? matches.join(', ') : undefined
+  }
+  const prompt = join('generic')
+  const undesiredContent = join('undesired')
+  const charaPrompt = join('chara')
+  const charaUndesired = join('chara_undesired')
+  const characterPrompts =
+    charaPrompt !== undefined || charaUndesired !== undefined
+      ? [{ index: 0, prompt: charaPrompt, undesiredContent: charaUndesired }]
+      : undefined
+  if (!prompt && !undesiredContent && !characterPrompts) return null
+  return {
+    prompt,
+    undesiredContent,
+    characterPrompts,
+    legacyUnifiedCharacters: characterPrompts !== undefined,
+    extra: {}
   }
 }
 

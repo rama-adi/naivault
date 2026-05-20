@@ -11,7 +11,6 @@ export const GRID_TILE_WIDTH = 172
 export const GRID_TILE_HEIGHT =
   GRID_TILE_WIDTH - TILE_PADDING * 2 + TILE_GAP * 2 + TILE_TEXT_HEIGHT * 2 + TILE_PADDING * 2
 export const GRID_ROW_HEIGHT = GRID_TILE_HEIGHT + GRID_PADDING * 2
-export const GRID_RESIZE_SETTLE_MS = 80
 export const STRIP_THUMB_SIZE = 96
 export const PRIVATE_THUMBNAIL_IMAGE_CLASS =
   'scale-110 blur-2xl brightness-75 saturate-50 contrast-75'

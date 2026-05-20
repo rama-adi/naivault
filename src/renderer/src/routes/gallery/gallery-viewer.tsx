@@ -1,7 +1,8 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { ChevronLeftIcon, ChevronRightIcon, ImageIcon, Loader2Icon } from 'lucide-react'
-import { MouseEvent, memo, useCallback, useEffect, useRef, useState } from 'react'
+import { MouseEvent, memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import type { Thumbnail } from '../../../../shared'
 import { cn } from '../../lib/utils'
 import type { FullImageSource, FullImageStatus } from './types'
@@ -10,7 +11,6 @@ import {
   estimateGridRowHeight,
   formatDate,
   GRID_GAP,
-  GRID_RESIZE_SETTLE_MS,
   GRID_ROW_HEIGHT,
   GRID_TILE_HEIGHT,
   GRID_TILE_WIDTH,
@@ -32,6 +32,27 @@ import {
   EmptyTitle
 } from '../../components/ui/empty'
 import { Skeleton } from '../../components/ui/skeleton'
+
+const GRID_REFLOW_ANIMATION_MS = 90
+const GRID_REFLOW_ANIMATION_EASING = 'ease-out'
+const GRID_ENTER_ANIMATION_MS = 70
+
+function shouldAnimateGridReflow(): boolean {
+  return !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+}
+
+function collectVisibleTileRects(element: HTMLElement): Map<string, DOMRect> {
+  const rects = new Map<string, DOMRect>()
+  for (const tile of element.querySelectorAll<HTMLElement>('[data-image-id]')) {
+    const imageId = tile.dataset.imageId
+    if (imageId) rects.set(imageId, tile.getBoundingClientRect())
+  }
+  return rects
+}
+
+function visibleTileSignature(rects: Map<string, DOMRect>): string {
+  return Array.from(rects.keys()).join('\n')
+}
 
 export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
   sessionId,
@@ -60,10 +81,15 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
 }): React.JSX.Element {
   const parentRef = useRef<HTMLDivElement | null>(null)
   const lastColumnCountRef = useRef(4)
+  const activeReflowAnimationsRef = useRef<Animation[]>([])
+  const lastVisibleTileRectsRef = useRef<Map<string, DOMRect> | null>(null)
+  const lastVisibleTileSignatureRef = useRef<string | null>(null)
+  const visibleRectFrameRef = useRef<number | null>(null)
   const [gridMetrics, setGridMetrics] = useState({
     columnCount: 4,
     rowHeight: GRID_ROW_HEIGHT
   })
+  const gridMetricsRef = useRef(gridMetrics)
   const { columnCount, rowHeight } = gridMetrics
   const rowCount = Math.ceil(items.length / columnCount)
 
@@ -74,44 +100,152 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
     if (remaining <= rowHeight * 4) onLoadMore()
   }, [hasMore, loading, onLoadMore, rowHeight])
 
-  useEffect(() => {
+  const rememberVisibleTileRects = useCallback((): void => {
+    const element = parentRef.current
+    if (!element) return
+    const currentRects = collectVisibleTileRects(element)
+    lastVisibleTileRectsRef.current = currentRects
+    lastVisibleTileSignatureRef.current = visibleTileSignature(currentRects)
+  }, [])
+
+  const storeVisibleTileRects = useCallback((rects: Map<string, DOMRect>): void => {
+    lastVisibleTileRectsRef.current = rects
+    lastVisibleTileSignatureRef.current = visibleTileSignature(rects)
+  }, [])
+
+  const scheduleRememberVisibleTileRects = useCallback((): void => {
+    if (visibleRectFrameRef.current !== null) return
+    visibleRectFrameRef.current = window.requestAnimationFrame(() => {
+      visibleRectFrameRef.current = null
+      rememberVisibleTileRects()
+    })
+  }, [rememberVisibleTileRects])
+
+  const handleGridScroll = useCallback((): void => {
+    requestMoreIfNearEnd()
+    scheduleRememberVisibleTileRects()
+  }, [requestMoreIfNearEnd, scheduleRememberVisibleTileRects])
+
+  const cancelReflowAnimations = useCallback((): void => {
+    for (const animation of activeReflowAnimationsRef.current) animation.cancel()
+    activeReflowAnimationsRef.current = []
+  }, [])
+
+  const animateVisibleReflow = useCallback(
+    (beforeRects: Map<string, DOMRect>, animateNewTiles = false): void => {
+      const element = parentRef.current
+      if (!element) return
+      cancelReflowAnimations()
+      const animations: Animation[] = []
+      for (const tile of element.querySelectorAll<HTMLElement>('[data-image-id]')) {
+        const imageId = tile.dataset.imageId
+        const beforeRect = imageId ? beforeRects.get(imageId) : undefined
+        if (!beforeRect) {
+          if (animateNewTiles) {
+            animations.push(
+              tile.animate(
+                [
+                  { opacity: 0.82, transform: 'scale(0.985)' },
+                  { opacity: 1, transform: 'scale(1)' }
+                ],
+                {
+                  duration: GRID_ENTER_ANIMATION_MS,
+                  easing: GRID_REFLOW_ANIMATION_EASING
+                }
+              )
+            )
+          }
+          continue
+        }
+        const afterRect = tile.getBoundingClientRect()
+        const deltaX = beforeRect.left - afterRect.left
+        const deltaY = beforeRect.top - afterRect.top
+        if (Math.abs(deltaX) < 0.5 && Math.abs(deltaY) < 0.5) continue
+        animations.push(
+          tile.animate(
+            [
+              { transform: `translate(${deltaX * 0.6}px, ${deltaY * 0.6}px)` },
+              { transform: 'translate(0, 0)' }
+            ],
+            {
+              duration: GRID_REFLOW_ANIMATION_MS,
+              easing: GRID_REFLOW_ANIMATION_EASING
+            }
+          )
+        )
+      }
+      activeReflowAnimationsRef.current = animations
+    },
+    [cancelReflowAnimations]
+  )
+
+  useEffect(() => cancelReflowAnimations, [cancelReflowAnimations])
+
+  useEffect(
+    () => () => {
+      if (visibleRectFrameRef.current !== null) {
+        window.cancelAnimationFrame(visibleRectFrameRef.current)
+        visibleRectFrameRef.current = null
+      }
+    },
+    []
+  )
+
+  useLayoutEffect(() => {
     const element = parentRef.current
     if (!element) return
 
-    let timer: number | null = null
-    const updateColumns = (): void => {
+    const readGridMetrics = (): typeof gridMetricsRef.current => {
       const width = element.clientWidth || 960
-      const nextColumnCount = estimateGridColumnCount(width)
-      const nextRowHeight = estimateGridRowHeight()
-      setGridMetrics((current) =>
-        current.columnCount === nextColumnCount && current.rowHeight === nextRowHeight
-          ? current
-          : {
-              columnCount: nextColumnCount,
-              rowHeight: nextRowHeight
-            }
-      )
-      if (lastColumnCountRef.current !== nextColumnCount) {
-        lastColumnCountRef.current = nextColumnCount
-        onColumnCountChange(nextColumnCount)
+      return {
+        columnCount: estimateGridColumnCount(width),
+        rowHeight: estimateGridRowHeight()
       }
     }
-    const scheduleUpdate = (): void => {
-      if (timer !== null) window.clearTimeout(timer)
-      timer = window.setTimeout(() => {
-        timer = null
-        updateColumns()
-      }, GRID_RESIZE_SETTLE_MS)
+    const commitGridMetrics = (nextMetrics: typeof gridMetricsRef.current): void => {
+      gridMetricsRef.current = nextMetrics
+      setGridMetrics(nextMetrics)
+      if (lastColumnCountRef.current !== nextMetrics.columnCount) {
+        lastColumnCountRef.current = nextMetrics.columnCount
+        onColumnCountChange(nextMetrics.columnCount)
+      }
+    }
+    const applyColumns = (): void => {
+      const nextMetrics = readGridMetrics()
+      const currentMetrics = gridMetricsRef.current
+      if (
+        currentMetrics.columnCount === nextMetrics.columnCount &&
+        currentMetrics.rowHeight === nextMetrics.rowHeight
+      ) {
+        return
+      }
+      commitGridMetrics(nextMetrics)
+    }
+    const applyColumnsBeforePaint = (): void => {
+      const nextMetrics = readGridMetrics()
+      const currentMetrics = gridMetricsRef.current
+      if (
+        currentMetrics.columnCount === nextMetrics.columnCount &&
+        currentMetrics.rowHeight === nextMetrics.rowHeight
+      ) {
+        return
+      }
+      const beforeRects =
+        currentMetrics.columnCount !== nextMetrics.columnCount && shouldAnimateGridReflow()
+          ? collectVisibleTileRects(element)
+          : null
+      flushSync(() => commitGridMetrics(nextMetrics))
+      if (beforeRects) {
+        storeVisibleTileRects(collectVisibleTileRects(element))
+        animateVisibleReflow(beforeRects)
+      }
     }
 
-    updateColumns()
-    const observer = new ResizeObserver(scheduleUpdate)
+    applyColumns()
+    const observer = new ResizeObserver(applyColumnsBeforePaint)
     observer.observe(element)
-    return () => {
-      if (timer !== null) window.clearTimeout(timer)
-      observer.disconnect()
-    }
-  }, [onColumnCountChange])
+    return () => observer.disconnect()
+  }, [animateVisibleReflow, onColumnCountChange, storeVisibleTileRects])
 
   // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative instance methods that React Compiler cannot memoize.
   const rowVirtualizer = useVirtualizer({
@@ -121,7 +255,6 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
     observeElementRect: (instance, callback) => {
       const element = instance.scrollElement
       if (!element) return undefined
-      let timer: number | null = null
       let lastWidthBucket = 0
       let lastHeight = 0
       const measure = (): void => {
@@ -136,20 +269,10 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
           height
         })
       }
-      const scheduleMeasure = (): void => {
-        if (timer !== null) window.clearTimeout(timer)
-        timer = window.setTimeout(() => {
-          timer = null
-          measure()
-        }, GRID_RESIZE_SETTLE_MS)
-      }
       measure()
-      const observer = new ResizeObserver(scheduleMeasure)
+      const observer = new ResizeObserver(measure)
       observer.observe(element)
-      return () => {
-        if (timer !== null) window.clearTimeout(timer)
-        observer.disconnect()
-      }
+      return () => observer.disconnect()
     },
     observeElementOffset: (instance, callback) => {
       const element = instance.scrollElement
@@ -167,6 +290,26 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
     requestMoreIfNearEnd()
   }, [items.length, requestMoreIfNearEnd])
 
+  useLayoutEffect(() => {
+    const element = parentRef.current
+    if (!element) return
+    const currentRects = collectVisibleTileRects(element)
+    const currentSignature = visibleTileSignature(currentRects)
+    const previousRects = lastVisibleTileRectsRef.current
+    const previousSignature = lastVisibleTileSignatureRef.current
+
+    if (
+      previousRects &&
+      previousSignature !== null &&
+      previousSignature !== currentSignature &&
+      shouldAnimateGridReflow()
+    ) {
+      animateVisibleReflow(previousRects, true)
+    }
+
+    storeVisibleTileRects(currentRects)
+  }, [animateVisibleReflow, columnCount, items, storeVisibleTileRects])
+
   return (
     <ContextMenu>
       <ContextMenuTrigger asChild>
@@ -176,7 +319,7 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
           aria-label="Virtualized thumbnail grid"
           className="min-h-0 flex-1 overflow-auto rounded-lg border bg-background"
           data-testid="virtual-thumbnail-grid"
-          onScroll={requestMoreIfNearEnd}
+          onScroll={handleGridScroll}
         >
           <div
             className="relative"
@@ -257,6 +400,7 @@ const ThumbnailTile = memo(function ThumbnailTile({
       onClick={(event) => onClick(event, item)}
       onContextMenu={() => onContextMenu(item)}
       style={{ width, height }}
+      data-image-id={item.imageId}
       data-testid="thumbnail-tile"
     >
       <span className="relative aspect-square w-full overflow-hidden rounded-md bg-muted">

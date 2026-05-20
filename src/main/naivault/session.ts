@@ -19,6 +19,7 @@ import type {
   MigrationProgressEvent,
   NovelAIMetadata,
   OpenVaultRequest,
+  TagSummary,
   AddCategoryRequest,
   AddCategoryResponse,
   DeleteCategoryRequest,
@@ -85,6 +86,11 @@ export class NaiVaultSessionService {
   async loadCaptions(sessionId: string): Promise<Caption[]> {
     this.requireActiveSession(sessionId)
     return this.backend.loadCaptions(sessionId)
+  }
+
+  async loadTagSummaries(sessionId: string): Promise<TagSummary[]> {
+    this.requireActiveSession(sessionId)
+    return this.backend.loadTagSummaries(sessionId)
   }
 
   async loadCategories(sessionId: string): Promise<Category[]> {

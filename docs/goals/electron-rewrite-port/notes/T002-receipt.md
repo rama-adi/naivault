@@ -7,6 +7,7 @@ Result: done
 Summary: Swift workflow tracing found the core parity targets for create/open/lock, shell routes, gallery/tag/category/settings flows, import, bulk ingest, and store CRUD. Important nuance remains: Swift keeps a broad NovelAI metadata schema and strict parser path while Rust indexing currently reduces metadata to caption fields. Other parity details include local filtering behavior, security-scoped file access semantics, thumbnail/full-image cache and prefetch behavior, copy overlays, confirmation/progress semantics, and missing fixture/benchmark needs.
 
 Evidence:
+
 - `NaiVaultSwift/NaiVault/Dependencies/VaultClient.swift`: `live.create` and `live.unlock` delegate into `NaiVaultActor` initializers and expose async session operations.
 - `NaiVaultSwift/NaiVault/Views/Splash/VaultStore.swift`: `closeVault` resets session, clears vault URL/password/category fields/categories/captions, invalidates cached thumbnails, and closes the session.
 - `NaiVaultSwift/NaiVault/Views/Splash/VaultStore.swift`: default vault fallback is Documents `naivault.naivl`; create/unlock respect lock mode and explicit or default URL.
@@ -20,6 +21,7 @@ Evidence:
 - `NaiVaultSwift/naivault_store_core/src/schema.rs`, `store.rs`, and `ffi.rs`: encrypted schema with vault metadata lock mode, key wrapping, created-at migration/backfill, thumbnail pagination, category/caption tables, and Swift-era FFI pointer/string contracts.
 
 Facts:
+
 - Rust pagination currently exposes `limit` and `offset`, with category-specific load by category ID; rich sort/filter APIs are not present.
 - Rust tag/caption model deduplicates by lowercase hash.
 - Rust image deletion removes orphan captions.
@@ -28,12 +30,13 @@ Facts:
 - No local compatibility fixture set or benchmark harness was found by the Scout.
 
 Nuances to preserve or decide:
+
 - Electron should preserve Swift-compatible vault behavior while likely replacing macOS security-scoped URL details with Electron-appropriate platform handling.
 - Metadata parity must include the full TypeScript NovelAI model, while Rust indexing can continue using the reduced caption extraction contract if stored metadata remains intact.
 - Client-side filters/sorts may be acceptable initially because Swift did them locally, but large-vault performance may later justify backend query support.
 - Fast metadata path toggle is an explicit non-goal, but on-demand metadata parsing behavior still matters.
 
 Fixture and benchmark needs:
+
 - Create/open failure matrix, KDF/lock-mode corruption cases, metadata variants, mixed tags, duplicate captions, pagination over 1000 thumbnails, category assignment/deletion, and orphan caption cleanup.
 - Startup/open, first paint, large thumbnail scrolling, filter application, full image decode/copy, single import, and bulk ingest throughput.
-

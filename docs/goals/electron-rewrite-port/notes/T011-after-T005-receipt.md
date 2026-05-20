@@ -9,6 +9,7 @@ Full outcome complete: false
 Rationale: Revise phase order. `T005` is a useful native bridge slice and passed PM verification after the N-API artifact existed, but UI shell work should not start while native-dependent Vitest/app startup require a manual prior build. Add a reproducible native build/test/package script slice first. Swift fixture proof and Rust dedupe remain non-blocking but must stay queued acceptance risks.
 
 Evidence:
+
 - PM verification passed: typecheck, lint, Rust tests, N-API build, main/preload Vitest after artifact, and build.
 - Feature parity gaps remain: renderer shell/routes, dialogs, clipboard, temp ingest folders, gallery/import/tags/categories/settings, e2e, and performance records.
 - Acceptance delta since `T004`: `rust_store` moved from interface-only to partial native create/open/image/category coverage; architecture/testing improved for main/preload/native; UI shadcn policy is registered but not exercised.
@@ -20,6 +21,7 @@ Next worker: `T012`
 Objective: Make the native N-API bridge reproducible for clean checkout development, test, and packaging before UI shell work: add package scripts/build hooks so native artifacts are built before native-dependent tests/app startup, ensure Electron packaging includes/unpacks the `.node` output, and document/defer Swift fixture and Rust-copy risks explicitly.
 
 Allowed files:
+
 - `package.json`
 - `pnpm-lock.yaml`
 - `native/naivault-node/package.json`
@@ -35,6 +37,7 @@ Allowed files:
 - `scripts/**`
 
 Verify:
+
 - `rm -f native/naivault-node/*.node`
 - `pnpm native:build`
 - `pnpm test:main-preload`
@@ -45,9 +48,9 @@ Verify:
 - `pnpm build:unpack`
 
 Stop if:
+
 - Need `src/renderer/**` UI changes.
 - Need `NaiVaultSwift/**` edits instead of fixture-risk documentation.
 - Cannot make native-dependent tests pass from a missing-artifact state via repo scripts.
 - Packaged app cannot load native `.node` without redesigning the loader/package layout.
 - Verification fails twice for the same underlying cause.
-

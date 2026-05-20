@@ -43,6 +43,7 @@ import {
   type OpenVaultRequest,
   type SelectVaultPathResponse,
   type SelectImportFileResponse,
+  type TagSummary,
   type ThumbnailPage,
   type ThumbnailPageRequest,
   type VaultSession,
@@ -83,6 +84,8 @@ export function createNaiVaultPreloadApi(invoke: Invoke): NaiVaultApi {
       call<ThumbnailPage>(naivaultIpcChannels.loadThumbnailPage, request),
     loadCaptions: (sessionId: string) =>
       call<Caption[]>(naivaultIpcChannels.loadCaptions, sessionId),
+    loadTagSummaries: (sessionId: string) =>
+      call<TagSummary[]>(naivaultIpcChannels.loadTagSummaries, sessionId),
     loadCategories: (sessionId: string) =>
       call<Category[]>(naivaultIpcChannels.loadCategories, sessionId),
     loadFullImage: (request: FullImageRequest) =>

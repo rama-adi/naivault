@@ -8,6 +8,7 @@ Rationale:
 T014 directly resolves the T009 rejection: filters, tag detail, created-time/category modes, and sorting are now applied across the full native thumbnail result before pagination, with regression tests for matches outside the first page.
 
 Feature parity gaps carried forward:
+
 - E2E smoke coverage.
 - Swift-created vault fixture compatibility proof.
 - Performance/baseline records and large-vault smoke measurements.
@@ -16,6 +17,7 @@ Feature parity gaps carried forward:
 - Non-PNG/HEIC parity.
 
 Verification gaps:
+
 - No Electron smoke run.
 - No recorded Swift baseline or explicit unavailable-baseline note.
 - No realistic large-vault fixture report.

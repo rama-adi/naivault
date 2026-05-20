@@ -9,6 +9,7 @@ Full outcome complete: false
 Rationale: `T004` satisfies the approved boundary milestone: shared contracts/channels, main IPC/session service behind `VaultBackend`, typed preload API, and focused main/preload tests are present, with PM verification passed. It is not feature parity: native Rust, renderer workflows, fixtures, e2e, and performance evidence remain absent. Advance only into a bounded native bridge/store API slice; do not start renderer work in parallel because shared/preload contracts will still churn.
 
 Evidence:
+
 - `T004` receipt: shared NaiVault types/errors/channels, main IPC handlers behind `VaultBackend`, session service, typed preload `window.naivault`, and 5 main/preload tests were added.
 - Current diff matches `T004` plus PM lint unblockers: package/config/main/preload/shared/tests changes, `.goalbuddy-board` lint ignore, and renderer `cn` return type.
 - PM verification passed: `pnpm typecheck`, `pnpm lint`, `pnpm build`, and `pnpm exec vitest run tests/main tests/preload`.
@@ -19,6 +20,7 @@ Next worker: `T005`
 Objective: Implement the Electron native `VaultBackend` vertical slice using a Node-native N-API wrapper around the existing Rust store: create/open/close, thumbnail page/category thumbnail load, captions/categories, full image load, image insert/delete, category add/delete/assign; extend shared/preload contracts only for these store methods; add Rust and main/preload tests using temp vaults. No renderer UI work.
 
 Allowed files:
+
 - `native/naivault-node/**`
 - `src/main/naivault/**/*.ts`
 - `src/main/index.ts`
@@ -34,6 +36,7 @@ Allowed files:
 - `vitest.config.ts`
 
 Verify:
+
 - `pnpm typecheck`
 - `pnpm lint`
 - `pnpm build`
@@ -42,6 +45,7 @@ Verify:
 - `pnpm exec vitest run tests/main tests/preload`
 
 Stop if:
+
 - Need to edit `NaiVaultSwift/**` or `src/renderer/**`.
 - Existing Rust store cannot be consumed through public APIs without source changes.
 - N-API/native binding cannot be built reproducibly through repo-local package scripts.
@@ -49,4 +53,3 @@ Stop if:
 - Binary thumbnail/full-image transport would require base64 for large payloads.
 - Swift-created vault compatibility fixture cannot be defined or deferred with explicit evidence.
 - Verification fails twice for the same underlying cause.
-

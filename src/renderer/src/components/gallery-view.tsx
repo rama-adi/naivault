@@ -184,9 +184,10 @@ export function GalleryView({
   const thumbnailRequest = useMemo(
     () => ({
       sessionId,
-      limit: THUMBNAIL_HYDRATE_PAGE_SIZE
+      limit: THUMBNAIL_HYDRATE_PAGE_SIZE,
+      imageIds
     }),
-    [sessionId]
+    [imageIds, sessionId]
   )
   const thumbnailCache = useGalleryCache(sessionId)
   const [privacyMode, setPrivacyMode] = usePrivacyMode()

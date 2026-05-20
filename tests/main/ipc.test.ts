@@ -27,6 +27,7 @@ import type {
   ImportPreview,
   ImportPreviewRequest,
   NovelAIMetadata,
+  TagSummary,
   ThumbnailPage,
   VaultSession
 } from '../../src/shared'
@@ -61,6 +62,7 @@ function createBackend(session: VaultSession): VaultBackend {
       return { items: [], limit: 50, offset: 0 }
     }),
     loadCaptions: vi.fn(async (): Promise<Caption[]> => []),
+    loadTagSummaries: vi.fn(async (): Promise<TagSummary[]> => []),
     loadCategories: vi.fn(async (): Promise<Category[]> => []),
     loadFullImage: vi.fn(async (request: FullImageRequest): Promise<FullImage> => {
       return { imageId: request.imageId, mimeType: 'image/png', data: new Uint8Array() }

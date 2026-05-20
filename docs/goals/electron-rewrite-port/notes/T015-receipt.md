@@ -5,6 +5,7 @@ Date: 2026-05-16 05:12:40 WITA
 Result: done
 
 Changed files:
+
 - `src/shared/types.ts`
 - `src/main/naivault/ipc.ts`
 - `src/preload/index.ts`
@@ -26,6 +27,7 @@ Changed files:
 - `docs/goals/electron-rewrite-port/notes/artifacts/T010-performance-results.json`
 
 Summary:
+
 - Added typed native vault save/open dialog IPC and preload APIs.
 - Wired renderer create/open forms to `Save As` and `Browse` actions.
 - Added deterministic main/preload/renderer tests for dialog behavior.
@@ -34,6 +36,7 @@ Summary:
 - Attempted Swift baseline discovery via `xcodebuild -list`; documented hard blocker because no benchmark scheme or harness is available.
 
 Verification:
+
 - `xcodebuild -list -project NaiVaultSwift/NaiVault.xcodeproj` passed and found only the `NaiVault` target/scheme.
 - `pnpm typecheck` passed.
 - `pnpm lint` passed with the existing non-fatal TanStack Virtual warning in `src/renderer/src/components/gallery-view.tsx`.
@@ -44,10 +47,12 @@ Verification:
 - `pnpm exec playwright test tests/e2e` passed: 2 tests.
 
 Dialog evidence:
+
 - Native dialog APIs use Electron `showSaveDialog`/`showOpenDialog`.
 - Deterministic evidence is in `tests/main/ipc.test.ts`, `tests/preload/api.test.ts`, and `tests/renderer/shell.test.tsx`.
 - Native modal UI automation is documented as non-deterministic outside Playwright Electron DOM control.
 
 Remaining risks:
+
 - Non-PNG full metadata import parity is not proven; JPG/WebP/GIF/BMP/TIFF are discovery-only and HEIC/HEIF remains platform-codec-limited.
 - Swift app performance baseline is blocked by lack of local benchmark/performance harness or benchmark scheme; no Electron-over-Swift improvement is claimed.

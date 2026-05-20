@@ -8,8 +8,8 @@ import {
   SearchIcon,
   TagsIcon
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import type { Caption } from '../../../shared'
+import { useDeferredValue, useEffect, useMemo, useState } from 'react'
+import type { TagSummary } from '../../../shared'
 import { GalleryView } from '../components/gallery-view'
 import { Alert, AlertDescription, AlertTitle } from '../components/ui/alert'
 import { Badge } from '../components/ui/badge'
@@ -33,61 +33,41 @@ import {
 import { Skeleton } from '../components/ui/skeleton'
 import { PrivacyText } from '../components/privacy-text'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/tooltip'
-import { errorMessage } from '../lib/session-utils'
 import { usePrivacyMode } from '../stores/privacy-mode'
 import { useVaultSession } from './session'
+import { useTagsCache, ensureTagsCache, reloadTagsCache } from '../stores/tags-cache'
 
-interface TagSummary {
-  type: string
-  text: string
-  normalizedText: string
-  imageCount: number
-  imageIds: string[]
-}
-
-type TagsStatus = 'idle' | 'loading' | 'ready' | 'error'
 type TagSortMode = 'alpha' | 'count'
 
 export function TagsPage(): React.JSX.Element {
   const { session, categories, reloadCategories } = useVaultSession()
-  const [tags, setTags] = useState<TagSummary[]>([])
-  const [status, setStatus] = useState<TagsStatus>('idle')
-  const [error, setError] = useState<string | null>(null)
+  const { tags: rawTags, status, error } = useTagsCache(session?.id ?? '')
   const [search, setSearch] = useState('')
   const [selectedTagKey, setSelectedTagKey] = useState<string | null>(null)
   const [sidebarOpen, setSidebarOpen] = useState(true)
-  const [tagReloadKey, setTagReloadKey] = useState(0)
-  const [capped, setCapped] = useState(false)
+  const capped = false
   const [sortMode, setSortMode] = useState<TagSortMode>('alpha')
   const [privacyMode] = usePrivacyMode()
+  const deferredSearch = useDeferredValue(search)
 
-  const loadTags = useCallback(async (): Promise<void> => {
-    if (!session) return
-    setStatus('loading')
-    setError(null)
-    try {
-      const captions = await window.naivault.loadCaptions(session.id)
-      setTags(buildTagSummaries(captions))
-      setCapped(false)
-      setStatus('ready')
-    } catch (loadError) {
-      setError(errorMessage(loadError))
-      setStatus('error')
-    }
-  }, [session])
+  const tags = useMemo(() => {
+    return sortTagSummaries(rawTags)
+  }, [rawTags])
 
   useEffect(() => {
-    void loadTags()
-  }, [loadTags, tagReloadKey])
+    if (session && status === 'idle') {
+      void ensureTagsCache(session.id)
+    }
+  }, [session, status])
 
   const filteredTags = useMemo(() => {
-    const query = search.trim().toLowerCase()
+    const query = deferredSearch.trim().toLowerCase()
     if (!query) return tags
     return tags.filter(
       (tag) =>
         tag.normalizedText.includes(query) || tagLabel(tag.type).toLowerCase().includes(query)
     )
-  }, [search, tags])
+  }, [deferredSearch, tags])
 
   const sortedTags = useMemo(() => {
     if (sortMode === 'alpha') return filteredTags
@@ -156,7 +136,7 @@ export function TagsPage(): React.JSX.Element {
             <Button
               variant="outline"
               size="sm"
-              onClick={() => setTagReloadKey((current) => current + 1)}
+              onClick={() => void reloadTagsCache(session.id)}
               disabled={status === 'loading'}
             >
               <RefreshCwIcon
@@ -311,24 +291,8 @@ export function TagsPage(): React.JSX.Element {
   )
 }
 
-function buildTagSummaries(captions: Caption[]): TagSummary[] {
-  const imageIdsByTag = new Map<string, Set<string>>()
-  const textByTag = new Map<string, { type: string; text: string; normalizedText: string }>()
-  for (const caption of captions) {
-    const normalizedText = caption.normalizedText || caption.text.trim().toLowerCase()
-    const key = `${caption.type}:${normalizedText}`
-    textByTag.set(key, { type: caption.type, text: caption.text, normalizedText })
-    if (caption.imageId) {
-      if (!imageIdsByTag.has(key)) imageIdsByTag.set(key, new Set())
-      imageIdsByTag.get(key)?.add(caption.imageId)
-    }
-  }
-  return [...textByTag.entries()]
-    .map(([key, tag]) => ({
-      ...tag,
-      imageCount: imageIdsByTag.get(key)?.size ?? 0,
-      imageIds: [...(imageIdsByTag.get(key) ?? [])]
-    }))
+function sortTagSummaries(tags: TagSummary[]): TagSummary[] {
+  return tags
     .filter((tag) => tag.imageCount > 0)
     .sort((a, b) => tagTypeOrder(a.type) - tagTypeOrder(b.type) || a.text.localeCompare(b.text))
 }

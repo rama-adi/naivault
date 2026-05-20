@@ -240,6 +240,20 @@ impl NativeVaultStore {
     }
 
     #[napi]
+    pub fn load_tag_summaries(&self) -> Result<Vec<NativeTagSummary>> {
+        let tags = self.with_store(|store| store.load_tag_summaries())?;
+        Ok(tags
+            .into_iter()
+            .map(|tag| NativeTagSummary {
+                text: tag.text,
+                caption_type: tag.caption_type,
+                image_count: tag.image_count,
+                image_ids: tag.image_ids,
+            })
+            .collect())
+    }
+
+    #[napi]
     pub fn load_categories(&self) -> Result<Vec<NativeCategory>> {
         let categories = self.with_store(|store| store.load_categories())?;
         Ok(categories.into_iter().map(native_category).collect())
@@ -339,6 +353,14 @@ pub struct NativeCategory {
     pub id: String,
     pub title: String,
     pub image_count: Option<u32>,
+}
+
+#[napi(object)]
+pub struct NativeTagSummary {
+    pub text: String,
+    pub caption_type: String,
+    pub image_count: u32,
+    pub image_ids: Vec<String>,
 }
 
 #[napi(object)]
@@ -553,6 +575,10 @@ mod tests {
 
         let captions = vault.load_captions().unwrap();
         assert!(captions.iter().any(|caption| caption.text == "cat"));
+        let tags = vault.load_tag_summaries().unwrap();
+        let cat_tag = tags.iter().find(|tag| tag.text == "cat").unwrap();
+        assert_eq!(cat_tag.image_count, 1);
+        assert_eq!(cat_tag.image_ids, vec!["image-1".to_string()]);
 
         assert!(vault.delete_category(category_id).unwrap());
         assert!(vault.load_categories().unwrap().is_empty());

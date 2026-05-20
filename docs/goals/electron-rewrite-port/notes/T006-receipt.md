@@ -7,6 +7,7 @@ Result: done
 Summary: Implemented the locked/unlocked React Router shell, session rehydration from `window.naivault.getSession`, locked create/open flows, guarded unlocked shell, shadcn split sidebar, dynamic category loading, settings metadata, and lock flow that clears renderer session/category state. The workflow content pages are route-ready placeholders for later slices.
 
 Changed files:
+
 - `package.json`
 - `pnpm-lock.yaml`
 - `src/renderer/src/App.tsx`
@@ -33,6 +34,7 @@ Changed files:
 - `src/renderer/src/routes/shell.tsx`
 
 shadcn evidence:
+
 - Loaded/followed `/Users/ramaadi/WorkProjects/naivault/.agents/skills/shadcn/SKILL.md`.
 - `pnpm dlx shadcn@latest info --json`: passed.
 - `pnpm dlx shadcn@latest docs sidebar button dialog separator badge tooltip empty skeleton input field card`: passed and docs/example URLs were consulted.
@@ -41,13 +43,14 @@ shadcn evidence:
 - No custom primitive exceptions; app-specific route wrappers compose shadcn components.
 
 Verification:
+
 - `pnpm typecheck`: passed
 - `pnpm lint`: passed
 - `pnpm build`: passed
 - `pnpm test:main-preload`: passed, 3 files and 8 tests
 
 Remaining risks:
+
 - Main/preload has no file open/save dialog method yet, so create/open screens use editable path fields and `~/Documents/naivault.naivl` fallback.
 - All Items, Bulk Ingest, Tags, Categories, and category detail are route placeholders pending later slices.
 - No renderer-specific automated tests were assigned or added in this slice.
-

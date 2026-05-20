@@ -15,6 +15,7 @@ export declare class NativeVaultStore {
   loadImageCaptions(imageId: string): Array<NativeCaption>
   loadThumbnailsByIds(imageIds: Array<string>, limit: number, offset: number): NativeThumbnailPage
   loadCaptions(): Array<NativeCaption>
+  loadTagSummaries(): Array<NativeTagSummary>
   loadCategories(): Array<NativeCategory>
   loadFullImage(imageId: string): NativeFullImage
   loadImageMetadata(imageId: string): string | null
@@ -51,6 +52,13 @@ export interface NativeMigrationBatch {
   remaining: number
   total: number
   finalized: boolean
+}
+
+export interface NativeTagSummary {
+  text: string
+  captionType: string
+  imageCount: number
+  imageIds: Array<string>
 }
 
 export interface NativeThumbnail {

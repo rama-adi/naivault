@@ -1,37 +1,37 @@
 version: 2
 
 goal:
-  title: "NaiVault Electron Rewrite Port"
-  slug: "electron-rewrite-port"
+  title: 'NaiVault Electron Rewrite Port'
+  slug: 'electron-rewrite-port'
   kind: existing_plan
-  tranche: "Validate and execute the supplied Electron rewrite port plan through delegated, verified implementation slices until the full acceptance checklist is complete."
+  tranche: 'Validate and execute the supplied Electron rewrite port plan through delegated, verified implementation slices until the full acceptance checklist is complete.'
   status: done
   intake:
-    original_request: "Prepare and run a delegated GoalBuddy plan for the NaiVault Electron rewrite port from NaiVaultSwift."
-    interpreted_outcome: "The Electron rewrite reaches Swift feature parity with typed Electron boundaries, Rust store compatibility, improved measured performance, complete test coverage, and passing verification."
+    original_request: 'Prepare and run a delegated GoalBuddy plan for the NaiVault Electron rewrite port from NaiVaultSwift.'
+    interpreted_outcome: 'The Electron rewrite reaches Swift feature parity with typed Electron boundaries, Rust store compatibility, improved measured performance, complete test coverage, and passing verification.'
     input_shape: existing_plan
-    audience: "NaiVault maintainer and future app users"
+    audience: 'NaiVault maintainer and future app users'
     authority: requested
     proof_type: test
-    completion_proof: "Final audit maps receipts to every supplied acceptance criterion and confirms passing typecheck, lint, build, Rust tests, main/preload tests, renderer tests, Electron smoke tests, and performance checks with recorded results."
-    likely_misfire: "Completing planning artifacts or isolated slices without preserving the delegated execution model, Swift-created vault compatibility, full workflow parity, performance evidence, or comprehensive tests."
+    completion_proof: 'Final audit maps receipts to every supplied acceptance criterion and confirms passing typecheck, lint, build, Rust tests, main/preload tests, renderer tests, Electron smoke tests, and performance checks with recorded results.'
+    likely_misfire: 'Completing planning artifacts or isolated slices without preserving the delegated execution model, Swift-created vault compatibility, full workflow parity, performance evidence, or comprehensive tests.'
     blind_spots_considered:
-      - "Current Electron rewrite state is unknown and must be mapped before writes."
-      - "Native Rust/Electron binding strategy may need validation against existing repo constraints."
-      - "Swift-compatible vault fixtures and large-vault performance data may be absent."
-      - "Parallel workers must have non-overlapping write scopes and explicit contracts."
-      - "Performance gains must be measured rather than assumed."
+      - 'Current Electron rewrite state is unknown and must be mapped before writes.'
+      - 'Native Rust/Electron binding strategy may need validation against existing repo constraints.'
+      - 'Swift-compatible vault fixtures and large-vault performance data may be absent.'
+      - 'Parallel workers must have non-overlapping write scopes and explicit contracts.'
+      - 'Performance gains must be measured rather than assumed.'
     existing_plan_facts:
-      - "Source Swift files and Rust store paths are listed in the user-provided source map."
-      - "Rust encrypted SQLite store remains source of truth and may be cleaned up for Electron."
-      - "Electron main/preload is the privileged boundary; React cannot directly access filesystem or native Rust."
-      - "Renderer should use React Router, Tailwind, shadcn/ui, lucide-react, and a reactive data layer."
-      - "Gallery must use @tanstack/react-virtual."
-      - "Ported features include locked splash/create/open/lock, shell/sidebar, gallery, filters/sorting, import, bulk ingest, tags, categories, inspector, metadata model, and settings."
-      - "Tests are required across Rust, main/preload, renderer, end-to-end workflows, and performance/benchmarks."
-      - "Initial non-goals include Swift-only AppKit details, macOS 26 Liquid Glass conditionals, and the Fast Metadata Path toggle."
+      - 'Source Swift files and Rust store paths are listed in the user-provided source map.'
+      - 'Rust encrypted SQLite store remains source of truth and may be cleaned up for Electron.'
+      - 'Electron main/preload is the privileged boundary; React cannot directly access filesystem or native Rust.'
+      - 'Renderer should use React Router, Tailwind, shadcn/ui, lucide-react, and a reactive data layer.'
+      - 'Gallery must use @tanstack/react-virtual.'
+      - 'Ported features include locked splash/create/open/lock, shell/sidebar, gallery, filters/sorting, import, bulk ingest, tags, categories, inspector, metadata model, and settings.'
+      - 'Tests are required across Rust, main/preload, renderer, end-to-end workflows, and performance/benchmarks.'
+      - 'Initial non-goals include Swift-only AppKit details, macOS 26 Liquid Glass conditionals, and the Fast Metadata Path toggle.'
     owner_updates:
-      - "2026-05-16: Owner explicitly waived Swift/Mac performance baseline as a completion blocker and asked to wrap final."
+      - '2026-05-16: Owner explicitly waived Swift/Mac performance baseline as a completion blocker and asked to wrap final.'
 
 rules:
   pm_owns_state: true
@@ -53,11 +53,11 @@ rules:
   ui_worker_shadcn_policy:
     required: true
     instructions:
-      - "Every UI/frontend Worker must load and follow the repo shadcn skill before making UI changes."
-      - "Use shadcn registry/components first for buttons, dialogs, dropdowns, context menus, forms, tables, scroll areas, sheets, separators, badges/chips, tooltips, empty states, skeletons, and navigation primitives."
-      - "Run shadcn project/context/docs/search commands as needed before creating or composing UI."
-      - "Do not create a custom UI primitive when an appropriate shadcn component exists and can be composed or lightly styled."
-      - "Any custom primitive exception must be documented in the Worker receipt with why shadcn did not cover it."
+      - 'Every UI/frontend Worker must load and follow the repo shadcn skill before making UI changes.'
+      - 'Use shadcn registry/components first for buttons, dialogs, dropdowns, context menus, forms, tables, scroll areas, sheets, separators, badges/chips, tooltips, empty states, skeletons, and navigation primitives.'
+      - 'Run shadcn project/context/docs/search commands as needed before creating or composing UI.'
+      - 'Do not create a custom UI primitive when an appropriate shadcn component exists and can be composed or lightly styled.'
+      - 'Any custom primitive exception must be documented in the Worker receipt with why shadcn did not cover it.'
 
 agents:
   scout: installed
@@ -68,109 +68,109 @@ visual_board:
   selected: local
   local:
     status: live
-    url: "http://goalbuddy.localhost:41737/electron-rewrite-port/"
-    command: "npx goalbuddy board docs/goals/electron-rewrite-port"
+    url: 'http://goalbuddy.localhost:41737/electron-rewrite-port/'
+    command: 'npx goalbuddy board docs/goals/electron-rewrite-port'
   github_projects:
     status: not_requested
     url: null
-    command: "npx goalbuddy extend github-projects"
+    command: 'npx goalbuddy extend github-projects'
     missing: []
 
 acceptance_register:
   delegation_model:
-    - "PM/main thread coordinates only: decompose, dispatch GoalBuddy subagents, monitor receipts, integrate, resolve conflicts, and verify."
-    - "Use goal_scout for read-only source/API/test/performance mapping."
-    - "Use goal_worker for bounded implementation with allowed_files, verify commands, changed files, remaining risks, and contract assumptions."
-    - "Use goal_judge before major phase transitions, after risky worker patches, before final completion, and when scope/performance tradeoffs are unclear."
-    - "Work must be split into independently reviewable tasks with non-overlapping write scopes where practical."
+    - 'PM/main thread coordinates only: decompose, dispatch GoalBuddy subagents, monitor receipts, integrate, resolve conflicts, and verify.'
+    - 'Use goal_scout for read-only source/API/test/performance mapping.'
+    - 'Use goal_worker for bounded implementation with allowed_files, verify commands, changed files, remaining risks, and contract assumptions.'
+    - 'Use goal_judge before major phase transitions, after risky worker patches, before final completion, and when scope/performance tradeoffs are unclear.'
+    - 'Work must be split into independently reviewable tasks with non-overlapping write scopes where practical.'
   source_map:
-    - "Swift shell/app state: NaiVaultSwift/NaiVault/Views/Splash/ContentView.swift, VaultStore.swift, Dependencies/VaultClient.swift."
-    - "Rust store bridge: NaiVaultSwift/NaiVault/NaiVaultActor.swift and NaiVaultSwift/naivault_store_core/src."
-    - "Splash/create/unlock: NaiVaultSwift/NaiVault/Views/Splash."
-    - "Main navigation: NaiVaultSwift/NaiVault/Views/Unlocked/HomeView.swift."
-    - "Gallery/actions: ImageGalleryView.swift and Views/AppKitUI."
-    - "Bulk ingest: BulkIngestView.swift and BulkIngest/BulkIngestViewModel.swift."
-    - "Tags/categories/settings: TagsView.swift, CategoriesView.swift, VaultSettingsView.swift."
-    - "Metadata/import support: Models/NovelAICommentMetadata.swift and Views/Shared/ImageImportSupport.swift."
+    - 'Swift shell/app state: NaiVaultSwift/NaiVault/Views/Splash/ContentView.swift, VaultStore.swift, Dependencies/VaultClient.swift.'
+    - 'Rust store bridge: NaiVaultSwift/NaiVault/NaiVaultActor.swift and NaiVaultSwift/naivault_store_core/src.'
+    - 'Splash/create/unlock: NaiVaultSwift/NaiVault/Views/Splash.'
+    - 'Main navigation: NaiVaultSwift/NaiVault/Views/Unlocked/HomeView.swift.'
+    - 'Gallery/actions: ImageGalleryView.swift and Views/AppKitUI.'
+    - 'Bulk ingest: BulkIngestView.swift and BulkIngest/BulkIngestViewModel.swift.'
+    - 'Tags/categories/settings: TagsView.swift, CategoriesView.swift, VaultSettingsView.swift.'
+    - 'Metadata/import support: Models/NovelAICommentMetadata.swift and Views/Shared/ImageImportSupport.swift.'
   architecture:
-    - "Electron main owns vault sessions, native module loading, file dialogs, clipboard image writes, temp ingest folders, and filesystem/image metadata reads."
-    - "Preload exposes typed window.naivault only; renderer never touches filesystem or native Rust directly."
-    - "Renderer uses React Router for locked/unlocked routes and nested detail routes."
-    - "Renderer uses Tailwind, shadcn/ui primitives, lucide-react icons, and a reactive data layer."
-    - "Renderer reload preserves main-process vault session unless user locks/closes it."
-    - "TypeScript types must exist for VaultSession, thumbnail pages, thumbnails, captions, categories, full images, metadata, filters, and import previews."
+    - 'Electron main owns vault sessions, native module loading, file dialogs, clipboard image writes, temp ingest folders, and filesystem/image metadata reads.'
+    - 'Preload exposes typed window.naivault only; renderer never touches filesystem or native Rust directly.'
+    - 'Renderer uses React Router for locked/unlocked routes and nested detail routes.'
+    - 'Renderer uses Tailwind, shadcn/ui primitives, lucide-react icons, and a reactive data layer.'
+    - 'Renderer reload preserves main-process vault session unless user locks/closes it.'
+    - 'TypeScript types must exist for VaultSession, thumbnail pages, thumbnails, captions, categories, full images, metadata, filters, and import previews.'
   rust_store:
-    - "Keep encrypted SQLite schema/migration compatibility and open Swift-created .naivl vaults."
-    - "Support create, unlock, close, insert/delete image, add/delete category, assign category, load thumbnails, load category thumbnails, load categories, load captions, and load full image."
-    - "Prefer Node-native wrapper over exposing C-style handles to renderer."
-    - "Return binary thumbnails/full images efficiently; avoid base64 for large payloads where practical."
-    - "Normalize stable error codes/messages for wrong password, missing password, unexpected password, missing file, invalid vault, and closed session."
-    - "Use explicit one-active-session lifecycle: close on lock/app quit and reject calls after close."
-    - "Rust tests cover create/open, password failure, insert/load/delete image, category CRUD, assignment, captions, pagination, full-image load, and compatibility fixtures."
+    - 'Keep encrypted SQLite schema/migration compatibility and open Swift-created .naivl vaults.'
+    - 'Support create, unlock, close, insert/delete image, add/delete category, assign category, load thumbnails, load category thumbnails, load categories, load captions, and load full image.'
+    - 'Prefer Node-native wrapper over exposing C-style handles to renderer.'
+    - 'Return binary thumbnails/full images efficiently; avoid base64 for large payloads where practical.'
+    - 'Normalize stable error codes/messages for wrong password, missing password, unexpected password, missing file, invalid vault, and closed session.'
+    - 'Use explicit one-active-session lifecycle: close on lock/app quit and reject calls after close.'
+    - 'Rust tests cover create/open, password failure, insert/load/delete image, category CRUD, assignment, captions, pagination, full-image load, and compatibility fixtures.'
   performance:
-    - "Electron rewrite must materially outperform baseline Swift/Mac app for browsing, importing, filtering, tag/category navigation, and full-size image loading."
-    - "Define baseline measurements against the current Mac app before or during implementation."
-    - "Measure startup, open vault, initial thumbnail render, scroll smoothness on large vaults, filter application, tag selection, full-size load, single import, and bulk ingest."
-    - "Backend benchmarks cover create/open, thumbnail page load, category thumbnail page load, caption/category load, full-image load, insert, delete, assignment, and bulk loops."
-    - "Long-running Rust/filesystem/image work runs off renderer thread and exposes progress/loading state."
-    - "Record performance results in the repo for regression detection."
+    - 'Electron rewrite must materially outperform baseline Swift/Mac app for browsing, importing, filtering, tag/category navigation, and full-size image loading.'
+    - 'Define baseline measurements against the current Mac app before or during implementation.'
+    - 'Measure startup, open vault, initial thumbnail render, scroll smoothness on large vaults, filter application, tag selection, full-size load, single import, and bulk ingest.'
+    - 'Backend benchmarks cover create/open, thumbnail page load, category thumbnail page load, caption/category load, full-image load, insert, delete, assignment, and bulk loops.'
+    - 'Long-running Rust/filesystem/image work runs off renderer thread and exposes progress/loading state.'
+    - 'Record performance results in the repo for regression detection.'
   testing:
-    - "CI/verification must cover pnpm typecheck, pnpm lint, pnpm build, Rust tests, main/preload tests, renderer tests, end-to-end smoke tests, and performance checks or baselines."
-    - "Rust direct tests cover schema/migration, encryption/decryption, open/password modes, caption extraction, category/image CRUD, pagination/filter helpers, binary loading, and error cases."
-    - "Main/preload tests cover typed API contracts, session lifecycle, dialogs, clipboard writes, temp folder lifecycle, filesystem scans, and error normalization."
-    - "Renderer tests cover route guards, sidebar navigation, gallery filters, selection, inspector, import preview states, category management, tags, and settings."
-    - "E2E tests cover create/open vault, import image, browse gallery, copy image, assign category, delete image, create/delete category, tag browsing, bulk ingest, and lock vault."
+    - 'CI/verification must cover pnpm typecheck, pnpm lint, pnpm build, Rust tests, main/preload tests, renderer tests, end-to-end smoke tests, and performance checks or baselines.'
+    - 'Rust direct tests cover schema/migration, encryption/decryption, open/password modes, caption extraction, category/image CRUD, pagination/filter helpers, binary loading, and error cases.'
+    - 'Main/preload tests cover typed API contracts, session lifecycle, dialogs, clipboard writes, temp folder lifecycle, filesystem scans, and error normalization.'
+    - 'Renderer tests cover route guards, sidebar navigation, gallery filters, selection, inspector, import preview states, category management, tags, and settings.'
+    - 'E2E tests cover create/open vault, import image, browse gallery, copy image, assign category, delete image, create/delete category, tag browsing, bulk ingest, and lock vault.'
   routes_shell:
-    - "Locked splash route with Open Existing Vault and Create New Vault actions."
-    - "Create flow supports security mode, password field when needed, and save dialog for .naivl."
-    - "Unlock flow supports .naivl picker, default Documents/naivault.naivl fallback, security mode, and password field when needed."
-    - "Unlocked sidebar sections: Vault/All Items/Bulk Ingest/All Tags/Manage Categories, dynamic Categories, Settings/Vault Settings."
-    - "Detail routes: /items, /bulk-ingest, /tags, /categories, /categories/:categoryId, /settings."
-    - "Locked users cannot navigate unlocked routes; locking returns to splash and clears sensitive renderer state."
+    - 'Locked splash route with Open Existing Vault and Create New Vault actions.'
+    - 'Create flow supports security mode, password field when needed, and save dialog for .naivl.'
+    - 'Unlock flow supports .naivl picker, default Documents/naivault.naivl fallback, security mode, and password field when needed.'
+    - 'Unlocked sidebar sections: Vault/All Items/Bulk Ingest/All Tags/Manage Categories, dynamic Categories, Settings/Vault Settings.'
+    - 'Detail routes: /items, /bulk-ingest, /tags, /categories, /categories/:categoryId, /settings.'
+    - 'Locked users cannot navigate unlocked routes; locking returns to splash and clears sensitive renderer state.'
   create_open_lock:
-    - "Create open vault and password-protected vault, then land unlocked."
-    - "Password-protected vault requires password to reopen."
-    - "Open explicit .naivl file or default vault path."
-    - "Show busy/status states and clear passwords/data on lock."
+    - 'Create open vault and password-protected vault, then land unlocked.'
+    - 'Password-protected vault requires password to reopen.'
+    - 'Open explicit .naivl file or default vault path.'
+    - 'Show busy/status states and clear passwords/data on lock.'
   gallery:
-    - "All Items and category pages share gallery component with thumbnail grid mode and full gallery mode."
-    - "Load paginated thumbnails from Rust in created-at ordering; support category filtering."
-    - "Grid must use @tanstack/react-virtual and mount only visible rows/items for large vaults."
-    - "Gallery mode shows large image preview plus horizontal thumbnail strip, virtualized when useful."
-    - "Support loading, empty, no-match states; single select in gallery mode; multi-select in grid mode."
-    - "Keyboard shortcuts: Cmd/Ctrl+A, Cmd/Ctrl+C, Cmd/Ctrl+Backspace or platform delete, left/right arrows."
-    - "Context menu supports copy, add to category, and delete."
-    - "Copy writes full-size image to OS clipboard and shows temporary Copied full-size image overlay."
-    - "Delete clears stale selection/cache and refreshes visible data."
-    - "Assign category updates thumbnail/category state and inspector state."
+    - 'All Items and category pages share gallery component with thumbnail grid mode and full gallery mode.'
+    - 'Load paginated thumbnails from Rust in created-at ordering; support category filtering.'
+    - 'Grid must use @tanstack/react-virtual and mount only visible rows/items for large vaults.'
+    - 'Gallery mode shows large image preview plus horizontal thumbnail strip, virtualized when useful.'
+    - 'Support loading, empty, no-match states; single select in gallery mode; multi-select in grid mode.'
+    - 'Keyboard shortcuts: Cmd/Ctrl+A, Cmd/Ctrl+C, Cmd/Ctrl+Backspace or platform delete, left/right arrows.'
+    - 'Context menu supports copy, add to category, and delete.'
+    - 'Copy writes full-size image to OS clipboard and shows temporary Copied full-size image overlay.'
+    - 'Delete clears stale selection/cache and refreshes visible data.'
+    - 'Assign category updates thumbnail/category state and inspector state.'
   filters_sorting:
-    - "Sort newest first, oldest first, caption A-Z, caption Z-A."
-    - "Created within: any time, last 24 hours, 7 days, 30 days, 365 days."
-    - "Category mode: any, categorized only, uncategorized only, in selected any, in selected all."
-    - "Selected category set and one-action reset."
-    - "Filters work consistently for All Items, category galleries, and tag detail galleries."
+    - 'Sort newest first, oldest first, caption A-Z, caption Z-A.'
+    - 'Created within: any time, last 24 hours, 7 days, 30 days, 365 days.'
+    - 'Category mode: any, categorized only, uncategorized only, in selected any, in selected all.'
+    - 'Selected category set and one-action reset.'
+    - 'Filters work consistently for All Items, category galleries, and tag detail galleries.'
   import_ingest:
-    - "Single-image import accepts PNG, extracts NovelAI Comment or PNG description JSON, parses metadata, extracts created timestamp from EXIF/TIFF or filesystem fallback, previews metadata, and saves thumbnail/full image."
-    - "Preview shows prompt, negative prompt, seed, steps, width, height, sampler, and CFG scale when present."
-    - "PNG without metadata cannot be saved and shows a clear missing metadata state."
-    - "Bulk ingest creates temporary UPLOAD IMAGES HERE folder, opens it in OS file manager, recursively scans png/jpg/jpeg/webp/gif/bmp/tiff/heic/heif, and sorts by path."
-    - "Bulk table shows preview, relative name, metadata status, and prompt preview."
-    - "Bulk category bar supports select all, clear all, individual chips; ingest only valid metadata files; progress increments per attempted valid image."
-    - "Bulk assigns selected categories to each imported image and cleans temp folder on completion/leaving."
+    - 'Single-image import accepts PNG, extracts NovelAI Comment or PNG description JSON, parses metadata, extracts created timestamp from EXIF/TIFF or filesystem fallback, previews metadata, and saves thumbnail/full image.'
+    - 'Preview shows prompt, negative prompt, seed, steps, width, height, sampler, and CFG scale when present.'
+    - 'PNG without metadata cannot be saved and shows a clear missing metadata state.'
+    - 'Bulk ingest creates temporary UPLOAD IMAGES HERE folder, opens it in OS file manager, recursively scans png/jpg/jpeg/webp/gif/bmp/tiff/heic/heif, and sorts by path.'
+    - 'Bulk table shows preview, relative name, metadata status, and prompt preview.'
+    - 'Bulk category bar supports select all, clear all, individual chips; ingest only valid metadata files; progress increments per attempted valid image.'
+    - 'Bulk assigns selected categories to each imported image and cleans temp folder on completion/leaving.'
   tags_categories_inspector:
-    - "Tags sidebar groups captions by type with labels: generic -> Generic Tags, chara -> Character Tags, default -> Capitalized type + Tags."
-    - "Tags search is case-insensitive; show image counts; auto-select first valid tag; toggle sidebar; resync reloads captions/thumbnails."
-    - "Tag detail supports thumbnail/gallery modes, filters, inspector, copy, delete, and assign category."
-    - "Manage Categories supports trimmed non-empty add form, title/id list, confirmation delete, status/busy feedback, and delete removes assignments but not images."
-    - "New/deleted categories propagate to sidebar, filters, context menus, inspector controls, and bulk ingest chips."
-    - "Inspector shows created timestamp/relative time, generic/chara captions, category assignments/controls with pending state, and NovelAI prompt/negative prompt or empty state."
-    - "Inspector opens from All Items, category gallery, and tag detail; follows selection; clears when selection is deleted; parses full-size metadata on demand when needed."
+    - 'Tags sidebar groups captions by type with labels: generic -> Generic Tags, chara -> Character Tags, default -> Capitalized type + Tags.'
+    - 'Tags search is case-insensitive; show image counts; auto-select first valid tag; toggle sidebar; resync reloads captions/thumbnails.'
+    - 'Tag detail supports thumbnail/gallery modes, filters, inspector, copy, delete, and assign category.'
+    - 'Manage Categories supports trimmed non-empty add form, title/id list, confirmation delete, status/busy feedback, and delete removes assignments but not images.'
+    - 'New/deleted categories propagate to sidebar, filters, context menus, inspector controls, and bulk ingest chips.'
+    - 'Inspector shows created timestamp/relative time, generic/chara captions, category assignments/controls with pending state, and NovelAI prompt/negative prompt or empty state.'
+    - 'Inspector opens from All Items, category gallery, and tag detail; follows selection; clears when selection is deleted; parses full-size metadata on demand when needed.'
   metadata_settings_design:
-    - "TypeScript NovelAI metadata model preserves Swift fields: basic generation params, reference/director refs, V4 prompts, sampler config, ControlNet, LoRA, advanced settings, stream/version fields, uc, request type, signed hash, and extra passthrough fields."
-    - "JSON keys match NovelAI snake_case fields; parser tolerates unknown/partial metadata; V4 base/character captions remain Rust-compatible."
-    - "Settings shows vault file location/name, unlocked/locked status, lock mode open/password protected, and Lock Vault action."
-    - "Design preserves split sidebar/detail layout, two gallery modes, core screen set/task flow, dense work-focused UI, shadcn controls, Tailwind, lucide icons, keyboard and pointer workflows, and no bad toolbar wrapping."
-    - "Explicit non-goals: Swift-only AppKit details, macOS 26 Liquid Glass conditionals, Fast Metadata Path toggle, extra runtime image prefetch/cache tuning beyond correctness/basic responsiveness, and information architecture redesign."
+    - 'TypeScript NovelAI metadata model preserves Swift fields: basic generation params, reference/director refs, V4 prompts, sampler config, ControlNet, LoRA, advanced settings, stream/version fields, uc, request type, signed hash, and extra passthrough fields.'
+    - 'JSON keys match NovelAI snake_case fields; parser tolerates unknown/partial metadata; V4 base/character captions remain Rust-compatible.'
+    - 'Settings shows vault file location/name, unlocked/locked status, lock mode open/password protected, and Lock Vault action.'
+    - 'Design preserves split sidebar/detail layout, two gallery modes, core screen set/task flow, dense work-focused UI, shadcn controls, Tailwind, lucide icons, keyboard and pointer workflows, and no bad toolbar wrapping.'
+    - 'Explicit non-goals: Swift-only AppKit details, macOS 26 Liquid Glass conditionals, Fast Metadata Path toggle, extra runtime image prefetch/cache tuning beyond correctness/basic responsiveness, and information architecture redesign.'
 
 active_task: null
 
@@ -180,1143 +180,1143 @@ tasks:
     assignee: Scout
     status: done
     reasoning_hint: medium
-    objective: "Map the current repo implementation state against the supplied Electron rewrite port plan."
+    objective: 'Map the current repo implementation state against the supplied Electron rewrite port plan.'
     inputs:
-      - "docs/goals/electron-rewrite-port/goal.md"
-      - "state.yaml acceptance_register"
-      - "User-provided source map and acceptance criteria"
-      - "Current repository files"
+      - 'docs/goals/electron-rewrite-port/goal.md'
+      - 'state.yaml acceptance_register'
+      - 'User-provided source map and acceptance criteria'
+      - 'Current repository files'
     constraints:
-      - "Read-only."
-      - "Do not edit implementation files or goal control files."
-      - "Do not generate assets or run destructive commands."
-      - "Return compact evidence with file paths and current gaps."
+      - 'Read-only.'
+      - 'Do not edit implementation files or goal control files.'
+      - 'Do not generate assets or run destructive commands.'
+      - 'Return compact evidence with file paths and current gaps.'
     expected_output:
-      - "Current Electron/Rust project structure and package commands."
-      - "Acceptance register coverage table: implemented, partial, missing, unknown, or blocked for each domain."
-      - "Existing implementation status for main/preload, renderer routes, Rust bridge, gallery, import, tags, categories, inspector, settings, tests, and performance harness."
-      - "Verification commands discovered."
-      - "Immediate blockers or missing dependencies."
-      - "Candidate Worker slices with likely file ownership boundaries."
+      - 'Current Electron/Rust project structure and package commands.'
+      - 'Acceptance register coverage table: implemented, partial, missing, unknown, or blocked for each domain.'
+      - 'Existing implementation status for main/preload, renderer routes, Rust bridge, gallery, import, tags, categories, inspector, settings, tests, and performance harness.'
+      - 'Verification commands discovered.'
+      - 'Immediate blockers or missing dependencies.'
+      - 'Candidate Worker slices with likely file ownership boundaries.'
     receipt:
       result: done
-      summary: "Repo is an early Electron scaffold with package/build commands present, but no Rust/native bridge, typed NaiVault preload API, feature routes, domain workflows, tests, or performance harness beyond the T004 follow-up work."
+      summary: 'Repo is an early Electron scaffold with package/build commands present, but no Rust/native bridge, typed NaiVault preload API, feature routes, domain workflows, tests, or performance harness beyond the T004 follow-up work.'
       evidence:
-        - "notes/T001-receipt.md"
-        - "package.json has lint/typecheck/build scripts."
-        - "src/main/index.ts and src/preload/index.ts were starter scaffold before T004."
-        - "No Rust files, e2e, perf, or bench directories were found in the Electron rewrite."
+        - 'notes/T001-receipt.md'
+        - 'package.json has lint/typecheck/build scripts.'
+        - 'src/main/index.ts and src/preload/index.ts were starter scaffold before T004.'
+        - 'No Rust files, e2e, perf, or bench directories were found in the Electron rewrite.'
 
   - id: T002
     type: scout
     assignee: Scout
     status: done
     reasoning_hint: medium
-    objective: "Trace Swift source behavior and Rust store contracts that must be preserved in Electron."
+    objective: 'Trace Swift source behavior and Rust store contracts that must be preserved in Electron.'
     inputs:
-      - "state.yaml acceptance_register.source_map"
-      - "state.yaml acceptance_register.routes_shell"
-      - "state.yaml acceptance_register.gallery"
-      - "state.yaml acceptance_register.import_ingest"
-      - "state.yaml acceptance_register.tags_categories_inspector"
-      - "state.yaml acceptance_register.metadata_settings_design"
-      - "NaiVaultSwift/NaiVault/Views/Splash"
-      - "NaiVaultSwift/NaiVault/Views/Unlocked"
-      - "NaiVaultSwift/NaiVault/Models/NovelAICommentMetadata.swift"
-      - "NaiVaultSwift/NaiVault/Views/Shared/ImageImportSupport.swift"
-      - "NaiVaultSwift/NaiVault/NaiVaultActor.swift"
-      - "NaiVaultSwift/naivault_store_core/src"
+      - 'state.yaml acceptance_register.source_map'
+      - 'state.yaml acceptance_register.routes_shell'
+      - 'state.yaml acceptance_register.gallery'
+      - 'state.yaml acceptance_register.import_ingest'
+      - 'state.yaml acceptance_register.tags_categories_inspector'
+      - 'state.yaml acceptance_register.metadata_settings_design'
+      - 'NaiVaultSwift/NaiVault/Views/Splash'
+      - 'NaiVaultSwift/NaiVault/Views/Unlocked'
+      - 'NaiVaultSwift/NaiVault/Models/NovelAICommentMetadata.swift'
+      - 'NaiVaultSwift/NaiVault/Views/Shared/ImageImportSupport.swift'
+      - 'NaiVaultSwift/NaiVault/NaiVaultActor.swift'
+      - 'NaiVaultSwift/naivault_store_core/src'
     constraints:
-      - "Read-only."
-      - "Focus on behavior, data contracts, edge cases, and test fixture needs."
-      - "Do not propose a full implementation plan; return evidence receipts."
+      - 'Read-only.'
+      - 'Focus on behavior, data contracts, edge cases, and test fixture needs.'
+      - 'Do not propose a full implementation plan; return evidence receipts.'
     expected_output:
-      - "Swift feature parity map by workflow."
-      - "Rust API/schema/migration compatibility notes."
-      - "Metadata parsing and caption extraction facts."
-      - "Every Swift behavior or edge case not yet represented in acceptance_register."
-      - "Compatibility fixture and benchmark needs."
+      - 'Swift feature parity map by workflow.'
+      - 'Rust API/schema/migration compatibility notes.'
+      - 'Metadata parsing and caption extraction facts.'
+      - 'Every Swift behavior or edge case not yet represented in acceptance_register.'
+      - 'Compatibility fixture and benchmark needs.'
     receipt:
       result: done
-      summary: "Swift/Rust trace mapped workflow parity and key edge cases: close clears sensitive state, default Documents vault path, local gallery/tag/category behavior, metadata extraction, bulk ingest temp folder lifecycle, and reduced Rust caption indexing."
+      summary: 'Swift/Rust trace mapped workflow parity and key edge cases: close clears sensitive state, default Documents vault path, local gallery/tag/category behavior, metadata extraction, bulk ingest temp folder lifecycle, and reduced Rust caption indexing.'
       evidence:
-        - "notes/T002-receipt.md"
-        - "NaiVaultSwift/NaiVault/Views/Splash/VaultStore.swift"
-        - "NaiVaultSwift/NaiVault/Views/Unlocked/ImageGalleryView.swift"
-        - "NaiVaultSwift/NaiVault/Views/Shared/ImageImportSupport.swift"
-        - "NaiVaultSwift/naivault_store_core/src"
+        - 'notes/T002-receipt.md'
+        - 'NaiVaultSwift/NaiVault/Views/Splash/VaultStore.swift'
+        - 'NaiVaultSwift/NaiVault/Views/Unlocked/ImageGalleryView.swift'
+        - 'NaiVaultSwift/NaiVault/Views/Shared/ImageImportSupport.swift'
+        - 'NaiVaultSwift/naivault_store_core/src'
 
   - id: T003
     type: judge
     assignee: Judge
     status: done
     reasoning_hint: high
-    objective: "Validate the supplied plan against Scout evidence and choose the first safe implementation phase."
+    objective: 'Validate the supplied plan against Scout evidence and choose the first safe implementation phase.'
     inputs:
-      - "T001 receipt"
-      - "T002 receipt"
-      - "docs/goals/electron-rewrite-port/goal.md"
-      - "state.yaml acceptance_register"
+      - 'T001 receipt'
+      - 'T002 receipt'
+      - 'docs/goals/electron-rewrite-port/goal.md'
+      - 'state.yaml acceptance_register'
     constraints:
-      - "Read-only."
+      - 'Read-only.'
       - "Preserve the user's suggested implementation order unless evidence shows a safer adjustment."
-      - "Choose the largest safe useful phase with explicit file ownership and verification."
+      - 'Choose the largest safe useful phase with explicit file ownership and verification.'
     expected_output:
-      - "Decision: approved, revise, or blocked."
-      - "First Worker objective."
-      - "allowed_files for the first Worker."
-      - "verify commands for the first Worker."
-      - "stop_if conditions."
-      - "Acceptance domains covered by the Worker and domains explicitly deferred."
-      - "Recommended next queued tasks or parallel-safe boundaries."
+      - 'Decision: approved, revise, or blocked.'
+      - 'First Worker objective.'
+      - 'allowed_files for the first Worker.'
+      - 'verify commands for the first Worker.'
+      - 'stop_if conditions.'
+      - 'Acceptance domains covered by the Worker and domains explicitly deferred.'
+      - 'Recommended next queued tasks or parallel-safe boundaries.'
     receipt:
       result: done
       decision: approve_next
-      summary: "Approved a revised first write slice: establish typed Electron main/preload boundary and contract tests before native Rust or renderer work."
+      summary: 'Approved a revised first write slice: establish typed Electron main/preload boundary and contract tests before native Rust or renderer work.'
       evidence:
-        - "notes/T003-receipt.md"
-        - "T001 showed no window.naivault or Rust bridge."
-        - "T002 showed session/error/metadata contracts that the boundary must preserve."
+        - 'notes/T003-receipt.md'
+        - 'T001 showed no window.naivault or Rust bridge.'
+        - 'T002 showed session/error/metadata contracts that the boundary must preserve.'
 
   - id: T004
     type: worker
     assignee: Worker
     status: done
     reasoning_hint: medium
-    objective: "Implement the typed Electron main/preload boundary foundation: define shared NaiVault API/types/errors, expose typed window.naivault from preload, register main IPC/session lifecycle handlers behind a VaultBackend interface with normalized not_implemented/closed_session errors, and add main/preload contract tests. Do not implement renderer workflows or Rust/native binding in this phase."
+    objective: 'Implement the typed Electron main/preload boundary foundation: define shared NaiVault API/types/errors, expose typed window.naivault from preload, register main IPC/session lifecycle handlers behind a VaultBackend interface with normalized not_implemented/closed_session errors, and add main/preload contract tests. Do not implement renderer workflows or Rust/native binding in this phase.'
     inputs:
-      - "T003 Judge receipt"
-      - "state.yaml acceptance_register"
+      - 'T003 Judge receipt'
+      - 'state.yaml acceptance_register'
     allowed_files:
-      - "src/main/index.ts"
-      - "src/main/naivault/**/*.ts"
-      - "src/main/naivault/backend.ts"
-      - "src/main/naivault/ipc.ts"
-      - "src/main/naivault/session.ts"
-      - "src/preload/index.ts"
-      - "src/preload/index.d.ts"
-      - "src/shared/**/*.ts"
-      - "src/shared/errors.ts"
-      - "src/shared/index.ts"
-      - "src/shared/types.ts"
-      - "tests/main/**/*.test.ts"
-      - "tests/main/ipc.test.ts"
-      - "tests/preload/**/*.test.ts"
-      - "tests/preload/api.test.ts"
-      - "vitest.config.ts"
-      - "package.json"
-      - "pnpm-lock.yaml"
-      - "tsconfig.json"
-      - "tsconfig.node.json"
-      - "tsconfig.web.json"
-      - "tsconfig*.json"
+      - 'src/main/index.ts'
+      - 'src/main/naivault/**/*.ts'
+      - 'src/main/naivault/backend.ts'
+      - 'src/main/naivault/ipc.ts'
+      - 'src/main/naivault/session.ts'
+      - 'src/preload/index.ts'
+      - 'src/preload/index.d.ts'
+      - 'src/shared/**/*.ts'
+      - 'src/shared/errors.ts'
+      - 'src/shared/index.ts'
+      - 'src/shared/types.ts'
+      - 'tests/main/**/*.test.ts'
+      - 'tests/main/ipc.test.ts'
+      - 'tests/preload/**/*.test.ts'
+      - 'tests/preload/api.test.ts'
+      - 'vitest.config.ts'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'tsconfig.json'
+      - 'tsconfig.node.json'
+      - 'tsconfig.web.json'
+      - 'tsconfig*.json'
     verify:
-      - "pnpm typecheck"
-      - "pnpm lint"
-      - "pnpm build"
-      - "pnpm exec vitest run tests/main tests/preload"
+      - 'pnpm typecheck'
+      - 'pnpm lint'
+      - 'pnpm build'
+      - 'pnpm exec vitest run tests/main tests/preload'
     stop_if:
-      - "Need files outside allowed_files."
-      - "Need files outside allowed_files, including src/renderer/**, native/**, or NaiVaultSwift/**."
-      - "Need to choose or install a native Rust binding strategy to complete the slice."
-      - "API shape conflicts with acceptance_register architecture/rust_store or T002 Swift behavior evidence."
-      - "Cannot keep filesystem/native access restricted to main/preload."
-      - "Verification fails twice for the same underlying cause."
-      - "Changes would break existing vault compatibility or privileged boundary constraints."
+      - 'Need files outside allowed_files.'
+      - 'Need files outside allowed_files, including src/renderer/**, native/**, or NaiVaultSwift/**.'
+      - 'Need to choose or install a native Rust binding strategy to complete the slice.'
+      - 'API shape conflicts with acceptance_register architecture/rust_store or T002 Swift behavior evidence.'
+      - 'Cannot keep filesystem/native access restricted to main/preload.'
+      - 'Verification fails twice for the same underlying cause.'
+      - 'Changes would break existing vault compatibility or privileged boundary constraints.'
     receipt:
       result: done
-      summary: "Implemented shared NaiVault contracts/errors/channels, typed preload window.naivault, main IPC/session service behind VaultBackend placeholder, and main/preload contract tests; PM unblocked global lint."
+      summary: 'Implemented shared NaiVault contracts/errors/channels, typed preload window.naivault, main IPC/session service behind VaultBackend placeholder, and main/preload contract tests; PM unblocked global lint.'
       changed_files:
-        - "package.json"
-        - "pnpm-lock.yaml"
-        - "src/main/index.ts"
-        - "src/main/naivault/backend.ts"
-        - "src/main/naivault/ipc.ts"
-        - "src/main/naivault/session.ts"
-        - "src/preload/index.ts"
-        - "src/preload/index.d.ts"
-        - "src/shared/errors.ts"
-        - "src/shared/index.ts"
-        - "src/shared/types.ts"
-        - "tests/main/ipc.test.ts"
-        - "tests/preload/api.test.ts"
-        - "tsconfig.json"
-        - "tsconfig.node.json"
-        - "tsconfig.web.json"
-        - "vitest.config.ts"
+        - 'package.json'
+        - 'pnpm-lock.yaml'
+        - 'src/main/index.ts'
+        - 'src/main/naivault/backend.ts'
+        - 'src/main/naivault/ipc.ts'
+        - 'src/main/naivault/session.ts'
+        - 'src/preload/index.ts'
+        - 'src/preload/index.d.ts'
+        - 'src/shared/errors.ts'
+        - 'src/shared/index.ts'
+        - 'src/shared/types.ts'
+        - 'tests/main/ipc.test.ts'
+        - 'tests/preload/api.test.ts'
+        - 'tsconfig.json'
+        - 'tsconfig.node.json'
+        - 'tsconfig.web.json'
+        - 'vitest.config.ts'
       commands:
-        - cmd: "pnpm typecheck"
+        - cmd: 'pnpm typecheck'
           status: pass
-        - cmd: "pnpm lint"
+        - cmd: 'pnpm lint'
           status: pass
-        - cmd: "pnpm build"
+        - cmd: 'pnpm build'
           status: pass
-        - cmd: "pnpm exec vitest run tests/main tests/preload"
+        - cmd: 'pnpm exec vitest run tests/main tests/preload'
           status: pass
       evidence:
-        - "notes/T004-receipt.md"
-        - "PM lint unblocker touched eslint.config.mjs and src/renderer/src/lib/utils.ts outside Worker-owned files."
+        - 'notes/T004-receipt.md'
+        - 'PM lint unblocker touched eslint.config.mjs and src/renderer/src/lib/utils.ts outside Worker-owned files.'
 
   - id: T005
     type: worker
     assignee: Worker
     status: done
     reasoning_hint: medium
-    objective: "Implement the Electron native VaultBackend vertical slice using a Node-native N-API wrapper around the existing Rust store: create/open/close, thumbnail page/category thumbnail load, captions/categories, full image load, image insert/delete, category add/delete/assign; extend shared/preload contracts only for these store methods; add Rust and main/preload tests using temp vaults. No renderer UI work."
+    objective: 'Implement the Electron native VaultBackend vertical slice using a Node-native N-API wrapper around the existing Rust store: create/open/close, thumbnail page/category thumbnail load, captions/categories, full image load, image insert/delete, category add/delete/assign; extend shared/preload contracts only for these store methods; add Rust and main/preload tests using temp vaults. No renderer UI work.'
     inputs:
-      - "state.yaml acceptance_register.architecture"
-      - "state.yaml acceptance_register.rust_store"
-      - "state.yaml acceptance_register.testing"
-      - "T003 or latest phase Judge receipt"
+      - 'state.yaml acceptance_register.architecture'
+      - 'state.yaml acceptance_register.rust_store'
+      - 'state.yaml acceptance_register.testing'
+      - 'T003 or latest phase Judge receipt'
     allowed_files:
-      - "native/naivault-node/**"
-      - "src/main/naivault/**/*.ts"
-      - "src/main/naivault/backend.ts"
-      - "src/main/naivault/ipc.ts"
-      - "src/main/naivault/session.ts"
-      - "src/main/index.ts"
-      - "src/preload/index.ts"
-      - "src/preload/index.d.ts"
-      - "src/shared/**/*.ts"
-      - "src/shared/types.ts"
-      - "tests/main/**/*.test.ts"
-      - "tests/main/ipc.test.ts"
-      - "tests/main/native-backend.test.ts"
-      - "tests/preload/**/*.test.ts"
-      - "tests/preload/api.test.ts"
-      - "tests/fixtures/**"
-      - "tests/fixtures/swift-vault-fixture-requirement.md"
-      - "package.json"
-      - "pnpm-lock.yaml"
-      - "tsconfig.json"
-      - "tsconfig.node.json"
-      - "tsconfig.web.json"
-      - "tsconfig*.json"
-      - "vitest.config.ts"
+      - 'native/naivault-node/**'
+      - 'src/main/naivault/**/*.ts'
+      - 'src/main/naivault/backend.ts'
+      - 'src/main/naivault/ipc.ts'
+      - 'src/main/naivault/session.ts'
+      - 'src/main/index.ts'
+      - 'src/preload/index.ts'
+      - 'src/preload/index.d.ts'
+      - 'src/shared/**/*.ts'
+      - 'src/shared/types.ts'
+      - 'tests/main/**/*.test.ts'
+      - 'tests/main/ipc.test.ts'
+      - 'tests/main/native-backend.test.ts'
+      - 'tests/preload/**/*.test.ts'
+      - 'tests/preload/api.test.ts'
+      - 'tests/fixtures/**'
+      - 'tests/fixtures/swift-vault-fixture-requirement.md'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'tsconfig.json'
+      - 'tsconfig.node.json'
+      - 'tsconfig.web.json'
+      - 'tsconfig*.json'
+      - 'vitest.config.ts'
     verify:
-      - "pnpm typecheck"
-      - "pnpm lint"
-      - "pnpm build"
-      - "cargo test --manifest-path native/naivault-node/Cargo.toml"
-      - "pnpm exec napi build --manifest-path native/naivault-node/Cargo.toml --platform --release"
-      - "pnpm exec vitest run tests/main tests/preload"
+      - 'pnpm typecheck'
+      - 'pnpm lint'
+      - 'pnpm build'
+      - 'cargo test --manifest-path native/naivault-node/Cargo.toml'
+      - 'pnpm exec napi build --manifest-path native/naivault-node/Cargo.toml --platform --release'
+      - 'pnpm exec vitest run tests/main tests/preload'
     stop_if:
-      - "Need files outside allowed_files."
-      - "Need to edit NaiVaultSwift/** or src/renderer/**."
-      - "Existing Rust store cannot be consumed through public APIs without source changes."
-      - "N-API/native binding cannot be built reproducibly through repo-local package scripts."
-      - "Stable error mapping for wrong_password, missing_password, unexpected_password, missing_file, invalid_vault, and closed_session is ambiguous."
-      - "Binary thumbnail/full-image transport would require base64 for large payloads."
-      - "Swift-created vault compatibility fixture cannot be defined or deferred with explicit evidence."
-      - "Verification fails twice for the same underlying cause."
+      - 'Need files outside allowed_files.'
+      - 'Need to edit NaiVaultSwift/** or src/renderer/**.'
+      - 'Existing Rust store cannot be consumed through public APIs without source changes.'
+      - 'N-API/native binding cannot be built reproducibly through repo-local package scripts.'
+      - 'Stable error mapping for wrong_password, missing_password, unexpected_password, missing_file, invalid_vault, and closed_session is ambiguous.'
+      - 'Binary thumbnail/full-image transport would require base64 for large payloads.'
+      - 'Swift-created vault compatibility fixture cannot be defined or deferred with explicit evidence.'
+      - 'Verification fails twice for the same underlying cause.'
     receipt:
       result: done
-      summary: "Implemented standalone native/naivault-node N-API store port, wired NativeVaultBackend through main IPC/session/preload contracts, added binary Uint8Array insert/load paths and category/image operations, and covered temp-vault Rust plus main/preload tests."
+      summary: 'Implemented standalone native/naivault-node N-API store port, wired NativeVaultBackend through main IPC/session/preload contracts, added binary Uint8Array insert/load paths and category/image operations, and covered temp-vault Rust plus main/preload tests.'
       changed_files:
-        - "native/naivault-node/Cargo.lock"
-        - "native/naivault-node/Cargo.toml"
-        - "native/naivault-node/index.d.ts"
-        - "native/naivault-node/index.js"
-        - "native/naivault-node/package.json"
-        - "native/naivault-node/src/crypto.rs"
-        - "native/naivault-node/src/error.rs"
-        - "native/naivault-node/src/lib.rs"
-        - "native/naivault-node/src/metadata.rs"
-        - "native/naivault-node/src/schema.rs"
-        - "native/naivault-node/src/store.rs"
-        - "package.json"
-        - "pnpm-lock.yaml"
-        - "src/main/index.ts"
-        - "src/main/naivault/backend.ts"
-        - "src/main/naivault/ipc.ts"
-        - "src/main/naivault/session.ts"
-        - "src/preload/index.ts"
-        - "src/shared/types.ts"
-        - "tests/fixtures/swift-vault-fixture-requirement.md"
-        - "tests/main/ipc.test.ts"
-        - "tests/main/native-backend.test.ts"
-        - "tests/preload/api.test.ts"
+        - 'native/naivault-node/Cargo.lock'
+        - 'native/naivault-node/Cargo.toml'
+        - 'native/naivault-node/index.d.ts'
+        - 'native/naivault-node/index.js'
+        - 'native/naivault-node/package.json'
+        - 'native/naivault-node/src/crypto.rs'
+        - 'native/naivault-node/src/error.rs'
+        - 'native/naivault-node/src/lib.rs'
+        - 'native/naivault-node/src/metadata.rs'
+        - 'native/naivault-node/src/schema.rs'
+        - 'native/naivault-node/src/store.rs'
+        - 'package.json'
+        - 'pnpm-lock.yaml'
+        - 'src/main/index.ts'
+        - 'src/main/naivault/backend.ts'
+        - 'src/main/naivault/ipc.ts'
+        - 'src/main/naivault/session.ts'
+        - 'src/preload/index.ts'
+        - 'src/shared/types.ts'
+        - 'tests/fixtures/swift-vault-fixture-requirement.md'
+        - 'tests/main/ipc.test.ts'
+        - 'tests/main/native-backend.test.ts'
+        - 'tests/preload/api.test.ts'
       commands:
-        - cmd: "pnpm typecheck"
+        - cmd: 'pnpm typecheck'
           status: pass
-        - cmd: "pnpm lint"
+        - cmd: 'pnpm lint'
           status: pass
-        - cmd: "cargo test --manifest-path native/naivault-node/Cargo.toml"
+        - cmd: 'cargo test --manifest-path native/naivault-node/Cargo.toml'
           status: pass
-        - cmd: "pnpm exec napi build --manifest-path native/naivault-node/Cargo.toml --platform --release"
+        - cmd: 'pnpm exec napi build --manifest-path native/naivault-node/Cargo.toml --platform --release'
           status: pass
-        - cmd: "pnpm exec vitest run tests/main tests/preload"
+        - cmd: 'pnpm exec vitest run tests/main tests/preload'
           status: pass
-        - cmd: "pnpm build"
+        - cmd: 'pnpm build'
           status: pass
       evidence:
-        - "notes/T005-receipt.md"
-        - "Vitest native-backend tests require the N-API artifact to be built first."
-        - "PM gitignore fix touched .gitignore outside Worker-owned files."
+        - 'notes/T005-receipt.md'
+        - 'Vitest native-backend tests require the N-API artifact to be built first.'
+        - 'PM gitignore fix touched .gitignore outside Worker-owned files.'
 
   - id: T006
     type: worker
     assignee: Worker
     status: done
     reasoning_hint: medium
-    objective: "Implement the locked/unlocked React Router shell, renderer session state, split sidebar, settings lock flow, and category sidebar loading against the existing window.naivault contract without changing main/native/shared contracts unless absolutely necessary."
+    objective: 'Implement the locked/unlocked React Router shell, renderer session state, split sidebar, settings lock flow, and category sidebar loading against the existing window.naivault contract without changing main/native/shared contracts unless absolutely necessary.'
     inputs:
-      - "state.yaml acceptance_register.architecture"
-      - "state.yaml acceptance_register.routes_shell"
-      - "state.yaml acceptance_register.create_open_lock"
-      - "state.yaml acceptance_register.metadata_settings_design"
-      - "state.yaml rules.ui_worker_shadcn_policy"
-      - "Repo shadcn skill: /Users/ramaadi/WorkProjects/naivault/.agents/skills/shadcn/SKILL.md"
-      - "Latest main/preload API contract receipt"
+      - 'state.yaml acceptance_register.architecture'
+      - 'state.yaml acceptance_register.routes_shell'
+      - 'state.yaml acceptance_register.create_open_lock'
+      - 'state.yaml acceptance_register.metadata_settings_design'
+      - 'state.yaml rules.ui_worker_shadcn_policy'
+      - 'Repo shadcn skill: /Users/ramaadi/WorkProjects/naivault/.agents/skills/shadcn/SKILL.md'
+      - 'Latest main/preload API contract receipt'
     allowed_files:
-      - "src/renderer/src/**"
-      - "src/renderer/index.html"
-      - "components.json"
-      - "src/renderer/src/components/ui/**"
-      - "src/renderer/src/App.tsx"
-      - "src/renderer/src/assets/main.css"
-      - "src/renderer/src/components/ui/badge.tsx"
-      - "src/renderer/src/components/ui/button.tsx"
-      - "src/renderer/src/components/ui/card.tsx"
-      - "src/renderer/src/components/ui/dialog.tsx"
-      - "src/renderer/src/components/ui/empty.tsx"
-      - "src/renderer/src/components/ui/field.tsx"
-      - "src/renderer/src/components/ui/input.tsx"
-      - "src/renderer/src/components/ui/label.tsx"
-      - "src/renderer/src/components/ui/separator.tsx"
-      - "src/renderer/src/components/ui/sheet.tsx"
-      - "src/renderer/src/components/ui/sidebar.tsx"
-      - "src/renderer/src/components/ui/skeleton.tsx"
-      - "src/renderer/src/components/ui/tooltip.tsx"
-      - "src/renderer/src/hooks/use-mobile.ts"
-      - "src/renderer/src/lib/session-utils.ts"
-      - "src/renderer/src/lib/utils.ts"
-      - "src/renderer/src/assets/main.css"
-      - "src/renderer/src/assets/base.css"
-      - "src/renderer/src/routes/locked.tsx"
-      - "src/renderer/src/routes/placeholders.tsx"
-      - "src/renderer/src/routes/session.tsx"
-      - "src/renderer/src/routes/settings.tsx"
-      - "src/renderer/src/routes/shell.tsx"
-      - "tests/renderer/**"
-      - "vitest.config.ts"
-      - "package.json"
-      - "pnpm-lock.yaml"
+      - 'src/renderer/src/**'
+      - 'src/renderer/index.html'
+      - 'components.json'
+      - 'src/renderer/src/components/ui/**'
+      - 'src/renderer/src/App.tsx'
+      - 'src/renderer/src/assets/main.css'
+      - 'src/renderer/src/components/ui/badge.tsx'
+      - 'src/renderer/src/components/ui/button.tsx'
+      - 'src/renderer/src/components/ui/card.tsx'
+      - 'src/renderer/src/components/ui/dialog.tsx'
+      - 'src/renderer/src/components/ui/empty.tsx'
+      - 'src/renderer/src/components/ui/field.tsx'
+      - 'src/renderer/src/components/ui/input.tsx'
+      - 'src/renderer/src/components/ui/label.tsx'
+      - 'src/renderer/src/components/ui/separator.tsx'
+      - 'src/renderer/src/components/ui/sheet.tsx'
+      - 'src/renderer/src/components/ui/sidebar.tsx'
+      - 'src/renderer/src/components/ui/skeleton.tsx'
+      - 'src/renderer/src/components/ui/tooltip.tsx'
+      - 'src/renderer/src/hooks/use-mobile.ts'
+      - 'src/renderer/src/lib/session-utils.ts'
+      - 'src/renderer/src/lib/utils.ts'
+      - 'src/renderer/src/assets/main.css'
+      - 'src/renderer/src/assets/base.css'
+      - 'src/renderer/src/routes/locked.tsx'
+      - 'src/renderer/src/routes/placeholders.tsx'
+      - 'src/renderer/src/routes/session.tsx'
+      - 'src/renderer/src/routes/settings.tsx'
+      - 'src/renderer/src/routes/shell.tsx'
+      - 'tests/renderer/**'
+      - 'vitest.config.ts'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
     verify:
-      - "pnpm typecheck"
-      - "pnpm lint"
-      - "pnpm build"
-      - "pnpm test:main-preload"
+      - 'pnpm typecheck'
+      - 'pnpm lint'
+      - 'pnpm build'
+      - 'pnpm test:main-preload'
     stop_if:
-      - "Need files outside allowed_files."
-      - "Main/preload session contract is missing."
-      - "Route guard behavior is ambiguous."
-      - "Sensitive renderer state clearing cannot be verified."
-      - "Cannot use shadcn components/registry for the required UI surface without documenting an exception."
-      - "Need src/main/**, src/preload/**, src/shared/**, native/**, or NaiVaultSwift/** changes to complete shell behavior."
+      - 'Need files outside allowed_files.'
+      - 'Main/preload session contract is missing.'
+      - 'Route guard behavior is ambiguous.'
+      - 'Sensitive renderer state clearing cannot be verified.'
+      - 'Cannot use shadcn components/registry for the required UI surface without documenting an exception.'
+      - 'Need src/main/**, src/preload/**, src/shared/**, native/**, or NaiVaultSwift/** changes to complete shell behavior.'
     receipt:
       result: done
-      summary: "Implemented React Router locked/unlocked shell, session restore, guarded routes, shadcn sidebar, dynamic category loading, settings lock flow, and route placeholders."
+      summary: 'Implemented React Router locked/unlocked shell, session restore, guarded routes, shadcn sidebar, dynamic category loading, settings lock flow, and route placeholders.'
       changed_files:
-        - "package.json"
-        - "pnpm-lock.yaml"
-        - "src/renderer/src/App.tsx"
-        - "src/renderer/src/assets/main.css"
-        - "src/renderer/src/components/ui/badge.tsx"
-        - "src/renderer/src/components/ui/button.tsx"
-        - "src/renderer/src/components/ui/card.tsx"
-        - "src/renderer/src/components/ui/dialog.tsx"
-        - "src/renderer/src/components/ui/empty.tsx"
-        - "src/renderer/src/components/ui/field.tsx"
-        - "src/renderer/src/components/ui/input.tsx"
-        - "src/renderer/src/components/ui/label.tsx"
-        - "src/renderer/src/components/ui/separator.tsx"
-        - "src/renderer/src/components/ui/sheet.tsx"
-        - "src/renderer/src/components/ui/sidebar.tsx"
-        - "src/renderer/src/components/ui/skeleton.tsx"
-        - "src/renderer/src/components/ui/tooltip.tsx"
-        - "src/renderer/src/hooks/use-mobile.ts"
-        - "src/renderer/src/lib/session-utils.ts"
-        - "src/renderer/src/routes/locked.tsx"
-        - "src/renderer/src/routes/placeholders.tsx"
-        - "src/renderer/src/routes/session.tsx"
-        - "src/renderer/src/routes/settings.tsx"
-        - "src/renderer/src/routes/shell.tsx"
+        - 'package.json'
+        - 'pnpm-lock.yaml'
+        - 'src/renderer/src/App.tsx'
+        - 'src/renderer/src/assets/main.css'
+        - 'src/renderer/src/components/ui/badge.tsx'
+        - 'src/renderer/src/components/ui/button.tsx'
+        - 'src/renderer/src/components/ui/card.tsx'
+        - 'src/renderer/src/components/ui/dialog.tsx'
+        - 'src/renderer/src/components/ui/empty.tsx'
+        - 'src/renderer/src/components/ui/field.tsx'
+        - 'src/renderer/src/components/ui/input.tsx'
+        - 'src/renderer/src/components/ui/label.tsx'
+        - 'src/renderer/src/components/ui/separator.tsx'
+        - 'src/renderer/src/components/ui/sheet.tsx'
+        - 'src/renderer/src/components/ui/sidebar.tsx'
+        - 'src/renderer/src/components/ui/skeleton.tsx'
+        - 'src/renderer/src/components/ui/tooltip.tsx'
+        - 'src/renderer/src/hooks/use-mobile.ts'
+        - 'src/renderer/src/lib/session-utils.ts'
+        - 'src/renderer/src/routes/locked.tsx'
+        - 'src/renderer/src/routes/placeholders.tsx'
+        - 'src/renderer/src/routes/session.tsx'
+        - 'src/renderer/src/routes/settings.tsx'
+        - 'src/renderer/src/routes/shell.tsx'
       commands:
-        - cmd: "pnpm typecheck"
+        - cmd: 'pnpm typecheck'
           status: pass
-        - cmd: "pnpm lint"
+        - cmd: 'pnpm lint'
           status: pass
-        - cmd: "pnpm build"
+        - cmd: 'pnpm build'
           status: pass
-        - cmd: "pnpm test:main-preload"
+        - cmd: 'pnpm test:main-preload'
           status: pass
       evidence:
-        - "notes/T006-receipt.md"
-        - "Worker used shadcn docs/add workflow and installed shadcn UI components."
+        - 'notes/T006-receipt.md'
+        - 'Worker used shadcn docs/add workflow and installed shadcn UI components.'
 
   - id: T012
     type: worker
     assignee: Worker
     status: done
     reasoning_hint: medium
-    objective: "Make the native N-API bridge reproducible for clean checkout development, test, and packaging before UI shell work: add package scripts/build hooks so native artifacts are built before native-dependent tests/app startup, ensure Electron packaging includes/unpacks the .node output, and document/defer Swift fixture and Rust-copy risks explicitly."
+    objective: 'Make the native N-API bridge reproducible for clean checkout development, test, and packaging before UI shell work: add package scripts/build hooks so native artifacts are built before native-dependent tests/app startup, ensure Electron packaging includes/unpacks the .node output, and document/defer Swift fixture and Rust-copy risks explicitly.'
     inputs:
-      - "T005 receipt"
-      - "T011 after T005 receipt"
-      - "state.yaml acceptance_register.architecture"
-      - "state.yaml acceptance_register.rust_store"
-      - "state.yaml acceptance_register.testing"
+      - 'T005 receipt'
+      - 'T011 after T005 receipt'
+      - 'state.yaml acceptance_register.architecture'
+      - 'state.yaml acceptance_register.rust_store'
+      - 'state.yaml acceptance_register.testing'
     allowed_files:
-      - "package.json"
-      - "pnpm-lock.yaml"
-      - "native/naivault-node/package.json"
-      - "native/naivault-node/index.js"
-      - "native/naivault-node/index.d.ts"
-      - "src/main/naivault/backend.ts"
-      - "electron-builder.yml"
-      - "electron.vite.config.ts"
-      - "vitest.config.ts"
-      - "tests/main/**/*.test.ts"
-      - "tests/main/native-backend.test.ts"
-      - "tests/main/ipc.test.ts"
-      - "tests/preload/**/*.test.ts"
-      - "tests/preload/api.test.ts"
-      - "tests/fixtures/**"
-      - "tests/fixtures/swift-vault-fixture-requirement.md"
-      - "scripts/**"
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'native/naivault-node/package.json'
+      - 'native/naivault-node/index.js'
+      - 'native/naivault-node/index.d.ts'
+      - 'src/main/naivault/backend.ts'
+      - 'electron-builder.yml'
+      - 'electron.vite.config.ts'
+      - 'vitest.config.ts'
+      - 'tests/main/**/*.test.ts'
+      - 'tests/main/native-backend.test.ts'
+      - 'tests/main/ipc.test.ts'
+      - 'tests/preload/**/*.test.ts'
+      - 'tests/preload/api.test.ts'
+      - 'tests/fixtures/**'
+      - 'tests/fixtures/swift-vault-fixture-requirement.md'
+      - 'scripts/**'
     verify:
-      - "rm -f native/naivault-node/*.node"
-      - "pnpm native:build"
-      - "pnpm test:main-preload"
-      - "cargo test --manifest-path native/naivault-node/Cargo.toml"
-      - "pnpm typecheck"
-      - "pnpm lint"
-      - "pnpm build"
-      - "pnpm build:unpack"
+      - 'rm -f native/naivault-node/*.node'
+      - 'pnpm native:build'
+      - 'pnpm test:main-preload'
+      - 'cargo test --manifest-path native/naivault-node/Cargo.toml'
+      - 'pnpm typecheck'
+      - 'pnpm lint'
+      - 'pnpm build'
+      - 'pnpm build:unpack'
     stop_if:
-      - "Need files outside allowed_files."
-      - "Need src/renderer/** UI changes."
-      - "Need NaiVaultSwift/** edits instead of fixture-risk documentation."
-      - "Cannot make native-dependent tests pass from a missing-artifact state via repo scripts."
-      - "Packaged app cannot load native .node without redesigning the loader/package layout."
-      - "Verification fails twice for the same underlying cause."
+      - 'Need files outside allowed_files.'
+      - 'Need src/renderer/** UI changes.'
+      - 'Need NaiVaultSwift/** edits instead of fixture-risk documentation.'
+      - 'Cannot make native-dependent tests pass from a missing-artifact state via repo scripts.'
+      - 'Packaged app cannot load native .node without redesigning the loader/package layout.'
+      - 'Verification fails twice for the same underlying cause.'
     receipt:
       result: done
-      summary: "Added reproducible native build scripts/hooks for clean checkout tests, dev/start, app build, and packaging; packaged native loading candidates and Electron Builder unpack/exclude rules are updated."
+      summary: 'Added reproducible native build scripts/hooks for clean checkout tests, dev/start, app build, and packaging; packaged native loading candidates and Electron Builder unpack/exclude rules are updated.'
       changed_files:
-        - "package.json"
-        - "native/naivault-node/package.json"
-        - "src/main/naivault/backend.ts"
-        - "electron-builder.yml"
-        - "tests/fixtures/swift-vault-fixture-requirement.md"
+        - 'package.json'
+        - 'native/naivault-node/package.json'
+        - 'src/main/naivault/backend.ts'
+        - 'electron-builder.yml'
+        - 'tests/fixtures/swift-vault-fixture-requirement.md'
       commands:
-        - cmd: "rm -f native/naivault-node/*.node"
+        - cmd: 'rm -f native/naivault-node/*.node'
           status: pass
-        - cmd: "pnpm native:build"
+        - cmd: 'pnpm native:build'
           status: pass
-        - cmd: "pnpm test:main-preload"
+        - cmd: 'pnpm test:main-preload'
           status: pass
-        - cmd: "cargo test --manifest-path native/naivault-node/Cargo.toml"
+        - cmd: 'cargo test --manifest-path native/naivault-node/Cargo.toml'
           status: pass
-        - cmd: "pnpm typecheck"
+        - cmd: 'pnpm typecheck'
           status: pass
-        - cmd: "pnpm lint"
+        - cmd: 'pnpm lint'
           status: pass
-        - cmd: "pnpm build"
+        - cmd: 'pnpm build'
           status: pass
-        - cmd: "pnpm build:unpack"
+        - cmd: 'pnpm build:unpack'
           status: pass
       evidence:
-        - "notes/T012-receipt.md"
+        - 'notes/T012-receipt.md'
 
   - id: T007
     type: worker
     assignee: Worker
     status: done
     reasoning_hint: medium
-    objective: "Implement the gallery vertical slice for All Items and category pages: shared gallery component, @tanstack/react-virtual thumbnail grid, full-image/gallery mode, loading/empty/no-match states, selection, keyboard basics, copy/delete/assign UI placeholders wired only to existing APIs where available, and initial renderer tests."
+    objective: 'Implement the gallery vertical slice for All Items and category pages: shared gallery component, @tanstack/react-virtual thumbnail grid, full-image/gallery mode, loading/empty/no-match states, selection, keyboard basics, copy/delete/assign UI placeholders wired only to existing APIs where available, and initial renderer tests.'
     inputs:
-      - "state.yaml acceptance_register.gallery"
-      - "state.yaml acceptance_register.filters_sorting"
-      - "state.yaml acceptance_register.performance"
-      - "state.yaml rules.ui_worker_shadcn_policy"
-      - "Repo shadcn skill: /Users/ramaadi/WorkProjects/naivault/.agents/skills/shadcn/SKILL.md"
-      - "Latest Rust/main/preload API receipts"
+      - 'state.yaml acceptance_register.gallery'
+      - 'state.yaml acceptance_register.filters_sorting'
+      - 'state.yaml acceptance_register.performance'
+      - 'state.yaml rules.ui_worker_shadcn_policy'
+      - 'Repo shadcn skill: /Users/ramaadi/WorkProjects/naivault/.agents/skills/shadcn/SKILL.md'
+      - 'Latest Rust/main/preload API receipts'
     allowed_files:
-      - "src/renderer/src/routes/**/*.tsx"
-      - "src/renderer/src/App.tsx"
-      - "src/renderer/src/routes/placeholders.tsx"
-      - "src/renderer/src/routes/gallery.tsx"
-      - "src/renderer/src/components/**/*.tsx"
-      - "src/renderer/src/components/gallery-view.tsx"
-      - "src/renderer/src/components/ui/**"
-      - "src/renderer/src/components/ui/context-menu.tsx"
-      - "src/renderer/src/components/ui/dropdown-menu.tsx"
-      - "src/renderer/src/components/ui/scroll-area.tsx"
-      - "src/renderer/src/components/ui/toggle.tsx"
-      - "src/renderer/src/components/ui/toggle-group.tsx"
-      - "src/renderer/src/hooks/**"
-      - "src/renderer/src/lib/**"
-      - "src/renderer/src/assets/main.css"
-      - "tests/renderer/**"
-      - "tests/renderer/gallery.test.tsx"
-      - "tests/renderer/shell.test.tsx"
-      - "src/renderer/src/test/**"
-      - "vitest.config.ts"
-      - "package.json"
-      - "pnpm-lock.yaml"
+      - 'src/renderer/src/routes/**/*.tsx'
+      - 'src/renderer/src/App.tsx'
+      - 'src/renderer/src/routes/placeholders.tsx'
+      - 'src/renderer/src/routes/gallery.tsx'
+      - 'src/renderer/src/components/**/*.tsx'
+      - 'src/renderer/src/components/gallery-view.tsx'
+      - 'src/renderer/src/components/ui/**'
+      - 'src/renderer/src/components/ui/context-menu.tsx'
+      - 'src/renderer/src/components/ui/dropdown-menu.tsx'
+      - 'src/renderer/src/components/ui/scroll-area.tsx'
+      - 'src/renderer/src/components/ui/toggle.tsx'
+      - 'src/renderer/src/components/ui/toggle-group.tsx'
+      - 'src/renderer/src/hooks/**'
+      - 'src/renderer/src/lib/**'
+      - 'src/renderer/src/assets/main.css'
+      - 'tests/renderer/**'
+      - 'tests/renderer/gallery.test.tsx'
+      - 'tests/renderer/shell.test.tsx'
+      - 'src/renderer/src/test/**'
+      - 'vitest.config.ts'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
     verify:
-      - "pnpm typecheck"
-      - "pnpm lint"
-      - "pnpm build"
-      - "pnpm test:main-preload"
-      - "pnpm exec vitest run tests/renderer"
+      - 'pnpm typecheck'
+      - 'pnpm lint'
+      - 'pnpm build'
+      - 'pnpm test:main-preload'
+      - 'pnpm exec vitest run tests/renderer'
     stop_if:
-      - "Need files outside allowed_files."
-      - "Do not edit src/main/**, src/preload/**, src/shared/**, native/**, or NaiVaultSwift/**. If gallery needs contract changes, stop and return exact API gaps."
-      - "Load and follow /Users/ramaadi/WorkProjects/naivault/.agents/skills/shadcn/SKILL.md before UI edits."
-      - "Use shadcn components first for gallery controls, menus, sheets, tooltips, empty/loading states, and buttons; document any exception."
-      - "@tanstack/react-virtual cannot be installed or used."
-      - "Thumbnail/full-image API contract is missing."
-      - "Large-vault responsive scrolling cannot be smoke-tested."
-      - "Cannot use shadcn components/registry for gallery controls, menus, sheets, tooltips, empty/loading states, or dialogs without documenting an exception."
-      - "Tests cannot reproducibly cover virtualized grid, states, and selection behavior."
+      - 'Need files outside allowed_files.'
+      - 'Do not edit src/main/**, src/preload/**, src/shared/**, native/**, or NaiVaultSwift/**. If gallery needs contract changes, stop and return exact API gaps.'
+      - 'Load and follow /Users/ramaadi/WorkProjects/naivault/.agents/skills/shadcn/SKILL.md before UI edits.'
+      - 'Use shadcn components first for gallery controls, menus, sheets, tooltips, empty/loading states, and buttons; document any exception.'
+      - '@tanstack/react-virtual cannot be installed or used.'
+      - 'Thumbnail/full-image API contract is missing.'
+      - 'Large-vault responsive scrolling cannot be smoke-tested.'
+      - 'Cannot use shadcn components/registry for gallery controls, menus, sheets, tooltips, empty/loading states, or dialogs without documenting an exception.'
+      - 'Tests cannot reproducibly cover virtualized grid, states, and selection behavior.'
     receipt:
       result: done
-      summary: "Implemented shared All Items/category gallery with paginated thumbnail loading, category route filtering, @tanstack/react-virtual row virtualization, grid/gallery modes, full-image loading, states, selection, keyboard basics, delete/assign wiring, and renderer tests."
+      summary: 'Implemented shared All Items/category gallery with paginated thumbnail loading, category route filtering, @tanstack/react-virtual row virtualization, grid/gallery modes, full-image loading, states, selection, keyboard basics, delete/assign wiring, and renderer tests.'
       changed_files:
-        - "src/renderer/src/App.tsx"
-        - "src/renderer/src/components/gallery-view.tsx"
-        - "src/renderer/src/components/ui/context-menu.tsx"
-        - "src/renderer/src/components/ui/dropdown-menu.tsx"
-        - "src/renderer/src/components/ui/scroll-area.tsx"
-        - "src/renderer/src/components/ui/toggle.tsx"
-        - "src/renderer/src/components/ui/toggle-group.tsx"
-        - "src/renderer/src/routes/gallery.tsx"
-        - "tests/renderer/gallery.test.tsx"
-        - "tests/renderer/shell.test.tsx"
+        - 'src/renderer/src/App.tsx'
+        - 'src/renderer/src/components/gallery-view.tsx'
+        - 'src/renderer/src/components/ui/context-menu.tsx'
+        - 'src/renderer/src/components/ui/dropdown-menu.tsx'
+        - 'src/renderer/src/components/ui/scroll-area.tsx'
+        - 'src/renderer/src/components/ui/toggle.tsx'
+        - 'src/renderer/src/components/ui/toggle-group.tsx'
+        - 'src/renderer/src/routes/gallery.tsx'
+        - 'tests/renderer/gallery.test.tsx'
+        - 'tests/renderer/shell.test.tsx'
       commands:
-        - cmd: "pnpm typecheck"
+        - cmd: 'pnpm typecheck'
           status: pass
-        - cmd: "pnpm lint"
+        - cmd: 'pnpm lint'
           status: pass
-        - cmd: "pnpm build"
+        - cmd: 'pnpm build'
           status: pass
-        - cmd: "pnpm test:main-preload"
+        - cmd: 'pnpm test:main-preload'
           status: pass
-        - cmd: "pnpm exec vitest run tests/renderer"
+        - cmd: 'pnpm exec vitest run tests/renderer'
           status: pass
       evidence:
-        - "notes/T007-receipt.md"
-        - "Uses @tanstack/react-virtual useVirtualizer."
-        - "Renderer tests prove virtualized grid does not mount all loaded thumbnails."
+        - 'notes/T007-receipt.md'
+        - 'Uses @tanstack/react-virtual useVirtualizer.'
+        - 'Renderer tests prove virtualized grid does not mount all loaded thumbnails.'
 
   - id: T013
     type: worker
     assignee: Worker
     status: done
     reasoning_hint: medium
-    objective: "Backfill T006 renderer shell coverage and fix any shell bugs found, without implementing gallery workflows or changing native/main/preload/shared contracts."
+    objective: 'Backfill T006 renderer shell coverage and fix any shell bugs found, without implementing gallery workflows or changing native/main/preload/shared contracts.'
     inputs:
-      - "T006 receipt"
-      - "T011 after T006 receipt"
-      - "state.yaml acceptance_register.routes_shell"
-      - "state.yaml acceptance_register.create_open_lock"
-      - "state.yaml acceptance_register.testing"
+      - 'T006 receipt'
+      - 'T011 after T006 receipt'
+      - 'state.yaml acceptance_register.routes_shell'
+      - 'state.yaml acceptance_register.create_open_lock'
+      - 'state.yaml acceptance_register.testing'
     allowed_files:
-      - "src/renderer/src/App.tsx"
-      - "src/renderer/src/routes/**/*.tsx"
-      - "src/renderer/src/routes/locked.tsx"
-      - "src/renderer/src/routes/placeholders.tsx"
-      - "src/renderer/src/routes/session.tsx"
-      - "src/renderer/src/routes/settings.tsx"
-      - "src/renderer/src/routes/shell.tsx"
-      - "src/renderer/src/lib/session-utils.ts"
-      - "src/renderer/src/components/ui/**"
-      - "tests/renderer/**"
-      - "src/renderer/src/test/**"
-      - "vitest.config.ts"
-      - "package.json"
-      - "pnpm-lock.yaml"
-      - "tsconfig.web.json"
+      - 'src/renderer/src/App.tsx'
+      - 'src/renderer/src/routes/**/*.tsx'
+      - 'src/renderer/src/routes/locked.tsx'
+      - 'src/renderer/src/routes/placeholders.tsx'
+      - 'src/renderer/src/routes/session.tsx'
+      - 'src/renderer/src/routes/settings.tsx'
+      - 'src/renderer/src/routes/shell.tsx'
+      - 'src/renderer/src/lib/session-utils.ts'
+      - 'src/renderer/src/components/ui/**'
+      - 'tests/renderer/**'
+      - 'src/renderer/src/test/**'
+      - 'vitest.config.ts'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'tsconfig.web.json'
     verify:
-      - "pnpm typecheck"
-      - "pnpm lint"
-      - "pnpm build"
-      - "pnpm test:main-preload"
-      - "pnpm exec vitest run tests/renderer"
+      - 'pnpm typecheck'
+      - 'pnpm lint'
+      - 'pnpm build'
+      - 'pnpm test:main-preload'
+      - 'pnpm exec vitest run tests/renderer'
     stop_if:
-      - "Need files outside allowed_files."
-      - "Need src/main/**, src/preload/**, src/shared/**, native/**, or NaiVaultSwift/** changes."
-      - "Need file dialog APIs to test shell behavior."
-      - "Need to implement gallery/import/tags/categories/inspector content."
-      - "Cannot add/run renderer tests reproducibly."
-      - "Verification fails twice for the same underlying cause."
+      - 'Need files outside allowed_files.'
+      - 'Need src/main/**, src/preload/**, src/shared/**, native/**, or NaiVaultSwift/** changes.'
+      - 'Need file dialog APIs to test shell behavior.'
+      - 'Need to implement gallery/import/tags/categories/inspector content.'
+      - 'Cannot add/run renderer tests reproducibly.'
+      - 'Verification fails twice for the same underlying cause.'
     receipt:
       result: done
-      summary: "Added renderer jsdom tests for shell route guards, create/open payloads, lock clearing, and category sidebar loading/empty/error/dynamic links; fixed open default path handling."
+      summary: 'Added renderer jsdom tests for shell route guards, create/open payloads, lock clearing, and category sidebar loading/empty/error/dynamic links; fixed open default path handling.'
       changed_files:
-        - "src/renderer/src/lib/session-utils.ts"
-        - "src/renderer/src/routes/locked.tsx"
-        - "src/renderer/src/routes/shell.tsx"
-        - "tests/renderer/shell.test.tsx"
-        - "vitest.config.ts"
-        - "package.json"
-        - "pnpm-lock.yaml"
+        - 'src/renderer/src/lib/session-utils.ts'
+        - 'src/renderer/src/routes/locked.tsx'
+        - 'src/renderer/src/routes/shell.tsx'
+        - 'tests/renderer/shell.test.tsx'
+        - 'vitest.config.ts'
+        - 'package.json'
+        - 'pnpm-lock.yaml'
       commands:
-        - cmd: "pnpm typecheck"
+        - cmd: 'pnpm typecheck'
           status: pass
-        - cmd: "pnpm lint"
+        - cmd: 'pnpm lint'
           status: pass
-        - cmd: "pnpm build"
+        - cmd: 'pnpm build'
           status: pass
-        - cmd: "pnpm test:main-preload"
+        - cmd: 'pnpm test:main-preload'
           status: pass
-        - cmd: "pnpm exec vitest run tests/renderer"
+        - cmd: 'pnpm exec vitest run tests/renderer'
           status: pass
       evidence:
-        - "notes/T013-receipt.md"
+        - 'notes/T013-receipt.md'
 
   - id: T008
     type: worker
     assignee: Worker
     status: done
     reasoning_hint: medium
-    objective: "Implement import and bulk ingest workflows as the next vertical slice: file selection/temp folder APIs, metadata preview/parsing, valid-image import through existing insertImage, bulk scan/progress/category assignment, cleanup, and tests."
+    objective: 'Implement import and bulk ingest workflows as the next vertical slice: file selection/temp folder APIs, metadata preview/parsing, valid-image import through existing insertImage, bulk scan/progress/category assignment, cleanup, and tests.'
     inputs:
-      - "state.yaml acceptance_register.import_ingest"
-      - "state.yaml acceptance_register.metadata_settings_design"
-      - "state.yaml acceptance_register.performance"
-      - "state.yaml rules.ui_worker_shadcn_policy"
-      - "Repo shadcn skill: /Users/ramaadi/WorkProjects/naivault/.agents/skills/shadcn/SKILL.md"
-      - "Latest Rust/main/preload/gallery receipts"
+      - 'state.yaml acceptance_register.import_ingest'
+      - 'state.yaml acceptance_register.metadata_settings_design'
+      - 'state.yaml acceptance_register.performance'
+      - 'state.yaml rules.ui_worker_shadcn_policy'
+      - 'Repo shadcn skill: /Users/ramaadi/WorkProjects/naivault/.agents/skills/shadcn/SKILL.md'
+      - 'Latest Rust/main/preload/gallery receipts'
     allowed_files:
-      - "package.json"
-      - "pnpm-lock.yaml"
-      - "src/shared/**"
-      - "src/shared/errors.ts"
-      - "src/shared/types.ts"
-      - "src/preload/**"
-      - "src/preload/index.ts"
-      - "src/main/**"
-      - "src/main/naivault/import-support.ts"
-      - "src/main/naivault/ipc.ts"
-      - "src/main/naivault/session.ts"
-      - "src/renderer/src/App.tsx"
-      - "src/renderer/src/routes/**"
-      - "src/renderer/src/routes/bulk-ingest.tsx"
-      - "src/renderer/src/components/**"
-      - "src/renderer/src/components/ui/table.tsx"
-      - "src/renderer/src/components/ui/progress.tsx"
-      - "src/renderer/src/components/ui/checkbox.tsx"
-      - "src/renderer/src/hooks/**"
-      - "src/renderer/src/lib/**"
-      - "src/renderer/src/assets/main.css"
-      - "tests/main/**"
-      - "tests/main/import-support.test.ts"
-      - "tests/preload/**"
-      - "tests/preload/api.test.ts"
-      - "tests/renderer/**"
-      - "tests/renderer/gallery.test.tsx"
-      - "tests/renderer/shell.test.tsx"
-      - "tests/renderer/import-ingest.test.tsx"
-      - "tests/fixtures/**"
-      - "vitest.config.ts"
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'src/shared/**'
+      - 'src/shared/errors.ts'
+      - 'src/shared/types.ts'
+      - 'src/preload/**'
+      - 'src/preload/index.ts'
+      - 'src/main/**'
+      - 'src/main/naivault/import-support.ts'
+      - 'src/main/naivault/ipc.ts'
+      - 'src/main/naivault/session.ts'
+      - 'src/renderer/src/App.tsx'
+      - 'src/renderer/src/routes/**'
+      - 'src/renderer/src/routes/bulk-ingest.tsx'
+      - 'src/renderer/src/components/**'
+      - 'src/renderer/src/components/ui/table.tsx'
+      - 'src/renderer/src/components/ui/progress.tsx'
+      - 'src/renderer/src/components/ui/checkbox.tsx'
+      - 'src/renderer/src/hooks/**'
+      - 'src/renderer/src/lib/**'
+      - 'src/renderer/src/assets/main.css'
+      - 'tests/main/**'
+      - 'tests/main/import-support.test.ts'
+      - 'tests/preload/**'
+      - 'tests/preload/api.test.ts'
+      - 'tests/renderer/**'
+      - 'tests/renderer/gallery.test.tsx'
+      - 'tests/renderer/shell.test.tsx'
+      - 'tests/renderer/import-ingest.test.tsx'
+      - 'tests/fixtures/**'
+      - 'vitest.config.ts'
     verify:
-      - "pnpm typecheck"
-      - "pnpm lint"
-      - "pnpm build"
-      - "pnpm test:main-preload"
-      - "pnpm exec vitest run tests/renderer"
+      - 'pnpm typecheck'
+      - 'pnpm lint'
+      - 'pnpm build'
+      - 'pnpm test:main-preload'
+      - 'pnpm exec vitest run tests/renderer'
     stop_if:
-      - "Need files outside allowed_files."
-      - "Need destructive fixture or vault mutation outside test temp directories."
-      - "Image metadata parsing or thumbnail generation contract is unresolved."
-      - "NovelAI PNG comment/description parsing or thumbnail generation cannot be implemented with deterministic local tests."
-      - "Temp folder lifecycle is ambiguous."
-      - "Temp folder lifecycle or recursive scan semantics conflict with Swift behavior and cannot be resolved from existing evidence."
-      - "HEIC/HEIF support cannot be implemented or clearly skipped with a documented platform limitation."
-      - "Cannot use shadcn components/registry for import dialogs, tables/lists, progress, category chips, and empty/error states without documenting an exception."
-      - "Verification fails twice for the same underlying cause."
+      - 'Need files outside allowed_files.'
+      - 'Need destructive fixture or vault mutation outside test temp directories.'
+      - 'Image metadata parsing or thumbnail generation contract is unresolved.'
+      - 'NovelAI PNG comment/description parsing or thumbnail generation cannot be implemented with deterministic local tests.'
+      - 'Temp folder lifecycle is ambiguous.'
+      - 'Temp folder lifecycle or recursive scan semantics conflict with Swift behavior and cannot be resolved from existing evidence.'
+      - 'HEIC/HEIF support cannot be implemented or clearly skipped with a documented platform limitation.'
+      - 'Cannot use shadcn components/registry for import dialogs, tables/lists, progress, category chips, and empty/error states without documenting an exception.'
+      - 'Verification fails twice for the same underlying cause.'
     receipt:
       result: done
-      summary: "Implemented typed single-image import and bulk ingest flows with PNG NovelAI metadata preview, temp upload folder lifecycle, recursive scan, valid-only ingest, category assignment, progress UI, cleanup, and tests."
+      summary: 'Implemented typed single-image import and bulk ingest flows with PNG NovelAI metadata preview, temp upload folder lifecycle, recursive scan, valid-only ingest, category assignment, progress UI, cleanup, and tests.'
       changed_files:
-        - "src/shared/errors.ts"
-        - "src/shared/types.ts"
-        - "src/main/naivault/import-support.ts"
-        - "src/main/naivault/ipc.ts"
-        - "src/main/naivault/session.ts"
-        - "src/preload/index.ts"
-        - "src/renderer/src/App.tsx"
-        - "src/renderer/src/routes/bulk-ingest.tsx"
-        - "src/renderer/src/components/ui/table.tsx"
-        - "src/renderer/src/components/ui/progress.tsx"
-        - "src/renderer/src/components/ui/checkbox.tsx"
-        - "tests/main/import-support.test.ts"
-        - "tests/preload/api.test.ts"
-        - "tests/renderer/gallery.test.tsx"
-        - "tests/renderer/shell.test.tsx"
-        - "tests/renderer/import-ingest.test.tsx"
+        - 'src/shared/errors.ts'
+        - 'src/shared/types.ts'
+        - 'src/main/naivault/import-support.ts'
+        - 'src/main/naivault/ipc.ts'
+        - 'src/main/naivault/session.ts'
+        - 'src/preload/index.ts'
+        - 'src/renderer/src/App.tsx'
+        - 'src/renderer/src/routes/bulk-ingest.tsx'
+        - 'src/renderer/src/components/ui/table.tsx'
+        - 'src/renderer/src/components/ui/progress.tsx'
+        - 'src/renderer/src/components/ui/checkbox.tsx'
+        - 'tests/main/import-support.test.ts'
+        - 'tests/preload/api.test.ts'
+        - 'tests/renderer/gallery.test.tsx'
+        - 'tests/renderer/shell.test.tsx'
+        - 'tests/renderer/import-ingest.test.tsx'
       commands:
-        - cmd: "pnpm typecheck"
+        - cmd: 'pnpm typecheck'
           status: pass
-        - cmd: "pnpm lint"
+        - cmd: 'pnpm lint'
           status: pass
-        - cmd: "pnpm build"
+        - cmd: 'pnpm build'
           status: pass
-        - cmd: "pnpm test:main-preload"
+        - cmd: 'pnpm test:main-preload'
           status: pass
-        - cmd: "pnpm exec vitest run tests/renderer"
+        - cmd: 'pnpm exec vitest run tests/renderer'
           status: pass
       evidence:
-        - "notes/T008-receipt.md"
-        - "Uses shadcn UI primitives for import/bulk UI; only documented custom exception is chip-toggle buttons wrapping shadcn Badge."
-        - "HEIC/HEIF are discovered and marked with a documented platform limitation; deterministic import tests cover PNG NovelAI metadata."
+        - 'notes/T008-receipt.md'
+        - 'Uses shadcn UI primitives for import/bulk UI; only documented custom exception is chip-toggle buttons wrapping shadcn Badge.'
+        - 'HEIC/HEIF are discovered and marked with a documented platform limitation; deterministic import tests cover PNG NovelAI metadata.'
 
   - id: T009
     type: worker
     assignee: Worker
     status: done
     reasoning_hint: medium
-    objective: "Implement tags, categories, filters/sorting, inspector assignment flows, tag detail gallery behavior, and remaining copy/category propagation hooks against existing main/preload/native APIs, adding narrowly scoped contracts only where required for clipboard or on-demand metadata."
+    objective: 'Implement tags, categories, filters/sorting, inspector assignment flows, tag detail gallery behavior, and remaining copy/category propagation hooks against existing main/preload/native APIs, adding narrowly scoped contracts only where required for clipboard or on-demand metadata.'
     inputs:
-      - "state.yaml acceptance_register.tags_categories_inspector"
-      - "state.yaml acceptance_register.filters_sorting"
-      - "state.yaml acceptance_register.metadata_settings_design"
-      - "state.yaml rules.ui_worker_shadcn_policy"
-      - "Repo shadcn skill: /Users/ramaadi/WorkProjects/naivault/.agents/skills/shadcn/SKILL.md"
-      - "Latest gallery/import/store receipts"
+      - 'state.yaml acceptance_register.tags_categories_inspector'
+      - 'state.yaml acceptance_register.filters_sorting'
+      - 'state.yaml acceptance_register.metadata_settings_design'
+      - 'state.yaml rules.ui_worker_shadcn_policy'
+      - 'Repo shadcn skill: /Users/ramaadi/WorkProjects/naivault/.agents/skills/shadcn/SKILL.md'
+      - 'Latest gallery/import/store receipts'
     allowed_files:
-      - "package.json"
-      - "pnpm-lock.yaml"
-      - "src/shared/**"
-      - "src/shared/types.ts"
-      - "src/preload/**"
-      - "src/preload/index.ts"
-      - "src/main/naivault/ipc.ts"
-      - "src/main/naivault/session.ts"
-      - "src/main/naivault/import-support.ts"
-      - "src/renderer/src/App.tsx"
-      - "src/renderer/src/routes/**"
-      - "src/renderer/src/routes/categories.tsx"
-      - "src/renderer/src/routes/tags.tsx"
-      - "src/renderer/src/components/**"
-      - "src/renderer/src/components/gallery-view.tsx"
-      - "src/renderer/src/components/ui/**"
-      - "src/renderer/src/components/ui/select.tsx"
-      - "src/renderer/src/hooks/**"
-      - "src/renderer/src/lib/**"
-      - "src/renderer/src/assets/main.css"
-      - "tests/main/**"
-      - "tests/main/ipc.test.ts"
-      - "tests/preload/**"
-      - "tests/preload/api.test.ts"
-      - "tests/renderer/**"
-      - "tests/renderer/gallery.test.tsx"
-      - "tests/renderer/import-ingest.test.tsx"
-      - "tests/renderer/shell.test.tsx"
-      - "tests/renderer/tags-categories.test.tsx"
-      - "vitest.config.ts"
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'src/shared/**'
+      - 'src/shared/types.ts'
+      - 'src/preload/**'
+      - 'src/preload/index.ts'
+      - 'src/main/naivault/ipc.ts'
+      - 'src/main/naivault/session.ts'
+      - 'src/main/naivault/import-support.ts'
+      - 'src/renderer/src/App.tsx'
+      - 'src/renderer/src/routes/**'
+      - 'src/renderer/src/routes/categories.tsx'
+      - 'src/renderer/src/routes/tags.tsx'
+      - 'src/renderer/src/components/**'
+      - 'src/renderer/src/components/gallery-view.tsx'
+      - 'src/renderer/src/components/ui/**'
+      - 'src/renderer/src/components/ui/select.tsx'
+      - 'src/renderer/src/hooks/**'
+      - 'src/renderer/src/lib/**'
+      - 'src/renderer/src/assets/main.css'
+      - 'tests/main/**'
+      - 'tests/main/ipc.test.ts'
+      - 'tests/preload/**'
+      - 'tests/preload/api.test.ts'
+      - 'tests/renderer/**'
+      - 'tests/renderer/gallery.test.tsx'
+      - 'tests/renderer/import-ingest.test.tsx'
+      - 'tests/renderer/shell.test.tsx'
+      - 'tests/renderer/tags-categories.test.tsx'
+      - 'vitest.config.ts'
     verify:
-      - "pnpm typecheck"
-      - "pnpm lint"
-      - "pnpm build"
-      - "pnpm test:main-preload"
-      - "pnpm exec vitest run tests/renderer"
+      - 'pnpm typecheck'
+      - 'pnpm lint'
+      - 'pnpm build'
+      - 'pnpm test:main-preload'
+      - 'pnpm exec vitest run tests/renderer'
     stop_if:
-      - "Need files outside allowed_files."
-      - "Need native Rust/store changes or NaiVaultSwift/** changes."
-      - "Caption/category data contract is missing."
-      - "Reactive invalidation behavior is ambiguous."
-      - "Tag count/update semantics after delete or resync are unresolved."
-      - "Clipboard full-size copy requires OS behavior that cannot be tested or safely stubbed through main/preload."
-      - "Inspector metadata-on-demand requires unsupported image parsing beyond existing full-image/metadata contracts."
-      - "Cannot add reproducible renderer tests for filters, tag selection/counts, category CRUD propagation, inspector state, assignment pending state, delete clearing, and tag detail gallery."
-      - "Cannot use shadcn components/registry for tag/category controls, forms, confirmation dialogs, inspector sheets, chips, and menus without documenting an exception."
-      - "Verification fails twice for the same underlying cause."
+      - 'Need files outside allowed_files.'
+      - 'Need native Rust/store changes or NaiVaultSwift/** changes.'
+      - 'Caption/category data contract is missing.'
+      - 'Reactive invalidation behavior is ambiguous.'
+      - 'Tag count/update semantics after delete or resync are unresolved.'
+      - 'Clipboard full-size copy requires OS behavior that cannot be tested or safely stubbed through main/preload.'
+      - 'Inspector metadata-on-demand requires unsupported image parsing beyond existing full-image/metadata contracts.'
+      - 'Cannot add reproducible renderer tests for filters, tag selection/counts, category CRUD propagation, inspector state, assignment pending state, delete clearing, and tag detail gallery.'
+      - 'Cannot use shadcn components/registry for tag/category controls, forms, confirmation dialogs, inspector sheets, chips, and menus without documenting an exception.'
+      - 'Verification fails twice for the same underlying cause.'
     receipt:
       result: done
-      summary: "Implemented shadcn-backed category management, tag browsing/detail galleries, shared filters/sorting, inspector metadata/category assignment flows, clipboard copy IPC, and reactive reload hooks."
+      summary: 'Implemented shadcn-backed category management, tag browsing/detail galleries, shared filters/sorting, inspector metadata/category assignment flows, clipboard copy IPC, and reactive reload hooks.'
       changed_files:
-        - "package.json"
-        - "pnpm-lock.yaml"
-        - "src/shared/types.ts"
-        - "src/preload/index.ts"
-        - "src/main/naivault/ipc.ts"
-        - "src/renderer/src/App.tsx"
-        - "src/renderer/src/components/gallery-view.tsx"
-        - "src/renderer/src/components/ui/select.tsx"
-        - "src/renderer/src/routes/categories.tsx"
-        - "src/renderer/src/routes/tags.tsx"
-        - "tests/main/ipc.test.ts"
-        - "tests/preload/api.test.ts"
-        - "tests/renderer/gallery.test.tsx"
-        - "tests/renderer/import-ingest.test.tsx"
-        - "tests/renderer/shell.test.tsx"
-        - "tests/renderer/tags-categories.test.tsx"
+        - 'package.json'
+        - 'pnpm-lock.yaml'
+        - 'src/shared/types.ts'
+        - 'src/preload/index.ts'
+        - 'src/main/naivault/ipc.ts'
+        - 'src/renderer/src/App.tsx'
+        - 'src/renderer/src/components/gallery-view.tsx'
+        - 'src/renderer/src/components/ui/select.tsx'
+        - 'src/renderer/src/routes/categories.tsx'
+        - 'src/renderer/src/routes/tags.tsx'
+        - 'tests/main/ipc.test.ts'
+        - 'tests/preload/api.test.ts'
+        - 'tests/renderer/gallery.test.tsx'
+        - 'tests/renderer/import-ingest.test.tsx'
+        - 'tests/renderer/shell.test.tsx'
+        - 'tests/renderer/tags-categories.test.tsx'
       commands:
-        - cmd: "pnpm typecheck"
+        - cmd: 'pnpm typecheck'
           status: pass
-        - cmd: "pnpm lint"
+        - cmd: 'pnpm lint'
           status: pass
-        - cmd: "pnpm build"
+        - cmd: 'pnpm build'
           status: pass
-        - cmd: "pnpm test:main-preload"
+        - cmd: 'pnpm test:main-preload'
           status: pass
-        - cmd: "pnpm exec vitest run tests/renderer"
+        - cmd: 'pnpm exec vitest run tests/renderer'
           status: pass
       evidence:
-        - "notes/T009-receipt.md"
-        - "Uses shadcn UI primitives; custom exception retained for TanStack virtualized scroll container."
-        - "Clipboard copy is wired through typed main/preload API and covered in main/preload tests."
+        - 'notes/T009-receipt.md'
+        - 'Uses shadcn UI primitives; custom exception retained for TanStack virtualized scroll container.'
+        - 'Clipboard copy is wired through typed main/preload API and covered in main/preload tests.'
 
   - id: T010
     type: worker
     assignee: Worker
     status: done
     reasoning_hint: medium
-    objective: "Add realistic local fixtures, Electron smoke checks, performance baseline/measurement harnesses, and recorded results for benchmarkable workflows, without claiming Swift improvement unless a Swift baseline is actually produced."
+    objective: 'Add realistic local fixtures, Electron smoke checks, performance baseline/measurement harnesses, and recorded results for benchmarkable workflows, without claiming Swift improvement unless a Swift baseline is actually produced.'
     inputs:
-      - "state.yaml acceptance_register.performance"
-      - "state.yaml acceptance_register.testing"
-      - "All feature Worker receipts needed for benchmarkable workflows"
+      - 'state.yaml acceptance_register.performance'
+      - 'state.yaml acceptance_register.testing'
+      - 'All feature Worker receipts needed for benchmarkable workflows'
     allowed_files:
-      - "package.json"
-      - "pnpm-lock.yaml"
-      - "vitest.config.ts"
-      - "playwright.config.*"
-      - "tests/fixtures/**"
-      - "tests/fixtures/local-vault-fixtures.ts"
-      - "tests/fixtures/swift-vault-fixture-requirement.md"
-      - "tests/fixtures/swift-vaults/vault-locked.naivl"
-      - "tests/fixtures/swift-vaults/vault-unlocked.naivl"
-      - "tests/e2e/**"
-      - "tests/e2e/electron-smoke.spec.ts"
-      - "tests/smoke/**"
-      - "tests/smoke/electron-workflows.test.ts"
-      - "tests/smoke/swift-fixture-compatibility.test.ts"
-      - "tests/performance/**"
-      - "tests/performance/backend-benchmark.test.ts"
-      - "tests/main/**"
-      - "tests/preload/**"
-      - "tests/renderer/**"
-      - "scripts/**"
-      - "scripts/write-t010-fixture-report.mjs"
-      - "docs/performance/**"
-      - "docs/performance/electron-rewrite-baseline.md"
-      - "docs/goals/electron-rewrite-port/notes/artifacts/**"
-      - "docs/goals/electron-rewrite-port/notes/artifacts/T010-fixture-report.md"
-      - "docs/goals/electron-rewrite-port/notes/artifacts/T010-smoke-results.md"
-      - "docs/goals/electron-rewrite-port/notes/artifacts/T010-performance-results.json"
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'vitest.config.ts'
+      - 'playwright.config.*'
+      - 'tests/fixtures/**'
+      - 'tests/fixtures/local-vault-fixtures.ts'
+      - 'tests/fixtures/swift-vault-fixture-requirement.md'
+      - 'tests/fixtures/swift-vaults/vault-locked.naivl'
+      - 'tests/fixtures/swift-vaults/vault-unlocked.naivl'
+      - 'tests/e2e/**'
+      - 'tests/e2e/electron-smoke.spec.ts'
+      - 'tests/smoke/**'
+      - 'tests/smoke/electron-workflows.test.ts'
+      - 'tests/smoke/swift-fixture-compatibility.test.ts'
+      - 'tests/performance/**'
+      - 'tests/performance/backend-benchmark.test.ts'
+      - 'tests/main/**'
+      - 'tests/preload/**'
+      - 'tests/renderer/**'
+      - 'scripts/**'
+      - 'scripts/write-t010-fixture-report.mjs'
+      - 'docs/performance/**'
+      - 'docs/performance/electron-rewrite-baseline.md'
+      - 'docs/goals/electron-rewrite-port/notes/artifacts/**'
+      - 'docs/goals/electron-rewrite-port/notes/artifacts/T010-fixture-report.md'
+      - 'docs/goals/electron-rewrite-port/notes/artifacts/T010-smoke-results.md'
+      - 'docs/goals/electron-rewrite-port/notes/artifacts/T010-performance-results.json'
     verify:
-      - "pnpm typecheck"
-      - "pnpm lint"
-      - "pnpm build"
-      - "pnpm test:main-preload"
-      - "pnpm exec vitest run tests/renderer"
-      - "pnpm exec vitest run tests/performance tests/smoke"
-      - "pnpm exec playwright test tests/e2e"
+      - 'pnpm typecheck'
+      - 'pnpm lint'
+      - 'pnpm build'
+      - 'pnpm test:main-preload'
+      - 'pnpm exec vitest run tests/renderer'
+      - 'pnpm exec vitest run tests/performance tests/smoke'
+      - 'pnpm exec playwright test tests/e2e'
     stop_if:
-      - "Need files outside allowed_files."
-      - "Need product behavior changes outside test/perf/fixture harness files."
-      - "Need destructive fixture generation outside temp directories or repo fixture paths."
-      - "Need to edit NaiVaultSwift/**."
-      - "Need secrets, external services, or unavailable local apps to run smoke/perf checks."
-      - "Results cannot be recorded in a repo-native artifact."
-      - "Swift baseline is unavailable and cannot be explicitly recorded as unavailable without claiming improvement."
-      - "Large-vault fixture generation is too expensive for local execution."
-      - "Verification fails twice for the same underlying cause."
+      - 'Need files outside allowed_files.'
+      - 'Need product behavior changes outside test/perf/fixture harness files.'
+      - 'Need destructive fixture generation outside temp directories or repo fixture paths.'
+      - 'Need to edit NaiVaultSwift/**.'
+      - 'Need secrets, external services, or unavailable local apps to run smoke/perf checks.'
+      - 'Results cannot be recorded in a repo-native artifact.'
+      - 'Swift baseline is unavailable and cannot be explicitly recorded as unavailable without claiming improvement.'
+      - 'Large-vault fixture generation is too expensive for local execution.'
+      - 'Verification fails twice for the same underlying cause.'
     receipt:
       result: done
-      summary: "Added deterministic local fixtures, committed Swift-created vault fixtures, smoke/performance/Playwright harnesses, and recorded performance artifacts without claiming Electron-over-Swift improvement."
+      summary: 'Added deterministic local fixtures, committed Swift-created vault fixtures, smoke/performance/Playwright harnesses, and recorded performance artifacts without claiming Electron-over-Swift improvement.'
       changed_files:
-        - "package.json"
-        - "pnpm-lock.yaml"
-        - "playwright.config.ts"
-        - "tests/fixtures/local-vault-fixtures.ts"
-        - "tests/fixtures/swift-vault-fixture-requirement.md"
-        - "tests/fixtures/swift-vaults/vault-locked.naivl"
-        - "tests/fixtures/swift-vaults/vault-unlocked.naivl"
-        - "tests/smoke/electron-workflows.test.ts"
-        - "tests/smoke/swift-fixture-compatibility.test.ts"
-        - "tests/performance/backend-benchmark.test.ts"
-        - "tests/e2e/electron-smoke.spec.ts"
-        - "scripts/write-t010-fixture-report.mjs"
-        - "docs/performance/electron-rewrite-baseline.md"
-        - "docs/goals/electron-rewrite-port/notes/artifacts/T010-fixture-report.md"
-        - "docs/goals/electron-rewrite-port/notes/artifacts/T010-smoke-results.md"
-        - "docs/goals/electron-rewrite-port/notes/artifacts/T010-performance-results.json"
+        - 'package.json'
+        - 'pnpm-lock.yaml'
+        - 'playwright.config.ts'
+        - 'tests/fixtures/local-vault-fixtures.ts'
+        - 'tests/fixtures/swift-vault-fixture-requirement.md'
+        - 'tests/fixtures/swift-vaults/vault-locked.naivl'
+        - 'tests/fixtures/swift-vaults/vault-unlocked.naivl'
+        - 'tests/smoke/electron-workflows.test.ts'
+        - 'tests/smoke/swift-fixture-compatibility.test.ts'
+        - 'tests/performance/backend-benchmark.test.ts'
+        - 'tests/e2e/electron-smoke.spec.ts'
+        - 'scripts/write-t010-fixture-report.mjs'
+        - 'docs/performance/electron-rewrite-baseline.md'
+        - 'docs/goals/electron-rewrite-port/notes/artifacts/T010-fixture-report.md'
+        - 'docs/goals/electron-rewrite-port/notes/artifacts/T010-smoke-results.md'
+        - 'docs/goals/electron-rewrite-port/notes/artifacts/T010-performance-results.json'
       commands:
-        - cmd: "pnpm typecheck"
+        - cmd: 'pnpm typecheck'
           status: pass
-        - cmd: "pnpm lint"
+        - cmd: 'pnpm lint'
           status: pass
-        - cmd: "pnpm build"
+        - cmd: 'pnpm build'
           status: pass
-        - cmd: "pnpm test:main-preload"
+        - cmd: 'pnpm test:main-preload'
           status: pass
-        - cmd: "pnpm exec vitest run tests/renderer"
+        - cmd: 'pnpm exec vitest run tests/renderer'
           status: pass
-        - cmd: "pnpm exec vitest run tests/performance tests/smoke"
+        - cmd: 'pnpm exec vitest run tests/performance tests/smoke'
           status: pass
-        - cmd: "pnpm exec playwright test tests/e2e"
+        - cmd: 'pnpm exec playwright test tests/e2e'
           status: pass
       evidence:
-        - "notes/T010-receipt.md"
-        - "docs/performance/electron-rewrite-baseline.md"
-        - "docs/goals/electron-rewrite-port/notes/artifacts/T010-fixture-report.md"
-        - "docs/goals/electron-rewrite-port/notes/artifacts/T010-smoke-results.md"
-        - "docs/goals/electron-rewrite-port/notes/artifacts/T010-performance-results.json"
-        - "Swift-created fixtures are committed under tests/fixtures/swift-vaults and opened from temp copies in smoke tests."
+        - 'notes/T010-receipt.md'
+        - 'docs/performance/electron-rewrite-baseline.md'
+        - 'docs/goals/electron-rewrite-port/notes/artifacts/T010-fixture-report.md'
+        - 'docs/goals/electron-rewrite-port/notes/artifacts/T010-smoke-results.md'
+        - 'docs/goals/electron-rewrite-port/notes/artifacts/T010-performance-results.json'
+        - 'Swift-created fixtures are committed under tests/fixtures/swift-vaults and opened from temp copies in smoke tests.'
 
   - id: T014
     type: worker
     assignee: Worker
     status: done
     reasoning_hint: medium
-    objective: "Close the T009 correctness delta by making tag detail and gallery filters/sorting operate over the full result set before pagination, using existing native APIs where possible, and add regression tests with matches outside the first page."
+    objective: 'Close the T009 correctness delta by making tag detail and gallery filters/sorting operate over the full result set before pagination, using existing native APIs where possible, and add regression tests with matches outside the first page.'
     inputs:
-      - "notes/T009-receipt.md"
-      - "notes/T011-after-T009-receipt.md"
-      - "state.yaml acceptance_register.filters_sorting"
-      - "state.yaml acceptance_register.tags_categories_inspector"
-      - "Current gallery/tag implementations"
+      - 'notes/T009-receipt.md'
+      - 'notes/T011-after-T009-receipt.md'
+      - 'state.yaml acceptance_register.filters_sorting'
+      - 'state.yaml acceptance_register.tags_categories_inspector'
+      - 'Current gallery/tag implementations'
     allowed_files:
-      - "src/shared/**"
-      - "src/main/naivault/backend.ts"
-      - "src/main/naivault/session.ts"
-      - "src/preload/**"
-      - "src/renderer/src/components/gallery-view.tsx"
-      - "src/renderer/src/routes/tags.tsx"
-      - "tests/main/**"
-      - "tests/main/native-backend.test.ts"
-      - "tests/preload/**"
-      - "tests/renderer/gallery.test.tsx"
-      - "tests/renderer/tags-categories.test.tsx"
+      - 'src/shared/**'
+      - 'src/main/naivault/backend.ts'
+      - 'src/main/naivault/session.ts'
+      - 'src/preload/**'
+      - 'src/renderer/src/components/gallery-view.tsx'
+      - 'src/renderer/src/routes/tags.tsx'
+      - 'tests/main/**'
+      - 'tests/main/native-backend.test.ts'
+      - 'tests/preload/**'
+      - 'tests/renderer/gallery.test.tsx'
+      - 'tests/renderer/tags-categories.test.tsx'
     verify:
-      - "pnpm typecheck"
-      - "pnpm lint"
-      - "pnpm build"
-      - "pnpm test:main-preload"
-      - "pnpm exec vitest run tests/renderer"
+      - 'pnpm typecheck'
+      - 'pnpm lint'
+      - 'pnpm build'
+      - 'pnpm test:main-preload'
+      - 'pnpm exec vitest run tests/renderer'
     stop_if:
-      - "Need files outside allowed_files."
-      - "Need native Rust/schema changes for correctness rather than a reversible main/renderer aggregation fix."
-      - "Cannot produce tests where filter/tag matches are absent from the first page but present in later pages."
-      - "A fix requires changing import, create/open, or unrelated shell flows."
-      - "Verification fails twice for the same cause."
+      - 'Need files outside allowed_files.'
+      - 'Need native Rust/schema changes for correctness rather than a reversible main/renderer aggregation fix.'
+      - 'Cannot produce tests where filter/tag matches are absent from the first page but present in later pages.'
+      - 'A fix requires changing import, create/open, or unrelated shell flows.'
+      - 'Verification fails twice for the same cause.'
     receipt:
       result: done
-      summary: "Implemented backend-side full-result thumbnail aggregation for filtered requests using existing native page loading, then applied search, tag, created-time, category filters, and sorting before slicing the requested page."
+      summary: 'Implemented backend-side full-result thumbnail aggregation for filtered requests using existing native page loading, then applied search, tag, created-time, category filters, and sorting before slicing the requested page.'
       changed_files:
-        - "src/main/naivault/backend.ts"
-        - "src/renderer/src/components/gallery-view.tsx"
-        - "tests/main/native-backend.test.ts"
-        - "tests/renderer/gallery.test.tsx"
-        - "tests/renderer/tags-categories.test.tsx"
+        - 'src/main/naivault/backend.ts'
+        - 'src/renderer/src/components/gallery-view.tsx'
+        - 'tests/main/native-backend.test.ts'
+        - 'tests/renderer/gallery.test.tsx'
+        - 'tests/renderer/tags-categories.test.tsx'
       commands:
-        - cmd: "pnpm typecheck"
+        - cmd: 'pnpm typecheck'
           status: pass
-        - cmd: "pnpm lint"
+        - cmd: 'pnpm lint'
           status: pass
-        - cmd: "pnpm build"
+        - cmd: 'pnpm build'
           status: pass
-        - cmd: "pnpm test:main-preload"
+        - cmd: 'pnpm test:main-preload'
           status: pass
-        - cmd: "pnpm exec vitest run tests/renderer"
+        - cmd: 'pnpm exec vitest run tests/renderer'
           status: pass
       evidence:
-        - "notes/T014-receipt.md"
-        - "Regression tests cover filter/tag matches absent from the first page but present in later pages."
+        - 'notes/T014-receipt.md'
+        - 'Regression tests cover filter/tag matches absent from the first page but present in later pages.'
 
   - id: T011
     type: judge
     assignee: Judge
     status: done
     reasoning_hint: high
-    objective: "Run a phase audit after each major implementation milestone before advancing to the next high-risk phase."
+    objective: 'Run a phase audit after each major implementation milestone before advancing to the next high-risk phase.'
     inputs:
-      - "Latest Worker receipts"
-      - "Verification output"
-      - "Current diff"
-      - "state.yaml acceptance_register"
-      - "Original acceptance checklist"
+      - 'Latest Worker receipts'
+      - 'Verification output'
+      - 'Current diff'
+      - 'state.yaml acceptance_register'
+      - 'Original acceptance checklist'
     constraints:
-      - "Read-only."
-      - "Reject phase advancement if contracts, tests, vault compatibility, or performance evidence are stale."
+      - 'Read-only.'
+      - 'Reject phase advancement if contracts, tests, vault compatibility, or performance evidence are stale.'
     expected_output:
-      - "approved | revise | blocked"
-      - "Feature parity gaps"
-      - "Verification gaps"
-      - "Acceptance register coverage delta since previous phase."
-      - "Next Worker package if approved"
+      - 'approved | revise | blocked'
+      - 'Feature parity gaps'
+      - 'Verification gaps'
+      - 'Acceptance register coverage delta since previous phase.'
+      - 'Next Worker package if approved'
     receipt:
       result: done
       decision: rejected
-      summary: "Rejected final audit after T010 because native vault dialogs, browser visual QA, non-PNG/HEIC evidence, and Swift baseline handling remain incomplete."
+      summary: 'Rejected final audit after T010 because native vault dialogs, browser visual QA, non-PNG/HEIC evidence, and Swift baseline handling remain incomplete.'
       evidence:
-        - "notes/T011-after-T004-receipt.md"
-        - "notes/T011-after-T005-receipt.md"
-        - "notes/T011-after-T012-receipt.md"
-        - "notes/T011-after-T006-receipt.md"
-        - "notes/T011-after-T013-receipt.md"
-        - "notes/T011-after-T007-receipt.md"
-        - "notes/T011-after-T008-receipt.md"
-        - "notes/T011-after-T009-receipt.md"
-        - "notes/T011-after-T014-receipt.md"
-        - "notes/T011-after-T010-receipt.md"
-        - "T010 verification passed and recorded fixtures/smoke/performance artifacts."
+        - 'notes/T011-after-T004-receipt.md'
+        - 'notes/T011-after-T005-receipt.md'
+        - 'notes/T011-after-T012-receipt.md'
+        - 'notes/T011-after-T006-receipt.md'
+        - 'notes/T011-after-T013-receipt.md'
+        - 'notes/T011-after-T007-receipt.md'
+        - 'notes/T011-after-T008-receipt.md'
+        - 'notes/T011-after-T009-receipt.md'
+        - 'notes/T011-after-T014-receipt.md'
+        - 'notes/T011-after-T010-receipt.md'
+        - 'T010 verification passed and recorded fixtures/smoke/performance artifacts.'
 
   - id: T015
     type: worker
     assignee: Worker
     status: done
     reasoning_hint: medium
-    objective: "Close remaining pre-final acceptance gaps: implement or prove native vault save/open dialogs; produce browser visual QA evidence for core workflows; validate or explicitly block non-PNG/HEIC parity; attempt Swift baseline measurement or record a hard blocker without claiming Electron-over-Swift improvement."
+    objective: 'Close remaining pre-final acceptance gaps: implement or prove native vault save/open dialogs; produce browser visual QA evidence for core workflows; validate or explicitly block non-PNG/HEIC parity; attempt Swift baseline measurement or record a hard blocker without claiming Electron-over-Swift improvement.'
     inputs:
-      - "notes/T010-receipt.md"
-      - "notes/T011-after-T010-receipt.md"
-      - "state.yaml acceptance_register.routing_shell"
-      - "state.yaml acceptance_register.vault_create_open_lock"
-      - "state.yaml acceptance_register.import_ingest"
-      - "state.yaml acceptance_register.performance"
-      - "state.yaml acceptance_register.testing"
+      - 'notes/T010-receipt.md'
+      - 'notes/T011-after-T010-receipt.md'
+      - 'state.yaml acceptance_register.routing_shell'
+      - 'state.yaml acceptance_register.vault_create_open_lock'
+      - 'state.yaml acceptance_register.import_ingest'
+      - 'state.yaml acceptance_register.performance'
+      - 'state.yaml acceptance_register.testing'
     allowed_files:
-      - "src/shared/**"
-      - "src/main/**"
-      - "src/preload/**"
-      - "src/renderer/src/**"
-      - "tests/main/**"
-      - "tests/preload/**"
-      - "tests/renderer/**"
-      - "tests/smoke/**"
-      - "tests/e2e/**"
-      - "tests/performance/**"
-      - "playwright.config.*"
-      - "docs/performance/**"
-      - "docs/goals/electron-rewrite-port/notes/**"
+      - 'src/shared/**'
+      - 'src/main/**'
+      - 'src/preload/**'
+      - 'src/renderer/src/**'
+      - 'tests/main/**'
+      - 'tests/preload/**'
+      - 'tests/renderer/**'
+      - 'tests/smoke/**'
+      - 'tests/e2e/**'
+      - 'tests/performance/**'
+      - 'playwright.config.*'
+      - 'docs/performance/**'
+      - 'docs/goals/electron-rewrite-port/notes/**'
     verify:
-      - "pnpm typecheck"
-      - "pnpm lint"
-      - "pnpm build"
-      - "pnpm test:main-preload"
-      - "pnpm exec vitest run tests/renderer"
-      - "pnpm exec vitest run tests/performance tests/smoke"
-      - "pnpm exec playwright test tests/e2e"
+      - 'pnpm typecheck'
+      - 'pnpm lint'
+      - 'pnpm build'
+      - 'pnpm test:main-preload'
+      - 'pnpm exec vitest run tests/renderer'
+      - 'pnpm exec vitest run tests/performance tests/smoke'
+      - 'pnpm exec playwright test tests/e2e'
     stop_if:
-      - "Need files outside allowed_files."
-      - "Need to edit NaiVaultSwift/** rather than only run/read it for baseline evidence."
-      - "Need new dependencies or OS permissions not already available."
-      - "Native dialog automation cannot be made deterministic locally; record exact blocker and fallback evidence."
-      - "HEIC/HEIF support requires platform codecs unavailable locally; record explicit limitation and acceptance impact."
-      - "Verification fails twice for the same underlying cause."
+      - 'Need files outside allowed_files.'
+      - 'Need to edit NaiVaultSwift/** rather than only run/read it for baseline evidence.'
+      - 'Need new dependencies or OS permissions not already available.'
+      - 'Native dialog automation cannot be made deterministic locally; record exact blocker and fallback evidence.'
+      - 'HEIC/HEIF support requires platform codecs unavailable locally; record explicit limitation and acceptance impact.'
+      - 'Verification fails twice for the same underlying cause.'
     receipt:
       result: done
-      summary: "Added typed native vault save/open dialogs, renderer browse/save actions, deterministic dialog tests, Playwright visual QA artifacts, non-PNG/HEIC limitation evidence, and Swift baseline blocker documentation."
+      summary: 'Added typed native vault save/open dialogs, renderer browse/save actions, deterministic dialog tests, Playwright visual QA artifacts, non-PNG/HEIC limitation evidence, and Swift baseline blocker documentation.'
       changed_files:
-        - "src/shared/types.ts"
-        - "src/main/naivault/ipc.ts"
-        - "src/preload/index.ts"
-        - "src/renderer/src/routes/locked.tsx"
-        - "tests/main/ipc.test.ts"
-        - "tests/main/import-support.test.ts"
-        - "tests/preload/api.test.ts"
-        - "tests/renderer/shell.test.tsx"
-        - "tests/e2e/electron-smoke.spec.ts"
-        - "docs/goals/electron-rewrite-port/notes/T015-evidence.md"
-        - "docs/goals/electron-rewrite-port/notes/artifacts/T015-visual-qa/01-locked-shell.png"
-        - "docs/goals/electron-rewrite-port/notes/artifacts/T015-visual-qa/02-gallery-grid.png"
-        - "docs/goals/electron-rewrite-port/notes/artifacts/T015-visual-qa/03-inspector.png"
-        - "docs/goals/electron-rewrite-port/notes/artifacts/T015-visual-qa/04-tags.png"
-        - "docs/goals/electron-rewrite-port/notes/artifacts/T015-visual-qa/05-categories.png"
-        - "docs/goals/electron-rewrite-port/notes/artifacts/T015-visual-qa/06-bulk-ingest.png"
-        - "docs/goals/electron-rewrite-port/notes/artifacts/T015-visual-qa/07-settings.png"
-        - "docs/goals/electron-rewrite-port/notes/artifacts/T015-visual-qa/T015-visual-qa-report.md"
-        - "docs/goals/electron-rewrite-port/notes/artifacts/T010-performance-results.json"
+        - 'src/shared/types.ts'
+        - 'src/main/naivault/ipc.ts'
+        - 'src/preload/index.ts'
+        - 'src/renderer/src/routes/locked.tsx'
+        - 'tests/main/ipc.test.ts'
+        - 'tests/main/import-support.test.ts'
+        - 'tests/preload/api.test.ts'
+        - 'tests/renderer/shell.test.tsx'
+        - 'tests/e2e/electron-smoke.spec.ts'
+        - 'docs/goals/electron-rewrite-port/notes/T015-evidence.md'
+        - 'docs/goals/electron-rewrite-port/notes/artifacts/T015-visual-qa/01-locked-shell.png'
+        - 'docs/goals/electron-rewrite-port/notes/artifacts/T015-visual-qa/02-gallery-grid.png'
+        - 'docs/goals/electron-rewrite-port/notes/artifacts/T015-visual-qa/03-inspector.png'
+        - 'docs/goals/electron-rewrite-port/notes/artifacts/T015-visual-qa/04-tags.png'
+        - 'docs/goals/electron-rewrite-port/notes/artifacts/T015-visual-qa/05-categories.png'
+        - 'docs/goals/electron-rewrite-port/notes/artifacts/T015-visual-qa/06-bulk-ingest.png'
+        - 'docs/goals/electron-rewrite-port/notes/artifacts/T015-visual-qa/07-settings.png'
+        - 'docs/goals/electron-rewrite-port/notes/artifacts/T015-visual-qa/T015-visual-qa-report.md'
+        - 'docs/goals/electron-rewrite-port/notes/artifacts/T010-performance-results.json'
       commands:
-        - cmd: "xcodebuild -list -project NaiVaultSwift/NaiVault.xcodeproj"
+        - cmd: 'xcodebuild -list -project NaiVaultSwift/NaiVault.xcodeproj'
           status: pass
-        - cmd: "pnpm typecheck"
+        - cmd: 'pnpm typecheck'
           status: pass
-        - cmd: "pnpm lint"
+        - cmd: 'pnpm lint'
           status: pass
-        - cmd: "pnpm build"
+        - cmd: 'pnpm build'
           status: pass
-        - cmd: "pnpm test:main-preload"
+        - cmd: 'pnpm test:main-preload'
           status: pass
-        - cmd: "pnpm exec vitest run tests/renderer"
+        - cmd: 'pnpm exec vitest run tests/renderer'
           status: pass
-        - cmd: "pnpm exec vitest run tests/performance tests/smoke"
+        - cmd: 'pnpm exec vitest run tests/performance tests/smoke'
           status: pass
-        - cmd: "pnpm exec playwright test tests/e2e"
+        - cmd: 'pnpm exec playwright test tests/e2e'
           status: pass
       evidence:
-        - "notes/T015-receipt.md"
-        - "notes/T015-evidence.md"
-        - "notes/artifacts/T015-visual-qa/T015-visual-qa-report.md"
-        - "Native dialog behavior covered by mocked main IPC, preload API, and renderer shell tests."
-        - "Non-PNG/HEIC limitations documented and tested without overclaiming full parity."
-        - "Swift baseline blocker documented; no Electron-over-Swift improvement claimed."
+        - 'notes/T015-receipt.md'
+        - 'notes/T015-evidence.md'
+        - 'notes/artifacts/T015-visual-qa/T015-visual-qa-report.md'
+        - 'Native dialog behavior covered by mocked main IPC, preload API, and renderer shell tests.'
+        - 'Non-PNG/HEIC limitations documented and tested without overclaiming full parity.'
+        - 'Swift baseline blocker documented; no Electron-over-Swift improvement claimed.'
 
   - id: T999
     type: judge
     assignee: Judge
     status: done
     reasoning_hint: high
-    objective: "Audit whether the full NaiVault Electron rewrite port acceptance checklist is complete."
+    objective: 'Audit whether the full NaiVault Electron rewrite port acceptance checklist is complete.'
     inputs:
-      - "All done task receipts"
-      - "Last verification"
-      - "Current dirty diff"
-      - "docs/goals/electron-rewrite-port/goal.md"
-      - "state.yaml acceptance_register"
+      - 'All done task receipts'
+      - 'Last verification'
+      - 'Current dirty diff'
+      - 'docs/goals/electron-rewrite-port/goal.md'
+      - 'state.yaml acceptance_register'
     constraints:
-      - "Read-only."
-      - "Reject completion if required Worker work is still queued, active, or only planned."
-      - "Reject completion without vault compatibility evidence, feature parity evidence, performance records, and passing verification commands."
+      - 'Read-only.'
+      - 'Reject completion if required Worker work is still queued, active, or only planned.'
+      - 'Reject completion without vault compatibility evidence, feature parity evidence, performance records, and passing verification commands.'
       - "Map the final decision back to the user's original acceptance checklist."
     expected_output:
-      - "complete | not_complete"
-      - "full_outcome_complete: true | false"
-      - "Acceptance checklist mapping"
-      - "Missing evidence"
-      - "Next task if not complete"
+      - 'complete | not_complete'
+      - 'full_outcome_complete: true | false'
+      - 'Acceptance checklist mapping'
+      - 'Missing evidence'
+      - 'Next task if not complete'
     receipt:
       result: done
       decision: complete
       full_outcome_complete: true
-      summary: "Final accepted after owner waived Swift baseline as a completion blocker; implementation, compatibility, visual QA, smoke/E2E, and Electron-side performance evidence are recorded."
+      summary: 'Final accepted after owner waived Swift baseline as a completion blocker; implementation, compatibility, visual QA, smoke/E2E, and Electron-side performance evidence are recorded.'
       evidence:
-        - "notes/T999-receipt.md"
-        - "notes/T999-owner-final-acceptance.md"
-        - "Verification passed: typecheck, lint, build, main/preload, renderer, smoke/performance, Playwright E2E, and GoalBuddy checker."
-        - "Swift baseline waived by owner; non-PNG/HEIC behavior documented as limited/discovery-only."
+        - 'notes/T999-receipt.md'
+        - 'notes/T999-owner-final-acceptance.md'
+        - 'Verification passed: typecheck, lint, build, main/preload, renderer, smoke/performance, Playwright E2E, and GoalBuddy checker.'
+        - 'Swift baseline waived by owner; non-PNG/HEIC behavior documented as limited/discovery-only.'
 
   - id: T016
     type: scout
     assignee: Scout
     status: done
     reasoning_hint: medium
-    objective: "Cancelled after owner waived Swift/Mac performance baseline and requested final wrap."
+    objective: 'Cancelled after owner waived Swift/Mac performance baseline and requested final wrap.'
     inputs:
-      - "notes/T999-receipt.md"
-      - "notes/T015-evidence.md"
-      - "docs/performance/electron-rewrite-baseline.md"
-      - "NaiVaultSwift read-only project contents"
-      - "Current import-support implementation and tests"
+      - 'notes/T999-receipt.md'
+      - 'notes/T015-evidence.md'
+      - 'docs/performance/electron-rewrite-baseline.md'
+      - 'NaiVaultSwift read-only project contents'
+      - 'Current import-support implementation and tests'
     allowed_files: []
     verify: []
     stop_if:
-      - "Need to edit files."
-      - "Need new dependencies or OS permissions to inspect feasibility."
-      - "Need to mutate Swift-created vault fixtures."
+      - 'Need to edit files.'
+      - 'Need new dependencies or OS permissions to inspect feasibility.'
+      - 'Need to mutate Swift-created vault fixtures.'
     receipt:
       result: done
-      summary: "No scout work needed; owner waived Swift baseline blocker and requested final wrap."
+      summary: 'No scout work needed; owner waived Swift baseline blocker and requested final wrap.'
       evidence:
-        - "notes/T999-owner-final-acceptance.md"
+        - 'notes/T999-owner-final-acceptance.md'
 
 checks:
   dirty_fingerprint: unknown

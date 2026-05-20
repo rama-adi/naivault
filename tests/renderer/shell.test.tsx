@@ -20,6 +20,22 @@ const activeSession: VaultSession = {
   openedAt: '2026-05-15T10:00:00.000Z'
 }
 
+class ResizeObserverMock {
+  observe = vi.fn()
+  unobserve = vi.fn()
+  disconnect = vi.fn()
+}
+
+class IntersectionObserverMock {
+  observe = vi.fn()
+  unobserve = vi.fn()
+  disconnect = vi.fn()
+  takeRecords = vi.fn(() => [])
+  root = null
+  rootMargin = ''
+  thresholds = []
+}
+
 interface Deferred<T> {
   promise: Promise<T>
   resolve: (value: T) => void
@@ -54,6 +70,7 @@ function installNaiVaultApi(overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
       offset: 0
     })),
     loadCaptions: vi.fn<NaiVaultApi['loadCaptions']>(async () => []),
+    loadTagSummaries: vi.fn<NaiVaultApi['loadTagSummaries']>(async () => []),
     loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => []),
     loadFullImage: vi.fn<NaiVaultApi['loadFullImage']>(async () => ({
       imageId: 'image-1',
@@ -72,6 +89,9 @@ function installNaiVaultApi(overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
     })),
     selectOpenVaultPath: vi.fn<NaiVaultApi['selectOpenVaultPath']>(async () => ({
       vaultPath: null
+    })),
+    checkVaultPathsExist: vi.fn<NaiVaultApi['checkVaultPathsExist']>(async () => ({
+      existing: []
     })),
     selectImportFile: vi.fn<NaiVaultApi['selectImportFile']>(async () => ({ filePath: null })),
     previewImport: vi.fn<NaiVaultApi['previewImport']>(async (request) => ({
@@ -126,6 +146,22 @@ function renderApp(route: string, overrides: Partial<NaiVaultApi> = {}): NaiVaul
 }
 
 beforeEach(() => {
+  Object.defineProperty(window, 'ResizeObserver', {
+    configurable: true,
+    value: ResizeObserverMock
+  })
+  Object.defineProperty(globalThis, 'ResizeObserver', {
+    configurable: true,
+    value: ResizeObserverMock
+  })
+  Object.defineProperty(window, 'IntersectionObserver', {
+    configurable: true,
+    value: IntersectionObserverMock
+  })
+  Object.defineProperty(globalThis, 'IntersectionObserver', {
+    configurable: true,
+    value: IntersectionObserverMock
+  })
   Object.defineProperty(window, 'matchMedia', {
     configurable: true,
     value: vi.fn().mockImplementation((query: string) => ({

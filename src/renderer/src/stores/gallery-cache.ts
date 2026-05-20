@@ -6,6 +6,7 @@ import type {
   ThumbnailPage,
   ThumbnailPageRequest
 } from '../../../shared'
+import { invalidateTagsCache } from './tags-cache'
 
 const HYDRATE_PAGE_SIZE = 1000
 
@@ -233,7 +234,10 @@ export function ensureGalleryCache(
   const request = {
     sessionId,
     limit: options.request?.limit ?? HYDRATE_PAGE_SIZE,
-    includeThumbnailBytes: false
+    includeThumbnailBytes: false,
+    categoryId: options.request?.categoryId,
+    imageIds: options.request?.imageIds,
+    filters: options.request?.filters
   }
   const replace = Boolean(options.force)
   const offset = replace ? 0 : (state.nextOffset ?? state.items.length)
@@ -313,6 +317,7 @@ export function removeCachedThumbnails(sessionId: string, imageIds: string[]): v
       total: typeof current.total === 'number' ? Math.max(0, current.total - removedIds.size) : null
     })
   )
+  invalidateTagsCache()
 }
 
 export function assignCachedCategory(
@@ -369,7 +374,10 @@ async function hydrateThumbnailCache(
         sessionId: request.sessionId,
         limit: request.limit || HYDRATE_PAGE_SIZE,
         offset,
-        includeThumbnailBytes: request.includeThumbnailBytes
+        includeThumbnailBytes: request.includeThumbnailBytes,
+        categoryId: request.categoryId,
+        imageIds: request.imageIds,
+        filters: request.filters
       })
       if (useGalleryStore.getState().control.requestId !== requestId) return
 

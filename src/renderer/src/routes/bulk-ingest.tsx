@@ -60,6 +60,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/toolti
 import { cn } from '../lib/utils'
 import { errorMessage } from '../lib/session-utils'
 import { useVaultSession } from './session'
+import { invalidateTagsCache } from '../stores/tags-cache'
 
 type BulkPhase = 'intro' | 'preparing' | 'ready' | 'scanning' | 'ingesting' | 'folder_error'
 
@@ -190,6 +191,7 @@ export function BulkIngestPage(): React.JSX.Element {
       setSinglePreview(null)
       toast.success('Imported image and refreshed vault data.')
       await reloadCategories()
+      invalidateTagsCache()
     } catch (error) {
       toast.error(errorMessage(error))
     } finally {
@@ -234,6 +236,7 @@ export function BulkIngestPage(): React.JSX.Element {
       setRows([])
       setExcludedPaths(new Set())
       await reloadCategories()
+      invalidateTagsCache()
       if (folder) {
         await window.naivault.cleanupBulkIngestFolder({ folderPath: folder.folderPath })
         setFolder(null)

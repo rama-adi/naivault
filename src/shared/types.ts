@@ -9,6 +9,7 @@ export const naivaultIpcChannels = {
   getSession: 'naivault:session:get',
   loadThumbnailPage: 'naivault:thumbnails:page',
   loadCaptions: 'naivault:captions:list',
+  loadTagSummaries: 'naivault:tags:list',
   loadCategories: 'naivault:categories:list',
   loadFullImage: 'naivault:image:full',
   loadImageMetadata: 'naivault:image:metadata',
@@ -110,6 +111,14 @@ export interface Caption {
   type: string
   text: string
   normalizedText: string
+}
+
+export interface TagSummary {
+  type: string
+  text: string
+  normalizedText: string
+  imageCount: number
+  imageIds: string[]
 }
 
 export interface Category {
@@ -373,6 +382,7 @@ export interface NaiVaultApi {
   onMigrationProgress(listener: (event: MigrationProgressEvent) => void): () => void
   loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage>
   loadCaptions(sessionId: string): Promise<Caption[]>
+  loadTagSummaries(sessionId: string): Promise<TagSummary[]>
   loadCategories(sessionId: string): Promise<Category[]>
   loadFullImage(request: FullImageRequest): Promise<FullImage>
   loadImageMetadata(request: ImageMetadataRequest): Promise<NovelAIMetadata | null>

@@ -145,111 +145,108 @@ export function MigrationPage(): React.JSX.Element {
         <div className="flex min-w-0 flex-1 items-center">
           <h1 className="truncate text-sm font-semibold">Upgrade Metadata Storage</h1>
         </div>
-        <div
-          aria-hidden
-          className={cn('shrink-0', isWindows ? 'w-[9rem]' : 'w-3')}
-        />
+        <div aria-hidden className={cn('shrink-0', isWindows ? 'w-[9rem]' : 'w-3')} />
       </header>
       <main className="min-h-0 flex-1 overflow-y-auto">
         <div className="flex min-h-full justify-center px-4 py-6 sm:items-center sm:px-6 sm:py-8">
           <div className="flex w-full max-w-2xl flex-col gap-6">
-          <section className="flex flex-col gap-1.5">
-            <h2 className="text-lg font-semibold tracking-tight">
-              Migrate {vaultName(session.vaultPath)} to v2
-            </h2>
-            <p className="text-sm text-muted-foreground">
-              The gallery stays offline during migration, then thumbnails load from the upgraded
-              vault when you return.
-            </p>
-          </section>
-
-          <section className="rounded-lg border bg-card p-4">
-            <FieldGroup>
-              <Field orientation="horizontal" data-disabled={migrating}>
-                <Checkbox
-                  id="keep-v1-backcompat-page"
-                  checked={keepV1Backcompat}
-                  disabled={migrating}
-                  onCheckedChange={(checked) => setKeepV1Backcompat(checked === true)}
-                />
-                <FieldContent>
-                  <FieldLabel htmlFor="keep-v1-backcompat-page">Keep v1 compatibility</FieldLabel>
-                  <FieldDescription>
-                    Keep duplicate v1 caption metadata for older NaiVault builds. Leave unchecked
-                    for the smaller v2-only vault that discards legacy v1 metadata after backfill.
-                  </FieldDescription>
-                </FieldContent>
-              </Field>
-            </FieldGroup>
-          </section>
-
-          {migrating && (
-            <Alert variant="destructive">
-              <AlertTriangleIcon />
-              <AlertTitle>Do not close NaiVault</AlertTitle>
-              <AlertDescription>
-                The vault file is being rewritten and compacted. Closing the app before migration
-                finishes can corrupt the vault.
-              </AlertDescription>
-            </Alert>
-          )}
-
-          {error && (
-            <Alert variant="destructive">
-              <AlertTriangleIcon />
-              <AlertTitle>Migration failed</AlertTitle>
-              <AlertDescription>{error}</AlertDescription>
-            </Alert>
-          )}
-
-          <section className="flex flex-col gap-3 rounded-lg border bg-card p-4">
-            <div className="flex items-center justify-between gap-4 text-sm">
-              <span className="font-medium">{phaseTitle(phase, progressEvent)}</span>
-              <span className="tabular-nums text-muted-foreground">{Math.round(progress)}%</span>
-            </div>
-            <Progress value={progress} aria-label="Migration progress" />
-            <p className="text-xs text-muted-foreground">{progressLabel}</p>
-          </section>
-
-          <div className="flex flex-wrap gap-2">
-            <Button disabled={migrating || phase === 'done'} onClick={() => setConfirmOpen(true)}>
-              {phase === 'done' ? 'Migration complete' : 'Migrate to v2'}
-            </Button>
-            {phase === 'done' && (
-              <Button variant="outline" onClick={() => navigate('/items')}>
-                Return to gallery
-              </Button>
-            )}
-          </div>
-
-          <section className="overflow-hidden rounded-lg border bg-card">
-            <div className="border-b bg-muted/40 px-4 py-2.5">
-              <h2 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                Migration work
+            <section className="flex flex-col gap-1.5">
+              <h2 className="text-lg font-semibold tracking-tight">
+                Migrate {vaultName(session.vaultPath)} to v2
               </h2>
+              <p className="text-sm text-muted-foreground">
+                The gallery stays offline during migration, then thumbnails load from the upgraded
+                vault when you return.
+              </p>
+            </section>
+
+            <section className="rounded-lg border bg-card p-4">
+              <FieldGroup>
+                <Field orientation="horizontal" data-disabled={migrating}>
+                  <Checkbox
+                    id="keep-v1-backcompat-page"
+                    checked={keepV1Backcompat}
+                    disabled={migrating}
+                    onCheckedChange={(checked) => setKeepV1Backcompat(checked === true)}
+                  />
+                  <FieldContent>
+                    <FieldLabel htmlFor="keep-v1-backcompat-page">Keep v1 compatibility</FieldLabel>
+                    <FieldDescription>
+                      Keep duplicate v1 caption metadata for older NaiVault builds. Leave unchecked
+                      for the smaller v2-only vault that discards legacy v1 metadata after backfill.
+                    </FieldDescription>
+                  </FieldContent>
+                </Field>
+              </FieldGroup>
+            </section>
+
+            {migrating && (
+              <Alert variant="destructive">
+                <AlertTriangleIcon />
+                <AlertTitle>Do not close NaiVault</AlertTitle>
+                <AlertDescription>
+                  The vault file is being rewritten and compacted. Closing the app before migration
+                  finishes can corrupt the vault.
+                </AlertDescription>
+              </Alert>
+            )}
+
+            {error && (
+              <Alert variant="destructive">
+                <AlertTriangleIcon />
+                <AlertTitle>Migration failed</AlertTitle>
+                <AlertDescription>{error}</AlertDescription>
+              </Alert>
+            )}
+
+            <section className="flex flex-col gap-3 rounded-lg border bg-card p-4">
+              <div className="flex items-center justify-between gap-4 text-sm">
+                <span className="font-medium">{phaseTitle(phase, progressEvent)}</span>
+                <span className="tabular-nums text-muted-foreground">{Math.round(progress)}%</span>
+              </div>
+              <Progress value={progress} aria-label="Migration progress" />
+              <p className="text-xs text-muted-foreground">{progressLabel}</p>
+            </section>
+
+            <div className="flex flex-wrap gap-2">
+              <Button disabled={migrating || phase === 'done'} onClick={() => setConfirmOpen(true)}>
+                {phase === 'done' ? 'Migration complete' : 'Migrate to v2'}
+              </Button>
+              {phase === 'done' && (
+                <Button variant="outline" onClick={() => navigate('/items')}>
+                  Return to gallery
+                </Button>
+              )}
             </div>
-            <ul className="divide-y">
-              {WORK_ITEMS.map((item) => {
-                const complete = completedWorkIds.has(item.id)
-                const active = item.id === activeWorkId && migrating
-                return (
-                  <li key={item.id} className="flex items-center gap-3 px-4 py-2.5 text-sm">
-                    <WorkIcon complete={complete} active={active} />
-                    <span
-                      className={cn(
-                        'min-w-0 flex-1',
-                        complete && 'text-foreground',
-                        active && 'font-medium text-foreground',
-                        !complete && !active && 'text-muted-foreground'
-                      )}
-                    >
-                      {item.label}
-                    </span>
-                  </li>
-                )
-              })}
-            </ul>
-          </section>
+
+            <section className="overflow-hidden rounded-lg border bg-card">
+              <div className="border-b bg-muted/40 px-4 py-2.5">
+                <h2 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                  Migration work
+                </h2>
+              </div>
+              <ul className="divide-y">
+                {WORK_ITEMS.map((item) => {
+                  const complete = completedWorkIds.has(item.id)
+                  const active = item.id === activeWorkId && migrating
+                  return (
+                    <li key={item.id} className="flex items-center gap-3 px-4 py-2.5 text-sm">
+                      <WorkIcon complete={complete} active={active} />
+                      <span
+                        className={cn(
+                          'min-w-0 flex-1',
+                          complete && 'text-foreground',
+                          active && 'font-medium text-foreground',
+                          !complete && !active && 'text-muted-foreground'
+                        )}
+                      >
+                        {item.label}
+                      </span>
+                    </li>
+                  )
+                })}
+              </ul>
+            </section>
           </div>
         </div>
 

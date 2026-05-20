@@ -43,6 +43,7 @@ import type {
   NaiVaultResult,
   NovelAIMetadata,
   OpenVaultRequest,
+  TagSummary,
   ThumbnailPage,
   ThumbnailPageRequest,
   VaultSession
@@ -110,6 +111,9 @@ export function registerNaiVaultIpcHandlers(
   )
   ipcMain.handle(naivaultIpcChannels.loadCaptions, (_event, sessionId: string) =>
     asResult<[string], Caption[]>(service.loadCaptions.bind(service), [sessionId])
+  )
+  ipcMain.handle(naivaultIpcChannels.loadTagSummaries, (_event, sessionId: string) =>
+    asResult<[string], TagSummary[]>(service.loadTagSummaries.bind(service), [sessionId])
   )
   ipcMain.handle(naivaultIpcChannels.loadCategories, (_event, sessionId: string) =>
     asResult<[string], Category[]>(service.loadCategories.bind(service), [sessionId])
@@ -240,9 +244,7 @@ async function selectOpenVaultPath(): Promise<SelectVaultPathResponse> {
   return { vaultPath: result.canceled ? null : (result.filePaths[0] ?? null) }
 }
 
-function checkVaultPathsExist(
-  request: CheckVaultPathsExistRequest
-): CheckVaultPathsExistResponse {
+function checkVaultPathsExist(request: CheckVaultPathsExistRequest): CheckVaultPathsExistResponse {
   const existing = request.vaultPaths.filter(
     (vaultPath) => typeof vaultPath === 'string' && vaultPath.length > 0 && existsSync(vaultPath)
   )

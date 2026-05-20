@@ -8,12 +8,14 @@ Rationale:
 Revise before T999. T010 closed its assigned fixture, smoke, Swift-fixture, and Electron-side performance evidence gaps, but known acceptance-critical gaps remain. A final audit now would predictably return `not_complete`.
 
 Evidence:
+
 - T010 receipt records passing typecheck, lint, build, main/preload, renderer, smoke/performance, and Playwright E2E checks.
 - T010 fixture report confirms Swift-created locked/unlocked fixtures and temp-copy compatibility smoke strategy.
 - Performance artifact records Electron measurements and explicitly states Swift baseline unavailable with no Electron-over-Swift claim.
 - Prior gaps still not closed by T010: native vault save/open dialogs, visual/browser QA, and non-PNG/HEIC parity evidence.
 
 Missing evidence:
+
 - Native create/save and open/picker dialog parity for vault flows remains unproven.
 - No browser visual QA artifact for locked shell, gallery, import/bulk ingest, tags/categories, inspector, and settings.
 - Non-PNG/HEIC parity remains partial/platform-limited and not final-acceptance-proven.

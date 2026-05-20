@@ -11,6 +11,7 @@ import {
 import type { Category, VaultLockMode, VaultSession } from '../../../shared'
 import { errorMessage, normalizeVaultPath } from '../lib/session-utils'
 import { clearGalleryCache } from '../stores/gallery-cache'
+import { clearTagsCache, ensureTagsCache } from '../stores/tags-cache'
 
 export type SessionStatus = 'checking' | 'locked' | 'unlocked'
 
@@ -51,6 +52,7 @@ export function SessionProvider({ children }: { children: ReactNode }): React.JS
 
   const clearSensitiveState = useCallback((): void => {
     clearGalleryCache()
+    clearTagsCache()
     setSession(null)
     setCategories([])
     setCategoriesStatus('idle')
@@ -62,6 +64,7 @@ export function SessionProvider({ children }: { children: ReactNode }): React.JS
     setSession(nextSession)
     setStatus('unlocked')
     rememberRecentVault(nextSession.vaultPath, nextSession.lockMode)
+    void ensureTagsCache(nextSession.id)
   }, [])
 
   const reloadCategories = useCallback(async (): Promise<void> => {

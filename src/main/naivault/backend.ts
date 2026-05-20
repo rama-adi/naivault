@@ -39,6 +39,7 @@ import type {
   MigrationWorkId,
   NovelAIMetadata,
   OpenVaultRequest,
+  TagSummary,
   ThumbnailPage,
   ThumbnailPageRequest,
   VaultSession
@@ -54,6 +55,7 @@ export interface VaultBackend {
   ): Promise<MigrateVaultSchemaResponse>
   loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage>
   loadCaptions(sessionId: string): Promise<Caption[]>
+  loadTagSummaries(sessionId: string): Promise<TagSummary[]>
   loadCategories(sessionId: string): Promise<Category[]>
   loadFullImage(request: FullImageRequest): Promise<FullImage>
   loadImageMetadata(request: ImageMetadataRequest): Promise<NovelAIMetadata | null>
@@ -87,6 +89,10 @@ export class PlaceholderVaultBackend implements VaultBackend {
   }
 
   async loadCaptions(): Promise<Caption[]> {
+    throw createNaiVaultError('not_implemented')
+  }
+
+  async loadTagSummaries(): Promise<TagSummary[]> {
     throw createNaiVaultError('not_implemented')
   }
 
@@ -144,6 +150,7 @@ interface NativeVaultStore {
   loadImageCaptions(imageId: string): NativeCaption[]
   loadThumbnailsByIds(imageIds: string[], limit: number, offset: number): NativeThumbnailPage
   loadCaptions(): NativeCaption[]
+  loadTagSummaries(): NativeTagSummary[]
   loadCategories(): NativeCategory[]
   loadFullImage(imageId: string): NativeFullImage
   loadImageMetadata(imageId: string): string | undefined | null
@@ -176,6 +183,13 @@ interface NativeCaption {
   imageId?: string
   text: string
   captionType: string
+}
+
+interface NativeTagSummary {
+  text: string
+  captionType: string
+  imageCount: number
+  imageIds: string[]
 }
 
 interface NativeCategory {
@@ -563,16 +577,54 @@ export class NativeVaultBackend implements VaultBackend {
       const offset = request.offset ?? 0
       const includeThumbnailBytes = request.includeThumbnailBytes !== false
       if (request.imageIds) {
-        const page = native.loadThumbnailsByIds(request.imageIds, request.limit, offset)
-        const items = includeThumbnailBytes
-          ? await this.compactLegacyThumbnailItems(page.items)
-          : page.items
+        const cachedItems: ThumbnailPage['items'][number][] = []
+        const missingIds: string[] = []
+        for (const id of request.imageIds) {
+          const cached = this.thumbnailCache.get(id)
+          if (cached && (includeThumbnailBytes ? cached.thumbnail.byteLength > 0 : true)) {
+            cachedItems.push(cached)
+          } else {
+            missingIds.push(id)
+          }
+        }
+
+        let loadedItems: ThumbnailPage['items'][number][] = []
+        let total = cachedItems.length
+        let nextOffset = request.offset
+
+        if (missingIds.length > 0) {
+          const page = native.loadThumbnailsByIds(missingIds, request.limit, offset)
+          const items = includeThumbnailBytes
+            ? await this.compactLegacyThumbnailItems(page.items)
+            : page.items
+          loadedItems = items.map((item) => mapThumbnail(item, includeThumbnailBytes))
+          total += page.total
+          nextOffset = page.nextOffset
+
+          if (includeThumbnailBytes) {
+            for (const item of loadedItems) {
+              this.thumbnailCache.set(item.imageId, item)
+            }
+          }
+        } else {
+          total = request.imageIds.length
+          nextOffset = undefined
+        }
+
+        const itemMap = new Map<string, ThumbnailPage['items'][number]>()
+        for (const item of cachedItems) itemMap.set(item.imageId, item)
+        for (const item of loadedItems) itemMap.set(item.imageId, item)
+
+        const orderedItems = request.imageIds
+          .map((id) => itemMap.get(id))
+          .filter((item): item is ThumbnailPage['items'][number] => item !== undefined)
+
         return {
-          items: items.map((item) => mapThumbnail(item, includeThumbnailBytes)),
+          items: orderedItems,
           limit: request.limit,
           offset,
-          total: page.total,
-          nextOffset: page.nextOffset
+          total,
+          nextOffset
         }
       }
       if (request.filters) {
@@ -651,6 +703,14 @@ export class NativeVaultBackend implements VaultBackend {
       return this.requireNative()
         .loadCaptions()
         .map((caption) => mapCaption(caption))
+    } catch (error) {
+      throw mapNativeError(error)
+    }
+  }
+
+  async loadTagSummaries(): Promise<TagSummary[]> {
+    try {
+      return this.requireNative().loadTagSummaries().map(mapTagSummary)
     } catch (error) {
       throw mapNativeError(error)
     }
@@ -1021,6 +1081,16 @@ function mapCaption(caption: NativeCaption, imageId = ''): Caption {
     type: caption.captionType,
     text: caption.text,
     normalizedText: caption.text.trim().toLowerCase()
+  }
+}
+
+function mapTagSummary(tag: NativeTagSummary): TagSummary {
+  return {
+    type: tag.captionType,
+    text: tag.text,
+    normalizedText: tag.text.trim().toLowerCase(),
+    imageCount: tag.imageCount,
+    imageIds: tag.imageIds
   }
 }
 

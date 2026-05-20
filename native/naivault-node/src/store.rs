@@ -74,6 +74,14 @@ pub struct CaptionRecord {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct TagSummaryRecord {
+    pub text: String,
+    pub caption_type: String,
+    pub image_count: u32,
+    pub image_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct CategoryRecord {
     pub id: String,
     pub title: String,
@@ -841,6 +849,42 @@ impl VaultStore {
                 text: self.decrypt_string(&encrypted_text)?,
                 caption_type,
                 created_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn load_tag_summaries(&self) -> Result<Vec<TagSummaryRecord>, StoreError> {
+        let (captions_table, image_captions_table) = self.caption_read_tables()?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT c.text, c.type, COUNT(DISTINCT ic.image_id), GROUP_CONCAT(DISTINCT ic.image_id)
+             FROM {captions_table} c
+             INNER JOIN {image_captions_table} ic ON ic.caption_id = c.id
+             GROUP BY c.id, c.text, c.type
+             ORDER BY c.type ASC, c.created_at DESC, c.rowid DESC"
+        ))?;
+        let rows = stmt.query_map([], |row| {
+            let encrypted_text: Vec<u8> = row.get(0)?;
+            let caption_type: String = row.get(1)?;
+            let image_count: i64 = row.get(2)?;
+            let image_ids: Option<String> = row.get(3)?;
+            Ok((encrypted_text, caption_type, image_count, image_ids))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (encrypted_text, caption_type, image_count, image_ids) = row?;
+            let image_ids = image_ids
+                .unwrap_or_default()
+                .split(',')
+                .filter(|id| !id.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            out.push(TagSummaryRecord {
+                text: self.decrypt_string(&encrypted_text)?,
+                caption_type,
+                image_count: image_count.max(0) as u32,
+                image_ids,
             });
         }
         Ok(out)

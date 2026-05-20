@@ -88,6 +88,7 @@ function installNaiVaultApi(overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
       page(Array.from({ length: 12 }, (_, index) => thumbnail(index)))
     ),
     loadCaptions: vi.fn<NaiVaultApi['loadCaptions']>(async () => []),
+    loadTagSummaries: vi.fn<NaiVaultApi['loadTagSummaries']>(async () => []),
     loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => []),
     loadFullImage: vi.fn<NaiVaultApi['loadFullImage']>(async (request) => ({
       imageId: request.imageId,

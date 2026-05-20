@@ -6,7 +6,15 @@ import * as React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../../src/renderer/src/App'
 import { setPrivacyMode } from '../../src/renderer/src/stores/privacy-mode'
-import type { Caption, Category, NaiVaultApi, Thumbnail, VaultSession } from '../../src/shared'
+import { clearTagsCache } from '../../src/renderer/src/stores/tags-cache'
+import type {
+  Caption,
+  Category,
+  NaiVaultApi,
+  TagSummary,
+  Thumbnail,
+  VaultSession
+} from '../../src/shared'
 
 interface Deferred<T> {
   promise: Promise<T>
@@ -69,6 +77,7 @@ function installNaiVaultApi(overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
       total: 2
     })),
     loadCaptions: vi.fn<NaiVaultApi['loadCaptions']>(async () => captions()),
+    loadTagSummaries: vi.fn<NaiVaultApi['loadTagSummaries']>(async () => tagSummaries()),
     loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => []),
     loadFullImage: vi.fn<NaiVaultApi['loadFullImage']>(async () => ({
       imageId: 'image-1',
@@ -173,6 +182,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   setPrivacyMode(false)
+  clearTagsCache()
   vi.restoreAllMocks()
   window.localStorage.clear()
 })
@@ -189,11 +199,11 @@ describe('tags route', () => {
     await waitFor(() =>
       expect(api.loadThumbnailPage).toHaveBeenCalledWith(
         expect.objectContaining({
+          imageIds: ['image-0'],
           offset: 0
         })
       )
     )
-    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.imageIds)).toBe(false)
 
     await user.type(screen.getByLabelText('Search tags'), 'HERO')
     expect(screen.getAllByText('hero').length).toBeGreaterThan(0)
@@ -202,17 +212,17 @@ describe('tags route', () => {
     expect(screen.queryByLabelText('Search tags')).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Tags' }))
     await user.click(screen.getByRole('button', { name: 'Resync' }))
-    await waitFor(() => expect(api.loadCaptions).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(api.loadTagSummaries).toHaveBeenCalledTimes(2))
   })
 
   it('keeps the current tag list visible while resyncing tags', async () => {
     const user = userEvent.setup()
-    const resync = deferred<Caption[]>()
-    const loadCaptions = vi
-      .fn<NaiVaultApi['loadCaptions']>()
-      .mockResolvedValueOnce(captions())
+    const resync = deferred<TagSummary[]>()
+    const loadTagSummaries = vi
+      .fn<NaiVaultApi['loadTagSummaries']>()
+      .mockResolvedValueOnce(tagSummaries())
       .mockReturnValueOnce(resync.promise)
-    renderApp('/tags', { loadCaptions })
+    renderApp('/tags', { loadTagSummaries })
 
     expect(await screen.findByText('Generic Tags')).toBeInTheDocument()
     expect(screen.getAllByText('landscape').length).toBeGreaterThan(0)
@@ -223,8 +233,8 @@ describe('tags route', () => {
     expect(screen.getByText('Generic Tags')).toBeInTheDocument()
     expect(screen.getAllByText('landscape').length).toBeGreaterThan(0)
 
-    resync.resolve(captions())
-    await waitFor(() => expect(loadCaptions).toHaveBeenCalledTimes(2))
+    resync.resolve(tagSummaries())
+    await waitFor(() => expect(loadTagSummaries).toHaveBeenCalledTimes(2))
   })
 
   it('counts and opens tag matches that are absent from the first thumbnail page', async () => {
@@ -233,13 +243,13 @@ describe('tags route', () => {
       character: 'late hero'
     })
     const api = renderApp('/tags', {
-      loadCaptions: vi.fn<NaiVaultApi['loadCaptions']>(async () => [
+      loadTagSummaries: vi.fn<NaiVaultApi['loadTagSummaries']>(async () => [
         {
-          id: 'caption-distant',
-          imageId: 'image-200',
           type: 'generic',
           text: 'distant landscape',
-          normalizedText: 'distant landscape'
+          normalizedText: 'distant landscape',
+          imageCount: 1,
+          imageIds: ['image-200']
         }
       ]),
       loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async (request) => {
@@ -266,11 +276,11 @@ describe('tags route', () => {
     await waitFor(() =>
       expect(api.loadThumbnailPage).toHaveBeenCalledWith(
         expect.objectContaining({
-          offset: 200
+          imageIds: ['image-200'],
+          offset: 0
         })
       )
     )
-    expect(api.loadThumbnailPage.mock.calls.some(([request]) => request.imageIds)).toBe(false)
     expect(
       await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
     ).toBeInTheDocument()
@@ -340,6 +350,25 @@ function captions(): Caption[] {
       type: 'chara',
       text: 'hero',
       normalizedText: 'hero'
+    }
+  ]
+}
+
+function tagSummaries(): TagSummary[] {
+  return [
+    {
+      type: 'generic',
+      text: 'landscape',
+      normalizedText: 'landscape',
+      imageCount: 1,
+      imageIds: ['image-0']
+    },
+    {
+      type: 'chara',
+      text: 'hero',
+      normalizedText: 'hero',
+      imageCount: 1,
+      imageIds: ['image-0']
     }
   ]
 }

@@ -318,7 +318,7 @@ export function BulkIngestPage(): React.JSX.Element {
   }
 
   return (
-    <section className="flex h-full min-h-0 min-w-0 flex-col gap-4 overflow-y-auto">
+    <section className="flex h-full min-h-0 min-w-0 flex-col gap-4 overflow-y-auto md:overflow-hidden">
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <h1 className="truncate text-xl font-semibold">Bulk Ingest</h1>
@@ -379,8 +379,8 @@ export function BulkIngestPage(): React.JSX.Element {
       )}
 
       {phase !== 'folder_error' && (
-        <div className="grid gap-4 md:grid-cols-[minmax(14rem,18rem)_minmax(0,1fr)]">
-          <aside className="flex min-w-0 flex-col gap-3 overflow-hidden rounded-lg border p-3 self-start">
+        <div className="grid gap-4 md:min-h-0 md:flex-1 md:grid-cols-[minmax(14rem,18rem)_minmax(0,1fr)]">
+          <aside className="flex min-w-0 flex-col gap-3 overflow-hidden rounded-lg border p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <span className="text-sm font-semibold">Categories</span>
@@ -415,7 +415,7 @@ export function BulkIngestPage(): React.JSX.Element {
             {categories.length === 0 ? (
               <p className="text-xs text-muted-foreground">No categories yet.</p>
             ) : (
-              <div className="max-h-64 overflow-y-auto">
+              <div className="max-h-48 overflow-y-auto md:max-h-none md:min-h-0 md:flex-1">
                 <SidebarMenu aria-label="Assign categories to imported images">
                   {categories.map((category) => (
                     <SidebarMenuItem key={category.id}>
@@ -434,7 +434,7 @@ export function BulkIngestPage(): React.JSX.Element {
 
           <Card className="min-w-0 overflow-hidden">
             <CardHeader>
-              <div className="flex min-w-0 items-start justify-between gap-3">
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
                 <CardTitle>Temporary Folder</CardTitle>
                 <div className="flex shrink-0 items-center gap-1">
                   <Tooltip>

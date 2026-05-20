@@ -4,7 +4,7 @@ import { ChevronLeftIcon, ChevronRightIcon, ImageIcon, Loader2Icon } from 'lucid
 import { MouseEvent, memo, useCallback, useEffect, useRef, useState } from 'react'
 import type { Thumbnail } from '../../../../shared'
 import { cn } from '../../lib/utils'
-import type { FullImageSource, FullImageStatus } from '../../types/gallery'
+import type { FullImageSource, FullImageStatus } from './types'
 import {
   estimateGridColumnCount,
   estimateGridRowHeight,
@@ -20,12 +20,18 @@ import {
   STRIP_THUMB_SIZE,
   thumbnailLabel,
   thumbnailSourceUrl
-} from '../../utils/gallery'
-import { PrivacyText } from '../privacy-text'
-import { Button } from '../ui/button'
-import { ContextMenu, ContextMenuTrigger } from '../ui/context-menu'
-import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '../ui/empty'
-import { Skeleton } from '../ui/skeleton'
+} from './utils'
+import { PrivacyText } from '../../components/privacy-text'
+import { Button } from '../../components/ui/button'
+import { ContextMenu, ContextMenuTrigger } from '../../components/ui/context-menu'
+import {
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle
+} from '../../components/ui/empty'
+import { Skeleton } from '../../components/ui/skeleton'
 
 export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
   sessionId,

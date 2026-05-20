@@ -1,6 +1,6 @@
-import type { GalleryFilters, Thumbnail } from '../../../shared'
-import { defaultGalleryFilters } from '../stores/gallery-cache'
-import type { FullImageLoadPriority, FullImageSource } from '../types/gallery'
+import type { GalleryFilters, Thumbnail } from '../../../../shared'
+import { defaultGalleryFilters } from '../../stores/gallery-cache'
+import type { FullImageLoadPriority, FullImageSource } from './types'
 
 export const GRID_GAP = 12
 export const GRID_PADDING = 12

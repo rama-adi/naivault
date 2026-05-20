@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import type { GalleryFilters, Thumbnail } from '../../../shared'
+import type { Category, GalleryFilters, Thumbnail } from '../../../../shared'
 
 export type GalleryMode = 'grid' | 'gallery'
 export type FullImageStatus = 'idle' | 'loading' | 'ready' | 'error'
@@ -19,7 +19,7 @@ export interface GalleryViewProps {
   imageIds?: string[]
   tagFilter?: { type: string; text: string }
   reloadKey?: number
-  categories: import('../../../shared').Category[]
+  categories: Category[]
   onCategoriesChanged?: () => Promise<void>
   initialFilters?: Partial<GalleryFilters>
   className?: string

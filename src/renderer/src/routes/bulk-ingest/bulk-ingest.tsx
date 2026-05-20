@@ -10,14 +10,14 @@ import {
 } from 'lucide-react'
 import { DragEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import type { BulkIngestFolder, BulkIngestScanRow, ImportPreview } from '../../../shared'
+import type { BulkIngestFolder, BulkIngestScanRow, ImportPreview } from '../../../../shared'
 import {
   BulkEmpty,
   BulkIntroScreen,
   BulkLoading,
   BulkRows,
   ImportPreviewDialog
-} from '../components/bulk-ingest/bulk-ingest-panels'
+} from './bulk-ingest-panels'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -27,10 +27,10 @@ import {
   AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle
-} from '../components/ui/alert-dialog'
-import { Badge } from '../components/ui/badge'
-import { Button } from '../components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card'
+} from '../../components/ui/alert-dialog'
+import { Badge } from '../../components/ui/badge'
+import { Button } from '../../components/ui/button'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../../components/ui/card'
 import {
   Empty,
   EmptyContent,
@@ -38,14 +38,14 @@ import {
   EmptyHeader,
   EmptyMedia,
   EmptyTitle
-} from '../components/ui/empty'
-import { Progress } from '../components/ui/progress'
-import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/tooltip'
-import { ToggleGroup, ToggleGroupItem } from '../components/ui/toggle-group'
-import { errorMessage } from '../lib/session-utils'
-import { invalidateTagsCache } from '../stores/tags-cache'
-import { useVaultSession } from './session'
-import type { BulkPhase, ProgressState } from './types/bulk-ingest'
+} from '../../components/ui/empty'
+import { Progress } from '../../components/ui/progress'
+import { Tooltip, TooltipContent, TooltipTrigger } from '../../components/ui/tooltip'
+import { ToggleGroup, ToggleGroupItem } from '../../components/ui/toggle-group'
+import { errorMessage } from '../../lib/session-utils'
+import { invalidateTagsCache } from '../../stores/tags-cache'
+import { useVaultSession } from '../session'
+import type { BulkPhase, ProgressState } from './types'
 
 export function BulkIngestPage(): React.JSX.Element {
   const { session, categories, reloadCategories } = useVaultSession()

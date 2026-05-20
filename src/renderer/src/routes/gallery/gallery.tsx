@@ -1,15 +1,15 @@
 import { useMemo } from 'react'
 import { useParams } from 'react-router-dom'
-import { GalleryView } from '../components/gallery-view'
+import { GalleryView } from './gallery-view'
 import {
   Empty,
   EmptyDescription,
   EmptyHeader,
   EmptyMedia,
   EmptyTitle
-} from '../components/ui/empty'
+} from '../../components/ui/empty'
 import { FolderOpenIcon } from 'lucide-react'
-import { useVaultSession } from './session'
+import { useVaultSession } from '../session'
 
 export function AllItemsPage(): React.JSX.Element {
   const { session, categories, reloadCategories } = useVaultSession()

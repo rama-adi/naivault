@@ -9,10 +9,10 @@ import {
 import type { DragEvent } from 'react'
 import type { BulkIngestScanRow, ImportPreview } from '../../../../shared'
 import { cn } from '../../lib/utils'
-import { Badge } from '../ui/badge'
-import { Button } from '../ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../ui/card'
-import { Checkbox } from '../ui/checkbox'
+import { Badge } from '../../components/ui/badge'
+import { Button } from '../../components/ui/button'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../../components/ui/card'
+import { Checkbox } from '../../components/ui/checkbox'
 import {
   Dialog,
   DialogContent,
@@ -20,7 +20,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle
-} from '../ui/dialog'
+} from '../../components/ui/dialog'
 import {
   Empty,
   EmptyContent,
@@ -28,12 +28,19 @@ import {
   EmptyHeader,
   EmptyMedia,
   EmptyTitle
-} from '../ui/empty'
-import { ScrollArea } from '../ui/scroll-area'
-import { Separator } from '../ui/separator'
-import { Skeleton } from '../ui/skeleton'
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../ui/table'
-import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip'
+} from '../../components/ui/empty'
+import { ScrollArea } from '../../components/ui/scroll-area'
+import { Separator } from '../../components/ui/separator'
+import { Skeleton } from '../../components/ui/skeleton'
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow
+} from '../../components/ui/table'
+import { Tooltip, TooltipContent, TooltipTrigger } from '../../components/ui/tooltip'
 
 export function BulkIntroScreen({
   busy,

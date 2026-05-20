@@ -2,9 +2,13 @@ import { HashRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { ShortcutsHelpProvider } from './components/shortcuts-help'
 import { Toaster } from './components/ui/sonner'
 import { TooltipProvider } from './components/ui/tooltip'
-import { BulkIngestPage } from './routes/bulk-ingest'
+import { BulkIngestPage } from './routes/bulk-ingest/bulk-ingest'
 import { ManageCategoriesPage } from './routes/categories'
-import { AllItemsPage, CategoryGalleryPage, UncategorizedGalleryPage } from './routes/gallery'
+import {
+  AllItemsPage,
+  CategoryGalleryPage,
+  UncategorizedGalleryPage
+} from './routes/gallery/gallery'
 import { LockedRoute, LockedSplash } from './routes/locked'
 import { MigrationPage } from './routes/migration'
 import { SessionProvider } from './routes/session'

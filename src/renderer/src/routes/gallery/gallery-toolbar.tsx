@@ -15,13 +15,13 @@ import {
 } from 'lucide-react'
 import type { ReactNode } from 'react'
 import type { Category, GalleryFilters } from '../../../../shared'
-import { PrivacyText } from '../privacy-text'
+import { PrivacyText } from '../../components/privacy-text'
 import { defaultGalleryFilters } from '../../stores/gallery-cache'
-import type { GalleryMode } from '../../types/gallery'
-import { categoryModeLabel, createdWithinLabel, sortLabel } from '../../utils/gallery'
-import { Badge } from '../ui/badge'
-import { Button } from '../ui/button'
-import { UiSlot } from '../ui-slots'
+import type { GalleryMode } from './types'
+import { categoryModeLabel, createdWithinLabel, sortLabel } from './utils'
+import { Badge } from '../../components/ui/badge'
+import { Button } from '../../components/ui/button'
+import { UiSlot } from '../../components/ui-slots'
 import {
   ContextMenuContent,
   ContextMenuGroup,
@@ -31,7 +31,7 @@ import {
   ContextMenuSub,
   ContextMenuSubContent,
   ContextMenuSubTrigger
-} from '../ui/context-menu'
+} from '../../components/ui/context-menu'
 import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
@@ -44,9 +44,9 @@ import {
   DropdownMenuSubContent,
   DropdownMenuSubTrigger,
   DropdownMenuTrigger
-} from '../ui/dropdown-menu'
-import { Input } from '../ui/input'
-import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover'
+} from '../../components/ui/dropdown-menu'
+import { Input } from '../../components/ui/input'
+import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover'
 import {
   Select,
   SelectContent,
@@ -54,9 +54,9 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue
-} from '../ui/select'
-import { ToggleGroup, ToggleGroupItem } from '../ui/toggle-group'
-import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip'
+} from '../../components/ui/select'
+import { ToggleGroup, ToggleGroupItem } from '../../components/ui/toggle-group'
+import { Tooltip, TooltipContent, TooltipTrigger } from '../../components/ui/tooltip'
 
 export function ThumbnailHydrationStatus({
   loadedCount,

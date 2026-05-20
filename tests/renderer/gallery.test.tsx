@@ -4,7 +4,7 @@ import { cleanup, render, screen, waitFor, within } from '@testing-library/react
 import userEvent from '@testing-library/user-event'
 import * as React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { BoundedFullImageSourceCache } from '../../src/renderer/src/components/gallery-view'
+import { BoundedFullImageSourceCache } from '../../src/renderer/src/routes/gallery/utils'
 import {
   clearGalleryCache,
   ensureGalleryCache,

@@ -12,9 +12,9 @@ import {
   useState
 } from 'react'
 import { toast } from 'sonner'
-import type { NovelAIMetadata, Thumbnail } from '../../../shared'
-import { errorMessage } from '../lib/session-utils'
-import { cn } from '../lib/utils'
+import type { NovelAIMetadata, Thumbnail } from '../../../../shared'
+import { errorMessage } from '../../lib/session-utils'
+import { cn } from '../../lib/utils'
 import {
   assignCachedCategory,
   configureGallerySession,
@@ -31,8 +31,8 @@ import {
   useGallerySearch,
   useGalleryThumbnailById,
   useVisibleGalleryImageIds
-} from '../stores/gallery-cache'
-import { usePrivacyMode } from '../stores/privacy-mode'
+} from '../../stores/gallery-cache'
+import { usePrivacyMode } from '../../stores/privacy-mode'
 import type {
   Direction,
   FullImageLoadPriority,
@@ -40,21 +40,21 @@ import type {
   FullImageStatus,
   GalleryMode,
   GalleryViewProps
-} from '../types/gallery'
+} from './types'
 import {
   BoundedFullImageSourceCache,
   hasActiveFilters,
   loadFullImageSource,
   selectionRange
-} from '../utils/gallery'
+} from './utils'
 import {
   GalleryActionsMenu,
   GalleryHeaderControls,
   GalleryToolbar,
   ThumbnailHydrationStatus
-} from './gallery/gallery-toolbar'
-import { FullImageGallery, GalleryLoading, VirtualThumbnailGrid } from './gallery/gallery-viewer'
-import { InspectorPanel } from './gallery/inspector-panel'
+} from './gallery-toolbar'
+import { FullImageGallery, GalleryLoading, VirtualThumbnailGrid } from './gallery-viewer'
+import { InspectorPanel } from './inspector-panel'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -64,9 +64,9 @@ import {
   AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle
-} from './ui/alert-dialog'
-import { Button } from './ui/button'
-import { UiSlot } from './ui-slots'
+} from '../../components/ui/alert-dialog'
+import { Button } from '../../components/ui/button'
+import { UiSlot } from '../../components/ui-slots'
 import {
   Empty,
   EmptyContent,
@@ -74,7 +74,7 @@ import {
   EmptyHeader,
   EmptyMedia,
   EmptyTitle
-} from './ui/empty'
+} from '../../components/ui/empty'
 
 const THUMBNAIL_HYDRATE_PAGE_SIZE = 1000
 const FULL_IMAGE_CACHE_LIMIT = 8

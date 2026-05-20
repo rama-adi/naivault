@@ -3,12 +3,18 @@ import { InfoIcon, Loader2Icon, PlusIcon, XIcon } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import type { Category, NovelAIMetadata, Thumbnail } from '../../../../shared'
 import { assignCachedCategory } from '../../stores/gallery-cache'
-import { formatDate, relativeTime } from '../../utils/gallery'
-import { Badge } from '../ui/badge'
-import { Button } from '../ui/button'
-import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '../ui/empty'
-import { Separator } from '../ui/separator'
-import { Skeleton } from '../ui/skeleton'
+import { formatDate, relativeTime } from './utils'
+import { Badge } from '../../components/ui/badge'
+import { Button } from '../../components/ui/button'
+import {
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle
+} from '../../components/ui/empty'
+import { Separator } from '../../components/ui/separator'
+import { Skeleton } from '../../components/ui/skeleton'
 
 export function InspectorPanel({
   sessionId,

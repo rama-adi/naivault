@@ -243,6 +243,8 @@ interface NativeFullImage {
 
 const BACKEND_FULL_IMAGE_CACHE_LIMIT = 4
 const BACKEND_FULL_IMAGE_CACHE_BYTES = 256 * 1024 * 1024
+const BACKEND_THUMBNAIL_CACHE_LIMIT = 2000
+const BACKEND_THUMBNAIL_CACHE_BYTES = 64 * 1024 * 1024
 const LEGACY_THUMBNAIL_THRESHOLD_BYTES = THUMBNAIL_MAX_BYTES
 const LEGACY_THUMBNAIL_REPAIR_PAGE_SIZE = 8
 const LEGACY_THUMBNAIL_REPAIR_DELAY_MS = 75
@@ -367,6 +369,10 @@ export class NativeVaultBackend implements VaultBackend {
   private readonly fullImageCache = new BackendFullImageCache(
     BACKEND_FULL_IMAGE_CACHE_LIMIT,
     BACKEND_FULL_IMAGE_CACHE_BYTES
+  )
+  private readonly thumbnailCache = new BackendThumbnailCache(
+    BACKEND_THUMBNAIL_CACHE_LIMIT,
+    BACKEND_THUMBNAIL_CACHE_BYTES
   )
 
   constructor(private readonly nativeModule: NativeModule = loadNativeModule()) {}
@@ -622,8 +628,14 @@ export class NativeVaultBackend implements VaultBackend {
       const items = includeThumbnailBytes
         ? await this.compactLegacyThumbnailItems(page.items)
         : page.items
+      const mappedItems = items.map((item) => mapThumbnail(item, includeThumbnailBytes))
+      if (includeThumbnailBytes) {
+        for (const item of mappedItems) {
+          this.thumbnailCache.set(item.imageId, item)
+        }
+      }
       return {
-        items: items.map((item) => mapThumbnail(item, includeThumbnailBytes)),
+        items: mappedItems,
         limit: request.limit,
         offset,
         total: page.total,
@@ -710,6 +722,7 @@ export class NativeVaultBackend implements VaultBackend {
         request.createdAt
       )
       this.fullImageCache.delete(imageId)
+      this.thumbnailCache.delete(imageId)
       return { imageId }
     } catch (error) {
       throw mapNativeError(error)
@@ -719,7 +732,10 @@ export class NativeVaultBackend implements VaultBackend {
   async deleteImage(request: DeleteImageRequest): Promise<DeleteImageResponse> {
     try {
       const deleted = this.requireNative().deleteImage(request.imageId)
-      if (deleted) this.fullImageCache.delete(request.imageId)
+      if (deleted) {
+        this.fullImageCache.delete(request.imageId)
+        this.thumbnailCache.delete(request.imageId)
+      }
       return { deleted }
     } catch (error) {
       throw mapNativeError(error)
@@ -763,6 +779,7 @@ export class NativeVaultBackend implements VaultBackend {
   private closeCurrent(): void {
     this.stopLegacyThumbnailRepair()
     this.fullImageCache.clear()
+    this.thumbnailCache.clear()
     this.closeNativeHandle()
     this.vaultPath = null
     this.lockMode = null
@@ -778,6 +795,7 @@ export class NativeVaultBackend implements VaultBackend {
   clearRuntimeCaches(): void {
     this.stopLegacyThumbnailRepair()
     this.fullImageCache.clear()
+    this.thumbnailCache.clear()
   }
 
   private markFullImageUrgent(): void {
@@ -900,6 +918,59 @@ class BackendFullImageCache {
     ) {
       const oldest = this.entries.entries().next().value as
         | [string, { image: FullImage; bytes: number }]
+        | undefined
+      if (!oldest) return
+      this.entries.delete(oldest[0])
+      this.totalBytes -= oldest[1].bytes
+    }
+  }
+}
+
+class BackendThumbnailCache {
+  private entries = new Map<string, { thumbnail: ThumbnailPage['items'][number]; bytes: number }>()
+  private totalBytes = 0
+
+  constructor(
+    private readonly maxEntries: number,
+    private readonly maxBytes: number
+  ) {}
+
+  get(imageId: string): ThumbnailPage['items'][number] | null {
+    const entry = this.entries.get(imageId)
+    if (!entry) return null
+    this.entries.delete(imageId)
+    this.entries.set(imageId, entry)
+    return entry.thumbnail
+  }
+
+  set(imageId: string, thumbnail: ThumbnailPage['items'][number]): void {
+    const existing = this.entries.get(imageId)
+    if (existing) this.totalBytes -= existing.bytes
+    const bytes = Math.max(1, thumbnail.thumbnail.byteLength)
+    this.entries.set(imageId, { thumbnail, bytes })
+    this.totalBytes += bytes
+    this.evict()
+  }
+
+  delete(imageId: string): void {
+    const entry = this.entries.get(imageId)
+    if (!entry) return
+    this.entries.delete(imageId)
+    this.totalBytes -= entry.bytes
+  }
+
+  clear(): void {
+    this.entries.clear()
+    this.totalBytes = 0
+  }
+
+  private evict(): void {
+    while (
+      this.entries.size > this.maxEntries ||
+      (this.totalBytes > this.maxBytes && this.entries.size > 1)
+    ) {
+      const oldest = this.entries.entries().next().value as
+        | [string, { thumbnail: ThumbnailPage['items'][number]; bytes: number }]
         | undefined
       if (!oldest) return
       this.entries.delete(oldest[0])

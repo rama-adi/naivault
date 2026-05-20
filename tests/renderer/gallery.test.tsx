@@ -8,6 +8,7 @@ import { BoundedFullImageSourceCache } from '../../src/renderer/src/components/g
 import {
   clearGalleryCache,
   ensureGalleryCache,
+  GALLERY_CONFIG,
   getGalleryCacheSnapshot,
   pauseGalleryCacheHydration
 } from '../../src/renderer/src/stores/gallery-cache'
@@ -460,55 +461,60 @@ describe('renderer gallery grid', () => {
   })
 
   it('starts neighbor protocol prefetch while the selected image is still decoding', async () => {
-    const user = userEvent.setup()
-    const selectedDecode = deferred<void>()
-    const decodedSources: string[] = []
-    const ImageMock = class {
-      decoding = 'auto'
-      src = ''
-      onload: (() => void) | null = null
-      onerror: (() => void) | null = null
-      decode = vi.fn(async () => {
-        decodedSources.push(this.src)
-        if (this.src.includes('imageId=image-0')) return selectedDecode.promise
-        return undefined
+    GALLERY_CONFIG.PREFETCH_WINDOW = 1
+    try {
+      const user = userEvent.setup()
+      const selectedDecode = deferred<void>()
+      const decodedSources: string[] = []
+      const ImageMock = class {
+        decoding = 'auto'
+        src = ''
+        onload: (() => void) | null = null
+        onerror: (() => void) | null = null
+        decode = vi.fn(async () => {
+          decodedSources.push(this.src)
+          if (this.src.includes('imageId=image-0')) return selectedDecode.promise
+          return undefined
+        })
+      }
+      Object.defineProperty(window, 'Image', {
+        configurable: true,
+        value: ImageMock
       })
-    }
-    Object.defineProperty(window, 'Image', {
-      configurable: true,
-      value: ImageMock
-    })
-    Object.defineProperty(globalThis, 'Image', {
-      configurable: true,
-      value: ImageMock
-    })
+      Object.defineProperty(globalThis, 'Image', {
+        configurable: true,
+        value: ImageMock
+      })
 
-    const api = renderApp('/items', {
-      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
-        page(
-          [
-            thumbnail(0, 'first prompt'),
-            thumbnail(1, 'second prompt'),
-            thumbnail(2, 'third prompt')
-          ],
-          { total: 3 }
+      const api = renderApp('/items', {
+        loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
+          page(
+            [
+              thumbnail(0, 'first prompt'),
+              thumbnail(1, 'second prompt'),
+              thumbnail(2, 'third prompt')
+            ],
+            { total: 3 }
+          )
         )
+      })
+
+      const grid = await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
+      await user.click(within(grid).getByRole('gridcell', { name: 'first prompt' }))
+      await user.click(screen.getByRole('radio', { name: 'Gallery mode' }))
+
+      await waitFor(() =>
+        expect(decodedSources.some((src) => src.includes('imageId=image-0'))).toBe(true)
       )
-    })
 
-    const grid = await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
-    await user.click(within(grid).getByRole('gridcell', { name: 'first prompt' }))
-    await user.click(screen.getByRole('radio', { name: 'Gallery mode' }))
+      await new Promise((resolve) => setTimeout(resolve, 180))
+      expect(decodedSources.some((src) => src.includes('imageId=image-1'))).toBe(true)
 
-    await waitFor(() =>
-      expect(decodedSources.some((src) => src.includes('imageId=image-0'))).toBe(true)
-    )
-
-    await new Promise((resolve) => setTimeout(resolve, 180))
-    expect(decodedSources.some((src) => src.includes('imageId=image-1'))).toBe(true)
-
-    selectedDecode.resolve()
-    expect(api.loadFullImage).not.toHaveBeenCalled()
+      selectedDecode.resolve()
+      expect(api.loadFullImage).not.toHaveBeenCalled()
+    } finally {
+      GALLERY_CONFIG.PREFETCH_WINDOW = 0
+    }
   })
 
   it('deduplicates in-flight full-image loads before caching the result', async () => {

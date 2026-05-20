@@ -25,6 +25,7 @@ import {
   MouseEvent,
   PointerEvent,
   ReactNode,
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -44,6 +45,7 @@ import {
   configureGallerySession,
   defaultGalleryFilters,
   ensureGalleryCache,
+  GALLERY_CONFIG,
   loadNextGalleryCachePage,
   pauseGalleryCacheHydration,
   setGalleryFilters,
@@ -127,8 +129,7 @@ const GRID_TILE_HEIGHT =
 const GRID_ROW_HEIGHT = GRID_TILE_HEIGHT + GRID_PADDING * 2
 const GRID_RESIZE_SETTLE_MS = 80
 const STRIP_THUMB_SIZE = 96
-const PREFETCH_WINDOW = 0
-const THUMBNAIL_HYDRATE_PAGE_SIZE = 200
+const THUMBNAIL_HYDRATE_PAGE_SIZE = 1000
 const FULL_IMAGE_CACHE_LIMIT = 8
 const INSPECTOR_DEFAULT_WIDTH = 256
 const INSPECTOR_MIN_WIDTH = 256
@@ -228,7 +229,6 @@ export function GalleryView({
     }
     return indexById
   }, [visibleImageIds])
-  const loadedIds = useMemo(() => new Set(items.map((item) => item.imageId)), [items])
   const primarySelectionIndex = useMemo(() => {
     if (anchorId && selectedIds.has(anchorId)) {
       const anchorIndex = visibleIndexById.get(anchorId)
@@ -309,10 +309,10 @@ export function GalleryView({
 
   useEffect(() => {
     setSelectedIds((current) => {
-      const next = new Set([...current].filter((id) => loadedIds.has(id)))
+      const next = new Set([...current].filter((id) => thumbnailById.has(id)))
       return next.size === current.size ? current : next
     })
-  }, [loadedIds])
+  }, [thumbnailById])
 
   useEffect(() => {
     if (mode !== 'gallery') return
@@ -382,7 +382,7 @@ export function GalleryView({
       const keepIds = new Set<string>([primarySelectionId])
       const firstDirection = lastGalleryMoveDirectionRef.current
       const directions: Direction[] = firstDirection === -1 ? [-1, 1] : [1, -1]
-      for (let offset = 1; offset <= PREFETCH_WINDOW; offset += 1) {
+      for (let offset = 1; offset <= GALLERY_CONFIG.PREFETCH_WINDOW; offset += 1) {
         for (const direction of directions) {
           const neighbor = itemAtOffset(originIndex, direction * offset)
           if (neighbor) keepIds.add(neighbor.imageId)
@@ -648,7 +648,7 @@ export function GalleryView({
 
   const handleGalleryHoverPrefetch = useCallback(
     (item: Thumbnail): void => {
-      if (PREFETCH_WINDOW === 0) return
+      if (GALLERY_CONFIG.PREFETCH_WINDOW === 0) return
       if (item.imageId === primarySelectionId) return
       if (fullImageCache.get(item.imageId)) return
       if (hoverPrefetchTimerRef.current !== null) {
@@ -713,6 +713,50 @@ export function GalleryView({
     [inspectorSlotTarget, inspectorWidth]
   )
 
+  const handleLoadMore = useCallback((): void => {
+    void loadNextGalleryCachePage(sessionId, thumbnailRequest)
+  }, [sessionId, thumbnailRequest])
+
+  const handlePrevious = useCallback((): void => {
+    moveSelection(-1)
+  }, [moveSelection])
+
+  const handleNext = useCallback((): void => {
+    moveSelection(1)
+  }, [moveSelection])
+
+  const handleCopySelection = useCallback((): void => {
+    void copySelection()
+  }, [copySelection])
+
+  const handleAssignSelection = useCallback(
+    (nextCategoryId: string): void => {
+      void assignSelection(nextCategoryId)
+    },
+    [assignSelection]
+  )
+
+  const actionsMenu = useMemo((): React.JSX.Element => {
+    return (
+      <GalleryActionsMenu
+        selectedCount={selectedIds.size}
+        categories={categories}
+        privacyMode={privacyMode}
+        onCopy={handleCopySelection}
+        onDelete={requestDelete}
+        onAssign={handleAssignSelection}
+        variant="context"
+      />
+    )
+  }, [
+    selectedIds.size,
+    categories,
+    privacyMode,
+    handleCopySelection,
+    requestDelete,
+    handleAssignSelection
+  ])
+
   const galleryBody = (
     <>
       <GalleryHeaderControls
@@ -735,9 +779,9 @@ export function GalleryView({
         loadedCount={visibleItems.length}
         categories={categories}
         privacyMode={privacyMode}
-        onCopy={() => void copySelection()}
+        onCopy={handleCopySelection}
         onDelete={requestDelete}
-        onAssign={(nextCategoryId) => void assignSelection(nextCategoryId)}
+        onAssign={handleAssignSelection}
         filters={filters}
         setFilters={setFilters}
         hasActiveFilters={hasActiveFilters(filters)}
@@ -814,19 +858,9 @@ export function GalleryView({
           onColumnCountChange={setGridColumnCount}
           loading={thumbnailCache.loading}
           hasMore={!thumbnailCache.complete}
-          onLoadMore={() => void loadNextGalleryCachePage(sessionId, thumbnailRequest)}
+          onLoadMore={handleLoadMore}
           privacyMode={privacyMode}
-          contextMenu={
-            <GalleryActionsMenu
-              selectedCount={selectedIds.size}
-              categories={categories}
-              privacyMode={privacyMode}
-              onCopy={() => void copySelection()}
-              onDelete={requestDelete}
-              onAssign={(nextCategoryId) => void assignSelection(nextCategoryId)}
-              variant="context"
-            />
-          }
+          contextMenu={actionsMenu}
         />
       )}
       {visibleItems.length > 0 && mode === 'gallery' && (
@@ -838,8 +872,8 @@ export function GalleryView({
           fullImageSource={fullImageSource}
           status={fullImageStatus}
           error={fullImageError}
-          onPrevious={() => moveSelection(-1)}
-          onNext={() => moveSelection(1)}
+          onPrevious={handlePrevious}
+          onNext={handleNext}
           onSelect={selectOnly}
           onHover={handleGalleryHoverPrefetch}
           privacyMode={privacyMode}
@@ -1561,7 +1595,7 @@ function ContextAssignSubmenu({
   )
 }
 
-function VirtualThumbnailGrid({
+const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
   sessionId,
   items,
   selectedIds,
@@ -1751,9 +1785,9 @@ function VirtualThumbnailGrid({
       {contextMenu}
     </ContextMenu>
   )
-}
+})
 
-function ThumbnailTile({
+const ThumbnailTile = memo(function ThumbnailTile({
   sessionId,
   item,
   selected,
@@ -1807,7 +1841,7 @@ function ThumbnailTile({
       </PrivacyText>
     </button>
   )
-}
+})
 
 function FullImageGallery({
   sessionId,
@@ -1979,7 +2013,7 @@ function FullImageGallery({
   )
 }
 
-function GalleryStrip({
+const GalleryStrip = memo(function GalleryStrip({
   sessionId,
   items,
   selectedIds,
@@ -2062,7 +2096,7 @@ function GalleryStrip({
       </div>
     </div>
   )
-}
+})
 
 function GalleryLoading(): React.JSX.Element {
   return (

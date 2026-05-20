@@ -7,7 +7,11 @@ import type {
   ThumbnailPageRequest
 } from '../../../shared'
 
-const HYDRATE_PAGE_SIZE = 200
+const HYDRATE_PAGE_SIZE = 1000
+
+export const GALLERY_CONFIG = {
+  PREFETCH_WINDOW: 0
+}
 
 export const defaultGalleryFilters: GalleryFilters = {
   sort: 'newest',
@@ -97,7 +101,9 @@ const initialState = (): GalleryStoreState => ({
 const useGalleryStore = create<GalleryStoreState>(() => initialState())
 
 export function useGalleryCache(sessionId: string): GalleryCacheSnapshot {
-  return useGalleryStore((state) => (state.sessionId === sessionId ? state.snapshot : emptySnapshot))
+  return useGalleryStore((state) =>
+    state.sessionId === sessionId ? state.snapshot : emptySnapshot
+  )
 }
 
 export function useGalleryFilters(): GalleryFilters {
@@ -657,11 +663,7 @@ function thumbnailMatchesQuery(item: Thumbnail, query: string): boolean {
   return false
 }
 
-function compareThumbnails(
-  a: Thumbnail,
-  b: Thumbnail,
-  sort: GalleryFilters['sort']
-): number {
+function compareThumbnails(a: Thumbnail, b: Thumbnail, sort: GalleryFilters['sort']): number {
   if (sort === 'oldest') return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
   if (sort === 'caption_asc')
     return (primaryCaption(a) ?? '').localeCompare(primaryCaption(b) ?? '')

@@ -1,0 +1,93 @@
+import type { NaiVaultResult } from '../errors'
+import type {
+  AssignCategoryRequest,
+  AssignCategoryResponse,
+  AddCategoryRequest,
+  AddCategoryResponse,
+  Caption,
+  Category,
+  DeleteCategoryRequest,
+  DeleteCategoryResponse,
+  TagSummary,
+  ThumbnailPage,
+  ThumbnailPageRequest
+} from './gallery'
+import type {
+  BulkIngestCleanupResponse,
+  BulkIngestDropFilesRequest,
+  BulkIngestDropFilesResponse,
+  BulkIngestFolder,
+  BulkIngestFolderRequest,
+  BulkIngestScanRequest,
+  BulkIngestScanResponse
+} from './bulk-ingest'
+import type {
+  CloseVaultRequest,
+  CloseVaultResponse,
+  CreateVaultRequest,
+  CheckVaultPathsExistRequest,
+  CheckVaultPathsExistResponse,
+  OpenVaultRequest,
+  SelectVaultPathResponse,
+  VaultSession
+} from './vault'
+import type {
+  CopyFullImageRequest,
+  CopyFullImageResponse,
+  DeleteImageRequest,
+  DeleteImageResponse,
+  FullImage,
+  FullImageRequest,
+  ImageMetadataRequest,
+  InsertImageRequest,
+  InsertImageResponse
+} from './image'
+import type {
+  ImportImageFileRequest,
+  ImportImageFileResponse,
+  ImportPreview,
+  ImportPreviewRequest,
+  SelectImportFileResponse
+} from './import'
+import type {
+  MigrateVaultSchemaRequest,
+  MigrateVaultSchemaResponse,
+  MigrationProgressEvent
+} from './migration'
+import type { NovelAIMetadata } from './novelai'
+
+export interface NaiVaultApi {
+  createVault(request: CreateVaultRequest): Promise<VaultSession>
+  openVault(request: OpenVaultRequest): Promise<VaultSession>
+  closeVault(request?: CloseVaultRequest): Promise<CloseVaultResponse>
+  getSession(): Promise<VaultSession | null>
+  migrateVaultSchema(request: MigrateVaultSchemaRequest): Promise<MigrateVaultSchemaResponse>
+  onMigrationProgress(listener: (event: MigrationProgressEvent) => void): () => void
+  loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage>
+  loadCaptions(sessionId: string): Promise<Caption[]>
+  loadTagSummaries(sessionId: string): Promise<TagSummary[]>
+  loadCategories(sessionId: string): Promise<Category[]>
+  loadFullImage(request: FullImageRequest): Promise<FullImage>
+  loadImageMetadata(request: ImageMetadataRequest): Promise<NovelAIMetadata | null>
+  copyFullImage(request: CopyFullImageRequest): Promise<CopyFullImageResponse>
+  insertImage(request: InsertImageRequest): Promise<InsertImageResponse>
+  deleteImage(request: DeleteImageRequest): Promise<DeleteImageResponse>
+  addCategory(request: AddCategoryRequest): Promise<AddCategoryResponse>
+  deleteCategory(request: DeleteCategoryRequest): Promise<DeleteCategoryResponse>
+  assignCategory(request: AssignCategoryRequest): Promise<AssignCategoryResponse>
+  selectCreateVaultPath(): Promise<SelectVaultPathResponse>
+  selectOpenVaultPath(): Promise<SelectVaultPathResponse>
+  checkVaultPathsExist(request: CheckVaultPathsExistRequest): Promise<CheckVaultPathsExistResponse>
+  selectImportFile(): Promise<SelectImportFileResponse>
+  previewImport(request: ImportPreviewRequest): Promise<ImportPreview>
+  importImageFile(request: ImportImageFileRequest): Promise<ImportImageFileResponse>
+  createBulkIngestFolder(): Promise<BulkIngestFolder>
+  openBulkIngestFolder(request: BulkIngestFolderRequest): Promise<void>
+  scanBulkIngestFolder(request: BulkIngestScanRequest): Promise<BulkIngestScanResponse>
+  cleanupBulkIngestFolder(request: BulkIngestFolderRequest): Promise<BulkIngestCleanupResponse>
+  dropFilesToBulkIngestFolder(
+    request: BulkIngestDropFilesRequest
+  ): Promise<BulkIngestDropFilesResponse>
+}
+
+export type NaiVaultApiResult<T> = Promise<NaiVaultResult<T>>

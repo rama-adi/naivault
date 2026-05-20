@@ -1,0 +1,677 @@
+import {
+  CopyIcon,
+  EyeIcon,
+  EyeOffIcon,
+  FilterIcon,
+  Grid2X2Icon,
+  ImageIcon,
+  MoreHorizontalIcon,
+  PanelRightCloseIcon,
+  PanelRightOpenIcon,
+  SearchIcon,
+  TagsIcon,
+  Trash2Icon,
+  XIcon
+} from 'lucide-react'
+import type { ReactNode } from 'react'
+import type { Category, GalleryFilters } from '../../../../shared'
+import { PrivacyText } from '../privacy-text'
+import { defaultGalleryFilters } from '../../stores/gallery-cache'
+import type { GalleryMode } from '../../types/gallery'
+import { categoryModeLabel, createdWithinLabel, sortLabel } from '../../utils/gallery'
+import { Badge } from '../ui/badge'
+import { Button } from '../ui/button'
+import { UiSlot } from '../ui-slots'
+import {
+  ContextMenuContent,
+  ContextMenuGroup,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuSeparator,
+  ContextMenuSub,
+  ContextMenuSubContent,
+  ContextMenuSubTrigger
+} from '../ui/context-menu'
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
+  DropdownMenuTrigger
+} from '../ui/dropdown-menu'
+import { Input } from '../ui/input'
+import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover'
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue
+} from '../ui/select'
+import { ToggleGroup, ToggleGroupItem } from '../ui/toggle-group'
+import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip'
+
+export function ThumbnailHydrationStatus({
+  loadedCount,
+  totalCount
+}: {
+  loadedCount: number
+  totalCount: number | null
+}): React.JSX.Element {
+  return (
+    <p className="text-xs text-muted-foreground">
+      Loading thumbnails: {loadedCount}
+      {typeof totalCount === 'number' ? ` of ${totalCount}` : ''} loaded
+    </p>
+  )
+}
+
+export function GalleryToolbar({
+  title,
+  privacyTitle,
+  titleBadge,
+  search,
+  setSearch,
+  selectedCount,
+  loadedCount,
+  totalCount,
+  categories,
+  privacyMode,
+  onCopy,
+  onDelete,
+  onAssign,
+  filters,
+  setFilters,
+  hasActiveFilters
+}: {
+  title: string
+  privacyTitle: boolean
+  titleBadge?: ReactNode
+  search: string
+  setSearch: (search: string) => void
+  selectedCount: number
+  loadedCount: number
+  totalCount: number
+  categories: Category[]
+  privacyMode: boolean
+  onCopy: () => void
+  onDelete: () => void
+  onAssign: (categoryId: string) => void
+  filters: GalleryFilters
+  setFilters: (filters: GalleryFilters) => void
+  hasActiveFilters: boolean
+}): React.JSX.Element {
+  const updateFilters = (patch: Partial<GalleryFilters>): void =>
+    setFilters({ ...filters, ...patch })
+  const activeFilterCount = countActiveFilters(filters)
+  const hasAnyActive = hasActiveFilters || Boolean(search.trim())
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="truncate text-xl font-semibold">
+              <PrivacyText hidden={privacyMode && privacyTitle}>{title}</PrivacyText>
+            </h1>
+            {titleBadge}
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            <span>{loadedCount} loaded</span>
+            <span>{totalCount} total</span>
+            <Badge variant={selectedCount > 0 ? 'default' : 'secondary'}>
+              {selectedCount} selected
+            </Badge>
+          </div>
+        </div>
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <div className="relative min-w-48">
+            <SearchIcon className="pointer-events-none absolute left-2 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              className="pl-8"
+              placeholder="Search captions"
+              aria-label="Search captions"
+            />
+          </div>
+          <Popover>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <PopoverTrigger asChild>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    aria-label="Filter images"
+                    data-active={activeFilterCount > 0 ? 'true' : undefined}
+                  >
+                    <FilterIcon data-icon="inline-start" />
+                    Filters
+                    {activeFilterCount > 0 && (
+                      <Badge variant="secondary" className="ml-1 h-5 px-1.5 text-[10px]">
+                        {activeFilterCount}
+                      </Badge>
+                    )}
+                  </Button>
+                </PopoverTrigger>
+              </TooltipTrigger>
+              <TooltipContent>Filter and sort</TooltipContent>
+            </Tooltip>
+            <PopoverContent align="end" className="w-80">
+              <FilterPopoverContent
+                filters={filters}
+                categories={categories}
+                privacyMode={privacyMode}
+                hasAnyActive={hasAnyActive}
+                updateFilters={updateFilters}
+                onReset={() => {
+                  setSearch('')
+                  setFilters(defaultGalleryFilters)
+                }}
+              />
+            </PopoverContent>
+          </Popover>
+          <DropdownMenu>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="outline" size="icon" aria-label="Gallery actions">
+                    <MoreHorizontalIcon />
+                  </Button>
+                </DropdownMenuTrigger>
+              </TooltipTrigger>
+              <TooltipContent>Gallery actions</TooltipContent>
+            </Tooltip>
+            <GalleryActionsMenu
+              selectedCount={selectedCount}
+              categories={categories}
+              privacyMode={privacyMode}
+              onCopy={onCopy}
+              onDelete={onDelete}
+              onAssign={onAssign}
+              variant="dropdown"
+            />
+          </DropdownMenu>
+        </div>
+      </div>
+      <ActiveFilterBadges
+        filters={filters}
+        categories={categories}
+        privacyMode={privacyMode}
+        search={search}
+        onClearSearch={() => setSearch('')}
+        onPatchFilters={updateFilters}
+        onRemoveCategory={(removeId) =>
+          updateFilters({
+            categoryIds: filters.categoryIds.filter((id) => id !== removeId)
+          })
+        }
+      />
+    </div>
+  )
+}
+
+function FilterPopoverContent({
+  filters,
+  categories,
+  privacyMode,
+  hasAnyActive,
+  updateFilters,
+  onReset
+}: {
+  filters: GalleryFilters
+  categories: Category[]
+  privacyMode: boolean
+  hasAnyActive: boolean
+  updateFilters: (patch: Partial<GalleryFilters>) => void
+  onReset: () => void
+}): React.JSX.Element {
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-center justify-between">
+        <p className="text-sm font-semibold">Filters</p>
+        {hasAnyActive && (
+          <Button variant="ghost" size="sm" className="h-7 px-2" onClick={onReset}>
+            Reset
+          </Button>
+        )}
+      </div>
+      <FilterField label="Sort">
+        <Select
+          value={filters.sort}
+          onValueChange={(sort) => updateFilters({ sort: sort as GalleryFilters['sort'] })}
+        >
+          <SelectTrigger size="sm" aria-label="Sort images" className="w-full">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectGroup>
+              <SelectItem value="newest">Newest first</SelectItem>
+              <SelectItem value="oldest">Oldest first</SelectItem>
+              <SelectItem value="caption_asc">Caption A-Z</SelectItem>
+              <SelectItem value="caption_desc">Caption Z-A</SelectItem>
+            </SelectGroup>
+          </SelectContent>
+        </Select>
+      </FilterField>
+      <FilterField label="Created within">
+        <Select
+          value={filters.createdWithin}
+          onValueChange={(createdWithin) =>
+            updateFilters({ createdWithin: createdWithin as GalleryFilters['createdWithin'] })
+          }
+        >
+          <SelectTrigger size="sm" aria-label="Created within" className="w-full">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectGroup>
+              <SelectItem value="any">Any time</SelectItem>
+              <SelectItem value="24h">Last 24 hours</SelectItem>
+              <SelectItem value="7d">Last 7 days</SelectItem>
+              <SelectItem value="30d">Last 30 days</SelectItem>
+              <SelectItem value="365d">Last 365 days</SelectItem>
+            </SelectGroup>
+          </SelectContent>
+        </Select>
+      </FilterField>
+      <FilterField label="Category filter">
+        <Select
+          value={filters.categoryMode}
+          onValueChange={(categoryMode) =>
+            updateFilters({ categoryMode: categoryMode as GalleryFilters['categoryMode'] })
+          }
+        >
+          <SelectTrigger size="sm" aria-label="Category mode" className="w-full">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectGroup>
+              <SelectItem value="any">Any category</SelectItem>
+              <SelectItem value="categorized">Categorized only</SelectItem>
+              <SelectItem value="uncategorized">Uncategorized only</SelectItem>
+              <SelectItem value="selected_any">In selected any</SelectItem>
+              <SelectItem value="selected_all">In selected all</SelectItem>
+            </SelectGroup>
+          </SelectContent>
+        </Select>
+      </FilterField>
+      <FilterField label="Categories">
+        <CategoryFilterMenu
+          categories={categories}
+          selectedIds={filters.categoryIds}
+          privacyMode={privacyMode}
+          onChange={(categoryIds) => updateFilters({ categoryIds })}
+        />
+      </FilterField>
+    </div>
+  )
+}
+
+function FilterField({
+  label,
+  children
+}: {
+  label: string
+  children: React.ReactNode
+}): React.JSX.Element {
+  return (
+    <div className="flex flex-col gap-1.5">
+      <span className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+        {label}
+      </span>
+      {children}
+    </div>
+  )
+}
+
+export function GalleryHeaderControls({
+  mode,
+  setMode,
+  privacyMode,
+  setPrivacyMode,
+  onInspect,
+  inspectorDisabled,
+  inspectorOpen
+}: {
+  mode: GalleryMode
+  setMode: (mode: GalleryMode) => void
+  privacyMode: boolean
+  setPrivacyMode: (enabled: boolean) => void
+  onInspect: () => void
+  inspectorDisabled: boolean
+  inspectorOpen: boolean
+}): React.JSX.Element | null {
+  const InspectorToggleIcon = inspectorOpen ? PanelRightCloseIcon : PanelRightOpenIcon
+  return (
+    <UiSlot name="navigationToolbar" id="gallery-header-controls">
+      <ToggleGroup
+        type="single"
+        value={mode}
+        onValueChange={(value) => value && setMode(value as GalleryMode)}
+        variant="outline"
+        size="sm"
+        aria-label="Gallery mode"
+        className="h-8"
+      >
+        <ToggleGroupItem value="grid" aria-label="Grid mode">
+          <Grid2X2Icon data-icon="inline-start" />
+          Grid
+        </ToggleGroupItem>
+        <ToggleGroupItem value="gallery" aria-label="Gallery mode">
+          <ImageIcon data-icon="inline-start" />
+          Gallery
+        </ToggleGroupItem>
+      </ToggleGroup>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            variant={privacyMode ? 'secondary' : 'ghost'}
+            size="icon"
+            onClick={() => setPrivacyMode(!privacyMode)}
+            aria-pressed={privacyMode}
+            aria-label={
+              privacyMode ? 'Show private gallery details' : 'Hide private gallery details'
+            }
+          >
+            {privacyMode ? <EyeOffIcon /> : <EyeIcon />}
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent>
+          {privacyMode ? 'Show private gallery details' : 'Hide private gallery details'}
+        </TooltipContent>
+      </Tooltip>
+      <div aria-hidden role="separator" className="my-auto h-6 w-px shrink-0 bg-sidebar-border" />
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span>
+            <Button
+              variant={inspectorOpen ? 'secondary' : 'ghost'}
+              size="sm"
+              onClick={onInspect}
+              disabled={inspectorDisabled}
+              aria-pressed={inspectorOpen}
+              aria-label="Inspector"
+            >
+              <InspectorToggleIcon data-icon="inline-start" />
+              Inspector
+            </Button>
+          </span>
+        </TooltipTrigger>
+        <TooltipContent>
+          {inspectorDisabled ? 'Select an image to inspect' : 'Toggle inspector'}
+        </TooltipContent>
+      </Tooltip>
+    </UiSlot>
+  )
+}
+
+function countActiveFilters(filters: GalleryFilters): number {
+  let count = 0
+  if (filters.sort !== defaultGalleryFilters.sort) count += 1
+  if (filters.createdWithin !== defaultGalleryFilters.createdWithin) count += 1
+  if (filters.categoryMode !== defaultGalleryFilters.categoryMode) count += 1
+  if (filters.categoryIds.length > 0) count += filters.categoryIds.length
+  return count
+}
+
+export function GalleryActionsMenu({
+  selectedCount,
+  categories,
+  privacyMode,
+  onCopy,
+  onDelete,
+  onAssign,
+  canDelete = selectedCount > 0,
+  variant
+}: {
+  selectedCount: number
+  categories: Category[]
+  privacyMode: boolean
+  onCopy: () => void
+  onDelete: () => void
+  onAssign: (categoryId: string) => void
+  canDelete?: boolean
+  variant: 'dropdown' | 'context'
+}): React.JSX.Element {
+  if (variant === 'context') {
+    return (
+      <ContextMenuContent>
+        <ContextMenuLabel>{selectedCount} selected</ContextMenuLabel>
+        <ContextMenuGroup>
+          <ContextMenuItem onSelect={onCopy} disabled={selectedCount === 0}>
+            <CopyIcon />
+            Copy full-size image
+          </ContextMenuItem>
+          <ContextAssignSubmenu
+            categories={categories}
+            privacyMode={privacyMode}
+            disabled={selectedCount === 0 || categories.length === 0}
+            onAssign={onAssign}
+          />
+        </ContextMenuGroup>
+        <ContextMenuSeparator />
+        <ContextMenuItem onSelect={onDelete} disabled={!canDelete} variant="destructive">
+          <Trash2Icon />
+          Delete
+        </ContextMenuItem>
+      </ContextMenuContent>
+    )
+  }
+
+  return (
+    <DropdownMenuContent align="end">
+      <DropdownMenuLabel>{selectedCount} selected</DropdownMenuLabel>
+      <DropdownMenuGroup>
+        <DropdownMenuItem onSelect={onCopy} disabled={selectedCount === 0}>
+          <CopyIcon />
+          Copy full-size image
+        </DropdownMenuItem>
+        <DropdownAssignSubmenu
+          categories={categories}
+          privacyMode={privacyMode}
+          disabled={selectedCount === 0 || categories.length === 0}
+          onAssign={onAssign}
+        />
+      </DropdownMenuGroup>
+      <DropdownMenuSeparator />
+      <DropdownMenuItem onSelect={onDelete} disabled={!canDelete} variant="destructive">
+        <Trash2Icon />
+        Delete
+      </DropdownMenuItem>
+    </DropdownMenuContent>
+  )
+}
+
+function CategoryFilterMenu({
+  categories,
+  selectedIds,
+  onChange,
+  privacyMode = false
+}: {
+  categories: Category[]
+  selectedIds: string[]
+  onChange: (categoryIds: string[]) => void
+  privacyMode?: boolean
+}): React.JSX.Element {
+  const selected = new Set(selectedIds)
+
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button variant="outline" size="sm">
+          <TagsIcon data-icon="inline-start" />
+          Categories
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="w-56">
+        <DropdownMenuLabel>Selected categories</DropdownMenuLabel>
+        <DropdownMenuGroup>
+          {categories.length === 0 && <DropdownMenuItem disabled>No categories</DropdownMenuItem>}
+          {categories.map((category) => (
+            <DropdownMenuCheckboxItem
+              key={category.id}
+              checked={selected.has(category.id)}
+              onCheckedChange={(checked) => {
+                const next = new Set(selected)
+                if (checked) next.add(category.id)
+                else next.delete(category.id)
+                onChange([...next])
+              }}
+              onSelect={(event) => event.preventDefault()}
+            >
+              <PrivacyText hidden={privacyMode}>{category.title}</PrivacyText>
+            </DropdownMenuCheckboxItem>
+          ))}
+        </DropdownMenuGroup>
+        {selectedIds.length > 0 && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onSelect={() => onChange([])}>Clear all</DropdownMenuItem>
+          </>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
+
+interface ActiveFilter {
+  key: string
+  label: string
+  onRemove: () => void
+}
+
+function ActiveFilterBadges({
+  filters,
+  categories,
+  search,
+  onClearSearch,
+  onPatchFilters,
+  onRemoveCategory,
+  privacyMode = false
+}: {
+  filters: GalleryFilters
+  categories: Category[]
+  search: string
+  onClearSearch: () => void
+  onPatchFilters: (patch: Partial<GalleryFilters>) => void
+  onRemoveCategory: (categoryId: string) => void
+  privacyMode?: boolean
+}): React.JSX.Element | null {
+  const badges: ActiveFilter[] = []
+  if (search.trim()) {
+    badges.push({ key: 'search', label: `Search: ${search.trim()}`, onRemove: onClearSearch })
+  }
+  if (filters.sort !== 'newest') {
+    badges.push({
+      key: `sort:${filters.sort}`,
+      label: sortLabel(filters.sort),
+      onRemove: () => onPatchFilters({ sort: 'newest' })
+    })
+  }
+  if (filters.createdWithin !== 'any') {
+    badges.push({
+      key: `time:${filters.createdWithin}`,
+      label: createdWithinLabel(filters.createdWithin),
+      onRemove: () => onPatchFilters({ createdWithin: 'any' })
+    })
+  }
+  if (filters.categoryMode !== 'any') {
+    badges.push({
+      key: `mode:${filters.categoryMode}`,
+      label: categoryModeLabel(filters.categoryMode),
+      onRemove: () => onPatchFilters({ categoryMode: 'any' })
+    })
+  }
+  for (const categoryId of filters.categoryIds) {
+    const title = categories.find((category) => category.id === categoryId)?.title ?? categoryId
+    badges.push({
+      key: `cat:${categoryId}`,
+      label: title,
+      onRemove: () => onRemoveCategory(categoryId)
+    })
+  }
+  if (badges.length === 0) return null
+  return (
+    <div className="flex flex-wrap items-center gap-1">
+      {badges.map((badge) => (
+        <Badge key={badge.key} variant="secondary" className="pl-2 pr-1">
+          <PrivacyText hidden={privacyMode && badge.key.startsWith('cat:')}>
+            {badge.label}
+          </PrivacyText>
+          <button
+            type="button"
+            aria-label={`Remove filter ${badge.label}`}
+            className="ml-1 inline-flex size-4 items-center justify-center rounded hover:bg-foreground/10"
+            onClick={badge.onRemove}
+          >
+            <XIcon className="size-3" />
+          </button>
+        </Badge>
+      ))}
+    </div>
+  )
+}
+
+function DropdownAssignSubmenu({
+  categories,
+  disabled,
+  onAssign,
+  privacyMode
+}: {
+  categories: Category[]
+  disabled: boolean
+  onAssign: (categoryId: string) => void
+  privacyMode: boolean
+}): React.JSX.Element {
+  return (
+    <DropdownMenuSub>
+      <DropdownMenuSubTrigger disabled={disabled}>
+        <TagsIcon />
+        Assign category
+      </DropdownMenuSubTrigger>
+      <DropdownMenuSubContent>
+        {categories.map((category) => (
+          <DropdownMenuItem key={category.id} onSelect={() => onAssign(category.id)}>
+            <PrivacyText hidden={privacyMode}>{category.title}</PrivacyText>
+          </DropdownMenuItem>
+        ))}
+      </DropdownMenuSubContent>
+    </DropdownMenuSub>
+  )
+}
+
+function ContextAssignSubmenu({
+  categories,
+  disabled,
+  onAssign,
+  privacyMode
+}: {
+  categories: Category[]
+  disabled: boolean
+  onAssign: (categoryId: string) => void
+  privacyMode: boolean
+}): React.JSX.Element {
+  return (
+    <ContextMenuSub>
+      <ContextMenuSubTrigger disabled={disabled}>
+        <TagsIcon />
+        Assign category
+      </ContextMenuSubTrigger>
+      <ContextMenuSubContent>
+        {categories.map((category) => (
+          <ContextMenuItem key={category.id} onSelect={() => onAssign(category.id)}>
+            <PrivacyText hidden={privacyMode}>{category.title}</PrivacyText>
+          </ContextMenuItem>
+        ))}
+      </ContextMenuSubContent>
+    </ContextMenuSub>
+  )
+}

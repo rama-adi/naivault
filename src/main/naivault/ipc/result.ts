@@ -1,9 +1,7 @@
 import { normalizeNaiVaultError } from '../../../shared/errors'
 import type { NaiVaultResult } from '../../../shared'
 
-export type Handler<TArgs extends unknown[], TValue> = (
-  ...args: TArgs
-) => Promise<TValue> | TValue
+export type Handler<TArgs extends unknown[], TValue> = (...args: TArgs) => Promise<TValue> | TValue
 
 export async function asResult<TArgs extends unknown[], TValue>(
   handler: Handler<TArgs, TValue>,

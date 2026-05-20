@@ -1,0 +1,115 @@
+import { ipcRenderer } from 'electron'
+import {
+  naivaultIpcChannels,
+  type AddCategoryRequest,
+  type AddCategoryResponse,
+  type AssignCategoryRequest,
+  type AssignCategoryResponse,
+  type BulkIngestCleanupResponse,
+  type BulkIngestDropFilesRequest,
+  type BulkIngestDropFilesResponse,
+  type BulkIngestFolder,
+  type BulkIngestFolderRequest,
+  type BulkIngestScanRequest,
+  type BulkIngestScanResponse,
+  type Caption,
+  type Category,
+  type CheckVaultPathsExistRequest,
+  type CheckVaultPathsExistResponse,
+  type CloseVaultRequest,
+  type CloseVaultResponse,
+  type CopyFullImageRequest,
+  type CopyFullImageResponse,
+  type CreateVaultRequest,
+  type DeleteCategoryRequest,
+  type DeleteCategoryResponse,
+  type DeleteImageRequest,
+  type DeleteImageResponse,
+  type FullImage,
+  type FullImageRequest,
+  type ImageMetadataRequest,
+  type ImportImageFileRequest,
+  type ImportImageFileResponse,
+  type ImportPreview,
+  type ImportPreviewRequest,
+  type InsertImageRequest,
+  type InsertImageResponse,
+  type MigrateVaultSchemaRequest,
+  type MigrateVaultSchemaResponse,
+  type NaiVaultApi,
+  type NovelAIMetadata,
+  type OpenVaultRequest,
+  type SelectImportFileResponse,
+  type SelectVaultPathResponse,
+  type TagSummary,
+  type ThumbnailPage,
+  type ThumbnailPageRequest,
+  type VaultSession
+} from '../../shared'
+import { createIpcCaller, type Invoke } from './ipc-client'
+import { subscribeToMigrationProgress, type IpcEventSource } from './migration-events'
+
+export function createNaiVaultPreloadApi(
+  invoke: Invoke,
+  eventSource: IpcEventSource = ipcRenderer
+): NaiVaultApi {
+  const call = createIpcCaller(invoke)
+
+  return {
+    createVault: (request: CreateVaultRequest) =>
+      call<VaultSession>(naivaultIpcChannels.createVault, request),
+    openVault: (request: OpenVaultRequest) =>
+      call<VaultSession>(naivaultIpcChannels.openVault, request),
+    closeVault: (request?: CloseVaultRequest) =>
+      call<CloseVaultResponse>(naivaultIpcChannels.closeVault, request),
+    getSession: () => call<VaultSession | null>(naivaultIpcChannels.getSession),
+    migrateVaultSchema: (request: MigrateVaultSchemaRequest) =>
+      call<MigrateVaultSchemaResponse>(naivaultIpcChannels.migrateVaultSchema, request),
+    onMigrationProgress: (listener) => subscribeToMigrationProgress(listener, eventSource),
+    loadThumbnailPage: (request: ThumbnailPageRequest) =>
+      call<ThumbnailPage>(naivaultIpcChannels.loadThumbnailPage, request),
+    loadCaptions: (sessionId: string) =>
+      call<Caption[]>(naivaultIpcChannels.loadCaptions, sessionId),
+    loadTagSummaries: (sessionId: string) =>
+      call<TagSummary[]>(naivaultIpcChannels.loadTagSummaries, sessionId),
+    loadCategories: (sessionId: string) =>
+      call<Category[]>(naivaultIpcChannels.loadCategories, sessionId),
+    loadFullImage: (request: FullImageRequest) =>
+      call<FullImage>(naivaultIpcChannels.loadFullImage, request),
+    loadImageMetadata: (request: ImageMetadataRequest) =>
+      call<NovelAIMetadata | null>(naivaultIpcChannels.loadImageMetadata, request),
+    copyFullImage: (request: CopyFullImageRequest) =>
+      call<CopyFullImageResponse>(naivaultIpcChannels.copyFullImage, request),
+    insertImage: (request: InsertImageRequest) =>
+      call<InsertImageResponse>(naivaultIpcChannels.insertImage, request),
+    deleteImage: (request: DeleteImageRequest) =>
+      call<DeleteImageResponse>(naivaultIpcChannels.deleteImage, request),
+    addCategory: (request: AddCategoryRequest) =>
+      call<AddCategoryResponse>(naivaultIpcChannels.addCategory, request),
+    deleteCategory: (request: DeleteCategoryRequest) =>
+      call<DeleteCategoryResponse>(naivaultIpcChannels.deleteCategory, request),
+    assignCategory: (request: AssignCategoryRequest) =>
+      call<AssignCategoryResponse>(naivaultIpcChannels.assignCategory, request),
+    selectCreateVaultPath: () =>
+      call<SelectVaultPathResponse>(naivaultIpcChannels.selectCreateVaultPath),
+    selectOpenVaultPath: () =>
+      call<SelectVaultPathResponse>(naivaultIpcChannels.selectOpenVaultPath),
+    selectImportFile: () => call<SelectImportFileResponse>(naivaultIpcChannels.selectImportFile),
+    checkVaultPathsExist: (request: CheckVaultPathsExistRequest) =>
+      call<CheckVaultPathsExistResponse>(naivaultIpcChannels.checkVaultPathsExist, request),
+    previewImport: (request: ImportPreviewRequest) =>
+      call<ImportPreview>(naivaultIpcChannels.previewImport, request),
+    importImageFile: (request: ImportImageFileRequest) =>
+      call<ImportImageFileResponse>(naivaultIpcChannels.importImageFile, request),
+    createBulkIngestFolder: () =>
+      call<BulkIngestFolder>(naivaultIpcChannels.createBulkIngestFolder),
+    openBulkIngestFolder: (request: BulkIngestFolderRequest) =>
+      call<void>(naivaultIpcChannels.openBulkIngestFolder, request),
+    scanBulkIngestFolder: (request: BulkIngestScanRequest) =>
+      call<BulkIngestScanResponse>(naivaultIpcChannels.scanBulkIngestFolder, request),
+    cleanupBulkIngestFolder: (request: BulkIngestFolderRequest) =>
+      call<BulkIngestCleanupResponse>(naivaultIpcChannels.cleanupBulkIngestFolder, request),
+    dropFilesToBulkIngestFolder: (request: BulkIngestDropFilesRequest) =>
+      call<BulkIngestDropFilesResponse>(naivaultIpcChannels.dropFilesToBulkIngestFolder, request)
+  }
+}

@@ -1,5 +1,6 @@
 import { KeyboardIcon } from 'lucide-react'
 import { useEffect, useState } from 'react'
+import { isEditableKeyboardTarget } from '../lib/keyboard-shortcuts'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog'
 import { Table, TableBody, TableCell, TableRow } from './ui/table'
 
@@ -27,13 +28,7 @@ export function ShortcutsHelpProvider({
 
   useEffect(() => {
     const handler = (event: KeyboardEvent): void => {
-      const target = event.target as HTMLElement | null
-      const isEditable =
-        target?.isContentEditable ||
-        target?.tagName === 'INPUT' ||
-        target?.tagName === 'TEXTAREA' ||
-        target?.tagName === 'SELECT'
-      if (isEditable) return
+      if (isEditableKeyboardTarget(event.target)) return
       if (event.key === '?' || (event.key === '/' && (event.metaKey || event.ctrlKey))) {
         event.preventDefault()
         setOpen((current) => !current)

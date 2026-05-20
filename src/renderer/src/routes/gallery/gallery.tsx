@@ -65,7 +65,7 @@ export function UncategorizedGalleryPage(): React.JSX.Element {
 
 function MissingSession(): React.JSX.Element {
   return (
-    <Empty className="min-h-[calc(100svh-6rem)] border">
+    <Empty className="min-h-full border">
       <EmptyHeader>
         <EmptyMedia variant="icon">
           <FolderOpenIcon />

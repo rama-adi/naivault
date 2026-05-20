@@ -1,7 +1,16 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { ChevronLeftIcon, ChevronRightIcon, ImageIcon, Loader2Icon } from 'lucide-react'
-import { MouseEvent, memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import {
+  MouseEvent,
+  PointerEvent,
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState
+} from 'react'
 import { flushSync } from 'react-dom'
 import type { Thumbnail } from '../../../../shared'
 import { cn } from '../../lib/utils'
@@ -9,10 +18,12 @@ import type { FullImageSource, FullImageStatus } from './types'
 import {
   estimateGridColumnCount,
   estimateGridRowHeight,
+  estimateGridTileHeight,
+  estimateGridTileWidth,
   formatDate,
-  GRID_GAP,
+  GRID_PADDING,
+  GRID_ROW_GAP,
   GRID_ROW_HEIGHT,
-  GRID_TILE_HEIGHT,
   GRID_TILE_WIDTH,
   PRIVATE_FULL_IMAGE_CLASS,
   PRIVATE_THUMBNAIL_IMAGE_CLASS,
@@ -64,6 +75,7 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
   loading,
   hasMore,
   onLoadMore,
+  onBackgroundClick,
   privacyMode,
   contextMenu
 }: {
@@ -76,6 +88,7 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
   loading: boolean
   hasMore: boolean
   onLoadMore: () => void
+  onBackgroundClick: () => void
   privacyMode: boolean
   contextMenu: React.JSX.Element
 }): React.JSX.Element {
@@ -87,10 +100,12 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
   const visibleRectFrameRef = useRef<number | null>(null)
   const [gridMetrics, setGridMetrics] = useState({
     columnCount: 4,
+    tileWidth: GRID_TILE_WIDTH,
     rowHeight: GRID_ROW_HEIGHT
   })
   const gridMetricsRef = useRef(gridMetrics)
-  const { columnCount, rowHeight } = gridMetrics
+  const { columnCount, rowHeight, tileWidth } = gridMetrics
+  const tileHeight = estimateGridTileHeight(tileWidth)
   const rowCount = Math.ceil(items.length / columnCount)
 
   const requestMoreIfNearEnd = useCallback((): void => {
@@ -126,6 +141,15 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
     scheduleRememberVisibleTileRects()
   }, [requestMoreIfNearEnd, scheduleRememberVisibleTileRects])
 
+  const handleGridPointerDown = useCallback(
+    (event: PointerEvent<HTMLDivElement>): void => {
+      if (!(event.target instanceof Element)) return
+      if (event.target.closest('[data-image-id]')) return
+      onBackgroundClick()
+    },
+    [onBackgroundClick]
+  )
+
   const cancelReflowAnimations = useCallback((): void => {
     for (const animation of activeReflowAnimationsRef.current) animation.cancel()
     activeReflowAnimationsRef.current = []
@@ -138,6 +162,7 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
       cancelReflowAnimations()
       const animations: Animation[] = []
       for (const tile of element.querySelectorAll<HTMLElement>('[data-image-id]')) {
+        if (typeof tile.animate !== 'function') continue
         const imageId = tile.dataset.imageId
         const beforeRect = imageId ? beforeRects.get(imageId) : undefined
         if (!beforeRect) {
@@ -197,9 +222,12 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
 
     const readGridMetrics = (): typeof gridMetricsRef.current => {
       const width = element.clientWidth || 960
+      const columnCount = estimateGridColumnCount(width)
+      const tileWidth = estimateGridTileWidth(width, columnCount)
       return {
-        columnCount: estimateGridColumnCount(width),
-        rowHeight: estimateGridRowHeight()
+        columnCount,
+        tileWidth,
+        rowHeight: estimateGridRowHeight(tileWidth)
       }
     }
     const commitGridMetrics = (nextMetrics: typeof gridMetricsRef.current): void => {
@@ -215,6 +243,7 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
       const currentMetrics = gridMetricsRef.current
       if (
         currentMetrics.columnCount === nextMetrics.columnCount &&
+        currentMetrics.tileWidth === nextMetrics.tileWidth &&
         currentMetrics.rowHeight === nextMetrics.rowHeight
       ) {
         return
@@ -226,6 +255,7 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
       const currentMetrics = gridMetricsRef.current
       if (
         currentMetrics.columnCount === nextMetrics.columnCount &&
+        currentMetrics.tileWidth === nextMetrics.tileWidth &&
         currentMetrics.rowHeight === nextMetrics.rowHeight
       ) {
         return
@@ -265,7 +295,7 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
         lastWidthBucket = widthBucket
         lastHeight = height
         callback({
-          width: widthBucket * (GRID_TILE_WIDTH + GRID_GAP),
+          width: width,
           height
         })
       }
@@ -285,6 +315,10 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
     overscan: 2,
     initialRect: { width: 960, height: 720 }
   })
+
+  useLayoutEffect(() => {
+    rowVirtualizer.measure()
+  }, [columnCount, rowHeight, rowVirtualizer, tileWidth])
 
   useEffect(() => {
     requestMoreIfNearEnd()
@@ -320,10 +354,17 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
           className="min-h-0 flex-1 overflow-auto rounded-lg border bg-background"
           data-testid="virtual-thumbnail-grid"
           onScroll={handleGridScroll}
+          onPointerDown={handleGridPointerDown}
         >
           <div
             className="relative"
-            style={{ height: `${rowVirtualizer.getTotalSize()}px` }}
+            style={{
+              height: `${
+                rowCount > 0
+                  ? rowVirtualizer.getTotalSize() - GRID_ROW_GAP + GRID_PADDING * 2
+                  : GRID_PADDING * 2
+              }px`
+            }}
             data-testid="virtual-grid-spacer"
           >
             {rowVirtualizer.getVirtualItems().map((virtualRow) => {
@@ -335,12 +376,11 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
                 <div
                   key={virtualRow.key}
                   role="row"
-                  className="absolute left-0 top-0 grid w-full gap-3 p-3"
+                  className="absolute left-0 top-0 grid w-full gap-3 px-3"
                   style={{
-                    gridTemplateColumns: `repeat(${columnCount}, ${GRID_TILE_WIDTH}px)`,
-                    height: `${rowHeight}px`,
-                    justifyContent: 'center',
-                    transform: `translateY(${virtualRow.start}px)`
+                    gridTemplateColumns: `repeat(${columnCount}, ${tileWidth}px)`,
+                    height: `${tileHeight}px`,
+                    transform: `translateY(${virtualRow.start + GRID_PADDING}px)`
                   }}
                   data-testid="virtual-grid-row"
                 >
@@ -352,8 +392,8 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
                       selected={selectedIds.has(item.imageId)}
                       onClick={onItemClick}
                       onContextMenu={onItemContextMenu}
-                      width={GRID_TILE_WIDTH}
-                      height={GRID_TILE_HEIGHT}
+                      width={tileWidth}
+                      height={tileHeight}
                       privacyMode={privacyMode}
                     />
                   ))}
@@ -401,6 +441,7 @@ const ThumbnailTile = memo(function ThumbnailTile({
       onContextMenu={() => onContextMenu(item)}
       style={{ width, height }}
       data-image-id={item.imageId}
+      data-app-shortcuts="allow"
       data-testid="thumbnail-tile"
     >
       <span className="relative aspect-square w-full overflow-hidden rounded-md bg-muted">
@@ -437,6 +478,7 @@ export function FullImageGallery({
   onNext,
   onSelect,
   onHover,
+  onBackgroundClick,
   privacyMode
 }: {
   sessionId: string
@@ -450,6 +492,7 @@ export function FullImageGallery({
   onNext: () => void
   onSelect: (item: Thumbnail) => void
   onHover: (item: Thumbnail) => void
+  onBackgroundClick: () => void
   privacyMode: boolean
 }): React.JSX.Element {
   const fullImageMatchesSelection = status === 'ready' && fullImageSource?.imageId === item.imageId
@@ -486,16 +529,28 @@ export function FullImageGallery({
     activeDisplay && frontReadyImageId !== activeDisplay.imageId ? displayStack.previous : null
   const showThumbnailFallback = !waitingDisplay && !activeDisplay && status !== 'error'
   const showLoadingOverlay = status === 'loading' && !activeDisplay
+  const handleStagePointerDown = useCallback(
+    (event: PointerEvent<HTMLDivElement>): void => {
+      if (!(event.target instanceof Element)) return
+      if (event.target.closest('button')) return
+      onBackgroundClick()
+    },
+    [onBackgroundClick]
+  )
 
   return (
     <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)_auto] gap-3">
-      <div className="relative flex min-h-0 items-center justify-center overflow-hidden rounded-lg border bg-muted/40">
+      <div
+        className="relative flex min-h-0 items-center justify-center overflow-hidden rounded-lg border bg-muted/40"
+        onPointerDown={handleStagePointerDown}
+      >
         <Button
           variant="outline"
           size="icon"
           className="absolute left-3 z-20"
           onClick={onPrevious}
           aria-label="Previous image"
+          data-app-shortcuts="ignore"
         >
           <ChevronLeftIcon />
         </Button>
@@ -579,6 +634,7 @@ export function FullImageGallery({
           className="absolute right-3 z-20"
           onClick={onNext}
           aria-label="Next image"
+          data-app-shortcuts="ignore"
         >
           <ChevronRightIcon />
         </Button>
@@ -658,6 +714,7 @@ const GalleryStrip = memo(function GalleryStrip({
               )}
               onClick={() => onSelect(stripItem)}
               onMouseEnter={() => onHover(stripItem)}
+              data-app-shortcuts="ignore"
             >
               <img
                 src={thumbnailSourceUrl(sessionId, stripItem)}
@@ -682,12 +739,19 @@ const GalleryStrip = memo(function GalleryStrip({
 
 export function GalleryLoading(): React.JSX.Element {
   return (
-    <div className="grid flex-1 grid-cols-2 gap-3 rounded-lg border p-3 md:grid-cols-4">
-      {Array.from({ length: 8 }).map((_, index) => (
-        <div key={index} className="flex flex-col gap-2">
-          <Skeleton className="aspect-square rounded-md" aria-label="Loading thumbnails" />
-          <Skeleton className="h-4 w-3/4" />
-          <Skeleton className="h-3 w-1/2" />
+    <div
+      className="grid min-h-0 flex-1 grid-cols-1 gap-x-3 gap-y-5 overflow-hidden rounded-lg border bg-background p-3 sm:grid-cols-2 xl:grid-cols-3"
+      data-testid="gallery-loading-grid"
+    >
+      {Array.from({ length: 9 }).map((_, index) => (
+        <div
+          key={index}
+          className="flex min-w-0 flex-col gap-2 rounded-lg border bg-card p-2"
+          data-testid="gallery-loading-tile"
+        >
+          <Skeleton className="aspect-square w-full rounded-md" aria-label="Loading thumbnails" />
+          <Skeleton className="h-4 w-1/3 max-w-28" />
+          <Skeleton className="h-3 w-2/3 max-w-48" />
         </div>
       ))}
     </div>

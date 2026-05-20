@@ -13,6 +13,7 @@ import {
 } from 'react'
 import { toast } from 'sonner'
 import type { NovelAIMetadata, Thumbnail } from '../../../../shared'
+import { shouldIgnoreAppShortcutTarget } from '../../lib/keyboard-shortcuts'
 import { errorMessage } from '../../lib/session-utils'
 import { cn } from '../../lib/utils'
 import {
@@ -356,6 +357,15 @@ export function GalleryView({
     [visibleIndexById]
   )
 
+  const clearSelection = useCallback((): void => {
+    setSelectedIds((current) => {
+      if (current.size === 0) return current
+      return new Set()
+    })
+    setAnchorId(null)
+    primarySelectionIndexRef.current = -1
+  }, [])
+
   const handleItemClick = useCallback(
     (event: MouseEvent<HTMLButtonElement>, item: Thumbnail): void => {
       if (mode === 'gallery') {
@@ -500,6 +510,8 @@ export function GalleryView({
 
   const handleKeyDown = useCallback(
     (event: KeyboardEvent<HTMLElement>): void => {
+      if (shouldIgnoreAppShortcutTarget(event.target)) return
+
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'a') {
         event.preventDefault()
         setSelectedIds(new Set(visibleItems.map((item) => item.imageId)))
@@ -523,9 +535,7 @@ export function GalleryView({
 
       if (event.key === 'Escape' && selectedIds.size > 0) {
         event.preventDefault()
-        setSelectedIds(new Set())
-        setAnchorId(null)
-        primarySelectionIndexRef.current = -1
+        clearSelection()
         return
       }
 
@@ -563,6 +573,7 @@ export function GalleryView({
       gridColumnCount,
       mode,
       copySelection,
+      clearSelection,
       moveSelection,
       moveSelectionByRow,
       requestDelete,
@@ -785,6 +796,7 @@ export function GalleryView({
           loading={thumbnailCache.loading}
           hasMore={!thumbnailCache.complete}
           onLoadMore={handleLoadMore}
+          onBackgroundClick={clearSelection}
           privacyMode={privacyMode}
           contextMenu={actionsMenu}
         />
@@ -802,6 +814,7 @@ export function GalleryView({
           onNext={handleNext}
           onSelect={selectOnly}
           onHover={handleGalleryHoverPrefetch}
+          onBackgroundClick={clearSelection}
           privacyMode={privacyMode}
         />
       )}
@@ -843,7 +856,7 @@ export function GalleryView({
     <section
       ref={sectionRef}
       className={cn(
-        'flex h-[calc(100svh-6rem)] min-w-0 flex-col gap-3 outline-none focus-visible:ring-2 focus-visible:ring-ring/40',
+        'flex h-full min-h-0 min-w-0 flex-col gap-3 outline-none focus-visible:ring-2 focus-visible:ring-ring/40',
         className
       )}
       aria-label={`${title} gallery`}

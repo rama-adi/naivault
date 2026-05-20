@@ -4,7 +4,16 @@ import { cleanup, render, screen, waitFor, within } from '@testing-library/react
 import userEvent from '@testing-library/user-event'
 import * as React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { BoundedFullImageSourceCache } from '../../src/renderer/src/routes/gallery/utils'
+import {
+  BoundedFullImageSourceCache,
+  GRID_GAP,
+  GRID_PADDING,
+  GRID_ROW_GAP,
+  estimateGridColumnCount,
+  estimateGridRowHeight,
+  estimateGridTileHeight,
+  estimateGridTileWidth
+} from '../../src/renderer/src/routes/gallery/utils'
 import {
   clearGalleryCache,
   ensureGalleryCache,
@@ -264,13 +273,46 @@ describe('renderer gallery grid', () => {
     })
   })
 
+  it('keeps virtual grid width filled while allowing looser vertical gutters', async () => {
+    renderApp('/items', {
+      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
+        page(
+          Array.from({ length: 30 }, (_, index) => thumbnail(index)),
+          { total: 30 }
+        )
+      )
+    })
+
+    await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
+
+    await waitFor(() => {
+      const row = screen.getAllByTestId('virtual-grid-row')[0]
+      const spacer = screen.getByTestId('virtual-grid-spacer')
+      const rowHeight = Number.parseFloat(row.style.height)
+      const spacerHeight = Number.parseFloat(spacer.style.height)
+      const columnCount = estimateGridColumnCount(960)
+      const tileWidth = estimateGridTileWidth(960, columnCount)
+      const tileHeight = estimateGridTileHeight(tileWidth)
+      const expectedRows = Math.ceil(30 / columnCount)
+
+      expect(row.style.gridTemplateColumns).toBe(`repeat(${columnCount}, ${tileWidth}px)`)
+      expect(rowHeight).toBe(tileHeight)
+      expect(spacerHeight).toBe(
+        expectedRows * estimateGridRowHeight(tileWidth) - GRID_ROW_GAP + GRID_PADDING * 2
+      )
+      expect(GRID_ROW_GAP).toBeGreaterThan(GRID_GAP)
+    })
+  })
+
   it('shows loading, empty, and no-match states', async () => {
     const thumbnailPage = deferred<ThumbnailPage>()
     renderApp('/items', {
       loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(() => thumbnailPage.promise)
     })
 
-    expect(await screen.findAllByLabelText('Loading thumbnails')).toHaveLength(8)
+    expect(await screen.findAllByLabelText('Loading thumbnails')).toHaveLength(9)
+    expect(screen.getByTestId('gallery-loading-grid')).toHaveClass('gap-y-5')
+    expect(screen.getAllByTestId('gallery-loading-tile')[0]).toHaveClass('rounded-lg', 'border')
 
     thumbnailPage.resolve(page([], { total: 0 }))
     expect(await screen.findByText('No images yet')).toBeInTheDocument()
@@ -376,6 +418,54 @@ describe('renderer gallery grid', () => {
 
     await user.keyboard('{Control>}a{/Control}')
     expect(screen.getByText('6 selected')).toBeInTheDocument()
+  })
+
+  it('clears grid selection when clicking the empty gallery surface', async () => {
+    const user = userEvent.setup()
+    renderApp('/items', {
+      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
+        page(
+          Array.from({ length: 6 }, (_, index) => thumbnail(index)),
+          { total: 6 }
+        )
+      )
+    })
+
+    const grid = await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
+    await user.click(within(grid).getAllByTestId('thumbnail-tile')[0])
+    await user.keyboard('{Control>}a{/Control}')
+    expect(screen.getByText('6 selected')).toBeInTheDocument()
+
+    await user.click(screen.getByTestId('virtual-grid-spacer'))
+
+    expect(screen.getByText('0 selected')).toBeInTheDocument()
+  })
+
+  it('keeps native text shortcuts scoped to the gallery search input', async () => {
+    const user = userEvent.setup()
+    const api = renderApp('/items', {
+      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
+        page(
+          Array.from({ length: 6 }, (_, index) => thumbnail(index)),
+          { total: 6 }
+        )
+      )
+    })
+
+    const grid = await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
+    await user.click(within(grid).getAllByTestId('thumbnail-tile')[0])
+    expect(screen.getByText('1 selected')).toBeInTheDocument()
+
+    const searchInput = screen.getByLabelText('Search captions') as HTMLInputElement
+
+    await user.type(searchInput, 'Prompt')
+    await user.keyboard('{Control>}a{/Control}')
+    await user.keyboard('{Control>}c{/Control}')
+
+    expect(searchInput.selectionStart).toBe(0)
+    expect(searchInput.selectionEnd).toBe('Prompt'.length)
+    expect(screen.getByText('1 selected')).toBeInTheDocument()
+    expect(api.copyFullImage).not.toHaveBeenCalled()
   })
 
   it('copies the selected grid image with Ctrl+C', async () => {

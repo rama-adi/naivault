@@ -3,14 +3,15 @@ import { defaultGalleryFilters } from '../../stores/gallery-cache'
 import type { FullImageLoadPriority, FullImageSource } from './types'
 
 export const GRID_GAP = 12
+export const GRID_ROW_GAP = 20
 export const GRID_PADDING = 12
 export const TILE_PADDING = 8
 export const TILE_GAP = 8
 export const TILE_TEXT_HEIGHT = 16
-export const GRID_TILE_WIDTH = 172
-export const GRID_TILE_HEIGHT =
-  GRID_TILE_WIDTH - TILE_PADDING * 2 + TILE_GAP * 2 + TILE_TEXT_HEIGHT * 2 + TILE_PADDING * 2
-export const GRID_ROW_HEIGHT = GRID_TILE_HEIGHT + GRID_PADDING * 2
+export const GRID_TILE_MIN_WIDTH = 172
+export const GRID_TILE_WIDTH = GRID_TILE_MIN_WIDTH
+export const GRID_TILE_HEIGHT = estimateGridTileHeight(GRID_TILE_WIDTH)
+export const GRID_ROW_HEIGHT = GRID_TILE_HEIGHT + GRID_ROW_GAP
 export const STRIP_THUMB_SIZE = 96
 export const PRIVATE_THUMBNAIL_IMAGE_CLASS =
   'scale-110 blur-2xl brightness-75 saturate-50 contrast-75'
@@ -66,11 +67,21 @@ export function primaryCaption(item: Thumbnail): string | null {
 
 export function estimateGridColumnCount(containerWidth: number): number {
   const availableWidth = Math.max(1, containerWidth) - GRID_PADDING * 2
-  return Math.max(1, Math.floor((availableWidth + GRID_GAP) / (GRID_TILE_WIDTH + GRID_GAP)))
+  return Math.max(1, Math.floor((availableWidth + GRID_GAP) / (GRID_TILE_MIN_WIDTH + GRID_GAP)))
 }
 
-export function estimateGridRowHeight(): number {
-  return GRID_ROW_HEIGHT
+export function estimateGridTileWidth(containerWidth: number, columnCount: number): number {
+  const availableWidth = Math.max(1, containerWidth) - GRID_PADDING * 2
+  const gapWidth = GRID_GAP * Math.max(0, columnCount - 1)
+  return Math.max(GRID_TILE_MIN_WIDTH, Math.floor((availableWidth - gapWidth) / columnCount))
+}
+
+export function estimateGridTileHeight(tileWidth: number): number {
+  return tileWidth - TILE_PADDING * 2 + TILE_GAP * 2 + TILE_TEXT_HEIGHT * 2 + TILE_PADDING * 2
+}
+
+export function estimateGridRowHeight(tileWidth = GRID_TILE_WIDTH): number {
+  return estimateGridTileHeight(tileWidth) + GRID_ROW_GAP
 }
 
 export class BoundedFullImageSourceCache {

@@ -41,7 +41,11 @@ import {
 } from '../../components/ui/empty'
 import { Progress } from '../../components/ui/progress'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../../components/ui/tooltip'
-import { ToggleGroup, ToggleGroupItem } from '../../components/ui/toggle-group'
+import {
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem
+} from '../../components/ui/sidebar'
 import { errorMessage } from '../../lib/session-utils'
 import { invalidateTagsCache } from '../../stores/tags-cache'
 import { useVaultSession } from '../session'
@@ -235,8 +239,13 @@ export function BulkIngestPage(): React.JSX.Element {
     abortRef.current?.abort()
   }, [])
 
-  const toggleCategory = useCallback((categoryIds: string[]): void => {
-    setSelectedCategoryIds(new Set(categoryIds))
+  const toggleSingleCategory = useCallback((categoryId: string): void => {
+    setSelectedCategoryIds((current) => {
+      const next = new Set(current)
+      if (next.has(categoryId)) next.delete(categoryId)
+      else next.add(categoryId)
+      return next
+    })
   }, [])
 
   const handleDrop = useCallback(
@@ -309,7 +318,7 @@ export function BulkIngestPage(): React.JSX.Element {
   }
 
   return (
-    <section className="flex min-h-[calc(100svh-6rem)] min-w-0 max-w-full flex-col gap-4 overflow-hidden">
+    <section className="flex h-full min-h-0 min-w-0 flex-col gap-4 overflow-y-auto">
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <h1 className="truncate text-xl font-semibold">Bulk Ingest</h1>
@@ -370,135 +379,137 @@ export function BulkIngestPage(): React.JSX.Element {
       )}
 
       {phase !== 'folder_error' && (
-        <>
-          <Card className="min-w-0 max-w-full overflow-hidden">
-            <CardHeader>
-              <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
-                <div className="flex min-w-0 flex-wrap items-center gap-2">
-                  <CardTitle>Categories</CardTitle>
-                  <Badge variant="secondary">
-                    {selectedCategoryIds.size}/{categories.length} selected
-                  </Badge>
-                </div>
-                <div className="flex shrink-0 items-center gap-1">
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() =>
-                      setSelectedCategoryIds(new Set(categories.map((category) => category.id)))
-                    }
-                    disabled={categories.length === 0}
-                  >
-                    Select all
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => setSelectedCategoryIds(new Set())}
-                    disabled={selectedCategoryIds.size === 0}
-                  >
-                    Clear all
-                  </Button>
-                </div>
+        <div className="grid gap-4 md:grid-cols-[minmax(14rem,18rem)_minmax(0,1fr)]">
+          <aside className="flex min-w-0 flex-col gap-3 overflow-hidden rounded-lg border p-3 self-start">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-semibold">Categories</span>
+                <Badge variant="secondary">
+                  {selectedCategoryIds.size}/{categories.length}
+                </Badge>
               </div>
-              <CardDescription>
-                Selected categories are assigned to every imported bulk image.
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="min-w-0">
-              {categories.length === 0 ? (
-                <Badge variant="secondary">No categories yet</Badge>
-              ) : (
-                <ToggleGroup
-                  type="multiple"
-                  variant="outline"
+              <div className="flex shrink-0 items-center gap-1">
+                <Button
+                  variant="ghost"
                   size="sm"
-                  value={[...selectedCategoryIds]}
-                  onValueChange={toggleCategory}
-                  className="flex min-w-0 flex-wrap justify-start gap-1"
-                  aria-label="Assign categories to imported images"
+                  onClick={() =>
+                    setSelectedCategoryIds(new Set(categories.map((category) => category.id)))
+                  }
+                  disabled={categories.length === 0}
                 >
+                  All
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setSelectedCategoryIds(new Set())}
+                  disabled={selectedCategoryIds.size === 0}
+                >
+                  Clear
+                </Button>
+              </div>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Assigned to every imported bulk image.
+            </p>
+            {categories.length === 0 ? (
+              <p className="text-xs text-muted-foreground">No categories yet.</p>
+            ) : (
+              <div className="max-h-64 overflow-y-auto">
+                <SidebarMenu aria-label="Assign categories to imported images">
                   {categories.map((category) => (
-                    <ToggleGroupItem
-                      key={category.id}
-                      value={category.id}
-                      aria-label={category.title}
-                      className="max-w-full min-w-0"
-                    >
-                      <span className="min-w-0 truncate">{category.title}</span>
-                    </ToggleGroupItem>
+                    <SidebarMenuItem key={category.id}>
+                      <SidebarMenuButton
+                        isActive={selectedCategoryIds.has(category.id)}
+                        onClick={() => toggleSingleCategory(category.id)}
+                      >
+                        <span className="min-w-0 truncate">{category.title}</span>
+                      </SidebarMenuButton>
+                    </SidebarMenuItem>
                   ))}
-                </ToggleGroup>
-              )}
-            </CardContent>
-          </Card>
+                </SidebarMenu>
+              </div>
+            )}
+          </aside>
 
-          <Card className="min-h-0 min-w-0 max-w-full flex-1 overflow-hidden">
+          <Card className="min-w-0 overflow-hidden">
             <CardHeader>
-              <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
-                <div className="min-w-0 flex-1">
-                  <CardTitle>Temporary Folder</CardTitle>
-                  <CardDescription className="flex min-w-0 items-center gap-2">
-                    {folder ? (
-                      <>
-                        <span
-                          className="min-w-0 flex-1 select-all truncate font-mono text-xs"
-                          title={folder.uploadPath}
-                        >
-                          {folder.uploadPath}
-                        </span>
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <Button
-                              size="icon"
-                              variant="ghost"
-                              className="size-6"
-                              onClick={copyUploadPath}
-                              aria-label="Copy upload path"
-                            >
-                              <ClipboardCopyIcon className="size-3.5" />
-                            </Button>
-                          </TooltipTrigger>
-                          <TooltipContent>Copy upload path</TooltipContent>
-                        </Tooltip>
-                      </>
-                    ) : (
-                      <span>Creating temporary upload folder...</span>
-                    )}
-                  </CardDescription>
-                </div>
-                <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+              <div className="flex min-w-0 items-start justify-between gap-3">
+                <CardTitle>Temporary Folder</CardTitle>
+                <div className="flex shrink-0 items-center gap-1">
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => void scanFolder()}
+                        disabled={!folder || phase === 'scanning' || phase === 'ingesting'}
+                        aria-label="Scan folder"
+                      >
+                        {phase === 'scanning' ? (
+                          <Loader2Icon className="animate-spin" data-icon="inline-start" />
+                        ) : (
+                          <RefreshCwIcon data-icon="inline-start" />
+                        )}
+                        Scan
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>Scan temp folder</TooltipContent>
+                  </Tooltip>
                   <Button
-                    variant="outline"
-                    onClick={() => void scanFolder()}
-                    disabled={!folder || phase === 'scanning' || phase === 'ingesting'}
-                  >
-                    {phase === 'scanning' ? (
-                      <Loader2Icon className="animate-spin" data-icon="inline-start" />
-                    ) : (
-                      <RefreshCwIcon data-icon="inline-start" />
-                    )}
-                    Scan
-                  </Button>
-                  <Button
+                    size="sm"
                     onClick={() => setConfirmIngestOpen(true)}
                     disabled={validRows.length === 0 || phase === 'ingesting' || !session}
                   >
                     <UploadIcon data-icon="inline-start" />
                     Ingest valid
                   </Button>
-                  <Button
-                    variant="outline"
-                    onClick={() => setConfirmResetOpen(true)}
-                    disabled={!folder || phase === 'ingesting'}
-                  >
-                    <RotateCcwIcon data-icon="inline-start" />
-                    Reset folder
-                  </Button>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        variant="outline"
+                        size="icon"
+                        onClick={() => setConfirmResetOpen(true)}
+                        disabled={!folder || phase === 'ingesting'}
+                        aria-label="Reset temp folder"
+                      >
+                        <RotateCcwIcon />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>Reset temp folder</TooltipContent>
+                  </Tooltip>
                 </div>
               </div>
+              <CardDescription className="flex min-w-0 items-center gap-1">
+                {folder ? (
+                  <>
+                    <span
+                      className="min-w-0 flex-1 select-all truncate font-mono text-xs"
+                      title={folder.uploadPath}
+                    >
+                      {folder.uploadPath}
+                    </span>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button
+                          size="icon"
+                          variant="ghost"
+                          className="size-6 shrink-0"
+                          onClick={copyUploadPath}
+                          aria-label="Copy upload path"
+                        >
+                          <ClipboardCopyIcon className="size-3.5" />
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent>Copy upload path</TooltipContent>
+                    </Tooltip>
+                  </>
+                ) : (
+                  <span>Creating temporary upload folder...</span>
+                )}
+              </CardDescription>
             </CardHeader>
-            <CardContent className="flex min-h-0 min-w-0 flex-col gap-3">
+            <CardContent className="flex flex-col gap-3">
               {phase === 'ingesting' && (
                 <div className="flex flex-col gap-2">
                   <Progress
@@ -551,7 +562,7 @@ export function BulkIngestPage(): React.JSX.Element {
                 ))}
             </CardContent>
           </Card>
-        </>
+        </div>
       )}
 
       {importDialog}

@@ -51,7 +51,7 @@ export function ManageCategoriesPage(): React.JSX.Element {
 
   if (!session) {
     return (
-      <Empty className="min-h-[calc(100svh-6rem)] border">
+      <Empty className="min-h-full border">
         <EmptyHeader>
           <EmptyMedia variant="icon">
             <BoxesIcon />
@@ -103,7 +103,7 @@ export function ManageCategoriesPage(): React.JSX.Element {
   }
 
   return (
-    <section className="flex min-h-[calc(100svh-6rem)] flex-col gap-5">
+    <section className="flex min-h-full flex-col gap-5">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold">Manage Categories</h1>

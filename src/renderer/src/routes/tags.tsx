@@ -128,7 +128,7 @@ export function TagsPage(): React.JSX.Element {
 
   if (!session) {
     return (
-      <Empty className="min-h-[calc(100svh-6rem)] border">
+      <Empty className="min-h-full border">
         <EmptyHeader>
           <EmptyMedia variant="icon">
             <TagsIcon />
@@ -141,7 +141,7 @@ export function TagsPage(): React.JSX.Element {
   }
 
   return (
-    <section className="flex h-[calc(100svh-6rem)] min-h-0 flex-col gap-3 overflow-hidden">
+    <section className="flex h-full min-h-0 flex-col gap-3 overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Tooltip>
@@ -323,7 +323,7 @@ export function TagsPage(): React.JSX.Element {
               className="h-full"
             />
           ) : (
-            <Empty className="min-h-[calc(100svh-6rem)] border">
+            <Empty className="min-h-full border">
               <EmptyHeader>
                 <EmptyMedia variant="icon">
                   <TagsIcon />

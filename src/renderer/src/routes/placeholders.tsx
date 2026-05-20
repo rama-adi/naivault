@@ -36,7 +36,7 @@ export function PlaceholderPage({
   const Icon = icons[kind]
 
   return (
-    <Empty className="min-h-[calc(100svh-6rem)] border">
+    <Empty className="min-h-full border">
       <EmptyHeader>
         <EmptyMedia variant="icon">
           <Icon />

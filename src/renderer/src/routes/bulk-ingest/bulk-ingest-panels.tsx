@@ -1,5 +1,6 @@
 import {
   CheckCircle2Icon,
+  ChevronRightIcon,
   ImagePlusIcon,
   Loader2Icon,
   RefreshCwIcon,
@@ -11,7 +12,7 @@ import type { BulkIngestScanRow, ImportPreview } from '../../../../shared'
 import { cn } from '../../lib/utils'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../../components/ui/card'
+import { Card, CardDescription, CardTitle } from '../../components/ui/card'
 import { Checkbox } from '../../components/ui/checkbox'
 import {
   Dialog,
@@ -52,53 +53,63 @@ export function BulkIntroScreen({
   onImportPng: () => void
 }): React.JSX.Element {
   return (
-    <section className="flex min-w-0 max-w-full flex-col gap-5">
-      <div className="flex min-w-0 items-center gap-3">
-        <span
-          aria-hidden
-          className="flex size-12 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary"
-        >
-          <UploadIcon className="size-6" />
-        </span>
-        <div className="min-w-0 flex-1">
-          <h1 className="truncate text-xl font-semibold">Bulk Ingest</h1>
-          <p className="truncate text-sm text-muted-foreground">
-            Import many NovelAI PNGs at once into the active vault.
+    <div className="flex h-full min-h-0 items-start justify-center overflow-y-auto py-6 md:items-center">
+      <section className="flex w-full max-w-2xl flex-col gap-6">
+        <div className="flex flex-col items-start gap-3">
+          <span
+            aria-hidden
+            className="flex size-14 items-center justify-center rounded-2xl bg-primary/10 text-primary"
+          >
+            <UploadIcon className="size-7" />
+          </span>
+          <h1 className="text-3xl font-semibold tracking-tight">Bulk Ingest</h1>
+          <p className="max-w-xl text-sm text-muted-foreground">
+            Import many NovelAI PNGs at once. Drop files into a temporary folder, scan for valid
+            metadata, and ingest in one batch.
           </p>
         </div>
-      </div>
-      <Card className="min-w-0 max-w-full">
-        <CardHeader className="min-w-0">
-          <CardTitle className="min-w-0 break-words">How it works</CardTitle>
-          <CardDescription className="min-w-0 break-words">
-            NaiVault creates a temporary folder, you fill it (drop or copy), and we import only
-            files with valid NovelAI metadata.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="min-w-0">
-          <ol className="ml-6 list-outside list-decimal space-y-2 break-words pl-2 text-sm text-muted-foreground">
-            <li>Start Bulk Ingest to create a fresh temporary folder.</li>
-            <li>Drag PNGs in or copy them into the opened upload directory.</li>
-            <li>Scan, optionally assign categories, and ingest the valid rows.</li>
-            <li>The temp folder is removed automatically after import.</li>
-          </ol>
-        </CardContent>
-      </Card>
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-        <Button variant="ghost" onClick={onImportPng} disabled={busy}>
-          {busy ? (
-            <Loader2Icon className="animate-spin" data-icon="inline-start" />
-          ) : (
-            <ImagePlusIcon data-icon="inline-start" />
-          )}
-          Import PNG
-        </Button>
-        <Button onClick={onStart} disabled={busy}>
-          <UploadIcon data-icon="inline-start" />
-          Start Bulk Ingest
-        </Button>
-      </div>
-    </section>
+        <div className="grid gap-3 md:grid-cols-2">
+          <button
+            type="button"
+            onClick={onStart}
+            disabled={busy}
+            className="group flex h-full rounded-xl text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 disabled:cursor-not-allowed disabled:opacity-70"
+          >
+            <Card className="flex w-full flex-row items-center gap-3 p-4 transition hover:bg-accent group-focus-visible:border-ring">
+              <span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-muted text-foreground">
+                <UploadIcon className="size-5" />
+              </span>
+              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <CardTitle className="text-base">Start Bulk Ingest</CardTitle>
+                <CardDescription>Create a temp folder and import a batch.</CardDescription>
+              </div>
+              <ChevronRightIcon className="size-5 shrink-0 text-muted-foreground" />
+            </Card>
+          </button>
+          <button
+            type="button"
+            onClick={onImportPng}
+            disabled={busy}
+            className="group flex h-full rounded-xl text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 disabled:cursor-not-allowed disabled:opacity-70"
+          >
+            <Card className="flex w-full flex-row items-center gap-3 p-4 transition hover:bg-accent group-focus-visible:border-ring">
+              <span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-muted text-foreground">
+                {busy ? (
+                  <Loader2Icon className="size-5 animate-spin" />
+                ) : (
+                  <ImagePlusIcon className="size-5" />
+                )}
+              </span>
+              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <CardTitle className="text-base">Import Single PNG</CardTitle>
+                <CardDescription>Pick one file and preview before saving.</CardDescription>
+              </div>
+              <ChevronRightIcon className="size-5 shrink-0 text-muted-foreground" />
+            </Card>
+          </button>
+        </div>
+      </section>
+    </div>
   )
 }
 
@@ -338,6 +349,7 @@ function useObjectUrl(bytes?: Uint8Array, mimeType?: string): string | null {
   const [url, setUrl] = useState<string | null>(null)
   useEffect(() => {
     if (!bytes || !mimeType) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- Object URL state mirrors an external Blob URL lifecycle.
       setUrl(null)
       return
     }

@@ -260,8 +260,10 @@ export function VaultShell(): React.JSX.Element {
           </Sidebar>
           <SidebarInset>
             <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-              <main className="min-h-0 min-w-0 flex-1 overflow-auto bg-background p-4">
-                <Outlet />
+              <main className="min-h-0 min-w-0 flex-1 overflow-auto bg-background p-4 sm:p-5 xl:p-6">
+                <div className="mx-auto h-full min-h-full w-full max-w-screen-2xl">
+                  <Outlet />
+                </div>
               </main>
               <UiSlotOutlet name="inspector" className="flex shrink-0" />
             </div>

@@ -1,0 +1,323 @@
+use super::*;
+
+#[napi]
+pub struct NativeVaultStore {
+    inner: Mutex<Option<VaultStore>>,
+}
+
+#[napi]
+impl NativeVaultStore {
+    #[napi(factory)]
+    pub fn create_vault(
+        vault_path: String,
+        lock_mode: String,
+        password: Option<String>,
+    ) -> Result<Self> {
+        let mode = parse_lock_mode(&lock_mode)?;
+        let conn = Connection::open(vault_path).map_err(map_db_open_error)?;
+        configure_connection(&conn).map_err(map_db_open_error)?;
+        let store = VaultStore::create(conn, mode, password.as_deref()).map_err(map_store_error)?;
+        Ok(Self {
+            inner: Mutex::new(Some(store)),
+        })
+    }
+
+    #[napi(factory)]
+    pub fn open_vault(vault_path: String, password: Option<String>) -> Result<Self> {
+        if !Path::new(&vault_path).exists() {
+            return Err(code_error("missing_file", "vault file does not exist"));
+        }
+        let conn = Connection::open(vault_path).map_err(map_db_open_error)?;
+        configure_connection(&conn).map_err(map_db_open_error)?;
+        let store = VaultStore::unlock(conn, password.as_deref()).map_err(map_store_error)?;
+        Ok(Self {
+            inner: Mutex::new(Some(store)),
+        })
+    }
+
+    #[napi]
+    pub fn close(&self) -> Result<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| code_error("native_failure", "vault mutex poisoned"))?;
+        *guard = None;
+        Ok(())
+    }
+
+    #[napi]
+    pub fn schema_version(&self) -> Result<u32> {
+        self.with_store(|store| store.schema_version())
+    }
+
+    #[napi]
+    pub fn needs_schema_migration(&self) -> Result<bool> {
+        self.with_store(|store| store.needs_schema_migration())
+    }
+
+    #[napi]
+    pub fn backcompat_target(&self) -> Result<Option<u32>> {
+        self.with_store(|store| store.backcompat_target())
+    }
+
+    #[napi]
+    pub fn migrate_to_v2(&self, backcompat_target: Option<u32>) -> Result<u32> {
+        self.with_store(|store| store.migrate_to_v2(backcompat_target))
+    }
+
+    #[napi(js_name = "migrateToV2Batch")]
+    pub fn migrate_to_v2_batch(
+        &self,
+        backcompat_target: Option<u32>,
+        limit: u32,
+    ) -> Result<NativeMigrationBatch> {
+        let batch =
+            self.with_store(|store| store.migrate_to_v2_batch(backcompat_target, limit as usize))?;
+        Ok(batch.into())
+    }
+
+    #[napi]
+    pub fn load_thumbnail_page(
+        &self,
+        limit: u32,
+        offset: u32,
+        category_id: Option<String>,
+    ) -> Result<NativeThumbnailPage> {
+        let page = self.with_store(|store| match category_id {
+            Some(category_id) => {
+                store.load_thumbnails_by_category_id(&category_id, limit as usize, offset as usize)
+            }
+            None => store.load_thumbnails(limit as usize, offset as usize),
+        })?;
+
+        let mut items = Vec::with_capacity(page.items.len());
+        for item in page.items {
+            items.push(NativeThumbnail {
+                id: item.id,
+                thumbnail: Buffer::from(item.thumbnail),
+                created_at: item.created_at,
+                captions: item
+                    .captions
+                    .into_iter()
+                    .map(|caption| NativeCaption {
+                        id: caption.id,
+                        image_id: String::new(),
+                        text: caption.text,
+                        caption_type: caption.caption_type,
+                    })
+                    .collect(),
+                categories: item.categories.into_iter().map(native_category).collect(),
+            });
+        }
+
+        Ok(NativeThumbnailPage {
+            items,
+            total: page.total as u32,
+            next_offset: page.next_offset.map(|value| value as u32),
+        })
+    }
+
+    #[napi]
+    pub fn load_thumbnail_summary_page(
+        &self,
+        limit: u32,
+        offset: u32,
+        category_id: Option<String>,
+    ) -> Result<NativeThumbnailSummaryPage> {
+        let page = self.with_store(|store| {
+            store.load_thumbnail_summary(limit as usize, offset as usize, category_id.as_deref())
+        })?;
+
+        let mut items = Vec::with_capacity(page.items.len());
+        for item in page.items {
+            items.push(NativeThumbnailSummary {
+                id: item.id,
+                created_at: item.created_at,
+                primary_caption: item.primary_caption,
+                search_text: item.search_text,
+                categories: item.categories.into_iter().map(native_category).collect(),
+            });
+        }
+
+        Ok(NativeThumbnailSummaryPage {
+            items,
+            total: page.total as u32,
+            next_offset: page.next_offset.map(|value| value as u32),
+        })
+    }
+
+    #[napi]
+    pub fn find_image_ids_by_caption(
+        &self,
+        caption_type: String,
+        normalized_text: String,
+    ) -> Result<Vec<String>> {
+        self.with_store(|store| store.find_image_ids_by_caption(&caption_type, &normalized_text))
+    }
+
+    #[napi]
+    pub fn load_image_captions(&self, image_id: String) -> Result<Vec<NativeCaption>> {
+        let captions = self.with_store(|store| store.load_image_captions(&image_id))?;
+        Ok(captions
+            .into_iter()
+            .map(|caption| NativeCaption {
+                id: caption.id,
+                image_id: String::new(),
+                text: caption.text,
+                caption_type: caption.caption_type,
+            })
+            .collect())
+    }
+
+    #[napi]
+    pub fn load_thumbnails_by_ids(
+        &self,
+        image_ids: Vec<String>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<NativeThumbnailPage> {
+        let page = self.with_store(|store| {
+            store.load_thumbnails_by_ids(&image_ids, limit as usize, offset as usize)
+        })?;
+
+        let mut items = Vec::with_capacity(page.items.len());
+        for item in page.items {
+            items.push(NativeThumbnail {
+                id: item.id,
+                thumbnail: Buffer::from(item.thumbnail),
+                created_at: item.created_at,
+                captions: item
+                    .captions
+                    .into_iter()
+                    .map(|caption| NativeCaption {
+                        id: caption.id,
+                        image_id: String::new(),
+                        text: caption.text,
+                        caption_type: caption.caption_type,
+                    })
+                    .collect(),
+                categories: item.categories.into_iter().map(native_category).collect(),
+            });
+        }
+
+        Ok(NativeThumbnailPage {
+            items,
+            total: page.total as u32,
+            next_offset: page.next_offset.map(|value| value as u32),
+        })
+    }
+
+    #[napi]
+    pub fn load_captions(&self) -> Result<Vec<NativeCaption>> {
+        let captions = self.with_store(|store| store.load_captions())?;
+        Ok(captions
+            .into_iter()
+            .map(|caption| NativeCaption {
+                id: caption.id,
+                image_id: caption.image_id,
+                text: caption.text,
+                caption_type: caption.caption_type,
+            })
+            .collect())
+    }
+
+    #[napi]
+    pub fn load_tag_summaries(&self) -> Result<Vec<NativeTagSummary>> {
+        let tags = self.with_store(|store| store.load_tag_summaries())?;
+        Ok(tags
+            .into_iter()
+            .map(|tag| NativeTagSummary {
+                text: tag.text,
+                caption_type: tag.caption_type,
+                image_count: tag.image_count,
+                image_ids: tag.image_ids,
+            })
+            .collect())
+    }
+
+    #[napi]
+    pub fn load_categories(&self) -> Result<Vec<NativeCategory>> {
+        let categories = self.with_store(|store| store.load_categories())?;
+        Ok(categories.into_iter().map(native_category).collect())
+    }
+
+    #[napi]
+    pub fn load_full_image(&self, image_id: String) -> Result<NativeFullImage> {
+        let (mime_type, data, _created_at) =
+            self.with_store(|store| store.load_full_image_bytes(&image_id))?;
+        Ok(NativeFullImage {
+            image_id,
+            mime_type,
+            data: Buffer::from(data),
+        })
+    }
+
+    #[napi]
+    pub fn load_image_metadata(&self, image_id: String) -> Result<Option<String>> {
+        self.with_store(|store| store.load_image_metadata_json(&image_id))
+    }
+
+    #[napi]
+    pub fn insert_image(
+        &self,
+        image_id: Option<String>,
+        metadata_comment_json: String,
+        image_type: String,
+        image: Buffer,
+        thumbnail: Buffer,
+        created_at: Option<i64>,
+    ) -> Result<String> {
+        self.with_store(|store| {
+            store.insert_image(ImageInput {
+                id: image_id.as_deref(),
+                metadata_comment_json: &metadata_comment_json,
+                image_type: &image_type,
+                image_bytes: image.as_ref(),
+                thumbnail_bytes: thumbnail.as_ref(),
+                created_at,
+            })
+        })
+    }
+
+    #[napi]
+    pub fn update_thumbnail(&self, image_id: String, thumbnail: Buffer) -> Result<bool> {
+        self.with_store(|store| store.update_thumbnail(&image_id, thumbnail.as_ref()))
+    }
+
+    #[napi]
+    pub fn delete_image(&self, image_id: String) -> Result<bool> {
+        self.with_store(|store| store.delete_image(&image_id))
+    }
+
+    #[napi]
+    pub fn add_category(&self, title: String) -> Result<String> {
+        self.with_store(|store| store.add_category(&title))
+    }
+
+    #[napi]
+    pub fn delete_category(&self, category_id: String) -> Result<bool> {
+        self.with_store(|store| store.delete_category(&category_id))
+    }
+
+    #[napi]
+    pub fn assign_category(&self, image_id: String, category_id: String) -> Result<bool> {
+        self.with_store(|store| store.assign_image_to_category(&image_id, &category_id))?;
+        Ok(true)
+    }
+}
+
+impl NativeVaultStore {
+    fn with_store<T>(
+        &self,
+        action: impl FnOnce(&VaultStore) -> std::result::Result<T, StoreError>,
+    ) -> Result<T> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| code_error("native_failure", "vault mutex poisoned"))?;
+        let store = guard
+            .as_ref()
+            .ok_or_else(|| code_error("closed_session", "vault session is closed"))?;
+        action(store).map_err(map_store_error)
+    }
+}

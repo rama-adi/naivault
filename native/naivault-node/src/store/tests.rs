@@ -1,0 +1,558 @@
+use super::*;
+
+fn sample_metadata() -> String {
+    serde_json::json!({
+        "prompt": "unused fallback",
+        "prompt_structure": {
+            "caption": {
+                "base_caption": "A Cat,  Blue Sky,   soft light",
+                "char_captions": [
+                    { "char_caption": "cat ears, white dress" },
+                    { "char_caption": "sword, blue sky" }
+                ]
+            }
+        }
+    })
+    .to_string()
+}
+
+fn sample_v2_metadata() -> String {
+    serde_json::json!({
+            "prompt": "2boys, park, ice cream cart",
+            "uc": "blurry, lowres",
+            "steps": 23,
+            "height": 1216,
+            "width": 832,
+            "scale": 5,
+            "seed": 1799647653_u64,
+            "sampler": "k_euler_ancestral",
+            "v4_prompt": {
+                "caption": {
+                    "base_caption": "2boys, park, ice cream cart",
+                    "char_captions": [
+                        { "char_caption": "kagamine len, mutual#hand holding", "centers": [{ "x": 0.5, "y": 0.5 }] },
+                        { "char_caption": "kaito (vocaloid), holding ice cream, mutual#hand holding", "centers": [{ "x": 0.7, "y": 0.5 }] }
+                    ]
+                },
+                "use_coords": false,
+                "use_order": true,
+                "legacy_uc": false
+            },
+            "v4_negative_prompt": {
+                "caption": {
+                    "base_caption": "blurry, lowres",
+                    "char_captions": [
+                        { "char_caption": "bad hands", "centers": [{ "x": 0.5, "y": 0.5 }] },
+                        { "char_caption": "melted ice cream", "centers": [{ "x": 0.7, "y": 0.5 }] }
+                    ]
+                },
+                "use_coords": false,
+                "use_order": false,
+                "legacy_uc": false
+            }
+        })
+        .to_string()
+}
+
+#[test]
+fn creates_open_vault_and_indexes_v2_captions_without_legacy_backcompat() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+    assert_eq!(store.backcompat_target().expect("backcompat target"), None);
+
+    let image_id = store
+        .insert_image(ImageInput {
+            id: Some("img-1"),
+            metadata_comment_json: &sample_metadata(),
+            image_type: "png",
+            image_bytes: b"image",
+            thumbnail_bytes: b"thumb",
+            created_at: None,
+        })
+        .expect("insert image");
+    assert_eq!(image_id, "img-1");
+
+    let captions_count: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM v2_captions", [], |row| row.get(0))
+        .expect("count captions");
+    assert_eq!(captions_count, 6);
+
+    let links_count: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM v2_image_captions", [], |row| {
+            row.get(0)
+        })
+        .expect("count links");
+    assert_eq!(links_count, 7);
+
+    let legacy_captions_count: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM captions", [], |row| row.get(0))
+        .expect("count legacy captions");
+    assert_eq!(legacy_captions_count, 0);
+}
+
+#[test]
+fn stores_v2_metadata_compactly_and_loads_only_on_request() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+    let metadata = sample_v2_metadata();
+
+    store
+        .insert_image(ImageInput {
+            id: Some("v2-img"),
+            metadata_comment_json: &metadata,
+            image_type: "image/png",
+            image_bytes: b"image",
+            thumbnail_bytes: b"thumb",
+            created_at: Some(100),
+        })
+        .expect("insert v2 image");
+
+    assert_eq!(store.schema_version().expect("schema version"), 2);
+    let metadata_len: i64 = store
+        .conn
+        .query_row(
+            "SELECT length(metadata_json) FROM v2_image_metadata WHERE image_id = 'v2-img'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("metadata length");
+    assert!(
+        metadata_len < metadata.len() as i64,
+        "compressed encrypted metadata should stay smaller than raw JSON"
+    );
+
+    let loaded = store
+        .load_image_metadata_json("v2-img")
+        .expect("load metadata")
+        .expect("metadata row");
+    assert_eq!(loaded, metadata);
+
+    let captions = store.load_captions().expect("captions");
+    assert!(
+        captions
+            .iter()
+            .any(|caption| caption.caption_type == "undesired")
+    );
+    assert!(
+        captions
+            .iter()
+            .any(|caption| caption.caption_type == "chara_undesired")
+    );
+}
+
+#[test]
+fn migrates_v1_vaults_with_lossy_backfilled_metadata() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+    crate::schema::write_backcompat_target(&store.conn, Some(1))
+        .expect("enable v1-compatible legacy writes");
+    store
+        .insert_image(ImageInput {
+            id: Some("legacy-img"),
+            metadata_comment_json: &sample_metadata(),
+            image_type: "image/png",
+            image_bytes: b"image",
+            thumbnail_bytes: b"thumb",
+            created_at: Some(100),
+        })
+        .expect("insert image");
+    store
+        .conn
+        .execute("DELETE FROM v2_image_metadata", [])
+        .expect("clear metadata");
+    store
+        .conn
+        .execute("DELETE FROM v2_image_captions", [])
+        .expect("clear v2 caption links");
+    store
+        .conn
+        .execute("DELETE FROM v2_captions", [])
+        .expect("clear v2 captions");
+    store
+        .conn
+        .execute(
+            "DELETE FROM vault_metadata WHERE key = 'schema_version'",
+            [],
+        )
+        .expect("clear schema version");
+    store
+        .conn
+        .execute(
+            "DELETE FROM vault_metadata WHERE key = 'backcompat_target'",
+            [],
+        )
+        .expect("clear backcompat target");
+
+    assert_eq!(store.schema_version().expect("schema version"), 1);
+    assert_eq!(store.load_captions().expect("legacy captions").len(), 6);
+    assert!(store.needs_schema_migration().expect("needs migration"));
+    assert_eq!(store.migrate_to_v2(Some(1)).expect("migrate"), 2);
+    assert_eq!(
+        store.backcompat_target().expect("backcompat target"),
+        Some(1)
+    );
+    assert!(!store.needs_schema_migration().expect("needs migration"));
+    assert_eq!(store.load_captions().expect("v2 captions").len(), 6);
+
+    let loaded = store
+        .load_image_metadata_json("legacy-img")
+        .expect("load metadata")
+        .expect("metadata row");
+    let parsed: serde_json::Value = serde_json::from_str(&loaded).expect("json");
+    assert_eq!(parsed["prompt"], "A Cat,  Blue Sky,   soft light");
+    assert_eq!(parsed["naivault_backfill"]["source_schema_version"], 1);
+    assert_eq!(parsed["naivault_backfill"]["lossy"], true);
+}
+
+#[test]
+fn no_backcompat_migration_discards_legacy_v1_metadata() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+    crate::schema::write_backcompat_target(&store.conn, Some(1))
+        .expect("enable v1-compatible legacy writes");
+    store
+        .insert_image(ImageInput {
+            id: Some("legacy-img"),
+            metadata_comment_json: &sample_metadata(),
+            image_type: "image/png",
+            image_bytes: b"image",
+            thumbnail_bytes: b"thumb",
+            created_at: Some(100),
+        })
+        .expect("insert image");
+    store
+        .conn
+        .execute("DELETE FROM v2_image_metadata", [])
+        .expect("clear metadata");
+    store
+        .conn
+        .execute("DELETE FROM v2_image_captions", [])
+        .expect("clear v2 caption links");
+    store
+        .conn
+        .execute("DELETE FROM v2_captions", [])
+        .expect("clear v2 captions");
+    store
+        .conn
+        .execute(
+            "DELETE FROM vault_metadata WHERE key = 'schema_version'",
+            [],
+        )
+        .expect("clear schema version");
+
+    assert_eq!(store.migrate_to_v2(None).expect("migrate"), 2);
+    assert_eq!(store.backcompat_target().expect("backcompat target"), None);
+    assert_eq!(store.load_captions().expect("v2 captions").len(), 6);
+    assert!(
+        store
+            .load_image_metadata_json("legacy-img")
+            .expect("metadata")
+            .is_some()
+    );
+
+    let legacy_base: String = store
+        .conn
+        .query_row(
+            "SELECT base_caption FROM images WHERE id = 'legacy-img'",
+            [],
+            |row| {
+                let encrypted: Vec<u8> = row.get(0)?;
+                Ok(store
+                    .decrypt_string(&encrypted)
+                    .expect("decrypt base caption"))
+            },
+        )
+        .expect("legacy base caption");
+    let legacy_charas: String = store
+        .conn
+        .query_row(
+            "SELECT charas_caption FROM images WHERE id = 'legacy-img'",
+            [],
+            |row| {
+                let encrypted: Vec<u8> = row.get(0)?;
+                Ok(store
+                    .decrypt_string(&encrypted)
+                    .expect("decrypt charas caption"))
+            },
+        )
+        .expect("legacy charas caption");
+    let legacy_caption_count: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM captions", [], |row| row.get(0))
+        .expect("legacy captions count");
+    let legacy_link_count: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM image_captions", [], |row| row.get(0))
+        .expect("legacy links count");
+
+    assert_eq!(legacy_base, "");
+    assert_eq!(legacy_charas, "[]");
+    assert_eq!(legacy_caption_count, 0);
+    assert_eq!(legacy_link_count, 0);
+}
+
+#[test]
+fn v1_vaults_can_insert_images_without_upgrading() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+    store
+        .conn
+        .execute(
+            "DELETE FROM vault_metadata WHERE key = 'schema_version'",
+            [],
+        )
+        .expect("clear schema version");
+    store
+        .conn
+        .execute(
+            "DELETE FROM vault_metadata WHERE key = 'backcompat_target'",
+            [],
+        )
+        .expect("clear backcompat target");
+
+    assert_eq!(store.schema_version().expect("schema version"), 1);
+    store
+        .insert_image(ImageInput {
+            id: Some("v1-new-img"),
+            metadata_comment_json: &sample_v2_metadata(),
+            image_type: "image/png",
+            image_bytes: b"image",
+            thumbnail_bytes: b"thumb",
+            created_at: Some(200),
+        })
+        .expect("insert image into v1 vault");
+    assert_eq!(store.schema_version().expect("schema version"), 1);
+
+    let current_reader_captions = store.load_captions().expect("current reader captions");
+    assert!(
+        current_reader_captions
+            .iter()
+            .any(|caption| caption.text == "2boys")
+    );
+
+    let legacy_base: String = store
+        .conn
+        .query_row(
+            "SELECT base_caption FROM images WHERE id = 'v1-new-img'",
+            [],
+            |row| {
+                let encrypted: Vec<u8> = row.get(0)?;
+                Ok(store
+                    .decrypt_string(&encrypted)
+                    .expect("decrypt base caption"))
+            },
+        )
+        .expect("legacy base caption");
+    assert_eq!(legacy_base, "2boys, park, ice cream cart");
+
+    let legacy_captions_count: i64 = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*)
+                 FROM image_captions ic
+                 INNER JOIN captions c ON c.id = ic.caption_id
+                 WHERE ic.image_id = 'v1-new-img'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("legacy caption count");
+    assert!(legacy_captions_count > 0);
+}
+
+#[test]
+fn wraps_and_unlocks_master_password_vault_key() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    let store = VaultStore::create(
+        conn,
+        LockMode::MasterPassword,
+        Some("correct horse battery staple"),
+    )
+    .expect("password vault create");
+
+    let image_id = store
+        .insert_image(ImageInput {
+            id: None,
+            metadata_comment_json: &sample_metadata(),
+            image_type: "png",
+            image_bytes: b"secure-image",
+            thumbnail_bytes: b"secure-thumb",
+            created_at: None,
+        })
+        .expect("insert image");
+
+    let conn = store.conn;
+    let reopened = VaultStore::unlock(conn, Some("correct horse battery staple")).expect("unlock");
+    let image_count: i64 = reopened
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM images WHERE id = ?1",
+            params![image_id],
+            |row| row.get(0),
+        )
+        .expect("count image");
+    assert_eq!(image_count, 1);
+}
+
+#[test]
+fn deleting_category_only_removes_links_not_images() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+
+    let image_id = store
+        .insert_image(ImageInput {
+            id: Some("img-keep"),
+            metadata_comment_json: &sample_metadata(),
+            image_type: "png",
+            image_bytes: b"image",
+            thumbnail_bytes: b"thumb",
+            created_at: None,
+        })
+        .expect("insert image");
+    let category_id = store.add_category("to-delete").expect("add category");
+    store
+        .assign_image_to_category(&image_id, &category_id)
+        .expect("assign image to category");
+
+    let deleted = store
+        .delete_category(&category_id)
+        .expect("delete category should succeed");
+    assert!(deleted);
+
+    let image_count: i64 = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM images WHERE id = ?1",
+            params![image_id],
+            |row| row.get(0),
+        )
+        .expect("count image");
+    assert_eq!(image_count, 1);
+
+    let category_count: i64 = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM categories WHERE id = ?1",
+            params![category_id],
+            |row| row.get(0),
+        )
+        .expect("count category");
+    assert_eq!(category_count, 0);
+
+    let link_count: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM category_images", [], |row| row.get(0))
+        .expect("count links");
+    assert_eq!(link_count, 0);
+}
+
+#[test]
+fn loads_thumbnails_filtered_by_category_id() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+
+    let image_a = store
+        .insert_image(ImageInput {
+            id: Some("img-a"),
+            metadata_comment_json: &sample_metadata(),
+            image_type: "png",
+            image_bytes: b"image-a",
+            thumbnail_bytes: b"thumb-a",
+            created_at: None,
+        })
+        .expect("insert image a");
+    let image_b = store
+        .insert_image(ImageInput {
+            id: Some("img-b"),
+            metadata_comment_json: &sample_metadata(),
+            image_type: "png",
+            image_bytes: b"image-b",
+            thumbnail_bytes: b"thumb-b",
+            created_at: None,
+        })
+        .expect("insert image b");
+
+    let cat_a = store.add_category("cat-a").expect("add category a");
+    let cat_b = store.add_category("cat-b").expect("add category b");
+    store
+        .assign_image_to_category(&image_a, &cat_a)
+        .expect("assign image a");
+    store
+        .assign_image_to_category(&image_b, &cat_b)
+        .expect("assign image b");
+
+    let page = store
+        .load_thumbnails_by_category_id(&cat_a, 20, 0)
+        .expect("load thumbnails by category");
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, image_a);
+}
+
+#[test]
+fn load_captions_excludes_orphan_rows() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+
+    store
+        .insert_image(ImageInput {
+            id: Some("img-1"),
+            metadata_comment_json: &sample_metadata(),
+            image_type: "png",
+            image_bytes: b"image",
+            thumbnail_bytes: b"thumb",
+            created_at: None,
+        })
+        .expect("insert image");
+
+    store
+        .conn
+        .execute("DELETE FROM v2_image_captions", [])
+        .expect("delete all caption links");
+
+    let captions = store.load_captions().expect("load captions");
+    assert!(captions.is_empty());
+}
+
+#[test]
+fn caption_upsert_reuses_existing_tags() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+
+    store
+        .insert_image(ImageInput {
+            id: Some("img-1"),
+            metadata_comment_json: &sample_metadata(),
+            image_type: "png",
+            image_bytes: b"image",
+            thumbnail_bytes: b"thumb",
+            created_at: None,
+        })
+        .expect("insert image 1");
+    store
+        .insert_image(ImageInput {
+            id: Some("img-2"),
+            metadata_comment_json: &sample_metadata(),
+            image_type: "png",
+            image_bytes: b"image2",
+            thumbnail_bytes: b"thumb2",
+            created_at: None,
+        })
+        .expect("insert image 2");
+
+    let captions_count: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM v2_captions", [], |row| row.get(0))
+        .expect("count captions");
+    let links_count: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM v2_image_captions", [], |row| {
+            row.get(0)
+        })
+        .expect("count links");
+
+    assert_eq!(captions_count, 6);
+    assert_eq!(links_count, 14);
+}

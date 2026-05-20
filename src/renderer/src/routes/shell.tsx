@@ -35,6 +35,7 @@ import {
 } from '../components/ui/sidebar'
 import { PrivacyText } from '../components/privacy-text'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/tooltip'
+import { useIsFullscreen } from '../hooks/use-fullscreen'
 import { usePlatform } from '../hooks/use-platform'
 import { cn } from '../lib/utils'
 import { vaultName } from '../lib/session-utils'
@@ -67,6 +68,8 @@ export function VaultShell(): React.JSX.Element {
   const platform = usePlatform()
   const isMac = platform === 'darwin'
   const isWindows = platform === 'win32'
+  const isFullscreen = useIsFullscreen()
+  const macTrafficLightInset = isMac && !isFullscreen
   const galleryCache = useGalleryCache(session?.id ?? '')
   const uncategorizedCount = useMemo(
     () =>
@@ -96,7 +99,10 @@ export function VaultShell(): React.JSX.Element {
           )}
         >
           <div
-            className={cn('flex shrink-0 items-center gap-2', isMac ? 'pl-[6.25rem] pr-3' : 'px-4')}
+            className={cn(
+              'flex shrink-0 items-center gap-2',
+              macTrafficLightInset ? 'pl-[6.25rem] pr-3' : 'px-4'
+            )}
             style={{ width: `${SIDEBAR_WIDTH_REM}rem` }}
           >
             <NavLink

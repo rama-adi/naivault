@@ -6,7 +6,7 @@ import {
   UploadIcon,
   XCircleIcon
 } from 'lucide-react'
-import type { DragEvent } from 'react'
+import { memo, useEffect, useState, type DragEvent } from 'react'
 import type { BulkIngestScanRow, ImportPreview } from '../../../../shared'
 import { cn } from '../../lib/utils'
 import { Badge } from '../../components/ui/badge'
@@ -52,31 +52,31 @@ export function BulkIntroScreen({
   onImportPng: () => void
 }): React.JSX.Element {
   return (
-    <section className="flex w-full min-w-0 max-w-full flex-col gap-5 overflow-hidden">
+    <section className="flex min-w-0 max-w-full flex-col gap-5">
       <div className="flex min-w-0 items-center gap-3">
         <span
           aria-hidden
-          className="flex size-12 items-center justify-center rounded-xl bg-primary/10 text-primary"
+          className="flex size-12 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary"
         >
           <UploadIcon className="size-6" />
         </span>
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <h1 className="truncate text-xl font-semibold">Bulk Ingest</h1>
-          <p className="text-sm text-muted-foreground">
+          <p className="truncate text-sm text-muted-foreground">
             Import many NovelAI PNGs at once into the active vault.
           </p>
         </div>
       </div>
-      <Card className="min-w-0 max-w-full overflow-hidden">
-        <CardHeader>
-          <CardTitle>How it works</CardTitle>
-          <CardDescription>
+      <Card className="min-w-0 max-w-full">
+        <CardHeader className="min-w-0">
+          <CardTitle className="min-w-0 break-words">How it works</CardTitle>
+          <CardDescription className="min-w-0 break-words">
             NaiVault creates a temporary folder, you fill it (drop or copy), and we import only
             files with valid NovelAI metadata.
           </CardDescription>
         </CardHeader>
-        <CardContent>
-          <ol className="ml-5 list-decimal space-y-2 text-sm text-muted-foreground">
+        <CardContent className="min-w-0">
+          <ol className="ml-6 list-outside list-decimal space-y-2 break-words pl-2 text-sm text-muted-foreground">
             <li>Start Bulk Ingest to create a fresh temporary folder.</li>
             <li>Drag PNGs in or copy them into the opened upload directory.</li>
             <li>Scan, optionally assign categories, and ingest the valid rows.</li>
@@ -102,6 +102,67 @@ export function BulkIntroScreen({
   )
 }
 
+const BulkRow = memo(function BulkRow({
+  row,
+  excluded,
+  onToggleRow
+}: {
+  row: BulkIngestScanRow
+  excluded: boolean
+  onToggleRow: (row: BulkIngestScanRow, excluded: boolean) => void
+}): React.JSX.Element {
+  const importable = row.canImport && !excluded
+  return (
+    <TableRow data-state={importable ? 'selected' : undefined}>
+      <TableCell>
+        {row.canImport ? (
+          <Checkbox
+            checked={importable}
+            onCheckedChange={(value) => onToggleRow(row, !value)}
+            aria-label={`Import ${row.relativePath}`}
+          />
+        ) : (
+          <Checkbox
+            checked={false}
+            disabled
+            aria-label={`${row.relativePath} has invalid metadata`}
+          />
+        )}
+      </TableCell>
+      <TableCell className="min-w-0">
+        <div className="flex min-w-0 items-center gap-3">
+          <PreviewThumb preview={row} />
+          <div className="min-w-0">
+            <p className="truncate font-medium" title={row.relativePath}>
+              {row.relativePath}
+            </p>
+            <p className="text-xs text-muted-foreground">
+              {row.width && row.height ? `${row.width} x ${row.height}` : row.mimeType}
+            </p>
+          </div>
+        </div>
+      </TableCell>
+      <TableCell>
+        <StatusBadge preview={row} />
+      </TableCell>
+      <TableCell className="min-w-0">
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <p className="truncate text-muted-foreground">
+              {row.metadata?.prompt ?? row.error ?? 'No prompt preview'}
+            </p>
+          </TooltipTrigger>
+          {row.metadata?.prompt && (
+            <TooltipContent className="max-w-md whitespace-pre-wrap">
+              {row.metadata.prompt}
+            </TooltipContent>
+          )}
+        </Tooltip>
+      </TableCell>
+    </TableRow>
+  )
+})
+
 export function BulkRows({
   rows,
   excludedPaths,
@@ -124,59 +185,14 @@ export function BulkRows({
             </TableRow>
           </TableHeader>
           <TableBody>
-            {rows.map((row) => {
-              const excluded = excludedPaths.has(row.filePath)
-              const importable = row.canImport && !excluded
-              return (
-                <TableRow key={row.filePath} data-state={importable ? 'selected' : undefined}>
-                  <TableCell>
-                    {row.canImport ? (
-                      <Checkbox
-                        checked={importable}
-                        onCheckedChange={(value) => onToggleRow(row, !value)}
-                        aria-label={`Import ${row.relativePath}`}
-                      />
-                    ) : (
-                      <Checkbox
-                        checked={false}
-                        disabled
-                        aria-label={`${row.relativePath} has invalid metadata`}
-                      />
-                    )}
-                  </TableCell>
-                  <TableCell className="min-w-0">
-                    <div className="flex min-w-0 items-center gap-3">
-                      <PreviewThumb preview={row} />
-                      <div className="min-w-0">
-                        <p className="truncate font-medium" title={row.relativePath}>
-                          {row.relativePath}
-                        </p>
-                        <p className="text-xs text-muted-foreground">
-                          {row.width && row.height ? `${row.width} x ${row.height}` : row.mimeType}
-                        </p>
-                      </div>
-                    </div>
-                  </TableCell>
-                  <TableCell>
-                    <StatusBadge preview={row} />
-                  </TableCell>
-                  <TableCell className="min-w-0">
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <p className="truncate text-muted-foreground">
-                          {row.metadata?.prompt ?? row.error ?? 'No prompt preview'}
-                        </p>
-                      </TooltipTrigger>
-                      {row.metadata?.prompt && (
-                        <TooltipContent className="max-w-md whitespace-pre-wrap">
-                          {row.metadata.prompt}
-                        </TooltipContent>
-                      )}
-                    </Tooltip>
-                  </TableCell>
-                </TableRow>
-              )
-            })}
+            {rows.map((row) => (
+              <BulkRow
+                key={row.filePath}
+                row={row}
+                excluded={excludedPaths.has(row.filePath)}
+                onToggleRow={onToggleRow}
+              />
+            ))}
           </TableBody>
         </Table>
       </div>
@@ -295,8 +311,7 @@ function PreviewThumb({
   preview: Pick<ImportPreview, 'thumbnail' | 'mimeType' | 'fileName' | 'canImport'>
   large?: boolean
 }): React.JSX.Element {
-  const src =
-    preview.thumbnail && preview.mimeType ? dataUrl(preview.thumbnail, preview.mimeType) : null
+  const src = useObjectUrl(preview.thumbnail, preview.mimeType)
   return (
     <div
       className={cn(
@@ -305,12 +320,32 @@ function PreviewThumb({
       )}
     >
       {src ? (
-        <img src={src} alt={preview.fileName} className="size-full object-cover" />
+        <img
+          src={src}
+          alt={preview.fileName}
+          loading="lazy"
+          decoding="async"
+          className="size-full object-cover"
+        />
       ) : (
         <ImagePlusIcon className="text-muted-foreground" />
       )}
     </div>
   )
+}
+
+function useObjectUrl(bytes?: Uint8Array, mimeType?: string): string | null {
+  const [url, setUrl] = useState<string | null>(null)
+  useEffect(() => {
+    if (!bytes || !mimeType) {
+      setUrl(null)
+      return
+    }
+    const next = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mimeType }))
+    setUrl(next)
+    return () => URL.revokeObjectURL(next)
+  }, [bytes, mimeType])
+  return url
 }
 
 export function BulkLoading({
@@ -374,13 +409,4 @@ export function BulkEmpty({
       </Empty>
     </div>
   )
-}
-
-function dataUrl(bytes: Uint8Array, mimeType: string): string {
-  const CHUNK = 8192
-  let binary = ''
-  for (let index = 0; index < bytes.length; index += CHUNK) {
-    binary += String.fromCharCode(...bytes.subarray(index, index + CHUNK))
-  }
-  return `data:${mimeType};base64,${window.btoa(binary)}`
 }

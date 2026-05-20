@@ -33,6 +33,7 @@ import {
   useVisibleGalleryImageIds
 } from '../../stores/gallery-cache'
 import { usePrivacyMode } from '../../stores/privacy-mode'
+import { ensureTagsCache } from '../../stores/tags-cache'
 import type {
   Direction,
   FullImageLoadPriority,
@@ -204,6 +205,7 @@ export function GalleryView({
       force: reloadKey > 0,
       request: thumbnailRequest
     })
+    void ensureTagsCache(sessionId)
   }, [reloadKey, sessionId, thumbnailRequest])
 
   useEffect(() => {

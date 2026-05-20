@@ -192,18 +192,20 @@ export function BulkIngestPage(): React.JSX.Element {
           sessionId: session.id,
           filePath: row.filePath
         })
-        await Promise.all(
-          selectedCategories.map((category) =>
-            window.naivault.assignCategory({
-              sessionId: session.id,
-              imageId: response.imageId,
-              categoryId: category.id
-            })
+        if (selectedCategories.length > 0) {
+          await Promise.all(
+            selectedCategories.map((category) =>
+              window.naivault.assignCategory({
+                sessionId: session.id,
+                imageId: response.imageId,
+                categoryId: category.id
+              })
+            )
           )
-        )
+        }
         imported += 1
-        setProgress({ current: imported, total: validRows.length, fileName: row.relativePath })
       }
+      setProgress({ current: imported, total: validRows.length, fileName: null })
 
       if (controller.signal.aborted) {
         toast.warning(`Cancelled after ${imported} image(s).`)

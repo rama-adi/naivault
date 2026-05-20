@@ -12,6 +12,7 @@ import {
   getGalleryCacheSnapshot,
   pauseGalleryCacheHydration
 } from '../../src/renderer/src/stores/gallery-cache'
+import { clearTagsCache } from '../../src/renderer/src/stores/tags-cache'
 import { setPrivacyMode } from '../../src/renderer/src/stores/privacy-mode'
 import App from '../../src/renderer/src/App'
 import type {
@@ -203,12 +204,26 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   clearGalleryCache()
+  clearTagsCache()
   setPrivacyMode(false)
   vi.restoreAllMocks()
   window.localStorage.clear()
 })
 
 describe('renderer gallery grid', () => {
+  it('preloads tag summaries when first loading gallery thumbnails', async () => {
+    const thumbnailPage = deferred<ThumbnailPage>()
+    const api = renderApp('/items', {
+      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(() => thumbnailPage.promise)
+    })
+
+    await waitFor(() => expect(api.loadThumbnailPage).toHaveBeenCalledTimes(1))
+    expect(api.loadTagSummaries).toHaveBeenCalledWith(activeSession.id)
+
+    thumbnailPage.resolve(page([thumbnail(0)], { total: 1 }))
+    await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
+  })
+
   it('renders a virtualized thumbnail grid without mounting every loaded item', async () => {
     renderApp('/items', {
       loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>

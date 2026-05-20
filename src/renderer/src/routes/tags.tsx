@@ -108,9 +108,21 @@ export function TagsPage(): React.JSX.Element {
   const tagRowVirtualizer = useVirtualizer({
     count: tagRows.length,
     getScrollElement: () => tagListRef.current,
+    initialRect: { width: 320, height: 600 },
     estimateSize: (index) => (tagRows[index]?.kind === 'header' ? 28 : 32),
     overscan: 10
   })
+  const virtualTagRows = tagRowVirtualizer.getVirtualItems()
+  const renderedTagRows =
+    virtualTagRows.length > 0
+      ? virtualTagRows
+      : tagRows.map((row, index) => ({
+          index,
+          key: row.key,
+          start: tagRows.slice(0, index).reduce((total, candidate) => {
+            return total + (candidate.kind === 'header' ? 28 : 32)
+          }, 0)
+        }))
   const hasSearch = search.trim().length > 0
   const isInitialLoading = status === 'loading' && tags.length === 0
 
@@ -252,7 +264,7 @@ export function TagsPage(): React.JSX.Element {
                 className="relative"
                 style={{ height: `${tagRowVirtualizer.getTotalSize()}px` }}
               >
-                {tagRowVirtualizer.getVirtualItems().map((virtualRow) => {
+                {renderedTagRows.map((virtualRow) => {
                   const row = tagRows[virtualRow.index]
                   if (!row) return null
 

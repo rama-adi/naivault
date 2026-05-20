@@ -1,13 +1,6 @@
 /* eslint-disable react-refresh/only-export-components */
-import {
-  createContext,
-  ReactNode,
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useState
-} from 'react'
+import { ReactNode, useEffect } from 'react'
+import { create } from 'zustand'
 import type { Category, VaultLockMode, VaultSession } from '../../../shared'
 import { errorMessage, normalizeVaultPath } from '../lib/session-utils'
 import { clearGalleryCache } from '../stores/gallery-cache'
@@ -27,92 +20,172 @@ export interface OpenVaultFormState {
   password: string
 }
 
-interface SessionContextValue {
+interface SessionState {
   status: SessionStatus
   session: VaultSession | null
   categories: Category[]
   categoriesStatus: 'idle' | 'loading' | 'ready' | 'error'
   categoriesError: string | null
+}
+
+interface SessionActions {
   createVault: (request: CreateVaultFormState) => Promise<VaultSession>
   openVault: (request: OpenVaultFormState) => Promise<VaultSession>
   migrateVaultSchema: (backcompatTarget: number | null) => Promise<void>
   lockVault: () => Promise<void>
   reloadCategories: () => Promise<void>
+  restoreSession: (shouldApply?: () => boolean) => Promise<void>
+  resetSessionStore: () => void
 }
 
-const SessionContext = createContext<SessionContextValue | null>(null)
+interface SessionStore extends SessionState, SessionActions {}
 
-export function SessionProvider({ children }: { children: ReactNode }): React.JSX.Element {
-  const [status, setStatus] = useState<SessionStatus>('checking')
-  const [session, setSession] = useState<VaultSession | null>(null)
-  const [categories, setCategories] = useState<Category[]>([])
-  const [categoriesStatus, setCategoriesStatus] =
-    useState<SessionContextValue['categoriesStatus']>('idle')
-  const [categoriesError, setCategoriesError] = useState<string | null>(null)
+export interface SessionContextValue
+  extends SessionState, Omit<SessionActions, 'resetSessionStore'> {}
 
-  const clearSensitiveState = useCallback((): void => {
+const initialSessionState = (): SessionState => ({
+  status: 'checking',
+  session: null,
+  categories: [],
+  categoriesStatus: 'idle',
+  categoriesError: null
+})
+
+const useSessionStore = create<SessionStore>((set, get) => {
+  const clearSensitiveState = (): void => {
     clearGalleryCache()
     clearTagsCache()
-    setSession(null)
-    setCategories([])
-    setCategoriesStatus('idle')
-    setCategoriesError(null)
-  }, [])
+    set({
+      session: null,
+      categories: [],
+      categoriesStatus: 'idle',
+      categoriesError: null
+    })
+  }
 
-  const activateSession = useCallback((nextSession: VaultSession): void => {
+  const activateSession = (nextSession: VaultSession): void => {
+    const currentSessionId = get().session?.id
     clearGalleryCache()
-    setSession(nextSession)
-    setStatus('unlocked')
+    if (currentSessionId !== nextSession.id) clearTagsCache()
+    set({
+      session: nextSession,
+      status: 'unlocked',
+      categories: currentSessionId === nextSession.id ? get().categories : [],
+      categoriesStatus: currentSessionId === nextSession.id ? get().categoriesStatus : 'idle',
+      categoriesError: currentSessionId === nextSession.id ? get().categoriesError : null
+    })
     rememberRecentVault(nextSession.vaultPath, nextSession.lockMode)
-  }, [])
+  }
 
-  const reloadCategories = useCallback(async (): Promise<void> => {
-    if (!session) {
-      setCategories([])
-      setCategoriesStatus('idle')
-      return
-    }
-
-    setCategoriesStatus('loading')
-    setCategoriesError(null)
-    try {
-      const nextCategories = await window.naivault.loadCategories(session.id)
-      setCategories(nextCategories)
-      setCategoriesStatus('ready')
-    } catch (error) {
-      setCategories([])
-      setCategoriesStatus('error')
-      setCategoriesError(errorMessage(error))
-    }
-  }, [session])
-
-  useEffect(() => {
-    let cancelled = false
-
-    async function restoreSession(): Promise<void> {
-      setStatus('checking')
+  return {
+    ...initialSessionState(),
+    async restoreSession(shouldApply): Promise<void> {
+      set({ status: 'checking' })
       try {
         const restoredSession = await window.naivault.getSession()
-        if (cancelled) return
+        if (shouldApply && !shouldApply()) return
         if (restoredSession) {
           activateSession(restoredSession)
         } else {
           clearSensitiveState()
-          setStatus('locked')
+          set({ status: 'locked' })
         }
       } catch {
-        if (cancelled) return
+        if (shouldApply && !shouldApply()) return
         clearSensitiveState()
-        setStatus('locked')
+        set({ status: 'locked' })
       }
+    },
+    async createVault(request): Promise<VaultSession> {
+      const nextSession = await window.naivault.createVault({
+        vaultPath: normalizeVaultPath(request.vaultPath),
+        lockMode: request.lockMode,
+        password: request.lockMode === 'password' ? request.password : undefined
+      })
+      activateSession(nextSession)
+      return nextSession
+    },
+    async openVault(request): Promise<VaultSession> {
+      const nextSession = await window.naivault.openVault({
+        vaultPath: normalizeVaultPath(request.vaultPath),
+        password: request.lockMode === 'password' ? request.password : undefined
+      })
+      activateSession(nextSession)
+      return nextSession
+    },
+    async migrateVaultSchema(backcompatTarget): Promise<void> {
+      const { session } = get()
+      if (!session) return
+      const response = await window.naivault.migrateVaultSchema({
+        sessionId: session.id,
+        backcompatTarget
+      })
+      set((current) => ({
+        session: current.session
+          ? {
+              ...current.session,
+              schemaVersion: response.schemaVersion,
+              backcompatTarget: response.backcompatTarget,
+              needsMigration: false
+            }
+          : current.session
+      }))
+    },
+    async lockVault(): Promise<void> {
+      const currentSessionId = get().session?.id
+      clearSensitiveState()
+      set({ status: 'locked' })
+      await window.naivault.closeVault(
+        currentSessionId ? { sessionId: currentSessionId } : undefined
+      )
+    },
+    async reloadCategories(): Promise<void> {
+      const { session } = get()
+      if (!session) {
+        set({ categories: [], categoriesStatus: 'idle' })
+        return
+      }
+
+      set({ categoriesStatus: 'loading', categoriesError: null })
+      try {
+        const nextCategories = await window.naivault.loadCategories(session.id)
+        if (get().session?.id !== session.id) return
+        set({ categories: nextCategories, categoriesStatus: 'ready' })
+      } catch (error) {
+        if (get().session?.id !== session.id) return
+        set({
+          categories: [],
+          categoriesStatus: 'error',
+          categoriesError: errorMessage(error)
+        })
+      }
+    },
+    resetSessionStore(): void {
+      set(initialSessionState())
+    }
+  }
+})
+
+export function SessionProvider({ children }: { children: ReactNode }): React.JSX.Element {
+  const status = useSessionStore((state) => state.status)
+  const session = useSessionStore((state) => state.session)
+  const restoreSession = useSessionStore((state) => state.restoreSession)
+  const reloadCategories = useSessionStore((state) => state.reloadCategories)
+
+  useEffect(() => {
+    let cancelled = false
+
+    async function restoreInitialSession(): Promise<void> {
+      await restoreSession(() => !cancelled)
     }
 
-    void restoreSession()
+    void restoreInitialSession()
 
     return () => {
       cancelled = true
+      useSessionStore.getState().resetSessionStore()
     }
-  }, [activateSession, clearSensitiveState])
+  }, [restoreSession])
 
   useEffect(() => {
     if (status === 'unlocked' && session) {
@@ -124,95 +197,23 @@ export function SessionProvider({ children }: { children: ReactNode }): React.JS
     return undefined
   }, [reloadCategories, session, status])
 
-  const createVault = useCallback(
-    async (request: CreateVaultFormState): Promise<VaultSession> => {
-      const nextSession = await window.naivault.createVault({
-        vaultPath: normalizeVaultPath(request.vaultPath),
-        lockMode: request.lockMode,
-        password: request.lockMode === 'password' ? request.password : undefined
-      })
-      activateSession(nextSession)
-      return nextSession
-    },
-    [activateSession]
-  )
-
-  const openVault = useCallback(
-    async (request: OpenVaultFormState): Promise<VaultSession> => {
-      const nextSession = await window.naivault.openVault({
-        vaultPath: normalizeVaultPath(request.vaultPath),
-        password: request.lockMode === 'password' ? request.password : undefined
-      })
-      activateSession(nextSession)
-      return nextSession
-    },
-    [activateSession]
-  )
-
-  const lockVault = useCallback(async (): Promise<void> => {
-    const currentSessionId = session?.id
-    clearSensitiveState()
-    setStatus('locked')
-    await window.naivault.closeVault(currentSessionId ? { sessionId: currentSessionId } : undefined)
-  }, [clearSensitiveState, session])
-
-  const migrateVaultSchema = useCallback(
-    async (backcompatTarget: number | null): Promise<void> => {
-      if (!session) return
-      const response = await window.naivault.migrateVaultSchema({
-        sessionId: session.id,
-        backcompatTarget
-      })
-      setSession((current) =>
-        current
-          ? {
-              ...current,
-              schemaVersion: response.schemaVersion,
-              backcompatTarget: response.backcompatTarget,
-              needsMigration: false
-            }
-          : current
-      )
-    },
-    [session]
-  )
-
-  const value = useMemo<SessionContextValue>(
-    () => ({
-      status,
-      session,
-      categories,
-      categoriesStatus,
-      categoriesError,
-      createVault,
-      openVault,
-      migrateVaultSchema,
-      lockVault,
-      reloadCategories
-    }),
-    [
-      categories,
-      categoriesError,
-      categoriesStatus,
-      createVault,
-      lockVault,
-      migrateVaultSchema,
-      openVault,
-      reloadCategories,
-      session,
-      status
-    ]
-  )
-
-  return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>
+  return <>{children}</>
 }
 
 export function useVaultSession(): SessionContextValue {
-  const context = useContext(SessionContext)
-  if (!context) {
-    throw new Error('useVaultSession must be used within SessionProvider')
+  return {
+    status: useSessionStore((state) => state.status),
+    session: useSessionStore((state) => state.session),
+    categories: useSessionStore((state) => state.categories),
+    categoriesStatus: useSessionStore((state) => state.categoriesStatus),
+    categoriesError: useSessionStore((state) => state.categoriesError),
+    createVault: useSessionStore((state) => state.createVault),
+    openVault: useSessionStore((state) => state.openVault),
+    migrateVaultSchema: useSessionStore((state) => state.migrateVaultSchema),
+    lockVault: useSessionStore((state) => state.lockVault),
+    reloadCategories: useSessionStore((state) => state.reloadCategories),
+    restoreSession: useSessionStore((state) => state.restoreSession)
   }
-  return context
 }
 
 export interface RecentVault {

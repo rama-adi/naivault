@@ -1,13 +1,5 @@
-import {
-  createContext,
-  useContext,
-  useEffect,
-  useMemo,
-  useReducer,
-  useRef,
-  type HTMLAttributes,
-  type ReactNode
-} from 'react'
+import { useEffect, useRef, type HTMLAttributes, type ReactNode } from 'react'
+import { create } from 'zustand'
 
 import { cn } from '../lib/utils'
 
@@ -25,55 +17,62 @@ interface UiSlotItemRegistration {
   sequence: number
 }
 
-interface UiSlotsRegistry {
+interface UiSlotsStore {
+  slots: Map<UiSlotName, Map<string, UiSlotItemRegistration>>
+  outlets: Record<UiSlotName, UiSlotItemRegistration[]>
   registerItem: (slot: UiSlotName, item: UiSlotItemRegistration) => () => void
-  itemsForSlot: (slot: UiSlotName) => UiSlotItemRegistration[]
+  resetSlots: () => void
 }
 
-const UiSlotsRegistryContext = createContext<UiSlotsRegistry | null>(null)
-const UiSlotsVersionContext = createContext(0)
+const emptyOutlets = (): Record<UiSlotName, UiSlotItemRegistration[]> => ({
+  navigationToolbar: [],
+  inspector: []
+})
+
+const useUiSlotsStore = create<UiSlotsStore>((set, get) => ({
+  slots: new Map(),
+  outlets: emptyOutlets(),
+  registerItem(slot, item): () => void {
+    set((state) => {
+      const slots = new Map(state.slots)
+      const slotItems = new Map(slots.get(slot))
+      slotItems.set(item.id, item)
+      slots.set(slot, slotItems)
+      return { slots, outlets: buildOutlets(slots) }
+    })
+
+    return () => {
+      set((state) => {
+        const currentSlotItems = state.slots.get(slot)
+        if (!currentSlotItems) return state
+        const current = currentSlotItems.get(item.id)
+        if (current?.sequence !== item.sequence) return state
+
+        const slots = new Map(state.slots)
+        const slotItems = new Map(currentSlotItems)
+        slotItems.delete(item.id)
+        if (slotItems.size === 0) {
+          slots.delete(slot)
+        } else {
+          slots.set(slot, slotItems)
+        }
+        return { slots, outlets: buildOutlets(slots) }
+      })
+    }
+  },
+  resetSlots(): void {
+    const hasRegisteredItems = [...get().slots.values()].some((slotItems) => slotItems.size > 0)
+    if (hasRegisteredItems) set({ slots: new Map(), outlets: emptyOutlets() })
+  }
+}))
 
 let nextSlotItemId = 0
 let nextSlotItemSequence = 0
 
 export function UiSlotsProvider({ children }: { children: ReactNode }): React.JSX.Element {
-  const slotsRef = useRef(new Map<UiSlotName, Map<string, UiSlotItemRegistration>>())
-  const [version, rerender] = useReducer((count: number) => count + 1, 0)
-
-  const registry = useMemo<UiSlotsRegistry>(
-    () => ({
-      registerItem(slot, item) {
-        const slotItems = slotsRef.current.get(slot) ?? new Map<string, UiSlotItemRegistration>()
-        slotItems.set(item.id, item)
-        slotsRef.current.set(slot, slotItems)
-        rerender()
-
-        return () => {
-          const currentSlotItems = slotsRef.current.get(slot)
-          if (!currentSlotItems) return
-          const current = currentSlotItems.get(item.id)
-          if (current?.sequence !== item.sequence) return
-          currentSlotItems.delete(item.id)
-          if (currentSlotItems.size === 0) {
-            slotsRef.current.delete(slot)
-          }
-          rerender()
-        }
-      },
-      itemsForSlot(slot) {
-        return [...(slotsRef.current.get(slot)?.values() ?? [])].sort(
-          (a, b) => a.order - b.order || a.sequence - b.sequence
-        )
-      }
-    }),
-    []
-  )
-
-  return (
-    <UiSlotsRegistryContext.Provider value={registry}>
-      <UiSlotsVersionContext.Provider value={version}>{children}</UiSlotsVersionContext.Provider>
-    </UiSlotsRegistryContext.Provider>
-  )
+  useUiSlotsStore((state) => state.slots)
+  useEffect(() => useUiSlotsStore.getState().resetSlots, [])
+  return <>{children}</>
 }
 
 export function UiSlot({
@@ -95,7 +94,7 @@ export function useUiSlotItem(
   node: ReactNode,
   { id, order = 0 }: UiSlotItemOptions = {}
 ): void {
-  const registry = useUiSlotsRegistry()
+  const registerItem = useUiSlotsStore((state) => state.registerItem)
   const itemRef = useRef<{ id: string; sequence: number } | null>(null)
   if (itemRef.current == null) {
     itemRef.current = {
@@ -108,13 +107,13 @@ export function useUiSlotItem(
     const item = itemRef.current
     if (!item) return undefined
 
-    return registry.registerItem(name, {
+    return registerItem(name, {
       id: item.id,
       sequence: item.sequence,
       order,
       node
     })
-  }, [registry, name, node, order])
+  }, [registerItem, name, node, order])
 }
 
 export function UiSlotOutlet({
@@ -127,9 +126,7 @@ export function UiSlotOutlet({
   className?: string
   empty?: ReactNode
 } & Omit<HTMLAttributes<HTMLDivElement>, 'children'>): React.JSX.Element {
-  const registry = useUiSlotsRegistry()
-  useContext(UiSlotsVersionContext)
-  const items = registry.itemsForSlot(name)
+  const items = useUiSlotsStore((state) => state.outlets[name])
   return (
     <div className={cn('contents', className)} {...props}>
       {items.length > 0
@@ -143,8 +140,20 @@ function SlotItem({ children }: { children: ReactNode }): React.JSX.Element {
   return <>{children}</>
 }
 
-function useUiSlotsRegistry(): UiSlotsRegistry {
-  const registry = useContext(UiSlotsRegistryContext)
-  if (!registry) throw new Error('UI slots must be used inside UiSlotsProvider')
-  return registry
+function buildOutlets(
+  slots: Map<UiSlotName, Map<string, UiSlotItemRegistration>>
+): Record<UiSlotName, UiSlotItemRegistration[]> {
+  return {
+    navigationToolbar: sortedItemsForSlot(slots, 'navigationToolbar'),
+    inspector: sortedItemsForSlot(slots, 'inspector')
+  }
+}
+
+function sortedItemsForSlot(
+  slots: Map<UiSlotName, Map<string, UiSlotItemRegistration>>,
+  name: UiSlotName
+): UiSlotItemRegistration[] {
+  return [...(slots.get(name)?.values() ?? [])].sort(
+    (a, b) => a.order - b.order || a.sequence - b.sequence
+  )
 }

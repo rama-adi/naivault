@@ -4,9 +4,10 @@ import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
 import { NativeVaultBackend } from './naivault/backend'
 import { registerNaiVaultIpcHandlers } from './naivault/ipc'
-import type { NaiVaultSessionService } from './naivault/session'
-
-const FULL_IMAGE_PROTOCOL = 'naivault-image'
+import {
+  FULL_IMAGE_PROTOCOL,
+  registerFullImageProtocol
+} from './naivault/protocols/full-image-protocol'
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -91,53 +92,3 @@ app.on('window-all-closed', () => {
     app.quit()
   }
 })
-
-// In this file you can include the rest of your app's specific main process
-// code. You can also put them in separate files and require them here.
-
-function registerFullImageProtocol(service: NaiVaultSessionService): void {
-  protocol.handle(FULL_IMAGE_PROTOCOL, async (request) => {
-    const url = new URL(request.url)
-    if (url.hostname !== 'full' && url.hostname !== 'thumbnail') {
-      return new Response('Not found', { status: 404 })
-    }
-    const sessionId = url.searchParams.get('sessionId')
-    const imageId = url.searchParams.get('imageId')
-    if (!sessionId || !imageId) return new Response('Bad request', { status: 400 })
-
-    if (url.hostname === 'thumbnail') {
-      const page = await service.loadThumbnailPage({
-        sessionId,
-        imageIds: [imageId],
-        limit: 1,
-        includeThumbnailBytes: true
-      })
-      const thumbnail = page.items[0]
-      if (!thumbnail) return new Response('Not found', { status: 404 })
-      const body = Buffer.from(
-        thumbnail.thumbnail.buffer,
-        thumbnail.thumbnail.byteOffset,
-        thumbnail.thumbnail.byteLength
-      ) as unknown as BodyInit
-      return new Response(body, {
-        headers: {
-          'content-type': thumbnail.mimeType,
-          'cache-control': 'private, max-age=300'
-        }
-      })
-    }
-
-    const image = await service.loadFullImage({ sessionId, imageId })
-    const body = Buffer.from(
-      image.data.buffer,
-      image.data.byteOffset,
-      image.data.byteLength
-    ) as unknown as BodyInit
-    return new Response(body, {
-      headers: {
-        'content-type': image.mimeType,
-        'cache-control': 'private, max-age=20'
-      }
-    })
-  })
-}

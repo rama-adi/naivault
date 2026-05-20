@@ -42,6 +42,16 @@ function createWindow(): void {
     mainWindow.show()
   })
 
+  const broadcastFullscreen = (fullscreen: boolean): void => {
+    if (mainWindow.isDestroyed()) return
+    mainWindow.webContents.send('window:fullscreen-changed', fullscreen)
+  }
+  mainWindow.on('enter-full-screen', () => broadcastFullscreen(true))
+  mainWindow.on('leave-full-screen', () => broadcastFullscreen(false))
+  mainWindow.webContents.on('did-finish-load', () => {
+    broadcastFullscreen(mainWindow.isFullScreen())
+  })
+
   mainWindow.webContents.setWindowOpenHandler((details) => {
     shell.openExternal(details.url)
     return { action: 'deny' }
@@ -72,6 +82,10 @@ app.whenReady().then(() => {
 
   // IPC test
   ipcMain.on('ping', () => console.log('pong'))
+  ipcMain.handle('window:is-fullscreen', (event) => {
+    const window = BrowserWindow.fromWebContents(event.sender)
+    return window?.isFullScreen() ?? false
+  })
   const sessionService = registerNaiVaultIpcHandlers(ipcMain, new NativeVaultBackend())
   registerFullImageProtocol(sessionService)
 

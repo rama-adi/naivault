@@ -1,34 +1,44 @@
 import { useEffect, useState } from 'react'
 
+interface IpcRendererLike {
+  on(channel: string, listener: (event: unknown, ...args: unknown[]) => void): void
+  removeListener(channel: string, listener: (event: unknown, ...args: unknown[]) => void): void
+  invoke(channel: string, ...args: unknown[]): Promise<unknown>
+}
+
+interface ElectronApiLike {
+  ipcRenderer?: IpcRendererLike
+}
+
+function getIpc(): IpcRendererLike | null {
+  if (typeof window === 'undefined') return null
+  const electron = (window as unknown as { electron?: ElectronApiLike }).electron
+  return electron?.ipcRenderer ?? null
+}
+
 export function useIsFullscreen(): boolean {
-  const [fullscreen, setFullscreen] = useState<boolean>(() => detectFullscreen())
+  const [fullscreen, setFullscreen] = useState<boolean>(false)
 
   useEffect(() => {
-    if (typeof window === 'undefined') return
+    const ipc = getIpc()
+    if (!ipc) return
 
-    const update = (): void => setFullscreen(detectFullscreen())
-    update()
+    let active = true
 
-    const fullscreenMq = window.matchMedia('(display-mode: fullscreen)')
-    fullscreenMq.addEventListener('change', update)
+    void ipc.invoke('window:is-fullscreen').then((value) => {
+      if (active) setFullscreen(Boolean(value))
+    })
 
-    window.addEventListener('resize', update)
-    document.addEventListener('fullscreenchange', update)
+    const listener = (_event: unknown, value: unknown): void => {
+      setFullscreen(Boolean(value))
+    }
+    ipc.on('window:fullscreen-changed', listener)
 
     return () => {
-      fullscreenMq.removeEventListener('change', update)
-      window.removeEventListener('resize', update)
-      document.removeEventListener('fullscreenchange', update)
+      active = false
+      ipc.removeListener('window:fullscreen-changed', listener)
     }
   }, [])
 
   return fullscreen
-}
-
-function detectFullscreen(): boolean {
-  if (typeof window === 'undefined') return false
-  if (window.matchMedia('(display-mode: fullscreen)').matches) return true
-  if (document.fullscreenElement) return true
-  if (typeof screen !== 'undefined' && window.outerHeight >= screen.height) return true
-  return false
 }

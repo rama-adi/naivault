@@ -1,4 +1,3 @@
-/* eslint-disable react-hooks/set-state-in-effect */
 import {
   ArrowDown01Icon,
   ArrowDownAZIcon,
@@ -8,7 +7,8 @@ import {
   SearchIcon,
   TagsIcon
 } from 'lucide-react'
-import { useDeferredValue, useEffect, useMemo, useState } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import type { TagSummary } from '../../../shared'
 import { GalleryView } from '../components/gallery-view'
 import { Alert, AlertDescription, AlertTitle } from '../components/ui/alert'
@@ -22,7 +22,6 @@ import {
   EmptyTitle
 } from '../components/ui/empty'
 import { Input } from '../components/ui/input'
-import { ScrollArea } from '../components/ui/scroll-area'
 import {
   SidebarMenu,
   SidebarMenuBadge,
@@ -34,10 +33,22 @@ import { Skeleton } from '../components/ui/skeleton'
 import { PrivacyText } from '../components/privacy-text'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/tooltip'
 import { usePrivacyMode } from '../stores/privacy-mode'
-import { useVaultSession } from './session'
 import { useTagsCache, ensureTagsCache, reloadTagsCache } from '../stores/tags-cache'
+import { useVaultSession } from './session'
 
 type TagSortMode = 'alpha' | 'count'
+
+type TagRow =
+  | {
+      kind: 'header'
+      key: string
+      label: string
+    }
+  | {
+      kind: 'tag'
+      key: string
+      tag: TagSummary
+    }
 
 export function TagsPage(): React.JSX.Element {
   const { session, categories, reloadCategories } = useVaultSession()
@@ -49,10 +60,9 @@ export function TagsPage(): React.JSX.Element {
   const [sortMode, setSortMode] = useState<TagSortMode>('alpha')
   const [privacyMode] = usePrivacyMode()
   const deferredSearch = useDeferredValue(search)
+  const tagListRef = useRef<HTMLDivElement>(null)
 
-  const tags = useMemo(() => {
-    return sortTagSummaries(rawTags)
-  }, [rawTags])
+  const tags = rawTags
 
   useEffect(() => {
     if (session && status === 'idle') {
@@ -92,6 +102,15 @@ export function TagsPage(): React.JSX.Element {
   const selectedTag =
     sortedTags.find((tag) => tagKey(tag) === selectedTagKey) ?? sortedTags[0] ?? null
   const groupedTags = useMemo(() => groupTags(sortedTags), [sortedTags])
+  const tagRows = useMemo(() => flattenTagGroups(groupedTags), [groupedTags])
+  // TanStack Virtual intentionally returns live instance methods; keep this hook local.
+  // eslint-disable-next-line react-hooks/incompatible-library
+  const tagRowVirtualizer = useVirtualizer({
+    count: tagRows.length,
+    getScrollElement: () => tagListRef.current,
+    estimateSize: (index) => (tagRows[index]?.kind === 'header' ? 28 : 32),
+    overscan: 10
+  })
   const hasSearch = search.trim().length > 0
   const isInitialLoading = status === 'loading' && tags.length === 0
 
@@ -228,27 +247,44 @@ export function TagsPage(): React.JSX.Element {
                 </EmptyHeader>
               </Empty>
             )}
-            <ScrollArea className="min-h-0 flex-1 overflow-hidden [&_[data-slot=scroll-area-viewport]]:overflow-x-hidden [&_[data-slot=scroll-area-viewport]>div]:!block [&_[data-slot=scroll-area-viewport]>div]:!w-full [&_[data-slot=scroll-area-viewport]>div]:min-w-0">
-              <SidebarMenu className="pr-3">
-                {groupedTags.map(([label, groupTagsValue]) => (
-                  <div key={label} className="mb-3 flex min-w-0 flex-col gap-1">
-                    <p className="px-2 text-xs font-medium text-muted-foreground">{label}</p>
-                    {groupTagsValue.map((tag) => (
-                      <SidebarMenuItem key={tagKey(tag)} className="min-w-0">
-                        <SidebarMenuButton
-                          isActive={tagKey(tag) === selectedTagKey}
-                          className="w-full min-w-0 pr-8"
-                          onClick={() => setSelectedTagKey(tagKey(tag))}
-                        >
-                          <PrivacyText hidden={privacyMode} className="min-w-0 flex-1">
-                            {tag.text}
-                          </PrivacyText>
-                        </SidebarMenuButton>
-                        <SidebarMenuBadge>{tag.imageCount}</SidebarMenuBadge>
-                      </SidebarMenuItem>
-                    ))}
-                  </div>
-                ))}
+            <div ref={tagListRef} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden pr-3">
+              <SidebarMenu
+                className="relative"
+                style={{ height: `${tagRowVirtualizer.getTotalSize()}px` }}
+              >
+                {tagRowVirtualizer.getVirtualItems().map((virtualRow) => {
+                  const row = tagRows[virtualRow.index]
+                  if (!row) return null
+
+                  return row.kind === 'header' ? (
+                    <SidebarMenuItem
+                      key={row.key}
+                      className="absolute left-0 top-0 w-full min-w-0"
+                      style={{ transform: `translateY(${virtualRow.start}px)` }}
+                    >
+                      <p className="px-2 py-1 text-xs font-medium text-muted-foreground">
+                        {row.label}
+                      </p>
+                    </SidebarMenuItem>
+                  ) : (
+                    <SidebarMenuItem
+                      key={row.key}
+                      className="absolute left-0 top-0 w-full min-w-0"
+                      style={{ transform: `translateY(${virtualRow.start}px)` }}
+                    >
+                      <SidebarMenuButton
+                        isActive={tagKey(row.tag) === selectedTagKey}
+                        className="w-full min-w-0 pr-8"
+                        onClick={() => setSelectedTagKey(tagKey(row.tag))}
+                      >
+                        <PrivacyText hidden={privacyMode} className="min-w-0 flex-1">
+                          {row.tag.text}
+                        </PrivacyText>
+                      </SidebarMenuButton>
+                      <SidebarMenuBadge>{row.tag.imageCount}</SidebarMenuBadge>
+                    </SidebarMenuItem>
+                  )
+                })}
                 {isInitialLoading && groupedTags.length === 0 && (
                   <>
                     <SidebarMenuSkeleton />
@@ -257,7 +293,7 @@ export function TagsPage(): React.JSX.Element {
                   </>
                 )}
               </SidebarMenu>
-            </ScrollArea>
+            </div>
           </aside>
         )}
 
@@ -291,12 +327,6 @@ export function TagsPage(): React.JSX.Element {
   )
 }
 
-function sortTagSummaries(tags: TagSummary[]): TagSummary[] {
-  return tags
-    .filter((tag) => tag.imageCount > 0)
-    .sort((a, b) => tagTypeOrder(a.type) - tagTypeOrder(b.type) || a.text.localeCompare(b.text))
-}
-
 function groupTags(tags: TagSummary[]): Array<[string, TagSummary[]]> {
   const groups = new Map<string, TagSummary[]>()
   for (const tag of tags) {
@@ -304,6 +334,13 @@ function groupTags(tags: TagSummary[]): Array<[string, TagSummary[]]> {
     groups.set(label, [...(groups.get(label) ?? []), tag])
   }
   return [...groups.entries()]
+}
+
+function flattenTagGroups(groups: Array<[string, TagSummary[]]>): TagRow[] {
+  return groups.flatMap(([label, tags]) => [
+    { kind: 'header', key: `header:${label}`, label },
+    ...tags.map((tag) => ({ kind: 'tag' as const, key: tagKey(tag), tag }))
+  ])
 }
 
 function tagLabel(type: string): string {

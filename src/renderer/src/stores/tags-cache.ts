@@ -38,14 +38,10 @@ export function getTagsCacheVersion(): number {
 }
 
 export function invalidateTagsCache(): void {
-  const { sessionId } = useTagsStore.getState()
   useTagsStore.setState((state) => ({
     status: 'idle',
     vaultVersion: state.vaultVersion + 1
   }))
-  if (sessionId) {
-    void ensureTagsCache(sessionId)
-  }
 }
 
 export function clearTagsCache(): void {
@@ -54,6 +50,7 @@ export function clearTagsCache(): void {
 
 export async function ensureTagsCache(sessionId: string, force?: boolean): Promise<void> {
   const state = useTagsStore.getState()
+  const requestVaultVersion = state.vaultVersion
 
   if (state.sessionId === sessionId && state.status === 'ready' && !force) {
     return
@@ -63,20 +60,25 @@ export async function ensureTagsCache(sessionId: string, force?: boolean): Promi
     return
   }
 
-  useTagsStore.setState({
+  useTagsStore.setState((currentState) => ({
     sessionId,
+    tags: currentState.sessionId === sessionId ? currentState.tags : [],
     status: 'loading',
     error: null
-  })
+  }))
 
   try {
     const summaries = await window.naivault.loadTagSummaries(sessionId)
 
     const currentState = useTagsStore.getState()
     if (currentState.sessionId !== sessionId) return
+    if (currentState.vaultVersion !== requestVaultVersion) {
+      useTagsStore.setState({ status: 'idle' })
+      return
+    }
 
     useTagsStore.setState({
-      tags: summaries,
+      tags: sortTagSummaries(summaries),
       status: 'ready',
       error: null
     })
@@ -94,4 +96,16 @@ export async function ensureTagsCache(sessionId: string, force?: boolean): Promi
 export async function reloadTagsCache(sessionId: string): Promise<void> {
   useTagsStore.setState({ status: 'idle' })
   await ensureTagsCache(sessionId, true)
+}
+
+function sortTagSummaries(tags: TagSummary[]): TagSummary[] {
+  return tags
+    .filter((tag) => tag.imageCount > 0)
+    .sort((a, b) => tagTypeOrder(a.type) - tagTypeOrder(b.type) || a.text.localeCompare(b.text))
+}
+
+function tagTypeOrder(type: string): number {
+  if (type === 'generic') return 0
+  if (type === 'chara') return 1
+  return 2
 }

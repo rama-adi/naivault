@@ -1,6 +1,4 @@
-import { createRequire } from 'node:module'
 import { existsSync } from 'node:fs'
-import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { Worker } from 'node:worker_threads'
 import { createNaiVaultError, type NaiVaultErrorCode } from '../../shared/errors'
@@ -13,6 +11,10 @@ import {
   THUMBNAIL_MAX_BYTES,
   THUMBNAIL_MAX_EDGE
 } from './import-support'
+import {
+  loadNativeModule as loadNativeModuleFromDisk,
+  nativeModuleCandidates
+} from './native-module'
 import type {
   AddCategoryRequest,
   AddCategoryResponse,
@@ -266,49 +268,8 @@ const FULL_IMAGE_URGENT_WINDOW_MS = 1000
 const FAST_MIGRATION_BATCH_SIZE = 2048
 const SAFE_MIGRATION_BATCH_SIZE = 256
 
-const requireNative = createRequire(import.meta.url)
-
 export function loadNativeModule(): NativeModule {
-  const candidates = nativeModuleCandidates()
-  const errors: unknown[] = []
-
-  for (const modulePath of candidates) {
-    try {
-      return requireNative(modulePath) as NativeModule
-    } catch (error) {
-      errors.push(error)
-    }
-  }
-
-  throw new Error(
-    `Unable to load NaiVault native module from ${candidates.join(', ')}. ` +
-      `Run "pnpm native:build" before tests or app startup. ${formatLoadErrors(errors)}`
-  )
-}
-
-function nativeModuleCandidates(): string[] {
-  const configuredPath = process.env['NAIVAULT_NATIVE_MODULE']
-  return configuredPath
-    ? [configuredPath]
-    : [
-        join(process.cwd(), 'native/naivault-node'),
-        ...packagedNativeModuleCandidates(process.resourcesPath)
-      ]
-}
-
-function packagedNativeModuleCandidates(resourcesPath: string | undefined): string[] {
-  if (!resourcesPath) return []
-  return [
-    join(resourcesPath, 'app.asar/native/naivault-node'),
-    join(resourcesPath, 'app/native/naivault-node')
-  ]
-}
-
-function formatLoadErrors(errors: unknown[]): string {
-  return errors
-    .map((error) => (error instanceof Error ? error.message : String(error)))
-    .filter(Boolean)
-    .join(' | ')
+  return loadNativeModuleFromDisk<NativeModule>()
 }
 
 function migrateVaultInWorker(

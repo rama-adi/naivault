@@ -42,7 +42,7 @@ test.describe('Electron app smoke workflow', () => {
     await expect(page.getByRole('heading', { name: 'NaiVault' })).toBeVisible()
     await dismissWelcome(page)
 
-    await page.getByRole('link', { name: /Create New Vault/ }).click()
+    await page.getByRole('button', { name: /Create New Vault/ }).click()
     await page.getByLabel('Vault file path').fill(vaultPath)
     await page.getByRole('button', { name: 'Create and Unlock' }).click()
 
@@ -101,7 +101,7 @@ test.describe('Electron app smoke workflow', () => {
     ).resolves.toBe(18)
 
     await page.getByLabel('Search captions').fill('e2e-special')
-    await expect(page.getByText('e2e-special')).toBeVisible()
+    await expect(page.getByTestId('thumbnail-tile').getByText('e2e-special')).toBeVisible()
 
     await page.getByRole('link', { name: 'Vault Settings' }).click()
     await page.getByRole('button', { name: 'Lock Vault' }).click()
@@ -135,7 +135,7 @@ test.describe('Electron app smoke workflow', () => {
     const screenshots: string[] = []
     screenshots.push(await screenshotStep(page, '01-locked-shell'))
 
-    await page.getByRole('link', { name: /Create New Vault/ }).click()
+    await page.getByRole('button', { name: /Create New Vault/ }).click()
     await page.getByLabel('Vault file path').fill(vaultPath)
     await page.getByRole('button', { name: 'Create and Unlock' }).click()
     await expect(page.getByRole('heading', { name: 'All Items' })).toBeVisible()
@@ -236,7 +236,7 @@ async function expectLoadedGalleryImage(page: Page): Promise<void> {
         .locator('img')
         .evaluate((image) => (image as HTMLImageElement).currentSrc || image.getAttribute('src'))
     )
-    .toMatch(/^(blob:|data:)/)
+    .toMatch(/^(blob:|data:|naivault-image:\/\/thumbnail\/)/)
 
   await expect
     .poll(() =>

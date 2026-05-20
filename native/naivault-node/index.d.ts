@@ -27,6 +27,8 @@ export declare class NativeVaultStore {
   assignCategory(imageId: string, categoryId: string): boolean
 }
 
+export declare function generateThumbnailPayload(image: Buffer, width: number, height: number, maxEdge: number, maxBytes: number): Buffer
+
 export interface NativeCaption {
   id: string
   imageId: string

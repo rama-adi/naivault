@@ -351,7 +351,7 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
           ref={parentRef}
           role="grid"
           aria-label="Virtualized thumbnail grid"
-          className="min-h-0 flex-1 overflow-auto rounded-lg border bg-background"
+          className="min-h-0 flex-1 overflow-auto rounded-sm border bg-background"
           data-testid="virtual-thumbnail-grid"
           onScroll={handleGridScroll}
           onPointerDown={handleGridPointerDown}
@@ -434,7 +434,7 @@ const ThumbnailTile = memo(function ThumbnailTile({
       aria-selected={selected}
       aria-label={privacyMode ? 'Hidden image' : thumbnailLabel(item)}
       className={cn(
-        'group flex min-w-0 flex-col gap-2 rounded-lg border bg-card p-2 text-left text-card-foreground transition hover:bg-accent focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50',
+        'group flex min-w-0 flex-col gap-2 rounded-sm border bg-card p-2 text-left text-card-foreground transition hover:bg-accent focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50',
         selected && 'border-primary ring-2 ring-ring/40'
       )}
       onClick={(event) => onClick(event, item)}
@@ -541,7 +541,7 @@ export function FullImageGallery({
   return (
     <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)_auto] gap-3">
       <div
-        className="relative flex min-h-0 items-center justify-center overflow-hidden rounded-lg border bg-muted/40"
+        className="relative flex min-h-0 items-center justify-center overflow-hidden rounded-sm border bg-muted/40"
         onPointerDown={handleStagePointerDown}
       >
         <Button
@@ -614,7 +614,7 @@ export function FullImageGallery({
             />
           </div>
         )}
-        {privacyMode && <PrivacyImageNoise className="z-10 rounded-lg" />}
+        {privacyMode && <PrivacyImageNoise className="z-10 rounded-sm" />}
         {status === 'error' && (
           <Empty className="min-h-80 flex-1 border-0 bg-transparent">
             <EmptyHeader>
@@ -680,7 +680,7 @@ const GalleryStrip = memo(function GalleryStrip({
   return (
     <div
       ref={parentRef}
-      className="overflow-x-auto rounded-lg border p-3"
+      className="overflow-x-auto rounded-sm border p-3"
       aria-label="Gallery strip"
     >
       <div
@@ -740,13 +740,13 @@ const GalleryStrip = memo(function GalleryStrip({
 export function GalleryLoading(): React.JSX.Element {
   return (
     <div
-      className="grid min-h-0 flex-1 grid-cols-1 gap-x-3 gap-y-5 overflow-hidden rounded-lg border bg-background p-3 sm:grid-cols-2 xl:grid-cols-3"
+      className="grid min-h-0 flex-1 grid-cols-1 gap-x-3 gap-y-5 overflow-hidden rounded-sm border bg-background p-3 sm:grid-cols-2 xl:grid-cols-3"
       data-testid="gallery-loading-grid"
     >
       {Array.from({ length: 9 }).map((_, index) => (
         <div
           key={index}
-          className="flex min-w-0 flex-col gap-2 rounded-lg border bg-card p-2"
+          className="flex min-w-0 flex-col gap-2 rounded-sm border bg-card p-2"
           data-testid="gallery-loading-tile"
         >
           <Skeleton className="aspect-square w-full rounded-md" aria-label="Loading thumbnails" />

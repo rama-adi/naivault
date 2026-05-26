@@ -58,11 +58,11 @@ export function BulkIntroScreen({
         <div className="flex flex-col items-start gap-3">
           <span
             aria-hidden
-            className="flex size-14 items-center justify-center rounded-2xl bg-primary/10 text-primary"
+            className="flex size-14 items-center justify-center rounded-md border border-ring bg-primary text-secondary"
           >
             <UploadIcon className="size-7" />
           </span>
-          <h1 className="text-3xl font-semibold tracking-tight">Bulk Ingest</h1>
+          <h1 className="text-4xl font-bold tracking-normal text-secondary">Bulk Ingest</h1>
           <p className="max-w-xl text-sm text-muted-foreground">
             Import many NovelAI PNGs at once. Drop files into a temporary folder, scan for valid
             metadata, and ingest in one batch.
@@ -73,7 +73,7 @@ export function BulkIntroScreen({
             type="button"
             onClick={onStart}
             disabled={busy}
-            className="group flex h-full rounded-xl text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 disabled:cursor-not-allowed disabled:opacity-70"
+            className="group flex h-full rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 disabled:cursor-not-allowed disabled:opacity-70"
           >
             <Card className="flex w-full flex-row items-center gap-3 p-4 transition hover:bg-accent group-focus-visible:border-ring">
               <span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-muted text-foreground">
@@ -90,7 +90,7 @@ export function BulkIntroScreen({
             type="button"
             onClick={onImportPng}
             disabled={busy}
-            className="group flex h-full rounded-xl text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 disabled:cursor-not-allowed disabled:opacity-70"
+            className="group flex h-full rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 disabled:cursor-not-allowed disabled:opacity-70"
           >
             <Card className="flex w-full flex-row items-center gap-3 p-4 transition hover:bg-accent group-focus-visible:border-ring">
               <span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-muted text-foreground">

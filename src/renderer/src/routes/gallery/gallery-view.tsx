@@ -885,7 +885,7 @@ export function GalleryView({
             className="group relative flex w-2 shrink-0 cursor-col-resize items-center justify-center bg-background"
             onPointerDown={startInspectorResize}
           >
-            <span className="h-8 w-1 rounded-full bg-sidebar-border transition-colors group-hover:bg-sidebar-ring/60" />
+            <span className="h-8 w-1 rounded-sm bg-sidebar-border transition-colors group-hover:bg-sidebar-ring/60" />
           </div>
           <div
             ref={inspectorPanelRef}

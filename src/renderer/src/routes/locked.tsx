@@ -170,11 +170,11 @@ export function LockedSplash(): React.JSX.Element {
             <div className="flex flex-col items-start gap-3">
               <span
                 aria-hidden
-                className="flex size-14 items-center justify-center rounded-2xl bg-gradient-to-br from-blue-500 to-cyan-400 text-white shadow-md"
+                className="flex size-14 items-center justify-center rounded-md border border-ring bg-primary text-secondary"
               >
                 <ShieldCheckIcon className="size-7" />
               </span>
-              <h1 className="text-3xl font-semibold tracking-tight">NaiVault</h1>
+              <h1 className="text-4xl font-bold tracking-normal text-secondary">NaiVault</h1>
               <p className="max-w-xl text-sm text-muted-foreground">
                 Open an existing encrypted image vault or create a new `.naivl` vault to start
                 browsing.
@@ -223,7 +223,7 @@ function LockedPageChrome({ children }: { children: React.ReactNode }): React.JS
     <div className="flex h-svh min-w-0 flex-col overflow-hidden bg-background">
       <header
         aria-hidden
-        className="app-drag-region h-12 shrink-0 border-b border-sidebar-border bg-[oklch(0.96_0_0)] dark:bg-[oklch(0.12_0_0)]"
+        className="app-drag-region h-12 shrink-0 border-b border-sidebar-border bg-sidebar"
       />
       {children}
     </div>
@@ -352,7 +352,7 @@ function SplashActionCard({
     <button
       type="button"
       onClick={onClick}
-      className="group flex h-full rounded-xl text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
+      className="group flex h-full rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
     >
       <Card className="flex w-full flex-row items-center gap-3 p-4 transition hover:bg-accent group-focus-visible:border-ring">
         <span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-muted text-foreground">
@@ -871,12 +871,7 @@ function LockModeFields({
 function PasswordStrengthMeter({ password }: { password: string }): React.JSX.Element {
   const strength = scorePasswordStrength(password)
   const labels = ['Too short', 'Weak', 'Fair', 'Strong']
-  const colors = [
-    'bg-muted',
-    'bg-red-500 dark:bg-red-500',
-    'bg-amber-500 dark:bg-amber-500',
-    'bg-emerald-500 dark:bg-emerald-500'
-  ]
+  const colors = ['bg-muted', 'bg-destructive', 'bg-ring', 'bg-secondary']
 
   return (
     <div className="flex flex-col gap-1.5">

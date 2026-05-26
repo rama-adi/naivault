@@ -95,7 +95,7 @@ export function VaultShell(): React.JSX.Element {
       <div className="flex h-svh min-w-0 flex-col overflow-hidden bg-sidebar">
         <header
           className={cn(
-            'app-drag-region flex h-12 shrink-0 select-none items-center border-b border-sidebar-border bg-[oklch(0.96_0_0)] text-sidebar-foreground dark:bg-[oklch(0.12_0_0)]'
+            'app-drag-region flex h-12 shrink-0 select-none items-center border-b border-sidebar-border bg-sidebar text-sidebar-foreground'
           )}
         >
           <div
@@ -108,15 +108,15 @@ export function VaultShell(): React.JSX.Element {
             <NavLink
               to="/items"
               end
-              className="app-no-drag flex min-w-0 items-center gap-2 rounded-md px-1 py-1 text-sm hover:bg-sidebar-accent/60"
+              className="app-no-drag flex min-w-0 items-center gap-2 rounded-md px-1 py-1 text-sm hover:bg-sidebar-accent/80"
             >
               <span
                 aria-hidden
-                className="flex size-6 shrink-0 items-center justify-center rounded-md bg-sidebar-accent text-sidebar-accent-foreground"
+                className="flex size-6 shrink-0 items-center justify-center rounded-md border border-sidebar-border bg-sidebar-accent text-secondary"
               >
                 <ArchiveIcon className="size-3.5" />
               </span>
-              <span className="truncate font-semibold">NaiVault</span>
+              <span className="truncate font-serif text-base font-bold">NaiVault</span>
             </NavLink>
           </div>
           <div
@@ -130,7 +130,7 @@ export function VaultShell(): React.JSX.Element {
           <UiSlotOutlet
             name="navigationToolbar"
             className={cn(
-              'app-no-drag ml-auto flex shrink-0 items-center gap-2',
+              'app-no-drag ml-auto flex h-12 shrink-0 items-center gap-2',
               isWindows ? 'pr-[9rem]' : 'pr-3'
             )}
           />
@@ -216,11 +216,16 @@ export function VaultShell(): React.JSX.Element {
                       <ArchiveIcon className="size-3.5" />
                     </span>
                     <div className="min-w-0 flex-1">
-                      <p className="select-text truncate text-xs font-medium">{activeVaultName}</p>
+                      <PrivacyText
+                        hidden={privacyMode}
+                        className="select-text truncate text-xs font-medium"
+                      >
+                        {activeVaultName}
+                      </PrivacyText>
                       <p className="flex items-center gap-1 text-[10px] text-muted-foreground">
                         <span
                           aria-hidden
-                          className="size-1.5 rounded-full bg-emerald-500 shadow-[0_0_0_2px_rgba(16,185,129,0.18)]"
+                          className="size-1.5 rounded-full bg-secondary shadow-[0_0_0_2px_color-mix(in_srgb,var(--secondary)_22%,transparent)]"
                         />
                         Unlocked
                       </p>

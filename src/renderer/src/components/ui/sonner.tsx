@@ -6,14 +6,11 @@ import {
   TriangleAlertIcon
 } from 'lucide-react'
 import { Toaster as Sonner, type ToasterProps } from 'sonner'
-import { useColorScheme } from '@/hooks/use-color-scheme'
 
 const Toaster = ({ ...props }: ToasterProps): React.JSX.Element => {
-  const theme = useColorScheme()
-
   return (
     <Sonner
-      theme={theme}
+      theme="dark"
       className="toaster group"
       icons={{
         success: <CircleCheckIcon className="size-4" />,

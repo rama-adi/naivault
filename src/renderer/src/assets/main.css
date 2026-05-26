@@ -1,9 +1,20 @@
 @import 'tailwindcss';
 @import 'tw-animate-css';
 @import 'shadcn/tailwind.css';
+@import '@fontsource/source-sans-pro/latin-300.css';
+@import '@fontsource/source-sans-pro/latin-400.css';
+@import '@fontsource/source-sans-pro/latin-600.css';
+@import '@fontsource/source-sans-pro/latin-700.css';
+@import '@fontsource/source-sans-pro/latin-900.css';
 @import './base.css';
 
-@custom-variant dark (&:is(.dark *));
+@font-face {
+  font-family: 'Neco-Variable';
+  src: url('./fonts/neco/Fonts/WEB/fonts/Neco-Variable.woff2') format('woff2');
+  font-weight: 400 900;
+  font-display: swap;
+  font-style: normal;
+}
 
 @theme inline {
   --color-background: var(--background);
@@ -37,6 +48,11 @@
   --radius-2xl: calc(var(--radius) * 1.8);
   --radius-3xl: calc(var(--radius) * 2.2);
   --radius-4xl: calc(var(--radius) * 2.6);
+  --font-weight-light: 300;
+  --font-weight-normal: 400;
+  --font-weight-medium: 600;
+  --font-weight-semibold: 700;
+  --font-weight-bold: 900;
   --color-sidebar: var(--sidebar);
   --color-sidebar-foreground: var(--sidebar-foreground);
   --color-sidebar-primary: var(--sidebar-primary);
@@ -45,75 +61,47 @@
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-ring: var(--sidebar-ring);
+  --font-sans: var(--app-font-sans);
+  --font-serif: var(--app-font-display);
 }
 
 :root {
-  --radius: 0.625rem;
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.145 0 0);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.145 0 0);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.145 0 0);
-  --primary: oklch(0.205 0 0);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.97 0 0);
-  --secondary-foreground: oklch(0.205 0 0);
-  --muted: oklch(0.97 0 0);
-  --muted-foreground: oklch(0.556 0 0);
-  --accent: oklch(0.97 0 0);
-  --accent-foreground: oklch(0.205 0 0);
-  --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.922 0 0);
-  --input: oklch(0.922 0 0);
-  --ring: oklch(0.708 0 0);
-  --chart-1: oklch(0.646 0.222 41.116);
-  --chart-2: oklch(0.6 0.118 184.704);
-  --chart-3: oklch(0.398 0.07 227.392);
-  --chart-4: oklch(0.828 0.189 84.429);
-  --chart-5: oklch(0.769 0.188 70.08);
-  --sidebar: oklch(0.985 0 0);
-  --sidebar-foreground: oklch(0.145 0 0);
-  --sidebar-primary: oklch(0.205 0 0);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.97 0 0);
-  --sidebar-accent-foreground: oklch(0.205 0 0);
-  --sidebar-border: oklch(0.922 0 0);
-  --sidebar-ring: oklch(0.708 0 0);
-}
-
-.dark {
-  --background: oklch(0.145 0 0);
-  --foreground: oklch(0.985 0 0);
-  --card: oklch(0.205 0 0);
-  --card-foreground: oklch(0.985 0 0);
-  --popover: oklch(0.205 0 0);
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: oklch(0.922 0 0);
-  --primary-foreground: oklch(0.205 0 0);
-  --secondary: oklch(0.269 0 0);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.269 0 0);
-  --muted-foreground: oklch(0.708 0 0);
-  --accent: oklch(0.269 0 0);
-  --accent-foreground: oklch(0.985 0 0);
-  --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.556 0 0);
-  --chart-1: oklch(0.488 0.243 264.376);
-  --chart-2: oklch(0.696 0.17 162.48);
-  --chart-3: oklch(0.769 0.188 70.08);
-  --chart-4: oklch(0.627 0.265 303.9);
-  --chart-5: oklch(0.645 0.246 16.439);
-  --sidebar: oklch(0.205 0 0);
-  --sidebar-foreground: oklch(0.985 0 0);
-  --sidebar-primary: oklch(0.488 0.243 264.376);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.269 0 0);
-  --sidebar-accent-foreground: oklch(0.985 0 0);
-  --sidebar-border: oklch(1 0 0 / 10%);
-  --sidebar-ring: oklch(0.556 0 0);
+  color-scheme: dark;
+  --app-font-display: 'Neco-Variable', 'Neco-Bold', Georgia, serif;
+  --app-font-sans: 'Source Sans Pro', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --radius: 0.125rem;
+  --background: #13152c;
+  --foreground: #f8f7ff;
+  --card: #101224;
+  --card-foreground: #f8f7ff;
+  --popover: #101224;
+  --popover-foreground: #f8f7ff;
+  --primary: #283059;
+  --primary-foreground: #ffffff;
+  --secondary: #fefaa8;
+  --secondary-foreground: #101224;
+  --muted: #1a1d3a;
+  --muted-foreground: #a7abc3;
+  --accent: #283059;
+  --accent-foreground: #ffffff;
+  --destructive: #ff6b7a;
+  --destructive-foreground: #101224;
+  --border: #292d50;
+  --input: #202443;
+  --ring: #b7a1f8;
+  --chart-1: #fefaa8;
+  --chart-2: #b7a1f8;
+  --chart-3: #e1e4ff;
+  --chart-4: #7d87d5;
+  --chart-5: #ff91b6;
+  --sidebar: #101224;
+  --sidebar-foreground: #f8f7ff;
+  --sidebar-primary: #283059;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #1a1d3a;
+  --sidebar-accent-foreground: #fefaa8;
+  --sidebar-border: #292d50;
+  --sidebar-ring: #b7a1f8;
 }
 
 @layer base {
@@ -129,14 +117,50 @@
     min-height: 100%;
     min-width: 0;
     overflow: hidden;
-    background: var(--background);
+    background:
+      radial-gradient(circle at 18% 12%, color-mix(in srgb, var(--accent) 36%, transparent) 0 16rem, transparent 24rem),
+      linear-gradient(180deg, #141536 0%, var(--background) 42%, #101224 100%);
   }
 
   body {
     @apply bg-background text-foreground;
+    font-weight: 400;
     -webkit-user-select: none;
     user-select: none;
     cursor: default;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6,
+  [data-slot='card-title'],
+  [data-slot='dialog-title'],
+  [data-slot='alert-dialog-title'] {
+    font-family: var(--app-font-display);
+    font-weight: 760;
+    letter-spacing: 0;
+    line-height: 1.12;
+  }
+
+  h1 {
+    font-weight: 880;
+  }
+
+  h2 {
+    font-weight: 820;
+  }
+
+  h3,
+  h4 {
+    font-weight: 760;
+  }
+
+  strong,
+  b {
+    font-weight: 700;
   }
 
   button,
@@ -163,11 +187,80 @@
   }
 
   ::selection {
-    background: color-mix(in oklch, var(--primary) 35%, transparent);
+    background: color-mix(in srgb, var(--secondary) 38%, transparent);
+    color: var(--secondary-foreground);
+  }
+}
+
+@layer components {
+  [data-slot='card'],
+  [data-slot='dialog-content'],
+  [data-slot='alert-dialog-content'],
+  [data-slot='popover-content'],
+  [data-slot='dropdown-menu-content'],
+  [data-slot='context-menu-content'],
+  [data-slot='select-content'] {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: inset 0 1px 0 color-mix(in srgb, #ffffff 5%, transparent);
+  }
+
+  [data-slot='card'] {
+    background:
+      linear-gradient(180deg, color-mix(in srgb, var(--accent) 18%, transparent), transparent 58%),
+      var(--card);
+  }
+
+  [data-slot='button'][data-variant='default'] {
+    border-color: var(--ring);
+  }
+
+  [data-slot='button'][data-variant='secondary'] {
+    border-color: color-mix(in srgb, var(--secondary) 82%, #101224);
   }
 }
 
 @layer utilities {
+  h1,
+  h1[class] {
+    font-family: var(--app-font-display);
+    font-weight: 880;
+    font-variation-settings: 'wght' 880;
+    letter-spacing: 0;
+  }
+
+  h2,
+  h2[class] {
+    font-family: var(--app-font-display);
+    font-weight: 820;
+    font-variation-settings: 'wght' 820;
+    letter-spacing: 0;
+  }
+
+  h3,
+  h4,
+  h3[class],
+  h4[class],
+  [data-slot='card-title'],
+  [data-slot='dialog-title'],
+  [data-slot='alert-dialog-title'] {
+    font-family: var(--app-font-display);
+    font-weight: 760;
+    font-variation-settings: 'wght' 760;
+    letter-spacing: 0;
+  }
+
+  [data-slot='button'],
+  [data-slot='badge'],
+  [data-slot='label'],
+  [data-slot='field-label'],
+  [data-slot='sidebar-menu-button'],
+  th,
+  strong,
+  b {
+    font-weight: 700;
+  }
+
   .app-drag-region {
     -webkit-app-region: drag;
   }

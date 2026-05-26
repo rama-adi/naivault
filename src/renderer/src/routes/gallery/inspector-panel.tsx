@@ -104,7 +104,7 @@ export function InspectorPanel({
         <div className="flex min-w-0 flex-col gap-0.5">
           <h2 className="text-sm font-medium leading-tight">Inspector</h2>
         </div>
-        <Button variant="ghost" size="icon" aria-label="Close inspector" onClick={onClose}>
+        <Button variant="ghost" size="icon-sm" aria-label="Close inspector" onClick={onClose}>
           <XIcon />
         </Button>
       </header>

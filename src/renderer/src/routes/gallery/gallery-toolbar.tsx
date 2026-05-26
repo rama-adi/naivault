@@ -123,21 +123,24 @@ export function GalleryToolbar({
             </h1>
             {titleBadge}
           </div>
-          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          <div className="flex h-7 flex-wrap items-center gap-2 text-sm text-muted-foreground">
             <span>{loadedCount} loaded</span>
             <span>{totalCount} total</span>
-            <Badge variant={selectedCount > 0 ? 'default' : 'secondary'}>
+            <Badge
+              variant={selectedCount > 0 ? 'default' : 'secondary'}
+              className="h-[26px] px-2.5 text-sm"
+            >
               {selectedCount} selected
             </Badge>
           </div>
         </div>
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <div className="relative min-w-48">
-            <SearchIcon className="pointer-events-none absolute left-2 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+        <div className="flex min-w-0 flex-wrap items-center gap-2 [&_[data-slot=button]]:h-[30px] [&_[data-slot=button]]:rounded-sm">
+          <div className="relative min-w-76">
+            <SearchIcon className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input
               value={search}
               onChange={(event) => setSearch(event.target.value)}
-              className="pl-8"
+              className="h-[30px] rounded-sm pl-8 text-sm"
               placeholder="Search captions"
               aria-label="Search captions"
             />
@@ -148,8 +151,9 @@ export function GalleryToolbar({
                 <PopoverTrigger asChild>
                   <Button
                     variant="outline"
-                    size="sm"
+                    size="xs"
                     aria-label="Filter images"
+                    className="min-w-26 justify-start"
                     data-active={activeFilterCount > 0 ? 'true' : undefined}
                   >
                     <FilterIcon data-icon="inline-start" />
@@ -182,7 +186,7 @@ export function GalleryToolbar({
             <Tooltip>
               <TooltipTrigger asChild>
                 <DropdownMenuTrigger asChild>
-                  <Button variant="outline" size="icon" aria-label="Gallery actions">
+                  <Button variant="outline" size="icon-xs" aria-label="Gallery actions">
                     <MoreHorizontalIcon />
                   </Button>
                 </DropdownMenuTrigger>
@@ -238,7 +242,7 @@ function FilterPopoverContent({
       <div className="flex items-center justify-between">
         <p className="text-sm font-semibold">Filters</p>
         {hasAnyActive && (
-          <Button variant="ghost" size="sm" className="h-7 px-2" onClick={onReset}>
+          <Button variant="ghost" size="sm" onClick={onReset}>
             Reset
           </Button>
         )}
@@ -352,7 +356,10 @@ export function GalleryHeaderControls({
   const InspectorToggleIcon = inspectorOpen ? PanelRightCloseIcon : PanelRightOpenIcon
   return (
     <UiSlot name="navigationToolbar" id="gallery-header-controls">
-      <div className="contents" data-app-shortcuts="ignore">
+      <div
+        className="contents [&_[data-slot=button]]:h-[34px] [&_[data-slot=button]]:rounded-sm [&_[data-slot=toggle-group]]:h-[34px] [&_[data-slot=toggle-group-item]]:h-[34px]"
+        data-app-shortcuts="ignore"
+      >
         <ToggleGroup
           type="single"
           value={mode}
@@ -360,7 +367,7 @@ export function GalleryHeaderControls({
           variant="outline"
           size="sm"
           aria-label="Gallery mode"
-          className="h-8"
+          className="h-[34px] overflow-hidden rounded-sm"
         >
           <ToggleGroupItem value="grid" aria-label="Grid mode">
             <Grid2X2Icon data-icon="inline-start" />
@@ -375,7 +382,7 @@ export function GalleryHeaderControls({
           <TooltipTrigger asChild>
             <Button
               variant={privacyMode ? 'secondary' : 'ghost'}
-              size="icon"
+              size="icon-sm"
               onClick={() => setPrivacyMode(!privacyMode)}
               aria-pressed={privacyMode}
               aria-label={
@@ -400,6 +407,7 @@ export function GalleryHeaderControls({
                 disabled={inspectorDisabled}
                 aria-pressed={inspectorOpen}
                 aria-label="Inspector"
+                className="min-w-30 justify-start"
               >
                 <InspectorToggleIcon data-icon="inline-start" />
                 Inspector

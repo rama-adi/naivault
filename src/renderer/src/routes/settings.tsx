@@ -61,7 +61,7 @@ export function SettingsPage(): React.JSX.Element {
                   <span className="inline-flex items-center gap-1.5 text-sm font-medium">
                     <span
                       aria-hidden
-                      className="size-2 rounded-full bg-emerald-500 shadow-[0_0_0_3px_rgba(16,185,129,0.18)]"
+                      className="size-2 rounded-full bg-secondary shadow-[0_0_0_3px_color-mix(in_srgb,var(--secondary)_22%,transparent)]"
                     />
                     Unlocked
                   </span>

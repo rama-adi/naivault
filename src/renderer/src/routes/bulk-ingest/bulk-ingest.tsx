@@ -41,12 +41,9 @@ import {
 } from '../../components/ui/empty'
 import { Progress } from '../../components/ui/progress'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../../components/ui/tooltip'
-import {
-  SidebarMenu,
-  SidebarMenuButton,
-  SidebarMenuItem
-} from '../../components/ui/sidebar'
+import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from '../../components/ui/sidebar'
 import { errorMessage } from '../../lib/session-utils'
+import { refreshGalleryCache } from '../../stores/gallery-cache'
 import { invalidateTagsCache } from '../../stores/tags-cache'
 import { useVaultSession } from '../session'
 import type { BulkPhase, ProgressState } from './types'
@@ -171,6 +168,7 @@ export function BulkIngestPage(): React.JSX.Element {
       setSingleDialogOpen(false)
       setSinglePreview(null)
       toast.success('Imported image and refreshed vault data.')
+      await refreshGalleryCache(session.id)
       await reloadCategories()
       invalidateTagsCache()
     } catch (error) {
@@ -218,6 +216,7 @@ export function BulkIngestPage(): React.JSX.Element {
       }
       setRows([])
       setExcludedPaths(new Set())
+      await refreshGalleryCache(session.id)
       await reloadCategories()
       invalidateTagsCache()
       if (folder) {
@@ -409,9 +408,7 @@ export function BulkIngestPage(): React.JSX.Element {
                 </Button>
               </div>
             </div>
-            <p className="text-xs text-muted-foreground">
-              Assigned to every imported bulk image.
-            </p>
+            <p className="text-xs text-muted-foreground">Assigned to every imported bulk image.</p>
             {categories.length === 0 ? (
               <p className="text-xs text-muted-foreground">No categories yet.</p>
             ) : (

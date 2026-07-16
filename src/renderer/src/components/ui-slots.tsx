@@ -21,6 +21,7 @@ interface UiSlotsStore {
   slots: Map<UiSlotName, Map<string, UiSlotItemRegistration>>
   outlets: Record<UiSlotName, UiSlotItemRegistration[]>
   registerItem: (slot: UiSlotName, item: UiSlotItemRegistration) => () => void
+  updateItem: (slot: UiSlotName, item: UiSlotItemRegistration) => void
   resetSlots: () => void
 }
 
@@ -59,6 +60,19 @@ const useUiSlotsStore = create<UiSlotsStore>((set, get) => ({
         return { slots, outlets: buildOutlets(slots) }
       })
     }
+  },
+  updateItem(slot, item): void {
+    set((state) => {
+      const currentSlotItems = state.slots.get(slot)
+      const current = currentSlotItems?.get(item.id)
+      if (!current || current.sequence !== item.sequence || current.node === item.node) return state
+
+      const slots = new Map(state.slots)
+      const slotItems = new Map(currentSlotItems)
+      slotItems.set(item.id, item)
+      slots.set(slot, slotItems)
+      return { slots, outlets: buildOutlets(slots) }
+    })
   },
   resetSlots(): void {
     const hasRegisteredItems = [...get().slots.values()].some((slotItems) => slotItems.size > 0)
@@ -113,7 +127,21 @@ export function useUiSlotItem(
       order,
       node
     })
-  }, [registerItem, name, node, order])
+    // Registration owns the slot lifetime. Node updates below only replace its content, avoiding
+    // the remove-and-add store churn caused by a new JSX identity on every parent render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [registerItem, name, order])
+
+  useEffect(() => {
+    const item = itemRef.current
+    if (!item) return
+    useUiSlotsStore.getState().updateItem(name, {
+      id: item.id,
+      sequence: item.sequence,
+      order,
+      node
+    })
+  }, [name, node, order])
 }
 
 export function UiSlotOutlet({

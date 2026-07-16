@@ -643,7 +643,9 @@ export class NativeVaultBackend implements VaultBackend {
 
   async deleteCategory(request: DeleteCategoryRequest): Promise<DeleteCategoryResponse> {
     try {
-      return { deleted: this.requireNative().deleteCategory(request.categoryId) }
+      const deleted = this.requireNative().deleteCategory(request.categoryId)
+      if (deleted) this.thumbnailCache.clear()
+      return { deleted }
     } catch (error) {
       throw mapNativeError(error)
     }
@@ -652,6 +654,7 @@ export class NativeVaultBackend implements VaultBackend {
   async assignCategory(request: AssignCategoryRequest): Promise<AssignCategoryResponse> {
     try {
       this.requireNative().assignCategory(request.imageId, request.categoryId)
+      this.thumbnailCache.delete(request.imageId)
       return { assigned: true }
     } catch (error) {
       throw mapNativeError(error)

@@ -19,7 +19,8 @@ import {
   ensureGalleryCache,
   GALLERY_CONFIG,
   getGalleryCacheSnapshot,
-  pauseGalleryCacheHydration
+  pauseGalleryCacheHydration,
+  refreshGalleryCache
 } from '../../src/renderer/src/stores/gallery-cache'
 import { clearTagsCache } from '../../src/renderer/src/stores/tags-cache'
 import { setPrivacyMode } from '../../src/renderer/src/stores/privacy-mode'
@@ -720,6 +721,41 @@ describe('renderer gallery grid', () => {
     })
   })
 
+  it('refreshes the active route and ignores a page that started before the refresh', async () => {
+    const stalePage = deferred<ThumbnailPage>()
+    const api = installNaiVaultApi({
+      loadThumbnailPage: vi
+        .fn<NaiVaultApi['loadThumbnailPage']>()
+        .mockReturnValueOnce(stalePage.promise)
+        .mockResolvedValueOnce(page([thumbnail(1)], { total: 1 }))
+    })
+
+    const initialHydration = ensureGalleryCache(activeSession.id, {
+      force: true,
+      request: {
+        sessionId: activeSession.id,
+        imageIds: ['image-1'],
+        limit: 1000,
+        includeThumbnailBytes: false
+      }
+    })
+    await waitFor(() => expect(api.loadThumbnailPage).toHaveBeenCalledTimes(1))
+
+    const refresh = refreshGalleryCache(activeSession.id)
+    await waitFor(() => expect(api.loadThumbnailPage).toHaveBeenCalledTimes(2))
+    stalePage.resolve(page([thumbnail(0)], { total: 1 }))
+
+    await Promise.all([initialHydration, refresh])
+
+    expect(api.loadThumbnailPage.mock.calls[1][0]).toMatchObject({
+      imageIds: ['image-1'],
+      offset: 0
+    })
+    expect(getGalleryCacheSnapshot(activeSession.id).items).toEqual([
+      expect.objectContaining({ imageId: 'image-1' })
+    ])
+  })
+
   it('applies gallery filters, copies full-size image, and clears selection after delete', async () => {
     const user = userEvent.setup()
     const api = renderApp('/items', {
@@ -776,6 +812,31 @@ describe('renderer gallery grid', () => {
 
     await user.click(await screen.findByRole('button', { name: 'Reset' }))
     expect(screen.queryByText('In selected any')).not.toBeInTheDocument()
+  })
+
+  it('removes only images that were actually deleted from a partial bulk result', async () => {
+    const user = userEvent.setup()
+    const api = renderApp('/items', {
+      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () =>
+        page([thumbnail(0), thumbnail(1)], { total: 2 })
+      ),
+      deleteImage: vi.fn<NaiVaultApi['deleteImage']>(async ({ imageId }) => ({
+        deleted: imageId === 'image-0'
+      }))
+    })
+
+    const grid = await screen.findByRole('grid', { name: 'Virtualized thumbnail grid' })
+    await user.click(within(grid).getAllByTestId('thumbnail-tile')[0])
+    await user.keyboard('{Control>}a{/Control}')
+    expect(screen.getByText('2 selected')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Gallery actions' }))
+    await user.click(await screen.findByText('Delete'))
+    await user.click(await screen.findByRole('button', { name: 'Delete' }))
+
+    await waitFor(() => expect(screen.getByText('1 selected')).toBeInTheDocument())
+    expect(api.deleteImage).toHaveBeenCalledTimes(2)
+    expect(screen.getByText('1 loaded')).toBeInTheDocument()
   })
 
   it('opens inspector, loads metadata, and shows assignment pending state', async () => {

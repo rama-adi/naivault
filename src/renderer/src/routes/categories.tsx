@@ -25,6 +25,7 @@ import { Field, FieldDescription, FieldGroup, FieldLabel } from '../components/u
 import { Input } from '../components/ui/input'
 import { Skeleton } from '../components/ui/skeleton'
 import { errorMessage } from '../lib/session-utils'
+import { refreshGalleryCache } from '../stores/gallery-cache'
 import { useVaultSession } from './session'
 
 interface StatusFeedback {
@@ -94,6 +95,7 @@ export function ManageCategoriesPage(): React.JSX.Element {
       })
       setFeedback({ kind: 'success', message: `Deleted ${target.title}` })
       setCategoryToDelete(null)
+      await refreshGalleryCache(session.id)
       await reloadCategories()
     } catch (error) {
       setFeedback({ kind: 'error', message: errorMessage(error) })

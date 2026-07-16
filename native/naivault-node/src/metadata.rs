@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ImageInput<'a> {
@@ -109,9 +110,23 @@ pub fn extract_undesired_content(parsed: &CommentMetadata) -> String {
 }
 
 pub fn split_caption_tokens(caption_text: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
     caption_text
         .split(',')
         .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
+        .filter(|token| !token.is_empty() && seen.insert(token.clone()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_caption_tokens;
+
+    #[test]
+    fn split_caption_tokens_deduplicates_normalized_tokens() {
+        assert_eq!(
+            split_caption_tokens(" Cat,cat,  DOG , dog, "),
+            vec!["cat", "dog"]
+        );
+    }
 }

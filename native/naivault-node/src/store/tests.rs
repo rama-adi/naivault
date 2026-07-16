@@ -54,6 +54,21 @@ fn sample_v2_metadata() -> String {
         .to_string()
 }
 
+fn metadata_with_prompt(prompt: &str) -> String {
+    serde_json::json!({ "prompt": prompt }).to_string()
+}
+
+#[test]
+fn schema_marks_created_at_backfill_complete() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    crate::schema::initialize_schema(&conn).expect("initialize schema");
+
+    assert_eq!(
+        crate::schema::get_meta(&conn, "created_at_backfill_v1").expect("read marker"),
+        Some(b"1".to_vec())
+    );
+}
+
 #[test]
 fn creates_open_vault_and_indexes_v2_captions_without_legacy_backcompat() {
     let conn = Connection::open_in_memory().expect("in-memory db");
@@ -141,6 +156,35 @@ fn stores_v2_metadata_compactly_and_loads_only_on_request() {
             .iter()
             .any(|caption| caption.caption_type == "chara_undesired")
     );
+}
+
+#[test]
+fn tag_summaries_load_all_linked_image_ids_from_associations() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+    let metadata = metadata_with_prompt("shared tag");
+
+    for image_id in ["image-a", "image-b"] {
+        store
+            .insert_image(ImageInput {
+                id: Some(image_id),
+                metadata_comment_json: &metadata,
+                image_type: "image/png",
+                image_bytes: b"image",
+                thumbnail_bytes: b"thumb",
+                created_at: Some(100),
+            })
+            .expect("insert image");
+    }
+
+    let summary = store
+        .load_tag_summaries()
+        .expect("load tag summaries")
+        .into_iter()
+        .find(|tag| tag.text == "shared tag")
+        .expect("shared tag summary");
+    assert_eq!(summary.image_count, 2);
+    assert_eq!(summary.image_ids, vec!["image-a", "image-b"]);
 }
 
 #[test]

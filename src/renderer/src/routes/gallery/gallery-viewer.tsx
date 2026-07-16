@@ -1,4 +1,3 @@
-/* eslint-disable react-hooks/set-state-in-effect */
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { ChevronLeftIcon, ChevronRightIcon, ImageIcon, Loader2Icon } from 'lucide-react'
 import {
@@ -501,17 +500,17 @@ export function FullImageGallery({
     previous: FullImageSource | null
   }>({ current: null, previous: null })
   const [frontReadyImageId, setFrontReadyImageId] = useState<string | null>(null)
+  const displayedImageIdRef = useRef<string | null>(null)
 
   useEffect(() => {
     if (!fullImageMatchesSelection || !fullImageSource) return
-    setDisplayStack((stack) => {
-      if (stack.current?.imageId === fullImageSource.imageId) return stack
-      setFrontReadyImageId(null)
-      return {
-        current: fullImageSource,
-        previous: stack.current
-      }
-    })
+    if (displayedImageIdRef.current === fullImageSource.imageId) return
+    displayedImageIdRef.current = fullImageSource.imageId
+    setFrontReadyImageId(null)
+    setDisplayStack((stack) => ({
+      current: fullImageSource,
+      previous: stack.current
+    }))
   }, [fullImageMatchesSelection, fullImageSource])
 
   useEffect(() => {

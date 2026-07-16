@@ -261,6 +261,55 @@ describe('NativeVaultBackend temp vault slice', () => {
     expect(thumbnailPage.items[0]?.thumbnail.byteLength).toBeGreaterThan(0)
   })
 
+  it('does not serve stale cached category assignments for image-id thumbnail loads', async () => {
+    const vaultPath = await tempVaultPath()
+    const backend = new NativeVaultBackend()
+    const session = await backend.createVault({ vaultPath, lockMode: 'open' })
+
+    await backend.insertImage({
+      sessionId: session.id,
+      imageId: 'cached-category-image',
+      metadataCommentJson: metadata(),
+      imageType: 'image/png',
+      image: new Uint8Array([1]),
+      thumbnail: new Uint8Array([2]),
+      createdAt: 10
+    })
+    const category = await backend.addCategory({ sessionId: session.id, title: 'Favorites' })
+
+    await expect(
+      backend.loadThumbnailPage({
+        sessionId: session.id,
+        imageIds: ['cached-category-image'],
+        limit: 1
+      })
+    ).resolves.toMatchObject({ items: [{ categories: [] }] })
+
+    await backend.assignCategory({
+      sessionId: session.id,
+      imageId: 'cached-category-image',
+      categoryId: category.categoryId
+    })
+    await expect(
+      backend.loadThumbnailPage({
+        sessionId: session.id,
+        imageIds: ['cached-category-image'],
+        limit: 1
+      })
+    ).resolves.toMatchObject({
+      items: [{ categories: [{ id: category.categoryId, title: 'Favorites' }] }]
+    })
+
+    await backend.deleteCategory({ sessionId: session.id, categoryId: category.categoryId })
+    await expect(
+      backend.loadThumbnailPage({
+        sessionId: session.id,
+        imageIds: ['cached-category-image'],
+        limit: 1
+      })
+    ).resolves.toMatchObject({ items: [{ categories: [] }] })
+  })
+
   it('filters tag details and sorts across the full native result set before pagination', async () => {
     const vaultPath = await tempVaultPath()
     const backend = new NativeVaultBackend()

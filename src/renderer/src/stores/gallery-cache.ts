@@ -60,6 +60,7 @@ interface GalleryStoreState {
   error: string | null
   generation: number
   control: HydrationControl
+  request: Omit<ThumbnailPageRequest, 'sessionId' | 'offset'> | null
   snapshot: GalleryCacheSnapshot
 }
 
@@ -96,6 +97,7 @@ const initialState = (): GalleryStoreState => ({
   error: null,
   generation: 0,
   control: initialControl(),
+  request: null,
   snapshot: emptySnapshot
 })
 
@@ -212,6 +214,19 @@ export function ensureGalleryCache(
   const requestId = control.requestId + 1
   control.requestId = requestId
 
+  const request = options.request
+    ? {
+        limit: options.request.limit ?? HYDRATE_PAGE_SIZE,
+        includeThumbnailBytes: options.request.includeThumbnailBytes ?? false,
+        categoryId: options.request.categoryId,
+        imageIds: options.request.imageIds,
+        filters: options.request.filters
+      }
+    : (state.request ?? {
+        limit: HYDRATE_PAGE_SIZE,
+        includeThumbnailBytes: false
+      })
+
   useGalleryStore.setState((current) => {
     const next = options.force
       ? {
@@ -226,24 +241,28 @@ export function ensureGalleryCache(
       : current
     return publish({
       ...next,
+      request,
       loading: true,
       error: null
     })
   })
 
-  const request = {
-    sessionId,
-    limit: options.request?.limit ?? HYDRATE_PAGE_SIZE,
-    includeThumbnailBytes: false,
-    categoryId: options.request?.categoryId,
-    imageIds: options.request?.imageIds,
-    filters: options.request?.filters
-  }
   const replace = Boolean(options.force)
   const offset = replace ? 0 : (state.nextOffset ?? state.items.length)
-  const promise = hydrateThumbnailCache(requestId, { ...request, offset }, replace)
+  const promise = hydrateThumbnailCache(requestId, { sessionId, ...request, offset }, replace)
   control.promise = promise
   return promise
+}
+
+/**
+ * Re-fetches the currently active gallery route after a vault mutation.
+ * Incrementing the request id through `ensureGalleryCache(..., { force: true })`
+ * makes any in-flight page from before the mutation unable to publish stale data.
+ */
+export function refreshGalleryCache(sessionId: string): Promise<void> {
+  const state = useGalleryStore.getState()
+  if (state.sessionId !== sessionId) return Promise.resolve()
+  return ensureGalleryCache(sessionId, { force: true })
 }
 
 export function loadNextGalleryCachePage(
@@ -455,16 +474,20 @@ function mergeItems(
 
   const next = page.offset === 0 ? [] : [...current]
   const nextById = page.offset === 0 ? new Map<string, Thumbnail>() : new Map(byId)
+  const indexById = new Map<string, number>()
+  for (let index = 0; index < next.length; index += 1) {
+    indexById.set(next[index].imageId, index)
+  }
 
   for (const item of page.items) {
-    const existing = nextById.get(item.imageId)
+    const index = indexById.get(item.imageId)
     nextById.set(item.imageId, item)
-    if (!existing) {
+    if (index === undefined) {
+      indexById.set(item.imageId, next.length)
       next.push(item)
       continue
     }
-    const index = next.findIndex((candidate) => candidate.imageId === item.imageId)
-    if (index >= 0) next[index] = item
+    next[index] = item
   }
 
   return { items: next, byId: nextById }

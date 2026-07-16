@@ -13,7 +13,7 @@ import {
   Trash2Icon,
   XIcon
 } from 'lucide-react'
-import type { ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import type { Category, GalleryFilters } from '../../../../shared'
 import { PrivacyText } from '../../components/privacy-text'
 import { defaultGalleryFilters } from '../../stores/gallery-cache'
@@ -108,10 +108,32 @@ export function GalleryToolbar({
   setFilters: (filters: GalleryFilters) => void
   hasActiveFilters: boolean
 }): React.JSX.Element {
+  const [searchDraft, setSearchDraft] = useState(search)
+  const [lastCommittedSearch, setLastCommittedSearch] = useState(search)
+
+  // Reconcile an external reset before rendering the input. A pending local draft wins until its
+  // debounced store update lands, while route/session resets replace the last committed value.
+  if (search !== lastCommittedSearch) {
+    setLastCommittedSearch(search)
+    if (searchDraft === lastCommittedSearch) setSearchDraft(search)
+  }
+
+  // Filtering and sorting the hydrated gallery happens synchronously in the store. Keep the
+  // input responsive while the user is typing, then apply the expensive work after a brief pause.
+  useEffect(() => {
+    if (searchDraft === search) return undefined
+    const timer = window.setTimeout(() => setSearch(searchDraft), 120)
+    return () => window.clearTimeout(timer)
+  }, [search, searchDraft, setSearch])
+
+  const clearSearch = (): void => {
+    setSearchDraft('')
+    if (search) setSearch('')
+  }
   const updateFilters = (patch: Partial<GalleryFilters>): void =>
     setFilters({ ...filters, ...patch })
   const activeFilterCount = countActiveFilters(filters)
-  const hasAnyActive = hasActiveFilters || Boolean(search.trim())
+  const hasAnyActive = hasActiveFilters || Boolean(searchDraft.trim())
 
   return (
     <div className="flex flex-col gap-2" data-app-shortcuts="ignore">
@@ -138,8 +160,8 @@ export function GalleryToolbar({
           <div className="relative min-w-76">
             <SearchIcon className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
+              value={searchDraft}
+              onChange={(event) => setSearchDraft(event.target.value)}
               className="h-[30px] rounded-sm pl-8 text-sm"
               placeholder="Search captions"
               aria-label="Search captions"
@@ -176,7 +198,7 @@ export function GalleryToolbar({
                 hasAnyActive={hasAnyActive}
                 updateFilters={updateFilters}
                 onReset={() => {
-                  setSearch('')
+                  clearSearch()
                   setFilters(defaultGalleryFilters)
                 }}
               />
@@ -209,8 +231,8 @@ export function GalleryToolbar({
         filters={filters}
         categories={categories}
         privacyMode={privacyMode}
-        search={search}
-        onClearSearch={() => setSearch('')}
+        search={searchDraft}
+        onClearSearch={clearSearch}
         onPatchFilters={updateFilters}
         onRemoveCategory={(removeId) =>
           updateFilters({

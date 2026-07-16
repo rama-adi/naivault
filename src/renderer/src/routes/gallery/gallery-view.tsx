@@ -408,25 +408,43 @@ export function GalleryView({
   const performDelete = useCallback(async (): Promise<void> => {
     const ids = [...selectedIds]
     if (ids.length === 0) return
-    try {
-      await Promise.all(
-        ids.map((imageId) =>
-          window.naivault.deleteImage({
-            sessionId,
-            imageId
-          })
-        )
+    const results = await Promise.allSettled(
+      ids.map(async (imageId) => ({
+        imageId,
+        response: await window.naivault.deleteImage({
+          sessionId,
+          imageId
+        })
+      }))
+    )
+    const deletedIds = results.flatMap((result) =>
+      result.status === 'fulfilled' && result.value.response.deleted ? [result.value.imageId] : []
+    )
+    const failedCount = ids.length - deletedIds.length
+
+    if (deletedIds.length > 0) {
+      toast.success(
+        deletedIds.length === 1 ? 'Deleted image' : `Deleted ${deletedIds.length} images`
       )
-      toast.success(ids.length === 1 ? 'Deleted image' : `Deleted ${ids.length} images`)
-      removeCachedThumbnails(sessionId, ids)
-      setSelectedIds(new Set())
-      setAnchorId(null)
+      removeCachedThumbnails(sessionId, deletedIds)
+      setSelectedIds((current) => {
+        const next = new Set(current)
+        for (const imageId of deletedIds) next.delete(imageId)
+        return next
+      })
+      if (anchorId && deletedIds.includes(anchorId)) setAnchorId(null)
       primarySelectionIndexRef.current = -1
       await onCategoriesChanged?.()
-    } catch (deleteError) {
-      toast.error(errorMessage(deleteError))
     }
-  }, [onCategoriesChanged, selectedIds, sessionId])
+    if (failedCount > 0) {
+      const firstFailure = results.find((result) => result.status === 'rejected')
+      toast.error(
+        firstFailure?.status === 'rejected'
+          ? errorMessage(firstFailure.reason)
+          : `${failedCount} image${failedCount === 1 ? '' : 's'} could not be deleted`
+      )
+    }
+  }, [anchorId, onCategoriesChanged, selectedIds, sessionId])
 
   const requestDelete = useCallback((): void => {
     const count = selectedIds.size

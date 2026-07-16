@@ -43,7 +43,7 @@ impl VaultStore {
             Ok((id, thumbnail_encrypted, created_at))
         })?;
 
-        let mut rows_out = Vec::new();
+        let mut rows_out = Vec::with_capacity(limit);
         for row in rows {
             rows_out.push(row?);
         }
@@ -82,7 +82,7 @@ impl VaultStore {
             Ok((id, thumbnail_encrypted, created_at))
         })?;
 
-        let mut rows_out = Vec::new();
+        let mut rows_out = Vec::with_capacity(limit);
         for row in rows {
             rows_out.push(row?);
         }
@@ -127,7 +127,7 @@ impl VaultStore {
             Ok((id, created_at))
         })?;
 
-        let mut rows_out = Vec::new();
+        let mut rows_out = Vec::with_capacity(limit);
         for row in rows {
             rows_out.push(row?);
         }
@@ -164,7 +164,7 @@ impl VaultStore {
             Ok((id, created_at))
         })?;
 
-        let mut rows_out = Vec::new();
+        let mut rows_out = Vec::with_capacity(limit);
         for row in rows {
             rows_out.push(row?);
         }
@@ -218,8 +218,7 @@ impl VaultStore {
             return self.build_thumbnail_page(Vec::new(), total, offset);
         }
 
-        let placeholders = std::iter::repeat("?")
-            .take(page_ids.len())
+        let placeholders = std::iter::repeat_n("?", page_ids.len())
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
@@ -238,15 +237,19 @@ impl VaultStore {
             },
         )?;
 
-        let mut rows_by_id = HashMap::new();
+        let mut rows_by_id = HashMap::with_capacity(page_ids.len());
         for row in rows {
             let (id, thumbnail, created_at) = row?;
-            rows_by_id.insert(id.clone(), (id, thumbnail, created_at));
+            rows_by_id.insert(id, (thumbnail, created_at));
         }
 
         let rows_out = page_ids
             .into_iter()
-            .filter_map(|id| rows_by_id.remove(&id))
+            .filter_map(|id| {
+                rows_by_id
+                    .remove(&id)
+                    .map(|(thumbnail, created_at)| (id, thumbnail, created_at))
+            })
             .collect::<Vec<_>>();
 
         self.build_thumbnail_page(rows_out, total, offset)
@@ -315,34 +318,56 @@ impl VaultStore {
     pub fn load_tag_summaries(&self) -> Result<Vec<TagSummaryRecord>, StoreError> {
         let (captions_table, image_captions_table) = self.caption_read_tables()?;
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT c.text, c.type, COUNT(DISTINCT ic.image_id), GROUP_CONCAT(DISTINCT ic.image_id)
+            "SELECT c.id, c.text, c.type, COUNT(DISTINCT ic.image_id)
              FROM {captions_table} c
              INNER JOIN {image_captions_table} ic ON ic.caption_id = c.id
              GROUP BY c.id, c.text, c.type
              ORDER BY c.type ASC, c.created_at DESC, c.rowid DESC"
         ))?;
         let rows = stmt.query_map([], |row| {
-            let encrypted_text: Vec<u8> = row.get(0)?;
-            let caption_type: String = row.get(1)?;
-            let image_count: i64 = row.get(2)?;
-            let image_ids: Option<String> = row.get(3)?;
-            Ok((encrypted_text, caption_type, image_count, image_ids))
+            let id: String = row.get(0)?;
+            let encrypted_text: Vec<u8> = row.get(1)?;
+            let caption_type: String = row.get(2)?;
+            let image_count: i64 = row.get(3)?;
+            Ok((id, encrypted_text, caption_type, image_count))
         })?;
 
-        let mut out = Vec::new();
+        let mut tags = Vec::new();
         for row in rows {
-            let (encrypted_text, caption_type, image_count, image_ids) = row?;
-            let image_ids = image_ids
-                .unwrap_or_default()
-                .split(',')
-                .filter(|id| !id.is_empty())
-                .map(ToOwned::to_owned)
-                .collect();
+            tags.push(row?);
+        }
+        drop(stmt);
+
+        let mut image_ids_by_caption = HashMap::with_capacity(tags.len());
+        for chunk in tags.chunks(IN_QUERY_CHUNK_SIZE) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT DISTINCT caption_id, image_id
+                 FROM {image_captions_table}
+                 WHERE caption_id IN ({placeholders})
+                 ORDER BY caption_id ASC, image_id ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(chunk.iter().map(|(id, _, _, _)| id)))?;
+            while let Some(row) = rows.next()? {
+                let caption_id: String = row.get(0)?;
+                let image_id: String = row.get(1)?;
+                image_ids_by_caption
+                    .entry(caption_id)
+                    .or_insert_with(Vec::new)
+                    .push(image_id);
+            }
+        }
+
+        let mut out = Vec::with_capacity(tags.len());
+        for (id, encrypted_text, caption_type, image_count) in tags {
             out.push(TagSummaryRecord {
                 text: self.decrypt_string(&encrypted_text)?,
                 caption_type,
                 image_count: image_count.max(0) as u32,
-                image_ids,
+                image_ids: image_ids_by_caption.remove(&id).unwrap_or_default(),
             });
         }
         Ok(out)
@@ -469,8 +494,7 @@ impl VaultStore {
 
         let mut text_cache: HashMap<String, String> = HashMap::new();
         for chunk in image_ids.chunks(IN_QUERY_CHUNK_SIZE) {
-            let placeholders = std::iter::repeat("?")
-                .take(chunk.len())
+            let placeholders = std::iter::repeat_n("?", chunk.len())
                 .collect::<Vec<_>>()
                 .join(",");
             let sql = format!(
@@ -528,8 +552,7 @@ impl VaultStore {
 
         let mut title_cache: HashMap<String, String> = HashMap::new();
         for chunk in image_ids.chunks(IN_QUERY_CHUNK_SIZE) {
-            let placeholders = std::iter::repeat("?")
-                .take(chunk.len())
+            let placeholders = std::iter::repeat_n("?", chunk.len())
                 .collect::<Vec<_>>()
                 .join(",");
             let sql = format!(

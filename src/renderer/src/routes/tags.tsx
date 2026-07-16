@@ -50,6 +50,8 @@ type TagRow =
       tag: TagSummary
     }
 
+const TAG_ROW_FALLBACK_LIMIT = 30
+
 export function TagsPage(): React.JSX.Element {
   const { session, categories, reloadCategories } = useVaultSession()
   const { tags: rawTags, status, error } = useTagsCache(session?.id ?? '')
@@ -112,17 +114,16 @@ export function TagsPage(): React.JSX.Element {
     estimateSize: (index) => (tagRows[index]?.kind === 'header' ? 28 : 32),
     overscan: 10
   })
-  const virtualTagRows = tagRowVirtualizer.getVirtualItems()
-  const renderedTagRows =
-    virtualTagRows.length > 0
-      ? virtualTagRows
-      : tagRows.map((row, index) => ({
-          index,
-          key: row.key,
-          start: tagRows.slice(0, index).reduce((total, candidate) => {
-            return total + (candidate.kind === 'header' ? 28 : 32)
-          }, 0)
-        }))
+  const renderedTagRows = tagRowVirtualizer.getVirtualItems()
+  const fallbackTagRows = useMemo(() => {
+    let start = 0
+    return tagRows.slice(0, TAG_ROW_FALLBACK_LIMIT).map((row, index) => {
+      const virtualRow = { index, key: row.key, start }
+      start += row.kind === 'header' ? 28 : 32
+      return virtualRow
+    })
+  }, [tagRows])
+  const visibleTagRows = renderedTagRows.length > 0 ? renderedTagRows : fallbackTagRows
   const hasSearch = search.trim().length > 0
   const isInitialLoading = status === 'loading' && tags.length === 0
 
@@ -264,7 +265,7 @@ export function TagsPage(): React.JSX.Element {
                 className="relative"
                 style={{ height: `${tagRowVirtualizer.getTotalSize()}px` }}
               >
-                {renderedTagRows.map((virtualRow) => {
+                {visibleTagRows.map((virtualRow) => {
                   const row = tagRows[virtualRow.index]
                   if (!row) return null
 

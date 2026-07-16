@@ -1,7 +1,17 @@
 use super::*;
 
 impl VaultStore {
-    pub(super) fn caption_lookup_hash(&self, normalized: &str) -> Vec<u8> {
+    pub(super) fn caption_lookup_hash(&self, normalized: &str, caption_type: &str) -> Vec<u8> {
+        let mut hasher = Sha256::new();
+        hasher.update(self.vault_key);
+        hasher.update(b"naivault-caption-v2\0");
+        hasher.update(caption_type.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(normalized.as_bytes());
+        hasher.finalize().to_vec()
+    }
+
+    pub(super) fn legacy_caption_lookup_hash(&self, normalized: &str) -> Vec<u8> {
         let mut hasher = Sha256::new();
         hasher.update(self.vault_key);
         hasher.update(normalized.as_bytes());

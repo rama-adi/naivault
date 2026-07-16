@@ -121,9 +121,42 @@ pub struct ThumbnailSummaryPage {
     pub next_offset: Option<usize>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThumbnailSummarySort {
+    Newest,
+    Oldest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThumbnailSummaryCategoryMode {
+    Any,
+    Categorized,
+    Uncategorized,
+    SelectedAny,
+    SelectedAll,
+}
+
+#[derive(Debug, Clone)]
+pub struct ThumbnailSummaryFilter {
+    pub min_created_at: Option<i64>,
+    pub sort: ThumbnailSummarySort,
+    pub category_mode: ThumbnailSummaryCategoryMode,
+    pub category_ids: Vec<String>,
+    pub caption_type: Option<String>,
+    pub caption_text: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct MigrationBatch {
     pub schema_version: u32,
+    pub processed: u32,
+    pub remaining: u32,
+    pub total: u32,
+    pub finalized: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TagRebuildBatch {
     pub processed: u32,
     pub remaining: u32,
     pub total: u32,
@@ -141,6 +174,7 @@ mod crypto_helpers;
 mod images;
 mod migration;
 mod queries;
+mod tag_rebuild;
 #[cfg(test)]
 mod tests;
 

@@ -58,6 +58,16 @@ function createBackend(session: VaultSession): VaultBackend {
       backcompatTarget: null,
       migrated: true
     })),
+    rebuildTags: vi.fn(async (_request, onProgress) => {
+      onProgress?.({
+        sessionId: session.id,
+        phase: 'finalizing',
+        current: 3,
+        total: 3,
+        message: 'Tag index rebuilt'
+      })
+      return { rebuiltCount: 3 }
+    }),
     loadThumbnailPage: vi.fn(async (): Promise<ThumbnailPage> => {
       return { items: [], limit: 50, offset: 0 }
     }),
@@ -101,7 +111,9 @@ describe('NaiVault main IPC contract', () => {
   it('registers the stable NaiVault channel surface', () => {
     const handlers = createIpcHarness()
     const handledChannels = Object.values(naivaultIpcChannels).filter(
-      (channel) => channel !== naivaultIpcChannels.migrateVaultSchemaProgress
+      (channel) =>
+        channel !== naivaultIpcChannels.migrateVaultSchemaProgress &&
+        channel !== naivaultIpcChannels.rebuildTagsProgress
     )
 
     expect([...handlers.keys()].sort()).toEqual(handledChannels.sort())
@@ -181,6 +193,38 @@ describe('NaiVault main IPC contract', () => {
         code: 'closed_session',
         message: 'The vault session is closed.'
       }
+    })
+  })
+
+  it('runs tag rebuilding through the session service and forwards worker progress', async () => {
+    const session: VaultSession = {
+      id: 'session-1',
+      vaultPath: '/tmp/demo.naivl',
+      lockMode: 'open',
+      openedAt: '2026-05-16T00:00:00.000Z'
+    }
+    const backend = createBackend(session)
+    const handlers = createIpcHarness(backend)
+    const sender = { send: vi.fn() }
+
+    await invoke(handlers, naivaultIpcChannels.openVault, { vaultPath: session.vaultPath })
+    const handler = handlers.get(naivaultIpcChannels.rebuildTags)
+    if (!handler) throw new Error('Missing tag rebuild handler')
+
+    await expect(handler({ sender }, { sessionId: session.id })).resolves.toEqual({
+      ok: true,
+      value: { rebuiltCount: 3 }
+    })
+    expect(backend.rebuildTags).toHaveBeenCalledWith(
+      { sessionId: session.id },
+      expect.any(Function)
+    )
+    expect(sender.send).toHaveBeenCalledWith(naivaultIpcChannels.rebuildTagsProgress, {
+      sessionId: session.id,
+      phase: 'finalizing',
+      current: 3,
+      total: 3,
+      message: 'Tag index rebuilt'
     })
   })
 

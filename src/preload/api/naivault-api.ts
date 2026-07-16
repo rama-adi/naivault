@@ -39,6 +39,8 @@ import {
   type NaiVaultApi,
   type NovelAIMetadata,
   type OpenVaultRequest,
+  type RebuildTagsRequest,
+  type RebuildTagsResponse,
   type SelectImportFileResponse,
   type SelectVaultPathResponse,
   type TagSummary,
@@ -48,6 +50,7 @@ import {
 } from '../../shared'
 import { createIpcCaller, type Invoke } from './ipc-client'
 import { subscribeToMigrationProgress, type IpcEventSource } from './migration-events'
+import { subscribeToTagRebuildProgress } from './tag-rebuild-events'
 
 export function createNaiVaultPreloadApi(
   invoke: Invoke,
@@ -66,6 +69,9 @@ export function createNaiVaultPreloadApi(
     migrateVaultSchema: (request: MigrateVaultSchemaRequest) =>
       call<MigrateVaultSchemaResponse>(naivaultIpcChannels.migrateVaultSchema, request),
     onMigrationProgress: (listener) => subscribeToMigrationProgress(listener, eventSource),
+    rebuildTags: (request: RebuildTagsRequest) =>
+      call<RebuildTagsResponse>(naivaultIpcChannels.rebuildTags, request),
+    onTagRebuildProgress: (listener) => subscribeToTagRebuildProgress(listener, eventSource),
     loadThumbnailPage: (request: ThumbnailPageRequest) =>
       call<ThumbnailPage>(naivaultIpcChannels.loadThumbnailPage, request),
     loadCaptions: (sessionId: string) =>

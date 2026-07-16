@@ -199,7 +199,11 @@ export function MigrationPage(): React.JSX.Element {
               </Alert>
             )}
 
-            <section className="flex flex-col gap-3 rounded-lg border bg-card p-4">
+            <section
+              className="flex flex-col gap-3 rounded-lg border bg-card p-4"
+              role="status"
+              aria-live="polite"
+            >
               <div className="flex items-center justify-between gap-4 text-sm">
                 <span className="font-medium">{phaseTitle(phase, progressEvent)}</span>
                 <span className="tabular-nums text-muted-foreground">{Math.round(progress)}%</span>

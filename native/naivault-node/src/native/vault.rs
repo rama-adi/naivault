@@ -76,6 +76,17 @@ impl NativeVaultStore {
         Ok(batch.into())
     }
 
+    #[napi(js_name = "rebuildTagIndexBatch")]
+    pub fn rebuild_tag_index_batch(&self, limit: u32) -> Result<NativeTagRebuildBatch> {
+        let batch = self.with_store(|store| store.rebuild_tags_batch(limit as usize))?;
+        Ok(batch.into())
+    }
+
+    #[napi(js_name = "cancelTagIndexRebuild")]
+    pub fn cancel_tag_index_rebuild(&self) -> Result<bool> {
+        self.with_store(|store| store.cancel_tag_rebuild())
+    }
+
     #[napi]
     pub fn load_thumbnail_page(
         &self,
@@ -144,6 +155,26 @@ impl NativeVaultStore {
             total: page.total as u32,
             next_offset: page.next_offset.map(|value| value as u32),
         })
+    }
+
+    #[napi(js_name = "loadFilteredThumbnailSummaryPage")]
+    pub fn load_filtered_thumbnail_summary_page(
+        &self,
+        filter: NativeThumbnailFilter,
+        limit: u32,
+        offset: u32,
+        category_id: Option<String>,
+    ) -> Result<NativeThumbnailSummaryPage> {
+        let filter = parse_thumbnail_filter(filter)?;
+        let page = self.with_store(|store| {
+            store.load_filtered_thumbnail_summary(
+                &filter,
+                limit as usize,
+                offset as usize,
+                category_id.as_deref(),
+            )
+        })?;
+        Ok(native_thumbnail_summary_page(page))
     }
 
     #[napi]
@@ -304,6 +335,59 @@ impl NativeVaultStore {
         self.with_store(|store| store.assign_image_to_category(&image_id, &category_id))?;
         Ok(true)
     }
+}
+
+fn native_thumbnail_summary_page(page: ThumbnailSummaryPage) -> NativeThumbnailSummaryPage {
+    let mut items = Vec::with_capacity(page.items.len());
+    for item in page.items {
+        items.push(NativeThumbnailSummary {
+            id: item.id,
+            created_at: item.created_at,
+            primary_caption: item.primary_caption,
+            search_text: item.search_text,
+            categories: item.categories.into_iter().map(native_category).collect(),
+        });
+    }
+    NativeThumbnailSummaryPage {
+        items,
+        total: page.total as u32,
+        next_offset: page.next_offset.map(|value| value as u32),
+    }
+}
+
+fn parse_thumbnail_filter(filter: NativeThumbnailFilter) -> Result<ThumbnailSummaryFilter> {
+    let sort = match filter.sort.as_deref().unwrap_or("newest") {
+        "newest" => ThumbnailSummarySort::Newest,
+        "oldest" => ThumbnailSummarySort::Oldest,
+        _ => {
+            return Err(code_error(
+                "invalid_vault",
+                "native filtered summary supports only newest or oldest sort",
+            ));
+        }
+    };
+    let category_mode = match filter.category_mode.as_deref().unwrap_or("any") {
+        "any" => ThumbnailSummaryCategoryMode::Any,
+        "categorized" => ThumbnailSummaryCategoryMode::Categorized,
+        "uncategorized" => ThumbnailSummaryCategoryMode::Uncategorized,
+        "selected_any" => ThumbnailSummaryCategoryMode::SelectedAny,
+        "selected_all" => ThumbnailSummaryCategoryMode::SelectedAll,
+        _ => return Err(code_error("invalid_vault", "unknown category filter mode")),
+    };
+    if filter.caption_type.is_some() != filter.caption_text.is_some() {
+        return Err(code_error(
+            "invalid_vault",
+            "caption type and text must be provided together",
+        ));
+    }
+    Ok(ThumbnailSummaryFilter {
+        min_created_at: filter.min_created_at,
+        sort,
+        category_mode,
+        category_ids: filter.category_ids.unwrap_or_default(),
+        caption_type: filter.caption_type,
+        caption_text: filter.caption_text.map(|text| text.trim().to_lowercase()),
+    })
 }
 
 impl NativeVaultStore {

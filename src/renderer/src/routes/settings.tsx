@@ -1,5 +1,24 @@
-import { LockIcon, SettingsIcon } from 'lucide-react'
+import {
+  AlertTriangleIcon,
+  CheckCircle2Icon,
+  Loader2Icon,
+  LockIcon,
+  RefreshCwIcon,
+  SettingsIcon
+} from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
 import { LockConfirmDialog } from '../components/lock-confirm-dialog'
+import { Alert, AlertDescription, AlertTitle } from '../components/ui/alert'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle
+} from '../components/ui/alert-dialog'
 import { Button } from '../components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card'
 import {
@@ -9,11 +28,69 @@ import {
   FieldGroup,
   FieldLabel
 } from '../components/ui/field'
-import { formatDate, lockModeLabel, vaultName } from '../lib/session-utils'
+import { Progress } from '../components/ui/progress'
+import { errorMessage, formatDate, lockModeLabel, vaultName } from '../lib/session-utils'
+import { refreshGalleryCache } from '../stores/gallery-cache'
+import { ensureTagsCache, invalidateTagsCache } from '../stores/tags-cache'
 import { useVaultSession } from './session'
 
+type TagRebuildPhase = 'idle' | 'rebuilding' | 'resyncing' | 'done' | 'error'
+
 export function SettingsPage(): React.JSX.Element {
-  const { session } = useVaultSession()
+  const { session, reloadCategories } = useVaultSession()
+  const [confirmOpen, setConfirmOpen] = useState(false)
+  const [phase, setPhase] = useState<TagRebuildPhase>('idle')
+  const [progress, setProgress] = useState({ current: 0, total: 0, detail: '' })
+  const [error, setError] = useState<string | null>(null)
+  const [rebuiltTagCount, setRebuiltTagCount] = useState<number | null>(null)
+  const canRebuildTags = Boolean(session)
+  const busy = phase === 'rebuilding' || phase === 'resyncing'
+
+  useEffect(() => {
+    if (!session) return undefined
+    return window.naivault.onTagRebuildProgress((event) => {
+      if (event.sessionId !== session.id) return
+      setPhase('rebuilding')
+      setProgress({
+        current: event.current,
+        total: event.total,
+        detail: event.message ?? event.phase
+      })
+    })
+  }, [session])
+
+  const progressPercent = useMemo(() => {
+    if (phase === 'done' || phase === 'resyncing') return 100
+    if (progress.total <= 0) return 0
+    return Math.min(100, (progress.current / progress.total) * 100)
+  }, [phase, progress])
+
+  const rebuildTags = async (): Promise<void> => {
+    if (!session || busy) return
+    setConfirmOpen(false)
+    setPhase('rebuilding')
+    setProgress({ current: 0, total: 0, detail: 'Preparing tag rebuild' })
+    setError(null)
+    setRebuiltTagCount(null)
+
+    try {
+      const result = await window.naivault.rebuildTags({ sessionId: session.id })
+      setPhase('resyncing')
+      setProgress((current) => ({ ...current, detail: 'Refreshing vault views' }))
+      invalidateTagsCache()
+      await Promise.all([
+        ensureTagsCache(session.id, true),
+        reloadCategories(),
+        refreshGalleryCache(session.id)
+      ])
+      setRebuiltTagCount(result.rebuiltCount)
+      setPhase('done')
+      setProgress((current) => ({ ...current, detail: 'Tags and vault views are up to date' }))
+    } catch (caught) {
+      setError(errorMessage(caught))
+      setPhase('error')
+    }
+  }
 
   return (
     <section className="mx-auto flex w-full max-w-4xl flex-col gap-4">
@@ -93,7 +170,7 @@ export function SettingsPage(): React.JSX.Element {
           <CardContent className="flex flex-col gap-3">
             <LockConfirmDialog
               trigger={
-                <Button variant="destructive">
+                <Button variant="destructive" disabled={busy}>
                   <LockIcon data-icon="inline-start" />
                   Lock Vault
                 </Button>
@@ -103,6 +180,97 @@ export function SettingsPage(): React.JSX.Element {
           </CardContent>
         </Card>
       </div>
+      <Card>
+        <CardHeader>
+          <CardTitle>Tag index</CardTitle>
+          <CardDescription>
+            Rebuild tag summaries from every image in this vault. Images and their metadata are not
+            changed.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-4">
+          {error && (
+            <Alert variant="destructive">
+              <AlertTriangleIcon />
+              <AlertTitle>Tag rebuild failed</AlertTitle>
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          )}
+          {phase === 'done' && (
+            <Alert>
+              <CheckCircle2Icon />
+              <AlertTitle>Tag rebuild complete</AlertTitle>
+              <AlertDescription>
+                {rebuiltTagCount === null
+                  ? 'The tag index, categories, and gallery are refreshed.'
+                  : `${rebuiltTagCount} tag${rebuiltTagCount === 1 ? '' : 's'} rebuilt and all views are refreshed.`}
+              </AlertDescription>
+            </Alert>
+          )}
+          {busy && (
+            <section
+              className="flex flex-col gap-2"
+              aria-labelledby="tag-rebuild-progress-title"
+              aria-live="polite"
+              role="status"
+            >
+              <div className="flex items-center justify-between gap-3 text-sm">
+                <span id="tag-rebuild-progress-title" className="font-medium">
+                  {phase === 'resyncing' ? 'Refreshing views' : 'Rebuilding tags'}
+                </span>
+                {progress.total > 0 && (
+                  <span className="tabular-nums text-muted-foreground">
+                    {progress.current} of {progress.total}
+                  </span>
+                )}
+              </div>
+              <Progress value={progressPercent} aria-label="Tag rebuild progress" />
+              <p className="text-xs text-muted-foreground" aria-live="polite">
+                {progress.detail || 'Working…'}
+              </p>
+            </section>
+          )}
+          <div className="flex flex-wrap items-center gap-3">
+            <Button
+              onClick={() => setConfirmOpen(true)}
+              disabled={!canRebuildTags || busy}
+              aria-describedby="tag-rebuild-help"
+            >
+              {busy ? (
+                <Loader2Icon className="animate-spin" data-icon="inline-start" />
+              ) : (
+                <RefreshCwIcon data-icon="inline-start" />
+              )}
+              {busy ? 'Rebuilding tags' : 'Rebuild tags from scratch'}
+            </Button>
+            <FieldDescription id="tag-rebuild-help">
+              This can take a while for large vaults. Do not navigate away or close NaiVault until
+              it completes.
+            </FieldDescription>
+          </div>
+        </CardContent>
+      </Card>
+
+      <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Rebuild the tag index from scratch?</AlertDialogTitle>
+            <AlertDialogDescription>
+              NaiVault will scan every image in this vault and replace its tag summaries. Images,
+              categories, and their stored metadata will not be changed.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={!canRebuildTags || busy}
+              onClick={() => void rebuildTags()}
+            >
+              Rebuild tags
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </section>
   )
 }

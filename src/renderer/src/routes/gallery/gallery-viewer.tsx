@@ -606,7 +606,11 @@ export function FullImageGallery({
           />
         )}
         {showLoadingOverlay && (
-          <div className="absolute inset-0 z-10 flex items-center justify-center bg-background/10">
+          <div
+            className="absolute inset-0 z-10 flex items-center justify-center bg-background/10"
+            role="status"
+            aria-live="polite"
+          >
             <Loader2Icon
               className="size-8 animate-spin text-muted-foreground drop-shadow-sm"
               aria-label="Loading full image"
@@ -741,6 +745,8 @@ export function GalleryLoading(): React.JSX.Element {
     <div
       className="grid min-h-0 flex-1 grid-cols-1 gap-x-3 gap-y-5 overflow-hidden rounded-sm border bg-background p-3 sm:grid-cols-2 xl:grid-cols-3"
       data-testid="gallery-loading-grid"
+      role="status"
+      aria-label="Loading thumbnail gallery"
     >
       {Array.from({ length: 9 }).map((_, index) => (
         <div

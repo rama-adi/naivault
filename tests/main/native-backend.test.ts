@@ -71,6 +71,23 @@ afterEach(async () => {
 })
 
 describe('NativeVaultBackend temp vault slice', () => {
+  it('keeps the main event loop responsive while password KDF runs in the store worker', async () => {
+    const vaultPath = await tempVaultPath()
+    const backend = new NativeVaultBackend()
+    let settled = false
+    const create = backend
+      .createVault({ vaultPath, lockMode: 'password', password: 'worker-kdf' })
+      .finally(() => {
+        settled = true
+      })
+    const timerFiredWhilePending = await new Promise<boolean>((resolve) => {
+      setTimeout(() => resolve(!settled), 5)
+    })
+
+    await create
+    expect(timerFiredWhilePending).toBe(true)
+  })
+
   it('creates, opens, rejects wrong passwords, and closes vaults', async () => {
     const vaultPath = await tempVaultPath()
     const backend = new NativeVaultBackend()
@@ -310,6 +327,37 @@ describe('NativeVaultBackend temp vault slice', () => {
     ).resolves.toMatchObject({ items: [{ categories: [] }] })
   })
 
+  it('rebuilds tags in exclusive maintenance mode and lets a queued close win afterwards', async () => {
+    const vaultPath = await tempVaultPath()
+    const backend = new NativeVaultBackend()
+    const session = await backend.createVault({ vaultPath, lockMode: 'open' })
+
+    await backend.insertImage({
+      sessionId: session.id,
+      imageId: 'rebuild-tags-image',
+      metadataCommentJson: metadata('rebuildable tag'),
+      imageType: 'image/png',
+      image: new Uint8Array([1]),
+      thumbnail: new Uint8Array([2]),
+      createdAt: 10
+    })
+
+    const rebuild = backend.rebuildTags({ sessionId: session.id })
+    await expect(backend.rebuildTags({ sessionId: session.id })).rejects.toMatchObject({
+      code: 'native_failure'
+    })
+    await expect(
+      backend.loadThumbnailPage({ sessionId: session.id, limit: 1 })
+    ).resolves.toMatchObject({ total: 1 })
+    const close = backend.closeVault(session)
+
+    await expect(rebuild).resolves.toEqual({ rebuiltCount: 2 })
+    await expect(close).resolves.toBeUndefined()
+    await expect(
+      backend.loadThumbnailPage({ sessionId: session.id, limit: 1 })
+    ).rejects.toMatchObject({ code: 'native_failure' })
+  })
+
   it('filters tag details and sorts across the full native result set before pagination', async () => {
     const vaultPath = await tempVaultPath()
     const backend = new NativeVaultBackend()
@@ -340,6 +388,19 @@ describe('NativeVaultBackend temp vault slice', () => {
         limit: 1,
         offset: 0,
         filters: { search: 'distant-match', sort: 'newest' },
+        includeThumbnailBytes: false
+      })
+    ).resolves.toMatchObject({
+      total: 1,
+      items: [{ imageId: 'later-page', captions: [] }]
+    })
+
+    await expect(
+      backend.loadThumbnailPage({
+        sessionId: session.id,
+        limit: 1,
+        offset: 0,
+        filters: { captionText: 'distant-match', sort: 'newest' },
         includeThumbnailBytes: false
       })
     ).resolves.toMatchObject({

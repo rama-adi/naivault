@@ -23,11 +23,16 @@ import type {
   NativeTagSummary,
   NativeThumbnail,
   NativeThumbnailSummary,
-  NativeVaultStore,
   VaultBackend,
   WorkerMigrationRequest,
-  WorkerProgressMessage
+  WorkerProgressMessage,
+  WorkerTagRebuildProgressMessage,
+  WorkerTagRebuildRequest
 } from './types'
+import {
+  NativeStoreWorkerClient,
+  type NativeFilteredThumbnailSummaryFilter
+} from './native-store-worker-client'
 import type {
   AddCategoryRequest,
   AddCategoryResponse,
@@ -53,6 +58,9 @@ import type {
   MigrationWorkId,
   NovelAIMetadata,
   OpenVaultRequest,
+  RebuildTagsRequest,
+  RebuildTagsResponse,
+  TagRebuildProgressEvent,
   TagSummary,
   ThumbnailPage,
   ThumbnailPageRequest,
@@ -75,6 +83,10 @@ export class PlaceholderVaultBackend implements VaultBackend {
   }
 
   async migrateVaultSchema(): Promise<MigrateVaultSchemaResponse> {
+    throw createNaiVaultError('not_implemented')
+  }
+
+  async rebuildTags(): Promise<RebuildTagsResponse> {
     throw createNaiVaultError('not_implemented')
   }
 
@@ -137,6 +149,7 @@ const LEGACY_THUMBNAIL_REPAIR_DELAY_MS = 75
 const FULL_IMAGE_URGENT_WINDOW_MS = 1000
 const FAST_MIGRATION_BATCH_SIZE = 2048
 const SAFE_MIGRATION_BATCH_SIZE = 256
+const TAG_REBUILD_BATCH_SIZE = 2048
 
 export function loadNativeModule(): NativeModule {
   return loadNativeModuleFromDisk<NativeModule>()
@@ -165,6 +178,33 @@ function migrateVaultInWorker(
     worker.on('error', reject)
     worker.on('exit', (code) => {
       if (code !== 0) reject(new Error(`Migration worker exited with code ${code}`))
+    })
+  })
+}
+
+function rebuildTagsInWorker(
+  request: WorkerTagRebuildRequest,
+  onProgress: (message: WorkerTagRebuildProgressMessage) => void
+): Promise<RebuildTagsResponse> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(tagRebuildWorkerSource(), {
+      eval: true,
+      workerData: request
+    })
+
+    worker.on(
+      'message',
+      (message: WorkerTagRebuildProgressMessage | { kind: 'done'; rebuiltCount: number }) => {
+        if (message.kind === 'done') {
+          resolve({ rebuiltCount: message.rebuiltCount })
+          return
+        }
+        onProgress(message)
+      }
+    )
+    worker.on('error', reject)
+    worker.on('exit', (code) => {
+      if (code !== 0) reject(new Error(`Tag rebuild worker exited with code ${code}`))
     })
   })
 }
@@ -204,11 +244,52 @@ function migrationWorkerSource(): string {
   `
 }
 
+function tagRebuildWorkerSource(): string {
+  return `
+    const { parentPort, workerData } = require('node:worker_threads')
+
+    function loadNativeModule(candidates) {
+      const errors = []
+      for (const candidate of candidates) {
+        try {
+          return require(candidate)
+        } catch (error) {
+          errors.push(error && error.message ? error.message : String(error))
+        }
+      }
+      throw new Error('Unable to load NaiVault native module in tag rebuild worker: ' + errors.join(' | '))
+    }
+
+    const native = loadNativeModule(workerData.nativeModuleCandidates)
+    const store = native.NativeVaultStore.openVault(workerData.vaultPath, workerData.password)
+    parentPort.postMessage({ kind: 'opened' })
+
+    try {
+      let lastBatch
+      do {
+        lastBatch = store.rebuildTagIndexBatch(workerData.batchSize)
+        parentPort.postMessage({ kind: 'batch', ...lastBatch })
+      } while (!lastBatch.finalized)
+      const rebuiltCount = store.loadTagSummaries().length
+      store.close()
+      parentPort.postMessage({
+        kind: 'done',
+        rebuiltCount
+      })
+    } catch (error) {
+      try { store.close() } catch {}
+      throw error
+    }
+  `
+}
+
 export class NativeVaultBackend implements VaultBackend {
-  private native: NativeVaultStore | null = null
+  private nativeOpen = false
+  private nativeWorker: NativeStoreWorkerClient | null = null
   private vaultPath: string | null = null
   private lockMode: VaultSession['lockMode'] | null = null
   private password: string | undefined
+  private maintenancePromise: Promise<void> | null = null
   private legacyRepairGeneration = 0
   private fullImageUrgentUntil = 0
   private readonly fullImageCache = new BackendFullImageCache(
@@ -220,8 +301,6 @@ export class NativeVaultBackend implements VaultBackend {
     BACKEND_THUMBNAIL_CACHE_BYTES
   )
 
-  constructor(private readonly nativeModule: NativeModule = loadNativeModule()) {}
-
   async createVault(request: CreateVaultRequest): Promise<VaultSession> {
     if (request.lockMode === 'password' && !request.password) {
       throw createNaiVaultError('missing_password')
@@ -230,21 +309,24 @@ export class NativeVaultBackend implements VaultBackend {
       throw createNaiVaultError('unexpected_password')
     }
 
-    this.closeCurrent()
+    await this.waitForMaintenance()
+    await this.closeCurrent()
 
     try {
-      this.native = this.nativeModule.NativeVaultStore.createVault(
+      const nativeSession = await this.worker().call(
+        'createVault',
         request.vaultPath,
         request.lockMode,
         request.password
       )
+      this.nativeOpen = true
       this.vaultPath = request.vaultPath
       this.lockMode = request.lockMode
       this.password = request.password
       this.stopLegacyThumbnailRepair()
       const session = createSession(request.vaultPath, request.lockMode)
-      session.schemaVersion = this.native.schemaVersion()
-      session.backcompatTarget = this.native.backcompatTarget()
+      session.schemaVersion = nativeSession.schemaVersion
+      session.backcompatTarget = nativeSession.backcompatTarget
       session.needsMigration = false
       return session
     } catch (error) {
@@ -255,20 +337,23 @@ export class NativeVaultBackend implements VaultBackend {
   async openVault(request: OpenVaultRequest): Promise<VaultSession> {
     if (!existsSync(request.vaultPath)) throw createNaiVaultError('missing_file')
 
-    this.closeCurrent()
+    await this.waitForMaintenance()
+    await this.closeCurrent()
 
     try {
-      this.native = this.nativeModule.NativeVaultStore.openVault(
+      const nativeSession = await this.worker().call(
+        'openVault',
         request.vaultPath,
         request.password
       )
+      this.nativeOpen = true
       this.vaultPath = request.vaultPath
       this.lockMode = request.password ? 'password' : 'open'
       this.password = request.password
       const session = createSession(request.vaultPath, request.password ? 'password' : 'open')
-      session.schemaVersion = this.native.schemaVersion()
-      session.backcompatTarget = this.native.backcompatTarget()
-      session.needsMigration = this.native.needsSchemaMigration()
+      session.schemaVersion = nativeSession.schemaVersion
+      session.backcompatTarget = nativeSession.backcompatTarget
+      session.needsMigration = nativeSession.needsMigration
       this.scheduleLegacyThumbnailRepair()
       return session
     } catch (error) {
@@ -277,10 +362,18 @@ export class NativeVaultBackend implements VaultBackend {
   }
 
   async closeVault(): Promise<void> {
-    this.closeCurrent()
+    await this.waitForMaintenance()
+    await this.closeCurrent()
   }
 
   async migrateVaultSchema(
+    request: MigrateVaultSchemaRequest,
+    onProgress?: (event: MigrationProgressEvent) => void
+  ): Promise<MigrateVaultSchemaResponse> {
+    return this.runExclusiveMaintenance(() => this.performMigration(request, onProgress))
+  }
+
+  private async performMigration(
     request: MigrateVaultSchemaRequest,
     onProgress?: (event: MigrationProgressEvent) => void
   ): Promise<MigrateVaultSchemaResponse> {
@@ -311,7 +404,7 @@ export class NativeVaultBackend implements VaultBackend {
       }
 
       emit('prepare', 'Preparing vault for migration', 0)
-      this.closeNativeHandle()
+      await this.closeNativeHandle()
       emit('prepare', 'Prepared vault for migration', 0, undefined, 'completed')
       emit('open_worker', 'Opening migration worker', 0)
 
@@ -380,16 +473,84 @@ export class NativeVaultBackend implements VaultBackend {
       }
 
       emit('reopen_vault', 'Reopening migrated vault', 100)
-      this.native = this.nativeModule.NativeVaultStore.openVault(vaultPath, this.password)
+      await this.reopenNativeHandle(vaultPath, this.password)
       this.vaultPath = vaultPath
       this.lockMode = lockMode
       this.clearRuntimeCaches()
       emit('reopen_vault', 'Reopened migrated vault', 100, undefined, 'completed')
       return { schemaVersion, backcompatTarget, migrated: true }
     } catch (error) {
-      if (!this.native && vaultPath) {
+      if (!this.nativeOpen && vaultPath) {
         try {
-          this.native = this.nativeModule.NativeVaultStore.openVault(vaultPath, this.password)
+          await this.reopenNativeHandle(vaultPath, this.password)
+          this.vaultPath = vaultPath
+          this.lockMode = lockMode
+        } catch {
+          this.vaultPath = null
+          this.lockMode = null
+          this.password = undefined
+        }
+      }
+      throw mapNativeError(error)
+    }
+  }
+
+  async rebuildTags(
+    request: RebuildTagsRequest,
+    onProgress?: (event: TagRebuildProgressEvent) => void
+  ): Promise<RebuildTagsResponse> {
+    return this.runExclusiveMaintenance(() => this.performTagRebuild(request, onProgress))
+  }
+
+  private async performTagRebuild(
+    request: RebuildTagsRequest,
+    onProgress?: (event: TagRebuildProgressEvent) => void
+  ): Promise<RebuildTagsResponse> {
+    const vaultPath = this.vaultPath
+    const lockMode = this.lockMode
+    if (!vaultPath || !lockMode) throw createNaiVaultError('closed_session')
+
+    const emit = (
+      phase: TagRebuildProgressEvent['phase'],
+      current: number,
+      total: number,
+      message?: string
+    ): void => onProgress?.({ sessionId: request.sessionId, phase, current, total, message })
+
+    try {
+      emit('scanning', 0, 0, 'Preparing the tag index rebuild')
+      await this.closeNativeHandle()
+      const response = await rebuildTagsInWorker(
+        {
+          vaultPath,
+          password: lockMode === 'password' ? this.password : undefined,
+          batchSize: TAG_REBUILD_BATCH_SIZE,
+          nativeModuleCandidates: nativeModuleCandidates()
+        },
+        (message) => {
+          if (message.kind === 'opened') {
+            emit('scanning', 0, 0, 'Scanning images for tag data')
+            return
+          }
+          emit(
+            message.finalized ? 'finalizing' : 'rebuilding',
+            message.processed,
+            message.total,
+            message.finalized
+              ? 'Finalizing the rebuilt tag index'
+              : `Rebuilt tags for ${message.processed.toLocaleString()} of ${message.total.toLocaleString()} images`
+          )
+        }
+      )
+      await this.reopenNativeHandle(vaultPath, this.password)
+      this.vaultPath = vaultPath
+      this.lockMode = lockMode
+      this.clearRuntimeCaches()
+      return response
+    } catch (error) {
+      if (!this.nativeOpen && vaultPath) {
+        try {
+          await this.reopenNativeHandle(vaultPath, this.password)
           this.vaultPath = vaultPath
           this.lockMode = lockMode
         } catch {
@@ -404,7 +565,8 @@ export class NativeVaultBackend implements VaultBackend {
 
   async loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage> {
     try {
-      const native = this.requireNative()
+      await this.waitForMaintenance()
+      this.requireNativeOpen()
       const offset = request.offset ?? 0
       const includeThumbnailBytes = request.includeThumbnailBytes !== false
       if (request.imageIds) {
@@ -424,7 +586,12 @@ export class NativeVaultBackend implements VaultBackend {
         let nextOffset = request.offset
 
         if (missingIds.length > 0) {
-          const page = native.loadThumbnailsByIds(missingIds, request.limit, offset)
+          const page = await this.worker().call(
+            'loadThumbnailsByIds',
+            missingIds,
+            request.limit,
+            offset
+          )
           const items = includeThumbnailBytes
             ? await this.compactLegacyThumbnailItems(page.items)
             : page.items
@@ -459,30 +626,48 @@ export class NativeVaultBackend implements VaultBackend {
         }
       }
       if (request.filters) {
-        const captionImageIds =
-          request.filters.captionText && request.filters.captionType && !includeThumbnailBytes
-            ? new Set(
-                native.findImageIdsByCaption(
-                  request.filters.captionType,
-                  request.filters.captionText.trim().toLowerCase()
-                )
-              )
-            : null
-        const items = (
-          includeThumbnailBytes
-            ? await this.compactLegacyThumbnailItems(
-                loadAllNativeThumbnails(native, request.categoryId)
-              )
-            : loadAllNativeThumbnailSummaries(native, request.categoryId)
-        )
-          .map((item) =>
-            includeThumbnailBytes
-              ? mapThumbnail(item as NativeThumbnail, true)
-              : mapThumbnailSummary(item as NativeThumbnailSummary)
+        const nativeFilter = nativeSummaryFilter(request.filters)
+        if (!includeThumbnailBytes && nativeFilter) {
+          const page = await this.worker().call(
+            'loadFilteredThumbnailSummaryPage',
+            nativeFilter,
+            request.limit,
+            offset,
+            request.categoryId
           )
-          .filter((item) => thumbnailMatchesFilters(item, request.filters ?? {}))
-          .filter((item) => !captionImageIds || captionImageIds.has(item.imageId))
-          .sort((a, b) => compareThumbnails(a, b, request.filters?.sort ?? 'newest'))
+          return {
+            items: page.items.map(mapThumbnailSummary),
+            limit: request.limit,
+            offset,
+            total: page.total,
+            nextOffset: page.nextOffset
+          }
+        }
+        if (!includeThumbnailBytes) {
+          const page = await this.worker().call(
+            'loadFallbackFilteredThumbnailSummaryPage',
+            request.filters,
+            request.limit,
+            offset,
+            request.categoryId
+          )
+          return {
+            items: page.items.map(mapThumbnailSummary),
+            limit: request.limit,
+            offset,
+            total: page.total,
+            nextOffset: page.nextOffset
+          }
+        }
+        const nativeItems = await this.compactLegacyThumbnailItems(
+          await this.loadAllNativeThumbnails(request.categoryId)
+        )
+        const items: ThumbnailPage['items'] = []
+        for (const nativeItem of nativeItems) {
+          const item = mapThumbnail(nativeItem as NativeThumbnail, true)
+          if (thumbnailMatchesFilters(item, request.filters ?? {})) items.push(item)
+        }
+        items.sort((a, b) => compareThumbnails(a, b, request.filters?.sort ?? 'newest'))
         const pageItems = items.slice(offset, offset + request.limit)
         const nextOffset = offset + pageItems.length
         return {
@@ -494,7 +679,8 @@ export class NativeVaultBackend implements VaultBackend {
         }
       }
       if (!includeThumbnailBytes) {
-        const summaryPage = native.loadThumbnailSummaryPage(
+        const summaryPage = await this.worker().call(
+          'loadThumbnailSummaryPage',
           request.limit,
           offset,
           request.categoryId
@@ -507,7 +693,12 @@ export class NativeVaultBackend implements VaultBackend {
           nextOffset: summaryPage.nextOffset
         }
       }
-      const page = native.loadThumbnailPage(request.limit, offset, request.categoryId)
+      const page = await this.worker().call(
+        'loadThumbnailPage',
+        request.limit,
+        offset,
+        request.categoryId
+      )
       const items = includeThumbnailBytes
         ? await this.compactLegacyThumbnailItems(page.items)
         : page.items
@@ -531,9 +722,9 @@ export class NativeVaultBackend implements VaultBackend {
 
   async loadCaptions(): Promise<Caption[]> {
     try {
-      return this.requireNative()
-        .loadCaptions()
-        .map((caption) => mapCaption(caption))
+      await this.waitForMaintenance()
+      this.requireNativeOpen()
+      return (await this.worker().call('loadCaptions')).map((caption) => mapCaption(caption))
     } catch (error) {
       throw mapNativeError(error)
     }
@@ -541,7 +732,9 @@ export class NativeVaultBackend implements VaultBackend {
 
   async loadTagSummaries(): Promise<TagSummary[]> {
     try {
-      return this.requireNative().loadTagSummaries().map(mapTagSummary)
+      await this.waitForMaintenance()
+      this.requireNativeOpen()
+      return (await this.worker().call('loadTagSummaries')).map(mapTagSummary)
     } catch (error) {
       throw mapNativeError(error)
     }
@@ -549,7 +742,9 @@ export class NativeVaultBackend implements VaultBackend {
 
   async loadCategories(): Promise<Category[]> {
     try {
-      return this.requireNative().loadCategories().map(mapCategory)
+      await this.waitForMaintenance()
+      this.requireNativeOpen()
+      return (await this.worker().call('loadCategories')).map(mapCategory)
     } catch (error) {
       throw mapNativeError(error)
     }
@@ -557,12 +752,14 @@ export class NativeVaultBackend implements VaultBackend {
 
   async loadFullImage(request: FullImageRequest): Promise<FullImage> {
     try {
+      await this.waitForMaintenance()
       this.markFullImageUrgent()
       const cached = request.includeMetadata ? null : this.fullImageCache.get(request.imageId)
       if (cached) return cached
-      const full = this.requireNative().loadFullImage(request.imageId)
+      this.requireNativeOpen()
+      const full = await this.worker().call('loadFullImage', request.imageId)
       const metadataJson = request.includeMetadata
-        ? this.requireNative().loadImageMetadata(request.imageId)
+        ? await this.worker().call('loadImageMetadata', request.imageId)
         : null
       const data =
         full.mimeType === 'image/png' && metadataJson
@@ -583,11 +780,12 @@ export class NativeVaultBackend implements VaultBackend {
 
   async loadImageMetadata(request: ImageMetadataRequest): Promise<NovelAIMetadata | null> {
     try {
-      const native = this.requireNative()
-      const metadataJson = native.loadImageMetadata(request.imageId)
+      await this.waitForMaintenance()
+      this.requireNativeOpen()
+      const metadataJson = await this.worker().call('loadImageMetadata', request.imageId)
       if (metadataJson) return parseNovelAiMetadata(metadataJson)
       // V1 vaults have no v2_image_metadata row; reconstruct from captions.
-      const captions = native.loadImageCaptions(request.imageId)
+      const captions = await this.worker().call('loadImageCaptions', request.imageId)
       return metadataFromNativeCaptions(captions)
     } catch (error) {
       throw mapNativeError(error)
@@ -596,6 +794,7 @@ export class NativeVaultBackend implements VaultBackend {
 
   async insertImage(request: InsertImageRequest): Promise<InsertImageResponse> {
     try {
+      await this.waitForMaintenance()
       const image =
         request.imageType === 'image/png'
           ? stripNovelAiMetadataFromPng(request.image, request.metadataCommentJson)
@@ -604,7 +803,9 @@ export class NativeVaultBackend implements VaultBackend {
         request.imageType === 'image/png'
           ? stripNovelAiMetadataFromPng(request.thumbnail, request.metadataCommentJson)
           : request.thumbnail
-      const imageId = this.requireNative().insertImage(
+      this.requireNativeOpen()
+      const imageId = await this.worker().call(
+        'insertImage',
         request.imageId,
         request.metadataCommentJson,
         request.imageType,
@@ -622,7 +823,9 @@ export class NativeVaultBackend implements VaultBackend {
 
   async deleteImage(request: DeleteImageRequest): Promise<DeleteImageResponse> {
     try {
-      const deleted = this.requireNative().deleteImage(request.imageId)
+      await this.waitForMaintenance()
+      this.requireNativeOpen()
+      const deleted = await this.worker().call('deleteImage', request.imageId)
       if (deleted) {
         this.fullImageCache.delete(request.imageId)
         this.thumbnailCache.delete(request.imageId)
@@ -635,7 +838,9 @@ export class NativeVaultBackend implements VaultBackend {
 
   async addCategory(request: AddCategoryRequest): Promise<AddCategoryResponse> {
     try {
-      return { categoryId: this.requireNative().addCategory(request.title) }
+      await this.waitForMaintenance()
+      this.requireNativeOpen()
+      return { categoryId: await this.worker().call('addCategory', request.title) }
     } catch (error) {
       throw mapNativeError(error)
     }
@@ -643,7 +848,9 @@ export class NativeVaultBackend implements VaultBackend {
 
   async deleteCategory(request: DeleteCategoryRequest): Promise<DeleteCategoryResponse> {
     try {
-      const deleted = this.requireNative().deleteCategory(request.categoryId)
+      await this.waitForMaintenance()
+      this.requireNativeOpen()
+      const deleted = await this.worker().call('deleteCategory', request.categoryId)
       if (deleted) this.thumbnailCache.clear()
       return { deleted }
     } catch (error) {
@@ -653,7 +860,9 @@ export class NativeVaultBackend implements VaultBackend {
 
   async assignCategory(request: AssignCategoryRequest): Promise<AssignCategoryResponse> {
     try {
-      this.requireNative().assignCategory(request.imageId, request.categoryId)
+      await this.waitForMaintenance()
+      this.requireNativeOpen()
+      await this.worker().call('assignCategory', request.imageId, request.categoryId)
       this.thumbnailCache.delete(request.imageId)
       return { assigned: true }
     } catch (error) {
@@ -665,25 +874,63 @@ export class NativeVaultBackend implements VaultBackend {
     throw createNaiVaultError('not_implemented')
   }
 
-  private requireNative(): NativeVaultStore {
-    if (!this.native) throw createNaiVaultError('closed_session')
-    return this.native
+  private worker(): NativeStoreWorkerClient {
+    this.nativeWorker ??= new NativeStoreWorkerClient(() => {
+      // A worker crash invalidates its SQLite handle. Clear the main-side view of
+      // the session so a later open creates a fresh worker instead of issuing RPCs
+      // against an empty replacement worker.
+      this.nativeOpen = false
+      this.nativeWorker = null
+      this.clearRuntimeCaches()
+    })
+    return this.nativeWorker
   }
 
-  private closeCurrent(): void {
+  private requireNativeOpen(): void {
+    if (!this.nativeOpen) throw createNaiVaultError('closed_session')
+  }
+
+  private async waitForMaintenance(): Promise<void> {
+    if (this.maintenancePromise) await this.maintenancePromise
+  }
+
+  private async runExclusiveMaintenance<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.maintenancePromise) {
+      throw createNaiVaultError('native_failure', 'Vault maintenance is already in progress.')
+    }
+
+    const promise = operation()
+    const settled = promise.then(
+      () => undefined,
+      () => undefined
+    )
+    this.maintenancePromise = settled
+    try {
+      return await promise
+    } finally {
+      if (this.maintenancePromise === settled) this.maintenancePromise = null
+    }
+  }
+
+  private async closeCurrent(): Promise<void> {
     this.stopLegacyThumbnailRepair()
     this.fullImageCache.clear()
     this.thumbnailCache.clear()
-    this.closeNativeHandle()
+    await this.closeNativeHandle()
     this.vaultPath = null
     this.lockMode = null
     this.password = undefined
   }
 
-  private closeNativeHandle(): void {
-    if (!this.native) return
-    this.native.close()
-    this.native = null
+  private async closeNativeHandle(): Promise<void> {
+    if (!this.nativeOpen) return
+    await this.worker().call('close')
+    this.nativeOpen = false
+  }
+
+  private async reopenNativeHandle(vaultPath: string, password?: string): Promise<void> {
+    await this.worker().call('openVault', vaultPath, password)
+    this.nativeOpen = true
   }
 
   clearRuntimeCaches(): void {
@@ -709,11 +956,16 @@ export class NativeVaultBackend implements VaultBackend {
 
   private async repairLegacyThumbnails(generation: number): Promise<void> {
     let offset = 0
-    while (this.native && generation === this.legacyRepairGeneration) {
+    while (this.nativeOpen && generation === this.legacyRepairGeneration) {
       await this.waitForFullImageUrgencyToPass(generation)
-      if (!this.native || generation !== this.legacyRepairGeneration) return
+      if (!this.nativeOpen || generation !== this.legacyRepairGeneration) return
 
-      const page = this.native.loadThumbnailPage(LEGACY_THUMBNAIL_REPAIR_PAGE_SIZE, offset)
+      const page = await this.worker().call(
+        'loadThumbnailPage',
+        LEGACY_THUMBNAIL_REPAIR_PAGE_SIZE,
+        offset,
+        undefined
+      )
       await this.compactLegacyThumbnailItems(page.items)
 
       if (typeof page.nextOffset !== 'number') return
@@ -724,7 +976,7 @@ export class NativeVaultBackend implements VaultBackend {
 
   private async waitForFullImageUrgencyToPass(generation: number): Promise<void> {
     while (
-      this.native &&
+      this.nativeOpen &&
       generation === this.legacyRepairGeneration &&
       Date.now() < this.fullImageUrgentUntil
     ) {
@@ -754,12 +1006,32 @@ export class NativeVaultBackend implements VaultBackend {
       }
       const thumbnail = await generateThumbnailPayload(item.thumbnail, 'image/png', dimensions)
       if (thumbnail.byteLength >= item.thumbnail.byteLength) return null
-      if (this.native?.updateThumbnail(item.id, thumbnail)) return thumbnail
+      if (this.nativeOpen && (await this.worker().call('updateThumbnail', item.id, thumbnail))) {
+        return thumbnail
+      }
     } catch {
       return null
     }
 
     return null
+  }
+
+  private async loadAllNativeThumbnails(categoryId?: string): Promise<NativeThumbnail[]> {
+    const items: NativeThumbnail[] = []
+    let offset = 0
+    const limit = 500
+    for (let index = 0; index < 200; index += 1) {
+      const page = await this.worker().call('loadThumbnailPage', limit, offset, categoryId)
+      items.push(...page.items)
+      if (typeof page.nextOffset === 'number') {
+        offset = page.nextOffset
+        continue
+      }
+      const nextOffset = offset + page.items.length
+      if (page.items.length < limit || nextOffset >= page.total) break
+      offset = nextOffset
+    }
+    return items
   }
 }
 
@@ -881,45 +1153,6 @@ function buildSearchText(imageId: string, captions: string[], categories: string
   return [imageId, ...captions, ...categories].join('\n').toLowerCase()
 }
 
-function loadAllNativeThumbnails(native: NativeVaultStore, categoryId?: string): NativeThumbnail[] {
-  const items: NativeThumbnail[] = []
-  let offset = 0
-  const limit = 500
-  for (let index = 0; index < 200; index += 1) {
-    const page = native.loadThumbnailPage(limit, offset, categoryId)
-    items.push(...page.items)
-    if (typeof page.nextOffset === 'number') {
-      offset = page.nextOffset
-      continue
-    }
-    const nextOffset = offset + page.items.length
-    if (page.items.length < limit || nextOffset >= page.total) break
-    offset = nextOffset
-  }
-  return items
-}
-
-function loadAllNativeThumbnailSummaries(
-  native: NativeVaultStore,
-  categoryId?: string
-): NativeThumbnailSummary[] {
-  const items: NativeThumbnailSummary[] = []
-  let offset = 0
-  const limit = 500
-  for (let index = 0; index < 200; index += 1) {
-    const page = native.loadThumbnailSummaryPage(limit, offset, categoryId)
-    items.push(...page.items)
-    if (typeof page.nextOffset === 'number') {
-      offset = page.nextOffset
-      continue
-    }
-    const nextOffset = offset + page.items.length
-    if (page.items.length < limit || nextOffset >= page.total) break
-    offset = nextOffset
-  }
-  return items
-}
-
 function thumbnailMatchesFilters(
   item: ThumbnailPage['items'][number],
   filters: Partial<GalleryFilters>
@@ -964,6 +1197,29 @@ function thumbnailMatchesFilters(
     return false
   }
   return true
+}
+
+/** Returns null for queries that still need the richer in-process caption/search fallback. */
+function nativeSummaryFilter(
+  filters: Partial<GalleryFilters>
+): NativeFilteredThumbnailSummaryFilter | null {
+  if (filters.search?.trim()) return null
+  const sort = filters.sort ?? 'newest'
+  if (sort !== 'newest' && sort !== 'oldest') return null
+
+  const captionText = filters.captionText?.trim()
+  const captionType = filters.captionType
+  if (Boolean(captionText) !== Boolean(captionType)) return null
+  const cutoff = createdWithinCutoff(filters.createdWithin)
+  return {
+    // The native store persists Unix seconds while renderer filters use milliseconds.
+    minCreatedAt: cutoff ? Math.floor(cutoff / 1000) : undefined,
+    sort,
+    categoryMode: filters.categoryMode ?? 'any',
+    categoryIds: filters.categoryIds ?? [],
+    captionType,
+    captionText: captionText || undefined
+  }
 }
 
 function thumbnailMatchesSearch(item: ThumbnailPage['items'][number], search: string): boolean {
@@ -1021,7 +1277,10 @@ function errorSummary(error: unknown): string {
 }
 
 function isNativeCode(error: unknown, code: NaiVaultErrorCode): boolean {
-  return error instanceof Error && error.message.startsWith(`${code}:`)
+  return (
+    error instanceof Error &&
+    ((error as Error & { code?: string }).code === code || error.message.startsWith(`${code}:`))
+  )
 }
 
 function toUint8Array(value: Uint8Array): Uint8Array {

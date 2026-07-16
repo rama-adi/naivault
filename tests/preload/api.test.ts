@@ -72,6 +72,7 @@ describe('NaiVault preload API contract', () => {
     await api.selectOpenVaultPath()
     await api.createBulkIngestFolder()
     await api.copyFullImage({ sessionId: 'session-1', imageId: 'image-1' })
+    await api.rebuildTags({ sessionId: 'session-1' })
     await api.openBulkIngestFolder({ folderPath: '/tmp/naivault-bulk-demo' })
     await api.scanBulkIngestFolder({ folderPath: '/tmp/naivault-bulk-demo' })
     await api.cleanupBulkIngestFolder({ folderPath: '/tmp/naivault-bulk-demo' })
@@ -84,6 +85,7 @@ describe('NaiVault preload API contract', () => {
       sessionId: 'session-1',
       imageId: 'image-1'
     })
+    expect(invoke).toHaveBeenCalledWith('naivault:tags:rebuild', { sessionId: 'session-1' })
     expect(invoke).toHaveBeenCalledWith('naivault:bulk:open-folder', {
       folderPath: '/tmp/naivault-bulk-demo'
     })
@@ -117,6 +119,37 @@ describe('NaiVault preload API contract', () => {
     unsubscribe()
     expect(electronMocks.removeListener).toHaveBeenCalledWith(
       'naivault:vault:migrate-schema:progress',
+      handler
+    )
+  })
+
+  it('subscribes to tag rebuild progress events and returns an unsubscribe handler', async () => {
+    const { createNaiVaultPreloadApi } = await import('../../src/preload/index')
+    const invoke = vi.fn(async (): Promise<NaiVaultResult<unknown>> => ({ ok: true, value: null }))
+    const api = createNaiVaultPreloadApi(invoke)
+    const listener = vi.fn()
+
+    const unsubscribe = api.onTagRebuildProgress(listener)
+
+    expect(electronMocks.on).toHaveBeenCalledWith(
+      'naivault:tags:rebuild:progress',
+      expect.any(Function)
+    )
+    const handler = electronMocks.on.mock.calls.at(-1)?.[1] as (
+      event: unknown,
+      progress: unknown
+    ) => void
+    handler({}, { sessionId: 'session-1', phase: 'rebuilding', current: 2, total: 8 })
+    expect(listener).toHaveBeenCalledWith({
+      sessionId: 'session-1',
+      phase: 'rebuilding',
+      current: 2,
+      total: 8
+    })
+
+    unsubscribe()
+    expect(electronMocks.removeListener).toHaveBeenCalledWith(
+      'naivault:tags:rebuild:progress',
       handler
     )
   })

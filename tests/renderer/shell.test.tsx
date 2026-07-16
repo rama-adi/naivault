@@ -64,6 +64,8 @@ function installNaiVaultApi(overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
       migrated: true
     })),
     onMigrationProgress: vi.fn<NaiVaultApi['onMigrationProgress']>(() => () => undefined),
+    rebuildTags: vi.fn<NaiVaultApi['rebuildTags']>(async () => ({ rebuiltCount: 0 })),
+    onTagRebuildProgress: vi.fn<NaiVaultApi['onTagRebuildProgress']>(() => () => undefined),
     loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () => ({
       items: [],
       limit: 50,
@@ -495,5 +497,51 @@ describe('renderer shell lock flow', () => {
     expect(api.closeVault).toHaveBeenCalledWith({ sessionId: activeSession.id })
     expect(screen.queryByRole('link', { name: 'Landscapes' })).not.toBeInTheDocument()
     await waitFor(() => expect(window.location.hash).toBe('#/'))
+  })
+})
+
+describe('renderer settings tag rebuild', () => {
+  it('confirms, reports progress, and refreshes tag and category views after rebuilding', async () => {
+    const user = userEvent.setup()
+    const rebuild = deferred<{ rebuiltCount: number }>()
+    let progressListener: Parameters<NaiVaultApi['onTagRebuildProgress']>[0] | null = null
+    const api = renderApp('/settings', {
+      getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
+      rebuildTags: vi.fn<NaiVaultApi['rebuildTags']>(() => rebuild.promise),
+      onTagRebuildProgress: vi.fn<NaiVaultApi['onTagRebuildProgress']>((listener) => {
+        progressListener = listener
+        return () => undefined
+      }),
+      loadTagSummaries: vi.fn<NaiVaultApi['loadTagSummaries']>(async () => []),
+      loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => [])
+    })
+
+    await screen.findByRole('heading', { name: 'Vault Settings' })
+    await user.click(screen.getByRole('button', { name: 'Rebuild tags from scratch' }))
+    expect(
+      await screen.findByRole('alertdialog', { name: 'Rebuild the tag index from scratch?' })
+    ).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Rebuild tags' }))
+
+    await waitFor(() =>
+      expect(api.rebuildTags).toHaveBeenCalledWith({ sessionId: activeSession.id })
+    )
+    expect(screen.getByRole('button', { name: 'Lock Vault' })).toBeDisabled()
+
+    progressListener?.({
+      sessionId: activeSession.id,
+      phase: 'rebuilding',
+      current: 4,
+      total: 10,
+      message: 'Reading image metadata'
+    })
+    expect(await screen.findByText('Reading image metadata')).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('4 of 10')
+
+    rebuild.resolve({ rebuiltCount: 12 })
+    expect(await screen.findByText('Tag rebuild complete')).toBeInTheDocument()
+    expect(screen.getByText('12 tags rebuilt and all views are refreshed.')).toBeInTheDocument()
+    expect(api.loadTagSummaries).toHaveBeenCalledWith(activeSession.id)
+    expect(api.loadCategories).toHaveBeenCalledWith(activeSession.id)
   })
 })

@@ -11,7 +11,10 @@ use rusqlite::Connection;
 
 use crate::error::StoreError;
 use crate::metadata::ImageInput;
-use crate::store::{CategoryRecord, LockMode, MigrationBatch, VaultStore};
+use crate::store::{
+    CategoryRecord, LockMode, MigrationBatch, TagRebuildBatch, ThumbnailSummaryCategoryMode,
+    ThumbnailSummaryFilter, ThumbnailSummaryPage, ThumbnailSummarySort, VaultStore,
+};
 
 mod connection;
 mod errors;

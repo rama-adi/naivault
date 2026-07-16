@@ -23,6 +23,7 @@ impl VaultStore {
         backcompat_target: Option<u32>,
         limit: usize,
     ) -> Result<MigrationBatch, StoreError> {
+        self.ensure_tag_rebuild_not_active()?;
         let total = self.count_images()? as u32;
         if self.schema_version()? >= CURRENT_SCHEMA_VERSION {
             write_backcompat_target(&self.conn, backcompat_target)?;

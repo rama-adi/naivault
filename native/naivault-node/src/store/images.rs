@@ -2,6 +2,7 @@ use super::*;
 
 impl VaultStore {
     pub fn insert_image(&self, input: ImageInput<'_>) -> Result<String, StoreError> {
+        self.ensure_tag_rebuild_not_active()?;
         let parsed: CommentMetadata = serde_json::from_str(input.metadata_comment_json)?;
         let image_id = match input.id {
             Some(id) => id.to_string(),
@@ -141,6 +142,7 @@ impl VaultStore {
     }
 
     pub fn delete_image(&self, image_id: &str) -> Result<bool, StoreError> {
+        self.ensure_tag_rebuild_not_active()?;
         self.conn.execute(
             "DELETE FROM category_images WHERE image_id = ?1",
             params![image_id],

@@ -57,6 +57,38 @@ import {
 } from './session'
 
 const WELCOME_FLAG = 'naivault.hasSeenWelcome'
+const WELCOME_FEATURES: Array<{
+  icon: LucideIcon
+  title: string
+  description: string
+}> = [
+  {
+    icon: LockKeyholeIcon,
+    title: 'Encrypted vaults',
+    description:
+      'Local `.naivl` files protected with a master password or kept open for trusted devices.'
+  },
+  {
+    icon: ImagesIcon,
+    title: 'Fast browsing',
+    description:
+      'Virtualized thumbnails keep large collections smooth, with full NovelAI metadata on tap.'
+  },
+  {
+    icon: UploadIcon,
+    title: 'Bulk ingest',
+    description:
+      'Drop a folder of PNGs, preview metadata, and import in one batch with category assignment.'
+  },
+  {
+    icon: TagsIcon,
+    title: 'Caption tags',
+    description:
+      'Browse by NovelAI caption tags or your own categories without leaving the gallery.'
+  }
+]
+const PASSWORD_STRENGTH_LABELS = ['Too short', 'Weak', 'Fair', 'Strong']
+const PASSWORD_STRENGTH_COLORS = ['bg-muted', 'bg-destructive', 'bg-ring', 'bg-secondary']
 
 export function LockedRoute(): React.JSX.Element {
   const { status } = useVaultSession()
@@ -186,12 +218,14 @@ export function LockedSplash(): React.JSX.Element {
                 title="Open Existing Vault"
                 description="Unlock a `.naivl` file from disk."
                 onClick={() => setOpenState({ open: true })}
+                disabled={pendingRecentPath !== null}
               />
               <SplashActionCard
                 icon={PlusIcon}
                 title="Create New Vault"
                 description="Set a vault path and choose the lock mode."
                 onClick={() => setCreateOpen(true)}
+                disabled={pendingRecentPath !== null}
               />
             </div>
             <RecentVaultsList onSelect={handleRecentSelect} pendingVaultPath={pendingRecentPath} />
@@ -282,6 +316,7 @@ function RecentVaultsList({
               type="button"
               variant="ghost"
               size="sm"
+              disabled={pendingVaultPath !== null}
               className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
             >
               <Trash2Icon data-icon="inline-start" />
@@ -341,18 +376,21 @@ function SplashActionCard({
   icon: Icon,
   title,
   description,
-  onClick
+  onClick,
+  disabled
 }: {
   icon: LucideIcon
   title: string
   description: string
   onClick: () => void
+  disabled?: boolean
 }): React.JSX.Element {
   return (
     <button
       type="button"
       onClick={onClick}
-      className="group flex h-full rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
+      disabled={disabled}
+      className="group flex h-full rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 disabled:cursor-not-allowed disabled:opacity-70"
     >
       <Card className="flex w-full flex-row items-center gap-3 p-4 transition hover:bg-accent group-focus-visible:border-ring">
         <span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-muted text-foreground">
@@ -375,33 +413,6 @@ function WelcomeDialog({
   open: boolean
   onClose: () => void
 }): React.JSX.Element {
-  const features: Array<{ icon: LucideIcon; title: string; description: string }> = [
-    {
-      icon: LockKeyholeIcon,
-      title: 'Encrypted vaults',
-      description:
-        'Local `.naivl` files protected with a master password or kept open for trusted devices.'
-    },
-    {
-      icon: ImagesIcon,
-      title: 'Fast browsing',
-      description:
-        'Virtualized thumbnails keep large collections smooth, with full NovelAI metadata on tap.'
-    },
-    {
-      icon: UploadIcon,
-      title: 'Bulk ingest',
-      description:
-        'Drop a folder of PNGs, preview metadata, and import in one batch with category assignment.'
-    },
-    {
-      icon: TagsIcon,
-      title: 'Caption tags',
-      description:
-        'Browse by NovelAI caption tags or your own categories without leaving the gallery.'
-    }
-  ]
-
   return (
     <Dialog open={open} onOpenChange={(value) => !value && onClose()}>
       <DialogContent className="sm:max-w-lg">
@@ -412,7 +423,7 @@ function WelcomeDialog({
           </DialogDescription>
         </DialogHeader>
         <ul className="flex flex-col gap-3 pt-1">
-          {features.map((feature) => (
+          {WELCOME_FEATURES.map((feature) => (
             <li key={feature.title} className="flex items-start gap-3">
               <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-muted text-foreground">
                 <feature.icon className="size-4" />
@@ -460,7 +471,7 @@ function RecentVaultPasswordDialog({
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault()
-    if (!vaultPath) return
+    if (!vaultPath || busy) return
     setBusy(true)
     setError(null)
     try {
@@ -500,12 +511,18 @@ function RecentVaultPasswordDialog({
                 autoComplete="current-password"
                 autoFocus
                 required
+                disabled={busy}
               />
             </Field>
             {error && <FieldError>{error}</FieldError>}
           </FieldGroup>
           <DialogFooter>
-            <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
+            <Button
+              type="button"
+              variant="ghost"
+              disabled={busy}
+              onClick={() => onOpenChange(false)}
+            >
               Cancel
             </Button>
             <Button type="submit" disabled={busy || password.length === 0}>
@@ -558,6 +575,7 @@ function OpenVaultDialog({
   }, [open, initialVaultPath, initialRequirePassword, initialError])
 
   async function handleSelectPath(): Promise<void> {
+    if (busy || selectingPath) return
     setSelectingPath(true)
     setError(null)
     try {
@@ -575,6 +593,7 @@ function OpenVaultDialog({
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault()
+    if (busy) return
     setBusy(true)
     setError(null)
     try {
@@ -620,6 +639,7 @@ function OpenVaultDialog({
                   value={vaultPath}
                   onChange={(event) => setVaultPath(event.target.value)}
                   placeholder={defaultVaultPath}
+                  disabled={busy}
                 />
                 <Button
                   disabled={busy || selectingPath}
@@ -652,13 +672,19 @@ function OpenVaultDialog({
                   autoComplete="current-password"
                   autoFocus
                   required
+                  disabled={busy}
                 />
               </Field>
             )}
             {error && <FieldError>{error}</FieldError>}
           </FieldGroup>
           <DialogFooter>
-            <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
+            <Button
+              type="button"
+              variant="ghost"
+              disabled={busy}
+              onClick={() => onOpenChange(false)}
+            >
               Cancel
             </Button>
             <Button type="submit" disabled={busy || !canSubmit}>
@@ -704,6 +730,7 @@ function CreateVaultDialog({
   }, [open])
 
   async function handleSelectPath(): Promise<void> {
+    if (busy || selectingPath) return
     setSelectingPath(true)
     setError(null)
     try {
@@ -721,6 +748,7 @@ function CreateVaultDialog({
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault()
+    if (busy) return
     setBusy(true)
     setError(null)
     try {
@@ -757,6 +785,7 @@ function CreateVaultDialog({
                   }
                   placeholder={defaultVaultPath}
                   required
+                  disabled={busy}
                 />
                 <Button
                   disabled={busy || selectingPath}
@@ -791,7 +820,12 @@ function CreateVaultDialog({
             {error && <FieldError>{error}</FieldError>}
           </FieldGroup>
           <DialogFooter>
-            <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
+            <Button
+              type="button"
+              variant="ghost"
+              disabled={busy}
+              onClick={() => onOpenChange(false)}
+            >
               Cancel
             </Button>
             <Button type="submit" disabled={busy || !canSubmitCreate(formState)}>
@@ -870,8 +904,6 @@ function LockModeFields({
 
 function PasswordStrengthMeter({ password }: { password: string }): React.JSX.Element {
   const strength = scorePasswordStrength(password)
-  const labels = ['Too short', 'Weak', 'Fair', 'Strong']
-  const colors = ['bg-muted', 'bg-destructive', 'bg-ring', 'bg-secondary']
 
   return (
     <div className="flex flex-col gap-1.5">
@@ -880,12 +912,13 @@ function PasswordStrengthMeter({ password }: { password: string }): React.JSX.El
           <div
             key={segment}
             className={
-              'h-1.5 flex-1 rounded-full ' + (strength >= segment ? colors[strength] : 'bg-muted')
+              'h-1.5 flex-1 rounded-full ' +
+              (strength >= segment ? PASSWORD_STRENGTH_COLORS[strength] : 'bg-muted')
             }
           />
         ))}
       </div>
-      <FieldDescription>Password strength: {labels[strength]}</FieldDescription>
+      <FieldDescription>Password strength: {PASSWORD_STRENGTH_LABELS[strength]}</FieldDescription>
     </div>
   )
 }

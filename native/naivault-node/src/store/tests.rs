@@ -58,6 +58,26 @@ fn metadata_with_prompt(prompt: &str) -> String {
     serde_json::json!({ "prompt": prompt }).to_string()
 }
 
+fn cross_type_metadata() -> String {
+    serde_json::json!({
+        "prompt": "same tag",
+        "uc": "same tag",
+        "v4_prompt": {
+            "caption": {
+                "base_caption": "same tag",
+                "char_captions": [{ "char_caption": "same tag" }]
+            }
+        },
+        "v4_negative_prompt": {
+            "caption": {
+                "base_caption": "same tag",
+                "char_captions": [{ "char_caption": "same tag" }]
+            }
+        }
+    })
+    .to_string()
+}
+
 #[test]
 fn schema_marks_created_at_backfill_complete() {
     let conn = Connection::open_in_memory().expect("in-memory db");
@@ -91,7 +111,7 @@ fn creates_open_vault_and_indexes_v2_captions_without_legacy_backcompat() {
         .conn
         .query_row("SELECT COUNT(*) FROM v2_captions", [], |row| row.get(0))
         .expect("count captions");
-    assert_eq!(captions_count, 6);
+    assert_eq!(captions_count, 7);
 
     let links_count: i64 = store
         .conn
@@ -231,7 +251,7 @@ fn migrates_v1_vaults_with_lossy_backfilled_metadata() {
         .expect("clear backcompat target");
 
     assert_eq!(store.schema_version().expect("schema version"), 1);
-    assert_eq!(store.load_captions().expect("legacy captions").len(), 6);
+    assert_eq!(store.load_captions().expect("legacy captions").len(), 7);
     assert!(store.needs_schema_migration().expect("needs migration"));
     assert_eq!(store.migrate_to_v2(Some(1)).expect("migrate"), 2);
     assert_eq!(
@@ -239,7 +259,7 @@ fn migrates_v1_vaults_with_lossy_backfilled_metadata() {
         Some(1)
     );
     assert!(!store.needs_schema_migration().expect("needs migration"));
-    assert_eq!(store.load_captions().expect("v2 captions").len(), 6);
+    assert_eq!(store.load_captions().expect("v2 captions").len(), 7);
 
     let loaded = store
         .load_image_metadata_json("legacy-img")
@@ -289,7 +309,7 @@ fn no_backcompat_migration_discards_legacy_v1_metadata() {
 
     assert_eq!(store.migrate_to_v2(None).expect("migrate"), 2);
     assert_eq!(store.backcompat_target().expect("backcompat target"), None);
-    assert_eq!(store.load_captions().expect("v2 captions").len(), 6);
+    assert_eq!(store.load_captions().expect("v2 captions").len(), 7);
     assert!(
         store
             .load_image_metadata_json("legacy-img")
@@ -597,6 +617,278 @@ fn caption_upsert_reuses_existing_tags() {
         })
         .expect("count links");
 
-    assert_eq!(captions_count, 6);
+    assert_eq!(captions_count, 7);
     assert_eq!(links_count, 14);
+}
+
+#[test]
+fn tag_rebuild_repairs_cross_type_caption_identity_from_metadata() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+    let metadata = cross_type_metadata();
+    store
+        .insert_image(ImageInput {
+            id: Some("img-1"),
+            metadata_comment_json: &metadata,
+            image_type: "png",
+            image_bytes: b"image",
+            thumbnail_bytes: b"thumb",
+            created_at: Some(1),
+        })
+        .expect("insert image");
+
+    // Simulate a vault produced before hash domain separation: only the last
+    // caption type for this token survived in the active index.
+    store
+        .conn
+        .execute("DELETE FROM v2_image_captions", [])
+        .expect("clear links");
+    store
+        .conn
+        .execute("DELETE FROM v2_captions", [])
+        .expect("clear captions");
+    let legacy_hash = store.legacy_caption_lookup_hash("same tag");
+    let encrypted = store.encrypt_string("same tag").expect("encrypt tag");
+    store
+        .conn
+        .execute(
+            "INSERT INTO v2_captions (id, text, type, parent_id, lookup_hash, created_at)
+             VALUES ('legacy-caption', ?1, 'generic', NULL, ?2, 1)",
+            params![encrypted, legacy_hash],
+        )
+        .expect("insert legacy caption");
+    store
+        .conn
+        .execute(
+            "INSERT INTO v2_image_captions (image_id, caption_id, chara_idx)
+             VALUES ('img-1', 'legacy-caption', NULL)",
+            [],
+        )
+        .expect("insert legacy link");
+
+    let batch = store.rebuild_tags_batch(10).expect("rebuild tags");
+    assert!(batch.finalized);
+
+    for caption_type in ["generic", "undesired", "chara", "chara_undesired"] {
+        assert_eq!(
+            store
+                .find_image_ids_by_caption(caption_type, "same tag")
+                .expect("find rebuilt caption"),
+            vec!["img-1"]
+        );
+    }
+    let types = store
+        .load_captions()
+        .expect("load rebuilt captions")
+        .into_iter()
+        .filter(|caption| caption.text == "same tag")
+        .map(|caption| caption.caption_type)
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(types.len(), 4);
+}
+
+#[test]
+fn tag_rebuild_is_batched_cancellable_and_preserves_backcompat_tables() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+    crate::schema::write_backcompat_target(&store.conn, Some(1)).expect("enable backcompat");
+
+    for image_id in ["img-1", "img-2"] {
+        store
+            .insert_image(ImageInput {
+                id: Some(image_id),
+                metadata_comment_json: &metadata_with_prompt("shared tag"),
+                image_type: "png",
+                image_bytes: b"image",
+                thumbnail_bytes: b"thumb",
+                created_at: Some(1),
+            })
+            .expect("insert image");
+    }
+
+    let live_tags_before = store
+        .load_tag_summaries()
+        .expect("load live tags before rebuild")
+        .into_iter()
+        .map(|tag| (tag.text, tag.caption_type, tag.image_count, tag.image_ids))
+        .collect::<Vec<_>>();
+
+    let first_batch = store.rebuild_tags_batch(1).expect("first rebuild batch");
+    assert!(!first_batch.finalized);
+    let live_tags_during = store
+        .load_tag_summaries()
+        .expect("load live tags during rebuild")
+        .into_iter()
+        .map(|tag| (tag.text, tag.caption_type, tag.image_count, tag.image_ids))
+        .collect::<Vec<_>>();
+    assert_eq!(live_tags_during, live_tags_before);
+    assert!(
+        store
+            .insert_image(ImageInput {
+                id: Some("blocked"),
+                metadata_comment_json: &metadata_with_prompt("blocked"),
+                image_type: "png",
+                image_bytes: b"image",
+                thumbnail_bytes: b"thumb",
+                created_at: Some(1),
+            })
+            .is_err()
+    );
+    assert!(store.cancel_tag_rebuild().expect("cancel rebuild"));
+    let live_tags_after_cancel = store
+        .load_tag_summaries()
+        .expect("load live tags after cancellation")
+        .into_iter()
+        .map(|tag| (tag.text, tag.caption_type, tag.image_count, tag.image_ids))
+        .collect::<Vec<_>>();
+    assert_eq!(live_tags_after_cancel, live_tags_before);
+
+    loop {
+        let batch = store.rebuild_tags_batch(1).expect("resume rebuild");
+        if batch.finalized {
+            break;
+        }
+    }
+    let v1_links: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM image_captions", [], |row| row.get(0))
+        .expect("count rebuilt v1 links");
+    let v2_links: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM v2_image_captions", [], |row| {
+            row.get(0)
+        })
+        .expect("count rebuilt v2 links");
+    assert_eq!(v1_links, 2);
+    assert_eq!(v2_links, 2);
+}
+
+#[test]
+fn tag_rebuild_finalizes_an_empty_vault() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+
+    let batch = store.rebuild_tags_batch(50).expect("rebuild empty vault");
+    assert!(batch.finalized);
+    assert_eq!(batch.total, 0);
+    assert_eq!(batch.processed, 0);
+    assert_eq!(batch.remaining, 0);
+    assert!(
+        store
+            .load_tag_summaries()
+            .expect("load empty tags")
+            .is_empty()
+    );
+}
+
+#[test]
+fn filtered_summary_page_applies_sql_eligible_filters_and_paging() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+    let category_a = store.add_category("a").expect("add category a");
+    let category_b = store.add_category("b").expect("add category b");
+
+    for (image_id, caption, created_at) in [
+        ("img-old", "alpha", 10),
+        ("img-middle", "beta", 20),
+        ("img-new", "gamma", 30),
+    ] {
+        store
+            .insert_image(ImageInput {
+                id: Some(image_id),
+                metadata_comment_json: &metadata_with_prompt(caption),
+                image_type: "png",
+                image_bytes: b"image",
+                thumbnail_bytes: b"thumb",
+                created_at: Some(created_at),
+            })
+            .expect("insert image");
+    }
+    store
+        .assign_image_to_category("img-old", &category_a)
+        .expect("assign old");
+    store
+        .assign_image_to_category("img-middle", &category_a)
+        .expect("assign middle a");
+    store
+        .assign_image_to_category("img-middle", &category_b)
+        .expect("assign middle b");
+
+    let recent = store
+        .load_filtered_thumbnail_summary(
+            &ThumbnailSummaryFilter {
+                min_created_at: Some(20),
+                sort: ThumbnailSummarySort::Newest,
+                category_mode: ThumbnailSummaryCategoryMode::Any,
+                category_ids: Vec::new(),
+                caption_type: None,
+                caption_text: None,
+            },
+            1,
+            0,
+            None,
+        )
+        .expect("load recent page");
+    assert_eq!(recent.total, 2);
+    assert_eq!(recent.items[0].id, "img-new");
+    assert_eq!(recent.next_offset, Some(1));
+
+    let selected_all = store
+        .load_filtered_thumbnail_summary(
+            &ThumbnailSummaryFilter {
+                min_created_at: None,
+                sort: ThumbnailSummarySort::Oldest,
+                category_mode: ThumbnailSummaryCategoryMode::SelectedAll,
+                category_ids: vec![category_a.clone(), category_b.clone()],
+                caption_type: None,
+                caption_text: None,
+            },
+            10,
+            0,
+            None,
+        )
+        .expect("load selected-all page");
+    assert_eq!(selected_all.total, 1);
+    assert_eq!(selected_all.items[0].id, "img-middle");
+
+    let exact_caption = store
+        .load_filtered_thumbnail_summary(
+            &ThumbnailSummaryFilter {
+                min_created_at: None,
+                sort: ThumbnailSummarySort::Newest,
+                category_mode: ThumbnailSummaryCategoryMode::Any,
+                category_ids: Vec::new(),
+                caption_type: Some("generic".to_string()),
+                caption_text: Some("alpha".to_string()),
+            },
+            10,
+            0,
+            Some(&category_a),
+        )
+        .expect("load exact caption page");
+    assert_eq!(exact_caption.total, 1);
+    assert_eq!(exact_caption.items[0].id, "img-old");
+}
+
+#[test]
+fn schema_indexes_caption_links_by_caption_id_for_filtered_lookup() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    crate::schema::initialize_schema(&conn).expect("initialize schema");
+    for (table, expected_index) in [
+        ("image_captions", "idx_image_captions_caption_id_image_id"),
+        (
+            "v2_image_captions",
+            "idx_v2_image_captions_caption_id_image_id",
+        ),
+    ] {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA index_list({table})"))
+            .expect("prepare index list");
+        let indexes = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("query index list")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("read index names");
+        assert!(indexes.iter().any(|index| index == expected_index));
+    }
 }

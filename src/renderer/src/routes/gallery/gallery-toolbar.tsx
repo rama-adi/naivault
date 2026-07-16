@@ -66,7 +66,7 @@ export function ThumbnailHydrationStatus({
   totalCount: number | null
 }): React.JSX.Element {
   return (
-    <p className="text-xs text-muted-foreground">
+    <p className="text-xs text-muted-foreground" role="status" aria-live="polite">
       Loading thumbnails: {loadedCount}
       {typeof totalCount === 'number' ? ` of ${totalCount}` : ''} loaded
     </p>
@@ -598,6 +598,7 @@ function ActiveFilterBadges({
   privacyMode?: boolean
 }): React.JSX.Element | null {
   const badges: ActiveFilter[] = []
+  const categoryTitles = new Map(categories.map((category) => [category.id, category.title]))
   if (search.trim()) {
     badges.push({ key: 'search', label: `Search: ${search.trim()}`, onRemove: onClearSearch })
   }
@@ -623,7 +624,7 @@ function ActiveFilterBadges({
     })
   }
   for (const categoryId of filters.categoryIds) {
-    const title = categories.find((category) => category.id === categoryId)?.title ?? categoryId
+    const title = categoryTitles.get(categoryId) ?? categoryId
     badges.push({
       key: `cat:${categoryId}`,
       label: title,

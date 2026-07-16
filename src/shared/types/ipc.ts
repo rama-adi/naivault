@@ -3,6 +3,8 @@ export const naivaultIpcChannels = {
   openVault: 'naivault:vault:open',
   migrateVaultSchema: 'naivault:vault:migrate-schema',
   migrateVaultSchemaProgress: 'naivault:vault:migrate-schema:progress',
+  rebuildTags: 'naivault:tags:rebuild',
+  rebuildTagsProgress: 'naivault:tags:rebuild:progress',
   closeVault: 'naivault:vault:close',
   getSession: 'naivault:session:get',
   loadThumbnailPage: 'naivault:thumbnails:page',

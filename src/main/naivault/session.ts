@@ -19,6 +19,9 @@ import type {
   MigrationProgressEvent,
   NovelAIMetadata,
   OpenVaultRequest,
+  RebuildTagsRequest,
+  RebuildTagsResponse,
+  TagRebuildProgressEvent,
   TagSummary,
   AddCategoryRequest,
   AddCategoryResponse,
@@ -72,6 +75,14 @@ export class NaiVaultSessionService {
       needsMigration: false
     }
     return response
+  }
+
+  async rebuildTags(
+    request: RebuildTagsRequest,
+    onProgress?: (event: TagRebuildProgressEvent) => void
+  ): Promise<RebuildTagsResponse> {
+    this.requireActiveSession(request.sessionId)
+    return this.backend.rebuildTags(request, onProgress)
   }
 
   getSession(): VaultSession | null {

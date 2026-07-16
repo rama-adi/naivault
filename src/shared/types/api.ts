@@ -55,6 +55,11 @@ import type {
   MigrationProgressEvent
 } from './migration'
 import type { NovelAIMetadata } from './novelai'
+import type {
+  RebuildTagsRequest,
+  RebuildTagsResponse,
+  TagRebuildProgressEvent
+} from './tag-rebuild'
 
 export interface NaiVaultApi {
   createVault(request: CreateVaultRequest): Promise<VaultSession>
@@ -63,6 +68,8 @@ export interface NaiVaultApi {
   getSession(): Promise<VaultSession | null>
   migrateVaultSchema(request: MigrateVaultSchemaRequest): Promise<MigrateVaultSchemaResponse>
   onMigrationProgress(listener: (event: MigrationProgressEvent) => void): () => void
+  rebuildTags(request: RebuildTagsRequest): Promise<RebuildTagsResponse>
+  onTagRebuildProgress(listener: (event: TagRebuildProgressEvent) => void): () => void
   loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage>
   loadCaptions(sessionId: string): Promise<Caption[]>
   loadTagSummaries(sessionId: string): Promise<TagSummary[]>

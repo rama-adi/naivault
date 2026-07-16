@@ -56,8 +56,26 @@ pub struct NativeThumbnailSummaryPage {
 }
 
 #[napi(object)]
+pub struct NativeThumbnailFilter {
+    pub min_created_at: Option<i64>,
+    pub sort: Option<String>,
+    pub category_mode: Option<String>,
+    pub category_ids: Option<Vec<String>>,
+    pub caption_type: Option<String>,
+    pub caption_text: Option<String>,
+}
+
+#[napi(object)]
 pub struct NativeMigrationBatch {
     pub schema_version: u32,
+    pub processed: u32,
+    pub remaining: u32,
+    pub total: u32,
+    pub finalized: bool,
+}
+
+#[napi(object)]
+pub struct NativeTagRebuildBatch {
     pub processed: u32,
     pub remaining: u32,
     pub total: u32,
@@ -68,6 +86,17 @@ impl From<MigrationBatch> for NativeMigrationBatch {
     fn from(batch: MigrationBatch) -> Self {
         Self {
             schema_version: batch.schema_version,
+            processed: batch.processed,
+            remaining: batch.remaining,
+            total: batch.total,
+            finalized: batch.finalized,
+        }
+    }
+}
+
+impl From<TagRebuildBatch> for NativeTagRebuildBatch {
+    fn from(batch: TagRebuildBatch) -> Self {
+        Self {
             processed: batch.processed,
             remaining: batch.remaining,
             total: batch.total,

@@ -22,6 +22,9 @@ import type {
   MigrationProgressEvent,
   NovelAIMetadata,
   OpenVaultRequest,
+  RebuildTagsRequest,
+  RebuildTagsResponse,
+  TagRebuildProgressEvent,
   TagSummary,
   ThumbnailPage,
   ThumbnailPageRequest,
@@ -36,6 +39,10 @@ export interface VaultBackend {
     request: MigrateVaultSchemaRequest,
     onProgress?: (event: MigrationProgressEvent) => void
   ): Promise<MigrateVaultSchemaResponse>
+  rebuildTags(
+    request: RebuildTagsRequest,
+    onProgress?: (event: TagRebuildProgressEvent) => void
+  ): Promise<RebuildTagsResponse>
   loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage>
   loadCaptions(sessionId: string): Promise<Caption[]>
   loadTagSummaries(sessionId: string): Promise<TagSummary[]>
@@ -57,8 +64,15 @@ export interface NativeVaultStore {
   backcompatTarget(): number | null
   migrateToV2(backcompatTarget?: number | null): number
   migrateToV2Batch(backcompatTarget: number | null | undefined, limit: number): NativeMigrationBatch
+  rebuildTagIndexBatch(limit: number): NativeTagRebuildBatch
   loadThumbnailPage(limit: number, offset: number, categoryId?: string): NativeThumbnailPage
   loadThumbnailSummaryPage(
+    limit: number,
+    offset: number,
+    categoryId?: string
+  ): NativeThumbnailSummaryPage
+  loadFilteredThumbnailSummaryPage(
+    filter: NativeFilteredThumbnailSummaryFilter,
     limit: number,
     offset: number,
     categoryId?: string
@@ -143,8 +157,24 @@ export interface NativeThumbnailSummaryPage {
   nextOffset?: number
 }
 
+export interface NativeFilteredThumbnailSummaryFilter {
+  minCreatedAt?: number
+  sort: 'newest' | 'oldest'
+  categoryMode: 'any' | 'categorized' | 'uncategorized' | 'selected_any' | 'selected_all'
+  categoryIds: string[]
+  captionType?: string
+  captionText?: string
+}
+
 export interface NativeMigrationBatch {
   schemaVersion: number
+  processed: number
+  remaining: number
+  total: number
+  finalized: boolean
+}
+
+export interface NativeTagRebuildBatch {
   processed: number
   remaining: number
   total: number
@@ -164,6 +194,17 @@ export interface WorkerMigrationRequest {
   batchSize: number
   nativeModuleCandidates: string[]
 }
+
+export interface WorkerTagRebuildRequest {
+  vaultPath: string
+  password?: string
+  batchSize: number
+  nativeModuleCandidates: string[]
+}
+
+export type WorkerTagRebuildProgressMessage =
+  | { kind: 'opened' }
+  | ({ kind: 'batch' } & NativeTagRebuildBatch)
 
 export interface NativeFullImage {
   imageId: string

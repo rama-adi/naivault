@@ -69,6 +69,9 @@ export function BulkIngestPage(): React.JSX.Element {
   const [dragActive, setDragActive] = useState(false)
   const abortRef = useRef<AbortController | null>(null)
   const folderRef = useRef<BulkIngestFolder | null>(null)
+  const folderOperationRef = useRef(false)
+  const resetOperationRef = useRef(false)
+  const singleOperationRef = useRef(false)
 
   useEffect(() => {
     folderRef.current = folder
@@ -85,6 +88,8 @@ export function BulkIngestPage(): React.JSX.Element {
   )
 
   const createFolder = useCallback(async (): Promise<void> => {
+    if (folderOperationRef.current) return
+    folderOperationRef.current = true
     setPhase('preparing')
     setFolderError(null)
     try {
@@ -97,6 +102,8 @@ export function BulkIngestPage(): React.JSX.Element {
     } catch (error) {
       setFolderError(errorMessage(error))
       setPhase('folder_error')
+    } finally {
+      folderOperationRef.current = false
     }
   }, [])
 
@@ -110,7 +117,8 @@ export function BulkIngestPage(): React.JSX.Element {
   }, [])
 
   const scanFolder = useCallback(async (): Promise<void> => {
-    if (!folder) return
+    if (!folder || folderOperationRef.current || phase !== 'ready') return
+    folderOperationRef.current = true
     setPhase('scanning')
     try {
       const response = await window.naivault.scanBulkIngestFolder({ folderPath: folder.folderPath })
@@ -121,11 +129,15 @@ export function BulkIngestPage(): React.JSX.Element {
     } catch (error) {
       toast.error(errorMessage(error))
       setPhase('ready')
+    } finally {
+      folderOperationRef.current = false
     }
-  }, [folder])
+  }, [folder, phase])
 
   const resetFolder = useCallback(async (): Promise<void> => {
-    if (!folder) return
+    if (!folder || phase !== 'ready' || resetOperationRef.current) return
+    resetOperationRef.current = true
+    setPhase('preparing')
     try {
       await window.naivault.cleanupBulkIngestFolder({ folderPath: folder.folderPath })
       setFolder(null)
@@ -135,11 +147,15 @@ export function BulkIngestPage(): React.JSX.Element {
       toast.success('Temp folder reset.')
     } catch (error) {
       toast.error(errorMessage(error))
+      setPhase('ready')
+    } finally {
+      resetOperationRef.current = false
     }
-  }, [createFolder, folder])
+  }, [createFolder, folder, phase])
 
   const selectSingleImage = useCallback(async (): Promise<void> => {
-    if (!session) return
+    if (!session || singleOperationRef.current || phase === 'ingesting') return
+    singleOperationRef.current = true
     setSingleBusy(true)
     try {
       const selection = await window.naivault.selectImportFile()
@@ -154,11 +170,13 @@ export function BulkIngestPage(): React.JSX.Element {
       toast.error(errorMessage(error))
     } finally {
       setSingleBusy(false)
+      singleOperationRef.current = false
     }
-  }, [session])
+  }, [phase, session])
 
   const importSingleImage = useCallback(async (): Promise<void> => {
-    if (!session || !singlePreview?.canImport) return
+    if (!session || !singlePreview?.canImport || singleOperationRef.current) return
+    singleOperationRef.current = true
     setSingleBusy(true)
     try {
       await window.naivault.importImageFile({
@@ -175,11 +193,12 @@ export function BulkIngestPage(): React.JSX.Element {
       toast.error(errorMessage(error))
     } finally {
       setSingleBusy(false)
+      singleOperationRef.current = false
     }
   }, [reloadCategories, session, singlePreview])
 
   const ingestBulk = useCallback(async (): Promise<void> => {
-    if (!session || validRows.length === 0) return
+    if (!session || validRows.length === 0 || abortRef.current) return
     const controller = new AbortController()
     abortRef.current = controller
     setPhase('ingesting')
@@ -330,7 +349,7 @@ export function BulkIngestPage(): React.JSX.Element {
             variant="ghost"
             size="sm"
             onClick={() => void selectSingleImage()}
-            disabled={singleBusy || !session}
+            disabled={singleBusy || !session || phase === 'ingesting' || phase === 'preparing'}
           >
             {singleBusy ? (
               <Loader2Icon className="animate-spin" data-icon="inline-start" />
@@ -348,7 +367,7 @@ export function BulkIngestPage(): React.JSX.Element {
                   folder &&
                   void window.naivault.openBulkIngestFolder({ folderPath: folder.folderPath })
                 }
-                disabled={!folder}
+                disabled={!folder || phase === 'ingesting' || phase === 'preparing'}
                 aria-label="Open temp folder"
               >
                 <FolderOpenIcon />
@@ -394,7 +413,7 @@ export function BulkIngestPage(): React.JSX.Element {
                   onClick={() =>
                     setSelectedCategoryIds(new Set(categories.map((category) => category.id)))
                   }
-                  disabled={categories.length === 0}
+                  disabled={categories.length === 0 || phase === 'ingesting'}
                 >
                   All
                 </Button>
@@ -402,7 +421,7 @@ export function BulkIngestPage(): React.JSX.Element {
                   variant="ghost"
                   size="sm"
                   onClick={() => setSelectedCategoryIds(new Set())}
-                  disabled={selectedCategoryIds.size === 0}
+                  disabled={selectedCategoryIds.size === 0 || phase === 'ingesting'}
                 >
                   Clear
                 </Button>
@@ -418,6 +437,7 @@ export function BulkIngestPage(): React.JSX.Element {
                     <SidebarMenuItem key={category.id}>
                       <SidebarMenuButton
                         isActive={selectedCategoryIds.has(category.id)}
+                        disabled={phase === 'ingesting'}
                         onClick={() => toggleSingleCategory(category.id)}
                       >
                         <span className="min-w-0 truncate">{category.title}</span>
@@ -440,7 +460,7 @@ export function BulkIngestPage(): React.JSX.Element {
                         variant="outline"
                         size="sm"
                         onClick={() => void scanFolder()}
-                        disabled={!folder || phase === 'scanning' || phase === 'ingesting'}
+                        disabled={!folder || phase !== 'ready'}
                         aria-label="Scan folder"
                       >
                         {phase === 'scanning' ? (
@@ -456,7 +476,7 @@ export function BulkIngestPage(): React.JSX.Element {
                   <Button
                     size="sm"
                     onClick={() => setConfirmIngestOpen(true)}
-                    disabled={validRows.length === 0 || phase === 'ingesting' || !session}
+                    disabled={validRows.length === 0 || phase !== 'ready' || !session}
                   >
                     <UploadIcon data-icon="inline-start" />
                     Ingest valid
@@ -467,7 +487,7 @@ export function BulkIngestPage(): React.JSX.Element {
                         variant="outline"
                         size="icon"
                         onClick={() => setConfirmResetOpen(true)}
-                        disabled={!folder || phase === 'ingesting'}
+                        disabled={!folder || phase !== 'ready'}
                         aria-label="Reset temp folder"
                       >
                         <RotateCcwIcon />
@@ -493,6 +513,7 @@ export function BulkIngestPage(): React.JSX.Element {
                           variant="ghost"
                           className="size-6 shrink-0"
                           onClick={copyUploadPath}
+                          disabled={phase !== 'ready'}
                           aria-label="Copy upload path"
                         >
                           <ClipboardCopyIcon className="size-3.5" />
@@ -508,9 +529,10 @@ export function BulkIngestPage(): React.JSX.Element {
             </CardHeader>
             <CardContent className="flex flex-col gap-3">
               {phase === 'ingesting' && (
-                <div className="flex flex-col gap-2">
+                <div className="flex flex-col gap-2" role="status" aria-live="polite">
                   <Progress
                     value={progress.total ? (progress.current / progress.total) * 100 : 0}
+                    aria-label="Bulk import progress"
                   />
                   <div className="flex min-w-0 items-center justify-between gap-3 text-xs text-muted-foreground">
                     <span className="min-w-0 truncate" title={progress.fileName ?? undefined}>
@@ -576,8 +598,9 @@ export function BulkIngestPage(): React.JSX.Element {
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogCancel disabled={phase === 'ingesting'}>Cancel</AlertDialogCancel>
             <AlertDialogAction
+              disabled={phase === 'ingesting'}
               onClick={(event) => {
                 event.preventDefault()
                 setConfirmIngestOpen(false)

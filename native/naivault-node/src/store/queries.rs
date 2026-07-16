@@ -1,4 +1,5 @@
 use super::*;
+use rusqlite::types::Value;
 
 impl VaultStore {
     pub(super) fn count_images(&self) -> Result<i64, StoreError> {
@@ -105,6 +106,156 @@ impl VaultStore {
         }
     }
 
+    pub fn load_filtered_thumbnail_summary(
+        &self,
+        filter: &ThumbnailSummaryFilter,
+        limit: usize,
+        offset: usize,
+        category_id: Option<&str>,
+    ) -> Result<ThumbnailSummaryPage, StoreError> {
+        let limit = limit.clamp(1, MAX_THUMBNAIL_PAGE_SIZE);
+        let (where_sql, values) = self.filtered_thumbnail_where_clause(filter, category_id)?;
+        let count_sql = format!("SELECT COUNT(*) FROM images i WHERE {where_sql}");
+        let total_i64: i64 =
+            self.conn
+                .query_row(&count_sql, params_from_iter(values.iter()), |row| {
+                    row.get(0)
+                })?;
+        let total = total_i64.max(0) as usize;
+
+        let order = match filter.sort {
+            ThumbnailSummarySort::Newest => "i.created_at DESC, i.id DESC",
+            // Array#sort in the previous implementation is stable, so image
+            // IDs remain in the original newest-page order when timestamps tie.
+            ThumbnailSummarySort::Oldest => "i.created_at ASC, i.id DESC",
+        };
+        let sql = format!(
+            "SELECT i.id, i.created_at
+             FROM images i
+             WHERE {where_sql}
+             ORDER BY {order}
+             LIMIT ? OFFSET ?"
+        );
+        let mut page_values = values;
+        page_values.push(Value::Integer(limit as i64));
+        page_values.push(Value::Integer(offset as i64));
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(page_values.iter()), |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        let mut rows_out = Vec::with_capacity(limit);
+        for row in rows {
+            rows_out.push(row?);
+        }
+        self.build_thumbnail_summary_page(rows_out, total, offset)
+    }
+
+    fn filtered_thumbnail_where_clause(
+        &self,
+        filter: &ThumbnailSummaryFilter,
+        category_id: Option<&str>,
+    ) -> Result<(String, Vec<Value>), StoreError> {
+        if filter.caption_type.is_some() != filter.caption_text.is_some() {
+            return Err(StoreError::InvalidMetadata(
+                "caption type and text must be provided together",
+            ));
+        }
+
+        let mut clauses = Vec::new();
+        let mut values = Vec::new();
+        if let Some(min_created_at) = filter.min_created_at {
+            clauses.push("i.created_at >= ?".to_string());
+            values.push(Value::Integer(min_created_at));
+        }
+
+        match filter.category_mode {
+            ThumbnailSummaryCategoryMode::Any => {}
+            ThumbnailSummaryCategoryMode::Categorized => clauses.push(
+                "EXISTS (SELECT 1 FROM category_images ci WHERE ci.image_id = i.id)".to_string(),
+            ),
+            ThumbnailSummaryCategoryMode::Uncategorized => clauses.push(
+                "NOT EXISTS (SELECT 1 FROM category_images ci WHERE ci.image_id = i.id)"
+                    .to_string(),
+            ),
+            ThumbnailSummaryCategoryMode::SelectedAny => {
+                if filter.category_ids.is_empty() {
+                    clauses.push("0".to_string());
+                } else {
+                    let placeholders = std::iter::repeat_n("?", filter.category_ids.len())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    clauses.push(format!(
+                        "EXISTS (
+                            SELECT 1 FROM category_images ci
+                            WHERE ci.image_id = i.id AND ci.category_id IN ({placeholders})
+                        )"
+                    ));
+                    values.extend(filter.category_ids.iter().cloned().map(Value::Text));
+                }
+            }
+            ThumbnailSummaryCategoryMode::SelectedAll => {
+                if filter.category_ids.is_empty() {
+                    clauses.push("0".to_string());
+                } else {
+                    let placeholders = std::iter::repeat_n("?", filter.category_ids.len())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    clauses.push(format!(
+                        "(
+                            SELECT COUNT(DISTINCT ci.category_id)
+                            FROM category_images ci
+                            WHERE ci.image_id = i.id AND ci.category_id IN ({placeholders})
+                        ) = ?"
+                    ));
+                    values.extend(filter.category_ids.iter().cloned().map(Value::Text));
+                    values.push(Value::Integer(filter.category_ids.len() as i64));
+                }
+            }
+        }
+
+        if let Some(category_id) = category_id {
+            clauses.push(
+                "EXISTS (
+                    SELECT 1 FROM category_images ci
+                    WHERE ci.image_id = i.id AND ci.category_id = ?
+                )"
+                .to_string(),
+            );
+            values.push(Value::Text(category_id.to_owned()));
+        }
+
+        if let (Some(caption_type), Some(caption_text)) = (
+            filter.caption_type.as_deref(),
+            filter.caption_text.as_deref(),
+        ) {
+            let (captions_table, image_captions_table) = self.caption_read_tables()?;
+            let lookup = self.caption_lookup_hash(caption_text, caption_type);
+            let legacy_lookup = self.legacy_caption_lookup_hash(caption_text);
+            clauses.push(format!(
+                "EXISTS (
+                    SELECT 1
+                    FROM {image_captions_table} ic
+                    INNER JOIN {captions_table} c ON c.id = ic.caption_id
+                    WHERE ic.image_id = i.id
+                      AND c.type = ?
+                      AND c.lookup_hash IN (?, ?)
+                )"
+            ));
+            values.push(Value::Text(caption_type.to_owned()));
+            values.push(Value::Blob(lookup));
+            values.push(Value::Blob(legacy_lookup));
+        }
+
+        Ok((
+            if clauses.is_empty() {
+                "1".to_string()
+            } else {
+                clauses.join(" AND ")
+            },
+            values,
+        ))
+    }
+
     pub(super) fn load_all_thumbnail_summary(
         &self,
         limit: usize,
@@ -177,16 +328,17 @@ impl VaultStore {
         caption_type: &str,
         normalized_text: &str,
     ) -> Result<Vec<String>, StoreError> {
-        let lookup = self.caption_lookup_hash(normalized_text);
+        let lookup = self.caption_lookup_hash(normalized_text, caption_type);
+        let legacy_lookup = self.legacy_caption_lookup_hash(normalized_text);
         let (captions_table, image_captions_table) = self.caption_read_tables()?;
         let sql = format!(
             "SELECT DISTINCT ic.image_id
              FROM {image_captions_table} ic
              INNER JOIN {captions_table} c ON c.id = ic.caption_id
-             WHERE c.lookup_hash = ?1 AND c.type = ?2"
+             WHERE c.lookup_hash IN (?1, ?2) AND c.type = ?3"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let mut rows = stmt.query(params![lookup, caption_type])?;
+        let mut rows = stmt.query(params![lookup, legacy_lookup, caption_type])?;
         let mut ids = Vec::new();
         while let Some(row) = rows.next()? {
             ids.push(row.get(0)?);

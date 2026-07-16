@@ -40,6 +40,8 @@ import type {
   SelectVaultPathResponse,
   NovelAIMetadata,
   OpenVaultRequest,
+  RebuildTagsRequest,
+  RebuildTagsResponse,
   TagSummary,
   ThumbnailPage,
   ThumbnailPageRequest,
@@ -94,6 +96,15 @@ export function registerNaiVaultIpcHandlers(
           }),
         [request]
       )
+  )
+  ipcMain.handle(naivaultIpcChannels.rebuildTags, (event, request: RebuildTagsRequest) =>
+    asResult<[RebuildTagsRequest], RebuildTagsResponse>(
+      (rebuildRequest) =>
+        service.rebuildTags(rebuildRequest, (progress) => {
+          event.sender.send(naivaultIpcChannels.rebuildTagsProgress, progress)
+        }),
+      [request]
+    )
   )
   ipcMain.handle(naivaultIpcChannels.loadThumbnailPage, (_event, request: ThumbnailPageRequest) =>
     asResult<[ThumbnailPageRequest], ThumbnailPage>(service.loadThumbnailPage.bind(service), [

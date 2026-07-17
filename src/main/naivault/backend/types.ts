@@ -77,7 +77,8 @@ export interface NativeVaultStore {
   compressVaultBatch(
     algorithm: CompressionAlgorithm,
     originalVaultSize: number,
-    limit: number
+    maxRows: number,
+    queueByteBudget: number
   ): NativeCompressionBatch
   migrateToV2(backcompatTarget?: number | null): number
   migrateToV2Batch(backcompatTarget: number | null | undefined, limit: number): NativeMigrationBatch
@@ -210,6 +211,8 @@ export interface NativeCompressionBatch {
   remaining: number
   total: number
   finalized: boolean
+  queuedItems: number
+  queuedBytes: number
 }
 
 export interface WorkerCompressionBatch extends NativeCompressionBatch {
@@ -230,7 +233,7 @@ export interface WorkerCompressionRequest {
   password?: string
   algorithm: CompressionAlgorithm
   originalVaultSize: number
-  batchSize: number
+  maxQueueRows: number
   nativeModuleCandidates: string[]
 }
 
@@ -242,6 +245,8 @@ export type WorkerCompressionProgressMessage =
       remaining: number
       total: number
       finalBatch: boolean
+      queueByteBudget: number
+      availableMemoryBytes: number
     }
   | ({ kind: 'batch' } & WorkerCompressionBatch)
 

@@ -167,10 +167,11 @@ const FULL_IMAGE_URGENT_WINDOW_MS = 1000
 const FAST_MIGRATION_BATCH_SIZE = 2048
 const SAFE_MIGRATION_BATCH_SIZE = 256
 const TAG_REBUILD_BATCH_SIZE = 2048
-// Native compression runs at most four conversions concurrently. Keeping the
-// SQLite batch at that same bound avoids retaining another queue of large image
-// and thumbnail blobs while zstd-max workers hold their own input and output.
-const COMPRESSION_BATCH_SIZE = 4
+// Queue rows are compressed in smaller native worker chunks, so a larger input
+// queue can keep those workers fed without retaining converted output for every
+// queued row at once. The byte budget is sampled from free memory before every
+// queue fill; this row cap prevents tiny thumbnails from creating huge queries.
+const COMPRESSION_MAX_QUEUE_ROWS = 256
 
 export function loadNativeModule(): NativeModule {
   return loadNativeModuleFromDisk<NativeModule>()
@@ -336,6 +337,31 @@ function tagRebuildWorkerSource(): string {
 function compressionWorkerSource(): string {
   return `
     const { parentPort, workerData } = require('node:worker_threads')
+    const { freemem, totalmem } = require('node:os')
+
+    const MIB = 1024 * 1024
+    const MIN_QUEUE_BYTES = 16 * MIB
+    const MAX_QUEUE_BYTES = 512 * MIB
+    const MEMORY_RESERVE_BYTES = 512 * MIB
+
+    function currentQueueByteBudget() {
+      const availableMemoryBytes = freemem()
+      const totalMemoryBytes = totalmem()
+      const reserveBytes = Math.max(MEMORY_RESERVE_BYTES, totalMemoryBytes * 0.1)
+      const usableBytes = Math.max(0, availableMemoryBytes - reserveBytes)
+      const peakMemoryFactor = workerData.algorithm === 'zstd-max' ? 4 : workerData.algorithm === 'zstd' ? 3 : 2
+      let queueByteBudget = (usableBytes * 0.4) / peakMemoryFactor
+      const processPressure = process.memoryUsage().rss / Math.max(1, totalMemoryBytes)
+      if (processPressure > 0.65) queueByteBudget = MIN_QUEUE_BYTES
+      else if (processPressure > 0.5) queueByteBudget *= 0.5
+      return {
+        availableMemoryBytes,
+        queueByteBudget: Math.max(
+          MIN_QUEUE_BYTES,
+          Math.min(MAX_QUEUE_BYTES, Math.floor(queueByteBudget))
+        )
+      }
+    }
 
     function loadNativeModule(candidates) {
       const errors = []
@@ -356,23 +382,29 @@ function compressionWorkerSource(): string {
     try {
       let lastBatch
       do {
+        const { availableMemoryBytes, queueByteBudget } = currentQueueByteBudget()
         parentPort.postMessage({
           kind: 'batch_started',
           processed: lastBatch ? lastBatch.processed : 0,
           remaining: lastBatch ? lastBatch.remaining : 0,
           total: lastBatch ? lastBatch.total : 0,
-          finalBatch: Boolean(lastBatch && lastBatch.remaining <= workerData.batchSize)
+          finalBatch: Boolean(lastBatch && lastBatch.remaining <= lastBatch.queuedItems),
+          queueByteBudget,
+          availableMemoryBytes
         })
         const batch = store.compressVaultBatch(
           workerData.algorithm,
           workerData.originalVaultSize,
-          workerData.batchSize
+          workerData.maxQueueRows,
+          queueByteBudget
         )
         const config = store.compressionConfig()
         lastBatch = {
           ...batch,
           ...config,
-          originalVaultSize: config.originalVaultSize || workerData.originalVaultSize
+          originalVaultSize: config.originalVaultSize || workerData.originalVaultSize,
+          queueByteBudget,
+          availableMemoryBytes
         }
         parentPort.postMessage({ kind: 'batch', ...lastBatch })
       } while (!lastBatch.finalized)
@@ -572,7 +604,7 @@ export class NativeVaultBackend implements VaultBackend {
             password: lockMode === 'password' ? this.password : undefined,
             algorithm: request.algorithm,
             originalVaultSize,
-            batchSize: COMPRESSION_BATCH_SIZE,
+            maxQueueRows: COMPRESSION_MAX_QUEUE_ROWS,
             nativeModuleCandidates: nativeModuleCandidates()
           },
           (message) => {
@@ -582,11 +614,22 @@ export class NativeVaultBackend implements VaultBackend {
               return
             }
             if (message.kind === 'batch_started') {
+              if (latest) {
+                latest = {
+                  ...latest,
+                  queueByteBudget: message.queueByteBudget,
+                  availableMemoryBytes: message.availableMemoryBytes
+                }
+              }
+              const queueBudgetMiB = Math.max(
+                1,
+                Math.round(message.queueByteBudget / (1024 * 1024))
+              )
               const detail = message.finalBatch
-                ? 'Compressing the final image batch, then compacting the SQLite file'
+                ? `Filling the final compression queue (up to ${queueBudgetMiB.toLocaleString()} MB), then compacting SQLite`
                 : message.total > 0
-                  ? `Compressing the next images after ${message.processed.toLocaleString()} of ${message.total.toLocaleString()}`
-                  : 'Compressing the first image batch; SQLite compaction follows the final batch'
+                  ? `Filling the next compression queue (up to ${queueBudgetMiB.toLocaleString()} MB) after ${message.processed.toLocaleString()} of ${message.total.toLocaleString()} images`
+                  : `Filling the first compression queue using up to ${queueBudgetMiB.toLocaleString()} MB of currently available memory`
               updateHeartbeat(message.finalBatch ? 'finalizing' : 'compressing', detail)
               if (latest) emit(latest, 'running', heartbeatPhase, heartbeatDetail)
               return
@@ -595,7 +638,7 @@ export class NativeVaultBackend implements VaultBackend {
             latest = { ...message, currentVaultSize: before.size }
             const detail = message.finalized
               ? 'SQLite compaction complete; checking the vault size'
-              : `Processed ${message.processed.toLocaleString()} of ${message.total.toLocaleString()} images`
+              : `Compressed a queue of ${message.queuedItems.toLocaleString()} images (${formatMemoryBytes(message.queuedBytes)}); processed ${message.processed.toLocaleString()} of ${message.total.toLocaleString()}`
             updateHeartbeat(message.finalized ? 'reopening' : 'compressing', detail)
             emit(latest, 'running', heartbeatPhase, heartbeatDetail)
           }
@@ -1303,6 +1346,11 @@ export class NativeVaultBackend implements VaultBackend {
     }
     return items
   }
+}
+
+function formatMemoryBytes(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${Math.max(0, Math.round(bytes / 1024)).toLocaleString()} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} MB`
 }
 
 function delay(ms: number): Promise<void> {

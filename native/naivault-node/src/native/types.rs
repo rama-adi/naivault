@@ -96,6 +96,8 @@ pub struct NativeCompressionBatch {
     pub remaining: u32,
     pub total: u32,
     pub finalized: bool,
+    pub queued_items: u32,
+    pub queued_bytes: i64,
 }
 
 impl From<CompressionConfig> for NativeCompressionConfig {
@@ -116,6 +118,8 @@ impl From<CompressionBatch> for NativeCompressionBatch {
             remaining: batch.remaining,
             total: batch.total,
             finalized: batch.finalized,
+            queued_items: batch.queued_items,
+            queued_bytes: batch.queued_bytes,
         }
     }
 }

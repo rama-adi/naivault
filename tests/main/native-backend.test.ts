@@ -546,7 +546,6 @@ describe('NativeVaultBackend temp vault slice', () => {
     const result = await rewrite
 
     expect(timerFiredWhilePending).toBe(true)
-    expect(progress).toContain(4)
     expect(progress).toContain(40)
     expect(result).toMatchObject({
       algorithm: 'zstd',
@@ -554,8 +553,11 @@ describe('NativeVaultBackend temp vault slice', () => {
       remaining: 0,
       total: 40,
       finalized: true,
+      queuedItems: 40,
       originalVaultSize: before.currentVaultSize
     })
+    expect(result.queuedBytes).toBeGreaterThan(0)
+    expect(result.queueByteBudget).toBeGreaterThanOrEqual(result.queuedBytes ?? 0)
     expect(result.currentVaultSize).toBeLessThan(result.originalVaultSize)
     await expect(
       backend.loadFullImage({ sessionId: session.id, imageId: 'compress-0' })

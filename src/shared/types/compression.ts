@@ -25,6 +25,14 @@ export interface CompressVaultResponse extends VaultCompressionConfig {
   remaining: number
   total: number
   finalized: boolean
+  /** Number of images loaded into the most recently completed compression queue. */
+  queuedItems?: number
+  /** Encrypted image and thumbnail bytes held by the most recently completed queue. */
+  queuedBytes?: number
+  /** Queue input-byte ceiling derived from currently available system memory. */
+  queueByteBudget?: number
+  /** Free system memory observed when the current queue budget was calculated. */
+  availableMemoryBytes?: number
 }
 
 export type CompressionProgressPhase =

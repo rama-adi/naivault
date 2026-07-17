@@ -587,7 +587,8 @@ describe('renderer settings vault compression', () => {
       })
     })
 
-    expect(await screen.findByText('10 MB → 10 MB')).toBeInTheDocument()
+    expect(await screen.findAllByText('10 MB → 10 MB')).toHaveLength(1)
+    expect(screen.getByText('8.0 MB → 8.0 MB')).toBeInTheDocument()
     expect(api.getVaultCompression).toHaveBeenCalledWith({ sessionId: activeSession.id })
 
     await user.click(screen.getByRole('combobox', { name: 'Compression algorithm' }))
@@ -619,6 +620,10 @@ describe('renderer settings vault compression', () => {
       remaining: 6,
       total: 10,
       finalized: false,
+      queuedItems: 4,
+      queuedBytes: 2 * 1024 * 1024,
+      queueByteBudget: 128 * 1024 * 1024,
+      availableMemoryBytes: 4 * 1024 * 1024 * 1024,
       state: 'running',
       progress: 40,
       detail: 'Rewriting payloads'
@@ -628,6 +633,10 @@ describe('renderer settings vault compression', () => {
       'aria-valuenow',
       '40'
     )
+    expect(screen.getByText('Dynamic compression queue')).toBeInTheDocument()
+    expect(
+      screen.getByText('4 images · 2.0 MB queued / 128 MB budget · 4.0 GB free')
+    ).toBeInTheDocument()
 
     rewrite.resolve({
       algorithm: 'zstd',
@@ -643,8 +652,12 @@ describe('renderer settings vault compression', () => {
 
     expect(await screen.findByText('Vault rewrite complete')).toBeInTheDocument()
     expect(
-      screen.getByRole('progressbar', { name: 'Compressed vault size' }).parentElement
+      screen.getByRole('progressbar', { name: 'Vault file size' }).parentElement
     ).toHaveTextContent('10 MB → 6.0 MB')
-    expect(screen.getByText('4.0 MB saved (40.0%)')).toBeInTheDocument()
+    expect(screen.getByText('4.0 MB saved after SQLite compaction (40.0%)')).toBeInTheDocument()
+    expect(
+      screen.getByRole('progressbar', { name: 'Stored image payload size' }).parentElement
+    ).toHaveTextContent('8.0 MB → 4.0 MB')
+    expect(screen.getByText('4.0 MB payload bytes saved (50.0%)')).toBeInTheDocument()
   })
 })

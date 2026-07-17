@@ -1,5 +1,7 @@
 use super::*;
 
+const TEST_QUEUE_BUDGET: usize = 512 * 1024 * 1024;
+
 fn sample_metadata() -> String {
     serde_json::json!({
         "prompt": "unused fallback",
@@ -112,7 +114,7 @@ fn compression_is_batched_cumulative_and_roundtrips_exact_bytes() {
     }
 
     let first = store
-        .compress_vault_batch("zstd", Some(123_456), 1)
+        .compress_vault_batch("zstd", Some(123_456), 1, TEST_QUEUE_BUDGET)
         .expect("first compression batch");
     assert_eq!((first.processed, first.remaining, first.total), (1, 2, 3));
     assert!(!first.finalized);
@@ -126,7 +128,7 @@ fn compression_is_batched_cumulative_and_roundtrips_exact_bytes() {
     );
 
     let second = store
-        .compress_vault_batch("zstd", Some(999_999), 1)
+        .compress_vault_batch("zstd", Some(999_999), 1, TEST_QUEUE_BUDGET)
         .expect("second compression batch");
     assert_eq!(
         (second.processed, second.remaining, second.total),
@@ -135,7 +137,7 @@ fn compression_is_batched_cumulative_and_roundtrips_exact_bytes() {
     assert!(!second.finalized);
 
     let final_batch = store
-        .compress_vault_batch("zstd", None, 1)
+        .compress_vault_batch("zstd", None, 1, TEST_QUEUE_BUDGET)
         .expect("final compression batch");
     assert_eq!(
         (
@@ -163,6 +165,95 @@ fn compression_is_batched_cumulative_and_roundtrips_exact_bytes() {
     let page = store.load_thumbnails(10, 0).expect("load thumbnails");
     assert_eq!(page.items.len(), 3);
     assert!(page.items.iter().all(|item| item.thumbnail == thumbnail));
+}
+
+fn insert_queue_test_images(store: &VaultStore, image_sizes: &[usize]) {
+    for (index, image_size) in image_sizes.iter().copied().enumerate() {
+        store
+            .insert_image(ImageInput {
+                id: Some(&format!("queued-{index}")),
+                metadata_comment_json: &sample_metadata(),
+                image_type: "application/octet-stream",
+                image_bytes: &vec![index as u8 + 1; image_size],
+                thumbnail_bytes: &vec![0x80 + index as u8; 128],
+                created_at: Some(index as i64 + 1),
+            })
+            .expect("insert queue test image");
+    }
+}
+
+fn queued_row_sizes(store: &VaultStore) -> Vec<usize> {
+    let mut stmt = store
+        .conn
+        .prepare("SELECT length(image) + length(thumbnail) FROM images ORDER BY rowid")
+        .expect("prepare queued row size query");
+    stmt.query_map([], |row| row.get::<_, i64>(0))
+        .expect("query queued row sizes")
+        .map(|size| size.expect("read queued row size") as usize)
+        .collect()
+}
+
+fn image_codecs_in_rowid_order(store: &VaultStore) -> Vec<i64> {
+    let mut stmt = store
+        .conn
+        .prepare("SELECT image_codec FROM images ORDER BY rowid")
+        .expect("prepare codec query");
+    stmt.query_map([], |row| row.get::<_, i64>(0))
+        .expect("query codecs")
+        .map(|codec| codec.expect("read codec"))
+        .collect()
+}
+
+#[test]
+fn compression_queue_fills_in_rowid_order_without_exceeding_its_byte_budget() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+    insert_queue_test_images(&store, &[1024, 2048, 4096]);
+    let row_sizes = queued_row_sizes(&store);
+    let budget = row_sizes[0] + row_sizes[1];
+
+    let batch = store
+        .compress_vault_batch("zstd", Some(10_000), 10, budget)
+        .expect("compress byte-budgeted queue");
+
+    assert_eq!(batch.queued_items, 2);
+    assert_eq!(batch.queued_bytes, budget as i64);
+    assert_eq!((batch.processed, batch.remaining, batch.total), (2, 1, 3));
+    assert_eq!(image_codecs_in_rowid_order(&store), vec![1, 1, 0]);
+}
+
+#[test]
+fn compression_queue_always_accepts_one_row_larger_than_its_byte_budget() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+    insert_queue_test_images(&store, &[4096, 1024]);
+    let first_row_size = queued_row_sizes(&store)[0];
+
+    let batch = store
+        .compress_vault_batch("zstd", Some(10_000), 10, first_row_size - 1)
+        .expect("compress oversized first queued row");
+
+    assert_eq!(batch.queued_items, 1);
+    assert_eq!(batch.queued_bytes, first_row_size as i64);
+    assert_eq!((batch.processed, batch.remaining, batch.total), (1, 1, 2));
+    assert_eq!(image_codecs_in_rowid_order(&store), vec![1, 0]);
+}
+
+#[test]
+fn compression_queue_respects_the_row_cap_when_memory_budget_has_room() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+    insert_queue_test_images(&store, &[1024, 2048, 4096]);
+    let row_sizes = queued_row_sizes(&store);
+
+    let batch = store
+        .compress_vault_batch("zstd", Some(10_000), 2, TEST_QUEUE_BUDGET)
+        .expect("compress row-capped queue");
+
+    assert_eq!(batch.queued_items, 2);
+    assert_eq!(batch.queued_bytes, (row_sizes[0] + row_sizes[1]) as i64);
+    assert_eq!((batch.processed, batch.remaining, batch.total), (2, 1, 3));
+    assert_eq!(image_codecs_in_rowid_order(&store), vec![1, 1, 0]);
 }
 
 #[test]
@@ -226,7 +317,7 @@ fn configured_compression_applies_to_new_images_and_can_return_to_none() {
     let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
     assert!(
         store
-            .compress_vault_batch("zstd", Some(100), 10)
+            .compress_vault_batch("zstd", Some(100), 10, TEST_QUEUE_BUDGET)
             .expect("configure empty vault")
             .finalized
     );
@@ -254,7 +345,7 @@ fn configured_compression_applies_to_new_images_and_can_return_to_none() {
     assert_eq!(codecs, (1, 1));
 
     let batch = store
-        .compress_vault_batch("none", None, 10)
+        .compress_vault_batch("none", None, 10, TEST_QUEUE_BUDGET)
         .expect("decompress vault");
     assert!(batch.finalized);
     let (_, loaded, _) = store
@@ -272,7 +363,7 @@ fn zstd_max_uses_distinct_codec_and_rewrites_existing_zstd_rows_exactly() {
     let conn = Connection::open_in_memory().expect("in-memory db");
     let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
     store
-        .compress_vault_batch("zstd", Some(200), 10)
+        .compress_vault_batch("zstd", Some(200), 10, TEST_QUEUE_BUDGET)
         .expect("configure zstd");
 
     let image = (0..32 * 1024)
@@ -291,7 +382,7 @@ fn zstd_max_uses_distinct_codec_and_rewrites_existing_zstd_rows_exactly() {
         .expect("insert zstd image");
 
     let batch = store
-        .compress_vault_batch("zstd-max", Some(999), 10)
+        .compress_vault_batch("zstd-max", Some(999), 10, TEST_QUEUE_BUDGET)
         .expect("rewrite with maximum compression");
     assert_eq!((batch.processed, batch.remaining, batch.total), (1, 0, 1));
     assert!(batch.finalized);

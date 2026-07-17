@@ -12,7 +12,7 @@ export declare class NativeVaultStore {
   rebuildTagIndexBatch(limit: number): NativeTagRebuildBatch
   cancelTagIndexRebuild(): boolean
   compressionConfig(): NativeCompressionConfig
-  compressVaultBatch(algorithm: string, originalVaultSize: number | undefined | null, limit: number): NativeCompressionBatch
+  compressVaultBatch(algorithm: string, originalVaultSize: number | undefined | null, maxRows: number, queueByteBudget: number): NativeCompressionBatch
   loadThumbnailPage(limit: number, offset: number, categoryId?: string | undefined | null): NativeThumbnailPage
   loadThumbnailSummaryPage(limit: number, offset: number, categoryId?: string | undefined | null): NativeThumbnailSummaryPage
   loadFilteredThumbnailSummaryPage(filter: NativeThumbnailFilter, limit: number, offset: number, categoryId?: string | undefined | null): NativeThumbnailSummaryPage
@@ -52,6 +52,8 @@ export interface NativeCompressionBatch {
   remaining: number
   total: number
   finalized: boolean
+  queuedItems: number
+  queuedBytes: number
 }
 
 export interface NativeCompressionConfig {

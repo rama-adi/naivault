@@ -98,10 +98,16 @@ impl NativeVaultStore {
         &self,
         algorithm: String,
         original_vault_size: Option<i64>,
-        limit: u32,
+        max_rows: u32,
+        queue_byte_budget: u32,
     ) -> Result<NativeCompressionBatch> {
         self.with_store(|store| {
-            store.compress_vault_batch(&algorithm, original_vault_size, limit as usize)
+            store.compress_vault_batch(
+                &algorithm,
+                original_vault_size,
+                max_rows as usize,
+                queue_byte_budget as usize,
+            )
         })
         .map(Into::into)
     }

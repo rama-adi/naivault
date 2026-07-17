@@ -134,7 +134,8 @@ impl VaultStore {
         &self,
         algorithm: &str,
         original_vault_size: Option<i64>,
-        limit: usize,
+        max_rows: usize,
+        queue_byte_budget: usize,
     ) -> Result<CompressionBatch, StoreError> {
         let target = CompressionAlgorithm::parse(algorithm)?;
         // Row codecs make publishing the target up front crash-safe and ensure
@@ -169,7 +170,7 @@ impl VaultStore {
              ORDER BY rowid
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![target_codec, limit.max(1) as i64], |row| {
+        let rows = stmt.query_map(params![target_codec, max_rows.max(1) as i64], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, Vec<u8>>(1)?,
@@ -180,10 +181,19 @@ impl VaultStore {
             ))
         })?;
         let mut pending = Vec::new();
+        let mut queued_bytes = 0usize;
+        let queue_byte_budget = queue_byte_budget.max(1);
         for row in rows {
-            pending.push(row?);
+            let row = row?;
+            let row_bytes = row.1.len().saturating_add(row.2.len());
+            if !pending.is_empty() && queued_bytes.saturating_add(row_bytes) > queue_byte_budget {
+                break;
+            }
+            queued_bytes = queued_bytes.saturating_add(row_bytes);
+            pending.push(row);
         }
         drop(stmt);
+        let queued_items = pending.len() as u32;
 
         let pool = compression_pool()?;
         let largest_row = pending
@@ -243,6 +253,9 @@ impl VaultStore {
             }
         }
         tx.commit()?;
+        // The final batch may be hundreds of megabytes. Release its encrypted
+        // input queue before SQLite allocates memory for the final VACUUM.
+        drop(pending);
 
         let remaining: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM images WHERE image_codec != ?1 OR thumbnail_codec != ?1",
@@ -258,6 +271,8 @@ impl VaultStore {
             remaining: remaining.max(0) as u32,
             total: total.max(0) as u32,
             finalized,
+            queued_items,
+            queued_bytes: queued_bytes.min(i64::MAX as usize) as i64,
         })
     }
 }

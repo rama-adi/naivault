@@ -138,13 +138,6 @@ export function VaultCompressionCard({
         ? Math.min(100, (state.progress.processed / state.progress.total) * 100)
         : 0
     : 0
-  const storagePercent = activeConfig?.originalVaultSize
-    ? Math.min(100, (activeConfig.currentVaultSize / activeConfig.originalVaultSize) * 100)
-    : 0
-  const savedBytes = activeConfig
-    ? Math.max(0, activeConfig.originalVaultSize - activeConfig.currentVaultSize)
-    : 0
-
   const rewriteVault = async (): Promise<void> => {
     if (!session || busy || !activeConfig) return
     setState((current) => ({
@@ -243,27 +236,30 @@ export function VaultCompressionCard({
           </FieldGroup>
 
           {activeConfig && (
-            <section
-              className="flex flex-col gap-2"
-              aria-labelledby="vault-storage-title"
-              aria-live="polite"
-            >
-              <div className="flex flex-wrap items-baseline justify-between gap-2 text-sm">
-                <span id="vault-storage-title" className="font-medium">
-                  Vault storage
-                </span>
-                <span className="tabular-nums text-muted-foreground">
-                  {formatBytes(activeConfig.originalVaultSize)} →{' '}
-                  {formatBytes(activeConfig.currentVaultSize)}
-                </span>
-              </div>
-              <Progress value={storagePercent} aria-label="Compressed vault size" />
-              <p className="text-xs text-muted-foreground">
-                {savedBytes > 0
-                  ? `${formatBytes(savedBytes)} saved (${Math.max(0, 100 - storagePercent).toFixed(1)}%)`
-                  : 'No vault file space saved yet.'}
-              </p>
-            </section>
+            <div className="grid gap-4" aria-live="polite">
+              <StorageComparison
+                id="vault-file-size"
+                title="Vault file on disk"
+                originalBytes={activeConfig.originalVaultSize}
+                currentBytes={activeConfig.currentVaultSize}
+                progressLabel="Vault file size"
+                savedLabel="saved after SQLite compaction"
+                unchangedLabel={
+                  compressionBusy
+                    ? 'The physical file is compacted after all payloads are rewritten.'
+                    : 'Physical vault file size is unchanged.'
+                }
+              />
+              <StorageComparison
+                id="vault-payload-size"
+                title="Image payloads"
+                originalBytes={activeConfig.originalPayloadBytes}
+                currentBytes={activeConfig.storedPayloadBytes}
+                progressLabel="Stored image payload size"
+                savedLabel="payload bytes saved"
+                unchangedLabel="Stored image payload size is unchanged."
+              />
+            </div>
           )}
 
           {compressionBusy && (
@@ -284,6 +280,20 @@ export function VaultCompressionCard({
                 )}
               </div>
               <Progress value={workPercent} aria-label="Vault compression progress" />
+              {state.progress?.queueByteBudget && (
+                <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
+                  <span className="font-medium">Dynamic compression queue</span>
+                  <span className="tabular-nums text-muted-foreground">
+                    {state.progress.queuedItems
+                      ? `${state.progress.queuedItems.toLocaleString()} images · ${formatBytes(state.progress.queuedBytes ?? 0)} queued`
+                      : 'Filling queue'}{' '}
+                    / {formatBytes(state.progress.queueByteBudget)} budget
+                    {state.progress.availableMemoryBytes
+                      ? ` · ${formatBytes(state.progress.availableMemoryBytes)} free`
+                      : ''}
+                  </span>
+                </div>
+              )}
               <p className="text-xs text-muted-foreground">
                 {state.progress && 'detail' in state.progress && state.progress.detail
                   ? state.progress.detail
@@ -335,6 +345,51 @@ export function VaultCompressionCard({
         </AlertDialogContent>
       </AlertDialog>
     </>
+  )
+}
+
+function StorageComparison({
+  id,
+  title,
+  originalBytes,
+  currentBytes,
+  progressLabel,
+  savedLabel,
+  unchangedLabel
+}: {
+  id: string
+  title: string
+  originalBytes: number
+  currentBytes: number
+  progressLabel: string
+  savedLabel: string
+  unchangedLabel: string
+}): React.JSX.Element {
+  const remainingPercent = originalBytes
+    ? Math.min(100, Math.max(0, (currentBytes / originalBytes) * 100))
+    : 0
+  const savedBytes = originalBytes - currentBytes
+  const savedPercent = originalBytes ? (Math.abs(savedBytes) / originalBytes) * 100 : 0
+
+  return (
+    <section className="flex flex-col gap-2" aria-labelledby={`${id}-title`}>
+      <div className="flex flex-wrap items-baseline justify-between gap-2 text-sm">
+        <span id={`${id}-title`} className="font-medium">
+          {title}
+        </span>
+        <span className="tabular-nums text-muted-foreground">
+          {formatBytes(originalBytes)} → {formatBytes(currentBytes)}
+        </span>
+      </div>
+      <Progress value={remainingPercent} aria-label={progressLabel} />
+      <p className="text-xs text-muted-foreground">
+        {savedBytes > 0
+          ? `${formatBytes(savedBytes)} ${savedLabel} (${savedPercent.toFixed(1)}%)`
+          : savedBytes < 0
+            ? `${formatBytes(Math.abs(savedBytes))} larger (${savedPercent.toFixed(1)}%)`
+            : unchangedLabel}
+      </p>
+    </section>
   )
 }
 

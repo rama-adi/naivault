@@ -177,6 +177,8 @@ pub struct CompressionBatch {
     pub remaining: u32,
     pub total: u32,
     pub finalized: bool,
+    pub queued_items: u32,
+    pub queued_bytes: i64,
 }
 
 const MAX_THUMBNAIL_PAGE_SIZE: usize = 1000;

@@ -27,13 +27,18 @@ impl VaultStore {
         } else {
             "[]"
         })?;
-        let encrypted_image = self.encrypt_bytes(input.image_bytes)?;
-        let encrypted_thumbnail = self.encrypt_bytes(input.thumbnail_bytes)?;
+        let compression = self.configured_compression()?;
+        let encoded_image = self.encode_payload(input.image_bytes, compression)?;
+        let encoded_thumbnail = self.encode_payload(input.thumbnail_bytes, compression)?;
+        let encrypted_image = self.encrypt_bytes(&encoded_image)?;
+        let encrypted_thumbnail = self.encrypt_bytes(&encoded_thumbnail)?;
 
         let tx = self.conn.unchecked_transaction()?;
         self.conn.execute(
-            "INSERT INTO images (id, base_caption, charas_caption, type, image, thumbnail, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO images (
+                id, base_caption, charas_caption, type, image, thumbnail, created_at,
+                image_codec, thumbnail_codec, image_original_size, thumbnail_original_size
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10)",
             params![
                 image_id,
                 encrypted_base,
@@ -41,7 +46,10 @@ impl VaultStore {
                 input.image_type,
                 encrypted_image,
                 encrypted_thumbnail,
-                created_at
+                created_at,
+                compression.codec(),
+                input.image_bytes.len() as i64,
+                input.thumbnail_bytes.len() as i64
             ],
         )?;
         self.store_metadata_json(&image_id, input.metadata_comment_json)?;
@@ -122,10 +130,18 @@ impl VaultStore {
         image_id: &str,
         thumbnail_bytes: &[u8],
     ) -> Result<bool, StoreError> {
-        let encrypted_thumbnail = self.encrypt_bytes(thumbnail_bytes)?;
+        let compression = self.configured_compression()?;
+        let encoded_thumbnail = self.encode_payload(thumbnail_bytes, compression)?;
+        let encrypted_thumbnail = self.encrypt_bytes(&encoded_thumbnail)?;
         let updated = self.conn.execute(
-            "UPDATE images SET thumbnail = ?1 WHERE id = ?2",
-            params![encrypted_thumbnail, image_id],
+            "UPDATE images SET thumbnail = ?1, thumbnail_codec = ?2,
+                thumbnail_original_size = ?3 WHERE id = ?4",
+            params![
+                encrypted_thumbnail,
+                compression.codec(),
+                thumbnail_bytes.len() as i64,
+                image_id
+            ],
         )?;
         Ok(updated > 0)
     }

@@ -53,6 +53,34 @@ function createBackend(session: VaultSession): VaultBackend {
     createVault: vi.fn(async (): Promise<VaultSession> => session),
     openVault: vi.fn(async (): Promise<VaultSession> => session),
     closeVault: vi.fn(async (): Promise<void> => undefined),
+    getVaultCompression: vi.fn(async () => ({
+      algorithm: 'none' as const,
+      originalVaultSize: 100,
+      currentVaultSize: 100,
+      originalPayloadBytes: 80,
+      storedPayloadBytes: 80
+    })),
+    compressVault: vi.fn(async (request, onProgress) => {
+      const response = {
+        algorithm: request.algorithm,
+        originalVaultSize: 100,
+        currentVaultSize: 60,
+        originalPayloadBytes: 80,
+        storedPayloadBytes: 40,
+        processed: 2,
+        remaining: 0,
+        total: 2,
+        finalized: true
+      }
+      onProgress?.({
+        ...response,
+        sessionId: request.sessionId,
+        state: 'completed',
+        phase: 'completed',
+        progress: 100
+      })
+      return response
+    }),
     migrateVaultSchema: vi.fn(async () => ({
       schemaVersion: 2,
       backcompatTarget: null,
@@ -113,6 +141,7 @@ describe('NaiVault main IPC contract', () => {
     const handledChannels = Object.values(naivaultIpcChannels).filter(
       (channel) =>
         channel !== naivaultIpcChannels.migrateVaultSchemaProgress &&
+        channel !== naivaultIpcChannels.compressVaultProgress &&
         channel !== naivaultIpcChannels.rebuildTagsProgress
     )
 
@@ -194,6 +223,39 @@ describe('NaiVault main IPC contract', () => {
         message: 'The vault session is closed.'
       }
     })
+  })
+
+  it('forwards vault compression progress to the invoking renderer', async () => {
+    const session: VaultSession = {
+      id: 'session-1',
+      vaultPath: '/tmp/demo.naivl',
+      lockMode: 'open',
+      openedAt: '2026-05-16T00:00:00.000Z'
+    }
+    const backend = createBackend(session)
+    const handlers = createIpcHarness(backend)
+    const sender = { send: vi.fn() }
+
+    await invoke(handlers, naivaultIpcChannels.openVault, { vaultPath: session.vaultPath })
+    const handler = handlers.get(naivaultIpcChannels.compressVault)
+    if (!handler) throw new Error('Missing compression handler')
+
+    await expect(
+      handler({ sender }, { sessionId: session.id, algorithm: 'zstd-max' })
+    ).resolves.toMatchObject({
+      ok: true,
+      value: { algorithm: 'zstd-max', finalized: true, currentVaultSize: 60 }
+    })
+    expect(sender.send).toHaveBeenCalledWith(
+      naivaultIpcChannels.compressVaultProgress,
+      expect.objectContaining({
+        sessionId: session.id,
+        algorithm: 'zstd-max',
+        state: 'completed',
+        phase: 'completed',
+        progress: 100
+      })
+    )
   })
 
   it('runs tag rebuilding through the session service and forwards worker progress', async () => {

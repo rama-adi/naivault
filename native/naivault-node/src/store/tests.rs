@@ -90,6 +90,268 @@ fn schema_marks_created_at_backfill_complete() {
 }
 
 #[test]
+fn compression_is_batched_cumulative_and_roundtrips_exact_bytes() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+    let image = vec![0x5a; 16 * 1024];
+    let thumbnail = (0..4096)
+        .map(|index| (index % 17) as u8)
+        .collect::<Vec<_>>();
+
+    for index in 0..3 {
+        store
+            .insert_image(ImageInput {
+                id: Some(&format!("compressed-{index}")),
+                metadata_comment_json: &sample_metadata(),
+                image_type: "image/png",
+                image_bytes: &image,
+                thumbnail_bytes: &thumbnail,
+                created_at: Some(index + 1),
+            })
+            .expect("insert image");
+    }
+
+    let first = store
+        .compress_vault_batch("zstd", Some(123_456), 1)
+        .expect("first compression batch");
+    assert_eq!((first.processed, first.remaining, first.total), (1, 2, 3));
+    assert!(!first.finalized);
+    assert_eq!(
+        store
+            .compression_config()
+            .expect("partial config")
+            .algorithm,
+        "zstd",
+        "the target is safe to publish early because every row carries its own codec"
+    );
+
+    let second = store
+        .compress_vault_batch("zstd", Some(999_999), 1)
+        .expect("second compression batch");
+    assert_eq!(
+        (second.processed, second.remaining, second.total),
+        (2, 1, 3)
+    );
+    assert!(!second.finalized);
+
+    let final_batch = store
+        .compress_vault_batch("zstd", None, 1)
+        .expect("final compression batch");
+    assert_eq!(
+        (
+            final_batch.processed,
+            final_batch.remaining,
+            final_batch.total
+        ),
+        (3, 0, 3)
+    );
+    assert!(final_batch.finalized);
+
+    let config = store.compression_config().expect("compression config");
+    assert_eq!(config.algorithm, "zstd");
+    assert_eq!(config.original_vault_size, Some(123_456));
+    assert_eq!(
+        config.original_payload_bytes,
+        ((image.len() + thumbnail.len()) * 3) as i64
+    );
+    assert!(config.stored_payload_bytes < config.original_payload_bytes);
+
+    let (_, loaded_image, _) = store
+        .load_full_image_bytes("compressed-1")
+        .expect("load compressed image");
+    assert_eq!(loaded_image, image);
+    let page = store.load_thumbnails(10, 0).expect("load thumbnails");
+    assert_eq!(page.items.len(), 3);
+    assert!(page.items.iter().all(|item| item.thumbnail == thumbnail));
+}
+
+#[test]
+fn compression_worker_pool_is_bounded_by_cpu_count_and_hard_cap() {
+    assert_eq!(compression::compression_worker_count(32), 8);
+    assert_eq!(compression::compression_worker_count(8), 8);
+    assert_eq!(compression::compression_worker_count(2), 2);
+    assert_eq!(compression::compression_worker_count(1), 1);
+    assert_eq!(compression::compression_worker_count(0), 1);
+}
+
+#[test]
+fn compression_concurrency_adapts_to_payload_memory_pressure() {
+    assert_eq!(compression::adaptive_worker_count(8, 1024), 8);
+    assert_eq!(compression::adaptive_worker_count(8, 8 * 1024 * 1024), 8);
+    assert_eq!(
+        compression::adaptive_worker_count(8, 8 * 1024 * 1024 + 1),
+        4
+    );
+    assert_eq!(
+        compression::adaptive_worker_count(8, 32 * 1024 * 1024 + 1),
+        2
+    );
+    assert_eq!(compression::adaptive_worker_count(3, usize::MAX), 2);
+    assert_eq!(compression::adaptive_worker_count(1, 1024), 1);
+}
+
+#[test]
+fn zstd_native_workers_fill_idle_capacity_without_oversubscription() {
+    use compression::CompressionAlgorithm;
+
+    assert_eq!(
+        compression::internal_zstd_workers(8, 4, 4 * 1024 * 1024, CompressionAlgorithm::ZstdMax),
+        1
+    );
+    assert_eq!(
+        compression::internal_zstd_workers(8, 2, 4 * 1024 * 1024, CompressionAlgorithm::ZstdMax),
+        3
+    );
+    assert_eq!(
+        compression::internal_zstd_workers(8, 8, 4 * 1024 * 1024, CompressionAlgorithm::ZstdMax),
+        0
+    );
+    assert_eq!(
+        compression::internal_zstd_workers(8, 4, 16 * 1024 * 1024, CompressionAlgorithm::ZstdMax),
+        1
+    );
+    assert_eq!(
+        compression::internal_zstd_workers(8, 2, 64 * 1024 * 1024, CompressionAlgorithm::ZstdMax),
+        0
+    );
+    assert_eq!(
+        compression::internal_zstd_workers(8, 2, 1024, CompressionAlgorithm::Zstd),
+        0
+    );
+}
+
+#[test]
+fn configured_compression_applies_to_new_images_and_can_return_to_none() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+    assert!(
+        store
+            .compress_vault_batch("zstd", Some(100), 10)
+            .expect("configure empty vault")
+            .finalized
+    );
+
+    let image = vec![7; 2048];
+    let thumbnail = vec![3; 512];
+    store
+        .insert_image(ImageInput {
+            id: Some("new-zstd"),
+            metadata_comment_json: &sample_metadata(),
+            image_type: "image/png",
+            image_bytes: &image,
+            thumbnail_bytes: &thumbnail,
+            created_at: Some(1),
+        })
+        .expect("insert compressed image");
+    let codecs: (i64, i64) = store
+        .conn
+        .query_row(
+            "SELECT image_codec, thumbnail_codec FROM images WHERE id = 'new-zstd'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read codecs");
+    assert_eq!(codecs, (1, 1));
+
+    let batch = store
+        .compress_vault_batch("none", None, 10)
+        .expect("decompress vault");
+    assert!(batch.finalized);
+    let (_, loaded, _) = store
+        .load_full_image_bytes("new-zstd")
+        .expect("load raw image");
+    assert_eq!(loaded, image);
+    assert_eq!(
+        store.compression_config().expect("raw config").algorithm,
+        "none"
+    );
+}
+
+#[test]
+fn zstd_max_uses_distinct_codec_and_rewrites_existing_zstd_rows_exactly() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+    store
+        .compress_vault_batch("zstd", Some(200), 10)
+        .expect("configure zstd");
+
+    let image = (0..32 * 1024)
+        .map(|index| ((index / 31) % 13) as u8)
+        .collect::<Vec<_>>();
+    let thumbnail = vec![0xa5; 2048];
+    store
+        .insert_image(ImageInput {
+            id: Some("zstd-to-max"),
+            metadata_comment_json: &sample_metadata(),
+            image_type: "image/png",
+            image_bytes: &image,
+            thumbnail_bytes: &thumbnail,
+            created_at: Some(1),
+        })
+        .expect("insert zstd image");
+
+    let batch = store
+        .compress_vault_batch("zstd-max", Some(999), 10)
+        .expect("rewrite with maximum compression");
+    assert_eq!((batch.processed, batch.remaining, batch.total), (1, 0, 1));
+    assert!(batch.finalized);
+    assert_eq!(
+        store.compression_config().expect("max config").algorithm,
+        "zstd-max"
+    );
+    assert_eq!(
+        store
+            .compression_config()
+            .expect("original size")
+            .original_vault_size,
+        Some(200),
+        "the first compression baseline remains stable"
+    );
+
+    let codecs: (i64, i64) = store
+        .conn
+        .query_row(
+            "SELECT image_codec, thumbnail_codec FROM images WHERE id = 'zstd-to-max'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read max codecs");
+    assert_eq!(codecs, (2, 2));
+    let (_, loaded_image, _) = store
+        .load_full_image_bytes("zstd-to-max")
+        .expect("load max image");
+    assert_eq!(loaded_image, image);
+    assert_eq!(
+        store
+            .load_thumbnails(10, 0)
+            .expect("load max thumbnail")
+            .items[0]
+            .thumbnail,
+        thumbnail
+    );
+
+    store
+        .insert_image(ImageInput {
+            id: Some("new-max"),
+            metadata_comment_json: &sample_metadata(),
+            image_type: "image/png",
+            image_bytes: &image,
+            thumbnail_bytes: &thumbnail,
+            created_at: Some(2),
+        })
+        .expect("insert max image");
+    let new_codecs: (i64, i64) = store
+        .conn
+        .query_row(
+            "SELECT image_codec, thumbnail_codec FROM images WHERE id = 'new-max'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read new max codecs");
+    assert_eq!(new_codecs, (2, 2));
+}
+
+#[test]
 fn creates_open_vault_and_indexes_v2_captions_without_legacy_backcompat() {
     let conn = Connection::open_in_memory().expect("in-memory db");
     let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");

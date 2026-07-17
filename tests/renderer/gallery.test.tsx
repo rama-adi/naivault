@@ -89,6 +89,25 @@ function installNaiVaultApi(overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
     openVault: vi.fn<NaiVaultApi['openVault']>(async () => activeSession),
     closeVault: vi.fn<NaiVaultApi['closeVault']>(async () => ({ closed: true })),
     getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
+    getVaultCompression: vi.fn<NaiVaultApi['getVaultCompression']>(async () => ({
+      algorithm: 'none',
+      originalVaultSize: 0,
+      currentVaultSize: 0,
+      originalPayloadBytes: 0,
+      storedPayloadBytes: 0
+    })),
+    compressVault: vi.fn<NaiVaultApi['compressVault']>(async (request) => ({
+      algorithm: request.algorithm,
+      originalVaultSize: 0,
+      currentVaultSize: 0,
+      originalPayloadBytes: 0,
+      storedPayloadBytes: 0,
+      processed: 0,
+      remaining: 0,
+      total: 0,
+      finalized: true
+    })),
+    onCompressionProgress: vi.fn<NaiVaultApi['onCompressionProgress']>(() => () => undefined),
     migrateVaultSchema: vi.fn<NaiVaultApi['migrateVaultSchema']>(async () => ({
       schemaVersion: 2,
       backcompatTarget: null,

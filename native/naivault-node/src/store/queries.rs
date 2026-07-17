@@ -32,7 +32,7 @@ impl VaultStore {
         let total = total_i64.max(0) as usize;
 
         let mut stmt = self.conn.prepare(
-            "SELECT id, thumbnail, created_at
+            "SELECT id, thumbnail, created_at, thumbnail_codec
              FROM images
              ORDER BY created_at DESC, id DESC
              LIMIT ?1 OFFSET ?2",
@@ -41,7 +41,8 @@ impl VaultStore {
             let id: String = row.get(0)?;
             let thumbnail_encrypted: Vec<u8> = row.get(1)?;
             let created_at: i64 = row.get(2)?;
-            Ok((id, thumbnail_encrypted, created_at))
+            let thumbnail_codec: i64 = row.get(3)?;
+            Ok((id, thumbnail_encrypted, created_at, thumbnail_codec))
         })?;
 
         let mut rows_out = Vec::with_capacity(limit);
@@ -69,7 +70,7 @@ impl VaultStore {
         let total = total_i64.max(0) as usize;
 
         let mut stmt = self.conn.prepare(
-            "SELECT i.id, i.thumbnail, i.created_at
+            "SELECT i.id, i.thumbnail, i.created_at, i.thumbnail_codec
              FROM images i
              INNER JOIN category_images ci ON ci.image_id = i.id
              WHERE ci.category_id = ?1
@@ -80,7 +81,8 @@ impl VaultStore {
             let id: String = row.get(0)?;
             let thumbnail_encrypted: Vec<u8> = row.get(1)?;
             let created_at: i64 = row.get(2)?;
-            Ok((id, thumbnail_encrypted, created_at))
+            let thumbnail_codec: i64 = row.get(3)?;
+            Ok((id, thumbnail_encrypted, created_at, thumbnail_codec))
         })?;
 
         let mut rows_out = Vec::with_capacity(limit);
@@ -374,7 +376,7 @@ impl VaultStore {
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT id, thumbnail, created_at
+            "SELECT id, thumbnail, created_at, thumbnail_codec
              FROM images
              WHERE id IN ({placeholders})"
         );
@@ -385,14 +387,15 @@ impl VaultStore {
                 let id: String = row.get(0)?;
                 let thumbnail_encrypted: Vec<u8> = row.get(1)?;
                 let created_at: i64 = row.get(2)?;
-                Ok((id, thumbnail_encrypted, created_at))
+                let thumbnail_codec: i64 = row.get(3)?;
+                Ok((id, thumbnail_encrypted, created_at, thumbnail_codec))
             },
         )?;
 
         let mut rows_by_id = HashMap::with_capacity(page_ids.len());
         for row in rows {
-            let (id, thumbnail, created_at) = row?;
-            rows_by_id.insert(id, (thumbnail, created_at));
+            let (id, thumbnail, created_at, thumbnail_codec) = row?;
+            rows_by_id.insert(id, (thumbnail, created_at, thumbnail_codec));
         }
 
         let rows_out = page_ids
@@ -400,7 +403,7 @@ impl VaultStore {
             .filter_map(|id| {
                 rows_by_id
                     .remove(&id)
-                    .map(|(thumbnail, created_at)| (id, thumbnail, created_at))
+                    .map(|(thumbnail, created_at, codec)| (id, thumbnail, created_at, codec))
             })
             .collect::<Vec<_>>();
 
@@ -529,29 +532,32 @@ impl VaultStore {
         &self,
         image_id: &str,
     ) -> Result<(String, Vec<u8>, i64), StoreError> {
-        let (image_type, encrypted_image, created_at): (String, Vec<u8>, i64) =
+        let (image_type, encrypted_image, created_at, image_codec): (String, Vec<u8>, i64, i64) =
             self.conn.query_row(
-                "SELECT type, image, created_at FROM images WHERE id = ?1",
+                "SELECT type, image, created_at, image_codec FROM images WHERE id = ?1",
                 params![image_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )?;
-        let image_data = self.decrypt_bytes(&encrypted_image)?;
+        let image_data = self.decrypt_payload(&encrypted_image, image_codec)?;
         Ok((image_type, image_data, created_at))
     }
 
     pub(super) fn build_thumbnail_page(
         &self,
-        rows: Vec<(String, Vec<u8>, i64)>,
+        rows: Vec<(String, Vec<u8>, i64, i64)>,
         total: usize,
         offset: usize,
     ) -> Result<ThumbnailPage, StoreError> {
-        let image_ids = rows.iter().map(|(id, _, _)| id.clone()).collect::<Vec<_>>();
+        let image_ids = rows
+            .iter()
+            .map(|(id, _, _, _)| id.clone())
+            .collect::<Vec<_>>();
         let mut captions_by_image = self.load_captions_for_images(&image_ids)?;
         let mut categories_by_image = self.load_categories_for_images(&image_ids)?;
 
         let mut items = Vec::with_capacity(rows.len());
-        for (id, thumbnail_encrypted, created_at) in rows {
-            let thumbnail = self.decrypt_bytes(&thumbnail_encrypted)?;
+        for (id, thumbnail_encrypted, created_at, thumbnail_codec) in rows {
+            let thumbnail = self.decrypt_payload(&thumbnail_encrypted, thumbnail_codec)?;
             let captions = captions_by_image.remove(&id).unwrap_or_default();
             let categories = categories_by_image.remove(&id).unwrap_or_default();
             items.push(ThumbnailRecord {

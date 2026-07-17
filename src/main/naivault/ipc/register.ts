@@ -5,6 +5,8 @@ import type {
   Category,
   CloseVaultRequest,
   CloseVaultResponse,
+  CompressVaultRequest,
+  CompressVaultResponse,
   CopyFullImageRequest,
   CopyFullImageResponse,
   CreateVaultRequest,
@@ -18,6 +20,7 @@ import type {
   AssignCategoryResponse,
   FullImage,
   FullImageRequest,
+  GetVaultCompressionRequest,
   ImageMetadataRequest,
   InsertImageRequest,
   InsertImageResponse,
@@ -45,6 +48,7 @@ import type {
   TagSummary,
   ThumbnailPage,
   ThumbnailPageRequest,
+  VaultCompressionConfig,
   VaultSession
 } from '../../../shared'
 import { naivaultIpcChannels } from '../../../shared'
@@ -85,6 +89,23 @@ export function registerNaiVaultIpcHandlers(
   )
   ipcMain.handle(naivaultIpcChannels.getSession, () =>
     asResult<[], VaultSession | null>(service.getSession.bind(service), [])
+  )
+  ipcMain.handle(
+    naivaultIpcChannels.getVaultCompression,
+    (_event, request: GetVaultCompressionRequest) =>
+      asResult<[GetVaultCompressionRequest], VaultCompressionConfig>(
+        service.getVaultCompression.bind(service),
+        [request]
+      )
+  )
+  ipcMain.handle(naivaultIpcChannels.compressVault, (event, request: CompressVaultRequest) =>
+    asResult<[CompressVaultRequest], CompressVaultResponse>(
+      (compressionRequest) =>
+        service.compressVault(compressionRequest, (progress) => {
+          event.sender.send(naivaultIpcChannels.compressVaultProgress, progress)
+        }),
+      [request]
+    )
   )
   ipcMain.handle(
     naivaultIpcChannels.migrateVaultSchema,

@@ -4,9 +4,13 @@ import type {
   Category,
   CloseVaultRequest,
   CloseVaultResponse,
+  CompressVaultRequest,
+  CompressVaultResponse,
+  CompressionProgressEvent,
   CreateVaultRequest,
   FullImage,
   FullImageRequest,
+  GetVaultCompressionRequest,
   ImageMetadataRequest,
   InsertImageRequest,
   InsertImageResponse,
@@ -33,6 +37,7 @@ import type {
   AssignCategoryResponse,
   ThumbnailPage,
   ThumbnailPageRequest,
+  VaultCompressionConfig,
   VaultSession
 } from '../../shared/types'
 import type { VaultBackend } from './backend'
@@ -75,6 +80,19 @@ export class NaiVaultSessionService {
       needsMigration: false
     }
     return response
+  }
+
+  async getVaultCompression(request: GetVaultCompressionRequest): Promise<VaultCompressionConfig> {
+    this.requireActiveSession(request.sessionId)
+    return this.backend.getVaultCompression(request)
+  }
+
+  async compressVault(
+    request: CompressVaultRequest,
+    onProgress?: (event: CompressionProgressEvent) => void
+  ): Promise<CompressVaultResponse> {
+    this.requireActiveSession(request.sessionId)
+    return this.backend.compressVault(request, onProgress)
   }
 
   async rebuildTags(

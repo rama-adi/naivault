@@ -58,6 +58,25 @@ function installNaiVaultApi(overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
     openVault: vi.fn<NaiVaultApi['openVault']>(async () => activeSession),
     closeVault: vi.fn<NaiVaultApi['closeVault']>(async () => ({ closed: true })),
     getSession: vi.fn<NaiVaultApi['getSession']>(async () => null),
+    getVaultCompression: vi.fn<NaiVaultApi['getVaultCompression']>(async () => ({
+      algorithm: 'none',
+      originalVaultSize: 10 * 1024 * 1024,
+      currentVaultSize: 10 * 1024 * 1024,
+      originalPayloadBytes: 8 * 1024 * 1024,
+      storedPayloadBytes: 8 * 1024 * 1024
+    })),
+    compressVault: vi.fn<NaiVaultApi['compressVault']>(async (request) => ({
+      algorithm: request.algorithm,
+      originalVaultSize: 10 * 1024 * 1024,
+      currentVaultSize: 6 * 1024 * 1024,
+      originalPayloadBytes: 8 * 1024 * 1024,
+      storedPayloadBytes: 4 * 1024 * 1024,
+      processed: 10,
+      remaining: 0,
+      total: 10,
+      finalized: true
+    })),
+    onCompressionProgress: vi.fn<NaiVaultApi['onCompressionProgress']>(() => () => undefined),
     migrateVaultSchema: vi.fn<NaiVaultApi['migrateVaultSchema']>(async () => ({
       schemaVersion: 2,
       backcompatTarget: null,
@@ -178,6 +197,7 @@ beforeEach(() => {
     }))
   })
   window.HTMLElement.prototype.scrollIntoView = vi.fn()
+  window.HTMLElement.prototype.hasPointerCapture = vi.fn(() => false)
   window.localStorage.setItem('naivault.hasSeenWelcome', '1')
 })
 
@@ -543,5 +563,88 @@ describe('renderer settings tag rebuild', () => {
     expect(screen.getByText('12 tags rebuilt and all views are refreshed.')).toBeInTheDocument()
     expect(api.loadTagSummaries).toHaveBeenCalledWith(activeSession.id)
     expect(api.loadCategories).toHaveBeenCalledWith(activeSession.id)
+  })
+})
+
+describe('renderer settings vault compression', () => {
+  it('loads vault sizes, confirms an algorithm change, and reports asynchronous progress', async () => {
+    const user = userEvent.setup()
+    const rewrite = deferred<Awaited<ReturnType<NaiVaultApi['compressVault']>>>()
+    let progressListener: Parameters<NaiVaultApi['onCompressionProgress']>[0] | null = null
+    const api = renderApp('/settings', {
+      getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
+      getVaultCompression: vi.fn<NaiVaultApi['getVaultCompression']>(async () => ({
+        algorithm: 'none',
+        originalVaultSize: 10 * 1024 * 1024,
+        currentVaultSize: 10 * 1024 * 1024,
+        originalPayloadBytes: 8 * 1024 * 1024,
+        storedPayloadBytes: 8 * 1024 * 1024
+      })),
+      compressVault: vi.fn<NaiVaultApi['compressVault']>(() => rewrite.promise),
+      onCompressionProgress: vi.fn<NaiVaultApi['onCompressionProgress']>((listener) => {
+        progressListener = listener
+        return () => undefined
+      })
+    })
+
+    expect(await screen.findByText('10 MB → 10 MB')).toBeInTheDocument()
+    expect(api.getVaultCompression).toHaveBeenCalledWith({ sessionId: activeSession.id })
+
+    await user.click(screen.getByRole('combobox', { name: 'Compression algorithm' }))
+    expect(
+      await screen.findByRole('option', { name: 'Zstandard Maximum (byte-exact)' })
+    ).toBeInTheDocument()
+    await user.click(await screen.findByRole('option', { name: 'Zstandard (byte-exact)' }))
+    await user.click(screen.getByRole('button', { name: 'Apply compression' }))
+    expect(
+      await screen.findByRole('alertdialog', { name: 'Rewrite this vault with compression?' })
+    ).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Rewrite vault' }))
+
+    await waitFor(() =>
+      expect(api.compressVault).toHaveBeenCalledWith({
+        sessionId: activeSession.id,
+        algorithm: 'zstd'
+      })
+    )
+
+    progressListener?.({
+      sessionId: activeSession.id,
+      algorithm: 'zstd',
+      originalVaultSize: 10 * 1024 * 1024,
+      currentVaultSize: 8 * 1024 * 1024,
+      originalPayloadBytes: 8 * 1024 * 1024,
+      storedPayloadBytes: 6 * 1024 * 1024,
+      processed: 4,
+      remaining: 6,
+      total: 10,
+      finalized: false,
+      state: 'running',
+      progress: 40,
+      detail: 'Rewriting payloads'
+    })
+    expect(await screen.findByRole('status')).toHaveTextContent('4 of 10')
+    expect(screen.getByRole('progressbar', { name: 'Vault compression progress' })).toHaveAttribute(
+      'aria-valuenow',
+      '40'
+    )
+
+    rewrite.resolve({
+      algorithm: 'zstd',
+      originalVaultSize: 10 * 1024 * 1024,
+      currentVaultSize: 6 * 1024 * 1024,
+      originalPayloadBytes: 8 * 1024 * 1024,
+      storedPayloadBytes: 4 * 1024 * 1024,
+      processed: 10,
+      remaining: 0,
+      total: 10,
+      finalized: true
+    })
+
+    expect(await screen.findByText('Vault rewrite complete')).toBeInTheDocument()
+    expect(
+      screen.getByRole('progressbar', { name: 'Compressed vault size' }).parentElement
+    ).toHaveTextContent('10 MB → 6.0 MB')
+    expect(screen.getByText('4.0 MB saved (40.0%)')).toBeInTheDocument()
   })
 })

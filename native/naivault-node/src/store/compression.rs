@@ -1,0 +1,420 @@
+use super::*;
+use rayon::prelude::*;
+use std::cell::RefCell;
+use std::sync::OnceLock;
+
+const COMPRESSION_ALGORITHM_KEY: &str = "compression_algorithm";
+const ORIGINAL_VAULT_SIZE_KEY: &str = "original_vault_size";
+const ZSTD_LEVEL: i32 = 3;
+const ZSTD_MAX_LEVEL: i32 = 19;
+const MAX_COMPRESSION_WORKERS: usize = 8;
+const MEDIUM_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+const LARGE_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+static COMPRESSION_POOL: OnceLock<Result<rayon::ThreadPool, ()>> = OnceLock::new();
+
+thread_local! {
+    // Reusing CCtx allocations matters at level 19 and keeps their memory
+    // bounded by the fixed worker pool instead of rebuilding twice per row.
+    static ZSTD_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> = const { RefCell::new(None) };
+    static ZSTD_MAX_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> = const { RefCell::new(None) };
+}
+
+struct ConvertedPayloads {
+    encrypted_image: Vec<u8>,
+    encrypted_thumbnail: Vec<u8>,
+    image_original_size: i64,
+    thumbnail_original_size: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CompressionAlgorithm {
+    None,
+    Zstd,
+    ZstdMax,
+}
+
+impl CompressionAlgorithm {
+    pub(super) fn parse(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "none" => Ok(Self::None),
+            "zstd" => Ok(Self::Zstd),
+            "zstd-max" => Ok(Self::ZstdMax),
+            _ => Err(StoreError::InvalidMetadata("unknown compression algorithm")),
+        }
+    }
+
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Zstd => "zstd",
+            Self::ZstdMax => "zstd-max",
+        }
+    }
+
+    pub(super) fn codec(self) -> i64 {
+        match self {
+            Self::None => 0,
+            Self::Zstd => 1,
+            Self::ZstdMax => 2,
+        }
+    }
+
+    fn from_codec(codec: i64) -> Result<Self, StoreError> {
+        match codec {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Zstd),
+            2 => Ok(Self::ZstdMax),
+            _ => Err(StoreError::InvalidMetadata(
+                "unknown image compression codec",
+            )),
+        }
+    }
+}
+
+impl VaultStore {
+    pub(super) fn configured_compression(&self) -> Result<CompressionAlgorithm, StoreError> {
+        let Some(raw) = get_meta(&self.conn, COMPRESSION_ALGORITHM_KEY)? else {
+            return Ok(CompressionAlgorithm::None);
+        };
+        let value = std::str::from_utf8(&raw)
+            .map_err(|_| StoreError::InvalidMetadata("compression algorithm utf8"))?;
+        CompressionAlgorithm::parse(value)
+    }
+
+    pub(super) fn encode_payload(
+        &self,
+        bytes: &[u8],
+        algorithm: CompressionAlgorithm,
+    ) -> Result<Vec<u8>, StoreError> {
+        encode_payload(bytes, algorithm)
+    }
+
+    pub(super) fn decode_payload(&self, bytes: &[u8], codec: i64) -> Result<Vec<u8>, StoreError> {
+        decode_payload(bytes, codec)
+    }
+
+    pub(super) fn decrypt_payload(
+        &self,
+        encrypted: &[u8],
+        codec: i64,
+    ) -> Result<Vec<u8>, StoreError> {
+        let encoded = self.decrypt_bytes(encrypted)?;
+        self.decode_payload(&encoded, codec)
+    }
+
+    pub fn compression_config(&self) -> Result<CompressionConfig, StoreError> {
+        let algorithm = self.configured_compression()?.as_str().to_string();
+        let original_vault_size = get_meta(&self.conn, ORIGINAL_VAULT_SIZE_KEY)?
+            .map(|raw| {
+                let text = std::str::from_utf8(&raw)
+                    .map_err(|_| StoreError::InvalidMetadata("original vault size utf8"))?;
+                text.parse::<i64>()
+                    .map_err(|_| StoreError::InvalidMetadata("original vault size parse"))
+            })
+            .transpose()?;
+        let (original_payload_bytes, stored_payload_bytes): (i64, i64) = self.conn.query_row(
+            "SELECT
+                COALESCE(SUM(COALESCE(image_original_size, MAX(length(image) - 28, 0))
+                    + COALESCE(thumbnail_original_size, MAX(length(thumbnail) - 28, 0))), 0),
+                COALESCE(SUM(MAX(length(image) - 28, 0)
+                    + MAX(length(thumbnail) - 28, 0)), 0)
+             FROM images",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(CompressionConfig {
+            algorithm,
+            original_vault_size,
+            original_payload_bytes: original_payload_bytes.max(0),
+            stored_payload_bytes: stored_payload_bytes.max(0),
+        })
+    }
+
+    pub fn compress_vault_batch(
+        &self,
+        algorithm: &str,
+        original_vault_size: Option<i64>,
+        limit: usize,
+    ) -> Result<CompressionBatch, StoreError> {
+        let target = CompressionAlgorithm::parse(algorithm)?;
+        // Row codecs make publishing the target up front crash-safe and ensure
+        // imports arriving between batches immediately use the selected codec.
+        set_meta(
+            &self.conn,
+            COMPRESSION_ALGORITHM_KEY,
+            target.as_str().as_bytes(),
+        )?;
+        if target != CompressionAlgorithm::None
+            && let Some(size) = original_vault_size.filter(|size| *size >= 0)
+        {
+            if get_meta(&self.conn, ORIGINAL_VAULT_SIZE_KEY)?.is_none() {
+                set_meta(
+                    &self.conn,
+                    ORIGINAL_VAULT_SIZE_KEY,
+                    size.to_string().as_bytes(),
+                )?;
+            }
+        }
+
+        let target_codec = target.codec();
+        let total: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM images", [], |row| row.get(0))?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, image, thumbnail, image_codec, thumbnail_codec,
+                COALESCE(image_original_size, MAX(length(image) - 28, 0))
+                    + COALESCE(thumbnail_original_size, MAX(length(thumbnail) - 28, 0))
+             FROM images
+             WHERE image_codec != ?1 OR thumbnail_codec != ?1
+             ORDER BY rowid
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![target_codec, limit.max(1) as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?;
+        let mut pending = Vec::new();
+        for row in rows {
+            pending.push(row?);
+        }
+        drop(stmt);
+
+        let pool = compression_pool()?;
+        let largest_row = pending
+            .iter()
+            .map(|(_, _, _, _, _, original_size)| (*original_size).max(0) as usize)
+            .max()
+            .unwrap_or(0);
+        let worker_count = adaptive_worker_count(pool.current_num_threads(), largest_row);
+        let vault_key = self.vault_key;
+        let tx = self.conn.unchecked_transaction()?;
+        for chunk in pending.chunks(worker_count) {
+            let zstd_workers =
+                internal_zstd_workers(pool.current_num_threads(), chunk.len(), largest_row, target);
+            // Bound converted data to one worker-sized chunk. The original
+            // encrypted batch remains resident, while decoded/encoded/output
+            // buffers exist for at most four rows before their serial writes.
+            let converted = pool.install(|| {
+                chunk
+                    .par_iter()
+                    .map(
+                        |(
+                            _,
+                            encrypted_image,
+                            encrypted_thumbnail,
+                            image_codec,
+                            thumbnail_codec,
+                            _,
+                        )| {
+                            convert_payloads(
+                                &vault_key,
+                                encrypted_image,
+                                encrypted_thumbnail,
+                                *image_codec,
+                                *thumbnail_codec,
+                                target,
+                                zstd_workers,
+                            )
+                        },
+                    )
+                    .collect::<Result<Vec<_>, StoreError>>()
+            })?;
+            for (row, converted) in chunk.iter().zip(converted) {
+                tx.execute(
+                    "UPDATE images
+                     SET image = ?1, thumbnail = ?2, image_codec = ?3, thumbnail_codec = ?3,
+                         image_original_size = ?4, thumbnail_original_size = ?5
+                     WHERE id = ?6",
+                    params![
+                        converted.encrypted_image,
+                        converted.encrypted_thumbnail,
+                        target_codec,
+                        converted.image_original_size,
+                        converted.thumbnail_original_size,
+                        row.0
+                    ],
+                )?;
+            }
+        }
+        tx.commit()?;
+
+        let remaining: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM images WHERE image_codec != ?1 OR thumbnail_codec != ?1",
+            params![target_codec],
+            |row| row.get(0),
+        )?;
+        let finalized = remaining == 0;
+        if finalized {
+            self.conn.execute_batch("VACUUM")?;
+        }
+        Ok(CompressionBatch {
+            processed: total.saturating_sub(remaining).max(0) as u32,
+            remaining: remaining.max(0) as u32,
+            total: total.max(0) as u32,
+            finalized,
+        })
+    }
+}
+
+pub(super) fn compression_worker_count(available_workers: usize) -> usize {
+    available_workers.max(1).min(MAX_COMPRESSION_WORKERS)
+}
+
+pub(super) fn adaptive_worker_count(pool_workers: usize, largest_row_bytes: usize) -> usize {
+    let payload_cap = if largest_row_bytes <= MEDIUM_PAYLOAD_BYTES {
+        MAX_COMPRESSION_WORKERS
+    } else if largest_row_bytes <= LARGE_PAYLOAD_BYTES {
+        4
+    } else {
+        2
+    };
+    pool_workers.max(1).min(payload_cap)
+}
+
+pub(super) fn internal_zstd_workers(
+    pool_workers: usize,
+    concurrent_rows: usize,
+    largest_row_bytes: usize,
+    target: CompressionAlgorithm,
+) -> u32 {
+    if target != CompressionAlgorithm::ZstdMax || largest_row_bytes > LARGE_PAYLOAD_BYTES {
+        return 0;
+    }
+    let memory_cap = if largest_row_bytes <= MEDIUM_PAYLOAD_BYTES {
+        3
+    } else {
+        1
+    };
+    pool_workers
+        .max(1)
+        .checked_div(concurrent_rows.max(1))
+        .unwrap_or(1)
+        .saturating_sub(1)
+        .min(memory_cap) as u32
+}
+
+fn compression_pool() -> Result<&'static rayon::ThreadPool, StoreError> {
+    COMPRESSION_POOL
+        .get_or_init(|| {
+            let available_workers = std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1);
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(compression_worker_count(available_workers))
+                .thread_name(|index| format!("naivault-compress-{index}"))
+                .build()
+                .map_err(|_| ())
+        })
+        .as_ref()
+        .map_err(|_| StoreError::InvalidMetadata("compression worker pool"))
+}
+
+fn encode_payload(bytes: &[u8], algorithm: CompressionAlgorithm) -> Result<Vec<u8>, StoreError> {
+    match algorithm {
+        CompressionAlgorithm::None => Ok(bytes.to_vec()),
+        CompressionAlgorithm::Zstd => {
+            compress_with_cached_context(&ZSTD_COMPRESSOR, bytes, ZSTD_LEVEL, 0)
+        }
+        CompressionAlgorithm::ZstdMax => {
+            compress_with_cached_context(&ZSTD_MAX_COMPRESSOR, bytes, ZSTD_MAX_LEVEL, 0)
+        }
+    }
+}
+
+fn compress_with_cached_context(
+    key: &'static std::thread::LocalKey<RefCell<Option<zstd::bulk::Compressor<'static>>>>,
+    bytes: &[u8],
+    level: i32,
+    workers: u32,
+) -> Result<Vec<u8>, StoreError> {
+    key.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(
+                zstd::bulk::Compressor::new(level)
+                    .map_err(|_| StoreError::InvalidMetadata("payload compressor"))?,
+            );
+        }
+        let compressor = slot
+            .as_mut()
+            .ok_or(StoreError::InvalidMetadata("payload compressor"))?;
+        compressor
+            .multithread(workers)
+            .map_err(|_| StoreError::InvalidMetadata("payload compressor workers"))?;
+        compressor
+            .compress(bytes)
+            .map_err(|_| StoreError::InvalidMetadata("payload compress"))
+    })
+}
+
+fn decode_payload(bytes: &[u8], codec: i64) -> Result<Vec<u8>, StoreError> {
+    match CompressionAlgorithm::from_codec(codec)? {
+        CompressionAlgorithm::None => Ok(bytes.to_vec()),
+        CompressionAlgorithm::Zstd | CompressionAlgorithm::ZstdMax => {
+            zstd::decode_all(bytes).map_err(|_| StoreError::InvalidMetadata("payload decompress"))
+        }
+    }
+}
+
+fn convert_payloads(
+    vault_key: &[u8; VAULT_KEY_LEN],
+    encrypted_image: &[u8],
+    encrypted_thumbnail: &[u8],
+    image_codec: i64,
+    thumbnail_codec: i64,
+    target: CompressionAlgorithm,
+    zstd_workers: u32,
+) -> Result<ConvertedPayloads, StoreError> {
+    let (encrypted_image, image_original_size) = convert_payload(
+        vault_key,
+        encrypted_image,
+        image_codec,
+        target,
+        zstd_workers,
+    )?;
+    let (encrypted_thumbnail, thumbnail_original_size) =
+        convert_payload(vault_key, encrypted_thumbnail, thumbnail_codec, target, 0)?;
+    Ok(ConvertedPayloads {
+        encrypted_image,
+        encrypted_thumbnail,
+        image_original_size,
+        thumbnail_original_size,
+    })
+}
+
+fn convert_payload(
+    vault_key: &[u8; VAULT_KEY_LEN],
+    encrypted: &[u8],
+    codec: i64,
+    target: CompressionAlgorithm,
+    zstd_workers: u32,
+) -> Result<(Vec<u8>, i64), StoreError> {
+    let encoded = decrypt_with_key(vault_key, encrypted)?;
+    let plain = match CompressionAlgorithm::from_codec(codec)? {
+        CompressionAlgorithm::None => encoded,
+        CompressionAlgorithm::Zstd | CompressionAlgorithm::ZstdMax => {
+            zstd::decode_all(encoded.as_slice())
+                .map_err(|_| StoreError::InvalidMetadata("payload decompress"))?
+        }
+    };
+    let original_size = plain.len() as i64;
+    let target_payload = match target {
+        CompressionAlgorithm::None => plain,
+        CompressionAlgorithm::Zstd => {
+            compress_with_cached_context(&ZSTD_COMPRESSOR, &plain, ZSTD_LEVEL, 0)?
+        }
+        CompressionAlgorithm::ZstdMax => compress_with_cached_context(
+            &ZSTD_MAX_COMPRESSOR,
+            &plain,
+            ZSTD_MAX_LEVEL,
+            zstd_workers,
+        )?,
+    };
+    Ok((encrypt_with_key(vault_key, &target_payload)?, original_size))
+}

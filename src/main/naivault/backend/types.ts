@@ -5,6 +5,10 @@ import type {
   AssignCategoryResponse,
   Caption,
   Category,
+  CompressVaultRequest,
+  CompressVaultResponse,
+  CompressionProgressEvent,
+  CompressionAlgorithm,
   CreateVaultRequest,
   DeleteCategoryRequest,
   DeleteCategoryResponse,
@@ -12,6 +16,7 @@ import type {
   DeleteImageResponse,
   FullImage,
   FullImageRequest,
+  GetVaultCompressionRequest,
   ImageMetadataRequest,
   ImportPreview,
   ImportPreviewRequest,
@@ -28,6 +33,7 @@ import type {
   TagSummary,
   ThumbnailPage,
   ThumbnailPageRequest,
+  VaultCompressionConfig,
   VaultSession
 } from '../../../shared/types'
 
@@ -35,6 +41,11 @@ export interface VaultBackend {
   createVault(request: CreateVaultRequest): Promise<VaultSession>
   openVault(request: OpenVaultRequest): Promise<VaultSession>
   closeVault(session: VaultSession): Promise<void>
+  getVaultCompression(request: GetVaultCompressionRequest): Promise<VaultCompressionConfig>
+  compressVault(
+    request: CompressVaultRequest,
+    onProgress?: (event: CompressionProgressEvent) => void
+  ): Promise<CompressVaultResponse>
   migrateVaultSchema(
     request: MigrateVaultSchemaRequest,
     onProgress?: (event: MigrationProgressEvent) => void
@@ -62,6 +73,12 @@ export interface NativeVaultStore {
   schemaVersion(): number
   needsSchemaMigration(): boolean
   backcompatTarget(): number | null
+  compressionConfig(): NativeCompressionConfig
+  compressVaultBatch(
+    algorithm: CompressionAlgorithm,
+    originalVaultSize: number,
+    limit: number
+  ): NativeCompressionBatch
   migrateToV2(backcompatTarget?: number | null): number
   migrateToV2Batch(backcompatTarget: number | null | undefined, limit: number): NativeMigrationBatch
   rebuildTagIndexBatch(limit: number): NativeTagRebuildBatch
@@ -181,11 +198,52 @@ export interface NativeTagRebuildBatch {
   finalized: boolean
 }
 
+export interface NativeCompressionConfig {
+  algorithm: CompressionAlgorithm
+  originalVaultSize?: number | null
+  originalPayloadBytes: number
+  storedPayloadBytes: number
+}
+
+export interface NativeCompressionBatch {
+  processed: number
+  remaining: number
+  total: number
+  finalized: boolean
+}
+
+export interface WorkerCompressionBatch extends NativeCompressionBatch {
+  algorithm: CompressionAlgorithm
+  originalVaultSize: number
+  originalPayloadBytes: number
+  storedPayloadBytes: number
+}
+
 export type WorkerProgressMessage =
   | { kind: 'opened' }
   | ({
       kind: 'batch'
     } & NativeMigrationBatch)
+
+export interface WorkerCompressionRequest {
+  vaultPath: string
+  password?: string
+  algorithm: CompressionAlgorithm
+  originalVaultSize: number
+  batchSize: number
+  nativeModuleCandidates: string[]
+}
+
+export type WorkerCompressionProgressMessage =
+  | { kind: 'opened' }
+  | {
+      kind: 'batch_started'
+      processed: number
+      remaining: number
+      total: number
+      finalBatch: boolean
+    }
+  | ({ kind: 'batch' } & WorkerCompressionBatch)
 
 export interface WorkerMigrationRequest {
   vaultPath: string

@@ -163,6 +163,22 @@ pub struct TagRebuildBatch {
     pub finalized: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CompressionConfig {
+    pub algorithm: String,
+    pub original_vault_size: Option<i64>,
+    pub original_payload_bytes: i64,
+    pub stored_payload_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CompressionBatch {
+    pub processed: u32,
+    pub remaining: u32,
+    pub total: u32,
+    pub finalized: bool,
+}
+
 const MAX_THUMBNAIL_PAGE_SIZE: usize = 1000;
 const IN_QUERY_CHUNK_SIZE: usize = 300;
 const METADATA_COMPRESSION_LEVEL: i32 = 1;
@@ -170,6 +186,7 @@ const METADATA_COMPRESSION_LEVEL: i32 = 1;
 mod auth;
 mod captions;
 mod categories;
+mod compression;
 mod crypto_helpers;
 mod images;
 mod migration;

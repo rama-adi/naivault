@@ -123,6 +123,71 @@ describe('NaiVault preload API contract', () => {
     )
   })
 
+  it('calls compression IPC and subscribes to compression progress', async () => {
+    const { createNaiVaultPreloadApi } = await import('../../src/preload/index')
+    const invoke = vi.fn(
+      async (): Promise<NaiVaultResult<unknown>> => ({
+        ok: true,
+        value: {
+          algorithm: 'zstd-max',
+          originalVaultSize: 100,
+          currentVaultSize: 60,
+          originalPayloadBytes: 80,
+          storedPayloadBytes: 40,
+          processed: 2,
+          remaining: 0,
+          total: 2,
+          finalized: true
+        }
+      })
+    )
+    const api = createNaiVaultPreloadApi(invoke)
+    const listener = vi.fn()
+
+    await api.getVaultCompression({ sessionId: 'session-1' })
+    await api.compressVault({ sessionId: 'session-1', algorithm: 'zstd-max' })
+    const unsubscribe = api.onCompressionProgress(listener)
+
+    expect(invoke).toHaveBeenCalledWith('naivault:vault:compression:get', {
+      sessionId: 'session-1'
+    })
+    expect(invoke).toHaveBeenCalledWith('naivault:vault:compression:run', {
+      sessionId: 'session-1',
+      algorithm: 'zstd-max'
+    })
+    expect(electronMocks.on).toHaveBeenCalledWith(
+      'naivault:vault:compression:progress',
+      expect.any(Function)
+    )
+    const handler = electronMocks.on.mock.calls.at(-1)?.[1] as (
+      event: unknown,
+      progress: unknown
+    ) => void
+    handler(
+      {},
+      {
+        sessionId: 'session-1',
+        state: 'running',
+        phase: 'compressing',
+        progress: 50,
+        detail: 'Compressing the first image batch · 2s in this step'
+      }
+    )
+    expect(listener).toHaveBeenCalledWith({
+      sessionId: 'session-1',
+      state: 'running',
+      phase: 'compressing',
+      progress: 50,
+      detail: 'Compressing the first image batch · 2s in this step'
+    })
+
+    unsubscribe()
+    expect(electronMocks.removeListener).toHaveBeenCalledWith(
+      'naivault:vault:compression:progress',
+      handler
+    )
+  })
+
   it('subscribes to tag rebuild progress events and returns an unsubscribe handler', async () => {
     const { createNaiVaultPreloadApi } = await import('../../src/preload/index')
     const invoke = vi.fn(async (): Promise<NaiVaultResult<unknown>> => ({ ok: true, value: null }))

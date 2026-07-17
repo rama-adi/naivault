@@ -26,6 +26,7 @@ impl VaultStore {
 
         write_current_schema_version(&conn)?;
         write_backcompat_target(&conn, None)?;
+        set_meta(&conn, "compression_algorithm", b"none")?;
         set_meta(&conn, "lock_mode", lock_mode.as_str().as_bytes())?;
         match lock_mode {
             LockMode::Open => {

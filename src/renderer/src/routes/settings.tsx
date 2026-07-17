@@ -33,6 +33,7 @@ import { errorMessage, formatDate, lockModeLabel, vaultName } from '../lib/sessi
 import { refreshGalleryCache } from '../stores/gallery-cache'
 import { ensureTagsCache, invalidateTagsCache } from '../stores/tags-cache'
 import { useVaultSession } from './session'
+import { VaultCompressionCard } from './vault-compression-card'
 
 type TagRebuildPhase = 'idle' | 'rebuilding' | 'resyncing' | 'done' | 'error'
 
@@ -43,8 +44,10 @@ export function SettingsPage(): React.JSX.Element {
   const [progress, setProgress] = useState({ current: 0, total: 0, detail: '' })
   const [error, setError] = useState<string | null>(null)
   const [rebuiltTagCount, setRebuiltTagCount] = useState<number | null>(null)
+  const [compressionBusy, setCompressionBusy] = useState(false)
   const canRebuildTags = Boolean(session)
-  const busy = phase === 'rebuilding' || phase === 'resyncing'
+  const tagBusy = phase === 'rebuilding' || phase === 'resyncing'
+  const busy = tagBusy || compressionBusy
 
   useEffect(() => {
     if (!session) return undefined
@@ -180,6 +183,11 @@ export function SettingsPage(): React.JSX.Element {
           </CardContent>
         </Card>
       </div>
+      <VaultCompressionCard
+        session={session}
+        disabled={tagBusy}
+        onBusyChange={setCompressionBusy}
+      />
       <Card>
         <CardHeader>
           <CardTitle>Tag index</CardTitle>
@@ -207,7 +215,7 @@ export function SettingsPage(): React.JSX.Element {
               </AlertDescription>
             </Alert>
           )}
-          {busy && (
+          {tagBusy && (
             <section
               className="flex flex-col gap-2"
               aria-labelledby="tag-rebuild-progress-title"
@@ -236,12 +244,12 @@ export function SettingsPage(): React.JSX.Element {
               disabled={!canRebuildTags || busy}
               aria-describedby="tag-rebuild-help"
             >
-              {busy ? (
+              {tagBusy ? (
                 <Loader2Icon className="animate-spin" data-icon="inline-start" />
               ) : (
                 <RefreshCwIcon data-icon="inline-start" />
               )}
-              {busy ? 'Rebuilding tags' : 'Rebuild tags from scratch'}
+              {tagBusy ? 'Rebuilding tags' : 'Rebuild tags from scratch'}
             </Button>
             <FieldDescription id="tag-rebuild-help">
               This can take a while for large vaults. Do not navigate away or close NaiVault until

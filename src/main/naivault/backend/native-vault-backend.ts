@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs'
+import { stat } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { Worker } from 'node:worker_threads'
 import { createNaiVaultError, type NaiVaultErrorCode } from '../../../shared/errors'
@@ -26,6 +27,9 @@ import type {
   VaultBackend,
   WorkerMigrationRequest,
   WorkerProgressMessage,
+  WorkerCompressionProgressMessage,
+  WorkerCompressionRequest,
+  WorkerCompressionBatch,
   WorkerTagRebuildProgressMessage,
   WorkerTagRebuildRequest
 } from './types'
@@ -38,6 +42,10 @@ import type {
   AddCategoryResponse,
   Caption,
   Category,
+  CompressVaultRequest,
+  CompressVaultResponse,
+  CompressionProgressEvent,
+  CompressionProgressPhase,
   CreateVaultRequest,
   DeleteCategoryRequest,
   DeleteCategoryResponse,
@@ -64,6 +72,7 @@ import type {
   TagSummary,
   ThumbnailPage,
   ThumbnailPageRequest,
+  VaultCompressionConfig,
   VaultSession
 } from '../../../shared/types'
 
@@ -80,6 +89,14 @@ export class PlaceholderVaultBackend implements VaultBackend {
 
   async closeVault(): Promise<void> {
     return
+  }
+
+  async getVaultCompression(): Promise<VaultCompressionConfig> {
+    throw createNaiVaultError('not_implemented')
+  }
+
+  async compressVault(): Promise<CompressVaultResponse> {
+    throw createNaiVaultError('not_implemented')
   }
 
   async migrateVaultSchema(): Promise<MigrateVaultSchemaResponse> {
@@ -150,6 +167,10 @@ const FULL_IMAGE_URGENT_WINDOW_MS = 1000
 const FAST_MIGRATION_BATCH_SIZE = 2048
 const SAFE_MIGRATION_BATCH_SIZE = 256
 const TAG_REBUILD_BATCH_SIZE = 2048
+// Native compression runs at most four conversions concurrently. Keeping the
+// SQLite batch at that same bound avoids retaining another queue of large image
+// and thumbnail blobs while zstd-max workers hold their own input and output.
+const COMPRESSION_BATCH_SIZE = 4
 
 export function loadNativeModule(): NativeModule {
   return loadNativeModuleFromDisk<NativeModule>()
@@ -205,6 +226,35 @@ function rebuildTagsInWorker(
     worker.on('error', reject)
     worker.on('exit', (code) => {
       if (code !== 0) reject(new Error(`Tag rebuild worker exited with code ${code}`))
+    })
+  })
+}
+
+function compressVaultInWorker(
+  request: WorkerCompressionRequest,
+  onProgress: (message: WorkerCompressionProgressMessage) => void
+): Promise<WorkerCompressionBatch> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(compressionWorkerSource(), {
+      eval: true,
+      workerData: request
+    })
+
+    worker.on(
+      'message',
+      (
+        message: WorkerCompressionProgressMessage | { kind: 'done'; batch: WorkerCompressionBatch }
+      ) => {
+        if (message.kind === 'done') {
+          resolve(message.batch)
+          return
+        }
+        onProgress(message)
+      }
+    )
+    worker.on('error', reject)
+    worker.on('exit', (code) => {
+      if (code !== 0) reject(new Error(`Compression worker exited with code ${code}`))
     })
   })
 }
@@ -276,6 +326,58 @@ function tagRebuildWorkerSource(): string {
         kind: 'done',
         rebuiltCount
       })
+    } catch (error) {
+      try { store.close() } catch {}
+      throw error
+    }
+  `
+}
+
+function compressionWorkerSource(): string {
+  return `
+    const { parentPort, workerData } = require('node:worker_threads')
+
+    function loadNativeModule(candidates) {
+      const errors = []
+      for (const candidate of candidates) {
+        try {
+          return require(candidate)
+        } catch (error) {
+          errors.push(error && error.message ? error.message : String(error))
+        }
+      }
+      throw new Error('Unable to load NaiVault native module in compression worker: ' + errors.join(' | '))
+    }
+
+    const native = loadNativeModule(workerData.nativeModuleCandidates)
+    const store = native.NativeVaultStore.openVault(workerData.vaultPath, workerData.password)
+    parentPort.postMessage({ kind: 'opened' })
+
+    try {
+      let lastBatch
+      do {
+        parentPort.postMessage({
+          kind: 'batch_started',
+          processed: lastBatch ? lastBatch.processed : 0,
+          remaining: lastBatch ? lastBatch.remaining : 0,
+          total: lastBatch ? lastBatch.total : 0,
+          finalBatch: Boolean(lastBatch && lastBatch.remaining <= workerData.batchSize)
+        })
+        const batch = store.compressVaultBatch(
+          workerData.algorithm,
+          workerData.originalVaultSize,
+          workerData.batchSize
+        )
+        const config = store.compressionConfig()
+        lastBatch = {
+          ...batch,
+          ...config,
+          originalVaultSize: config.originalVaultSize || workerData.originalVaultSize
+        }
+        parentPort.postMessage({ kind: 'batch', ...lastBatch })
+      } while (!lastBatch.finalized)
+      store.close()
+      parentPort.postMessage({ kind: 'done', batch: lastBatch })
     } catch (error) {
       try { store.close() } catch {}
       throw error
@@ -364,6 +466,174 @@ export class NativeVaultBackend implements VaultBackend {
   async closeVault(): Promise<void> {
     await this.waitForMaintenance()
     await this.closeCurrent()
+  }
+
+  async getVaultCompression(): Promise<VaultCompressionConfig> {
+    try {
+      await this.waitForMaintenance()
+      this.requireNativeOpen()
+      const vaultPath = this.vaultPath
+      if (!vaultPath) throw createNaiVaultError('closed_session')
+      const [config, file] = await Promise.all([
+        this.worker().call('compressionConfig'),
+        stat(vaultPath)
+      ])
+      return {
+        ...config,
+        originalVaultSize: config.originalVaultSize || file.size,
+        currentVaultSize: file.size
+      }
+    } catch (error) {
+      throw mapNativeError(error)
+    }
+  }
+
+  async compressVault(
+    request: CompressVaultRequest,
+    onProgress?: (event: CompressionProgressEvent) => void
+  ): Promise<CompressVaultResponse> {
+    return this.runExclusiveMaintenance(() => this.performCompression(request, onProgress))
+  }
+
+  private async performCompression(
+    request: CompressVaultRequest,
+    onProgress?: (event: CompressionProgressEvent) => void
+  ): Promise<CompressVaultResponse> {
+    const vaultPath = this.vaultPath
+    const lockMode = this.lockMode
+    if (!vaultPath || !lockMode) throw createNaiVaultError('closed_session')
+
+    let latest: CompressVaultResponse | null = null
+    const emit = (
+      batch: CompressVaultResponse,
+      state: CompressionProgressEvent['state'],
+      phase: CompressionProgressPhase,
+      detail?: string
+    ): void => {
+      const progress =
+        batch.total > 0
+          ? Math.round((batch.processed / batch.total) * 100)
+          : batch.finalized
+            ? 100
+            : 0
+      onProgress?.({
+        ...batch,
+        sessionId: request.sessionId,
+        state,
+        phase,
+        progress,
+        detail
+      })
+    }
+
+    try {
+      const [existingConfig, before] = await Promise.all([
+        this.worker().call('compressionConfig'),
+        stat(vaultPath)
+      ])
+      const originalVaultSize = existingConfig.originalVaultSize || before.size
+      latest = {
+        ...existingConfig,
+        algorithm: request.algorithm,
+        originalVaultSize,
+        currentVaultSize: before.size,
+        processed: 0,
+        remaining: 0,
+        total: 0,
+        finalized: false
+      }
+      emit(latest, 'running', 'preparing', 'Preparing vault compression')
+      await this.closeNativeHandle()
+
+      let heartbeatPhase: CompressionProgressPhase = 'compressing'
+      let heartbeatDetail = 'Opening the compression worker'
+      let heartbeatStartedAt = Date.now()
+      const updateHeartbeat = (phase: CompressionProgressPhase, detail: string): void => {
+        heartbeatPhase = phase
+        heartbeatDetail = detail
+        heartbeatStartedAt = Date.now()
+      }
+      const heartbeat = setInterval(() => {
+        if (!latest) return
+        const elapsedSeconds = Math.max(1, Math.round((Date.now() - heartbeatStartedAt) / 1000))
+        emit(
+          latest,
+          'running',
+          heartbeatPhase,
+          `${heartbeatDetail} · ${elapsedSeconds}s in this step`
+        )
+      }, 2000)
+
+      let lastBatch: WorkerCompressionBatch
+      try {
+        lastBatch = await compressVaultInWorker(
+          {
+            vaultPath,
+            password: lockMode === 'password' ? this.password : undefined,
+            algorithm: request.algorithm,
+            originalVaultSize,
+            batchSize: COMPRESSION_BATCH_SIZE,
+            nativeModuleCandidates: nativeModuleCandidates()
+          },
+          (message) => {
+            if (message.kind === 'opened') {
+              updateHeartbeat('compressing', 'Compression worker opened the vault')
+              if (latest) emit(latest, 'running', heartbeatPhase, heartbeatDetail)
+              return
+            }
+            if (message.kind === 'batch_started') {
+              const detail = message.finalBatch
+                ? 'Compressing the final image batch, then compacting the SQLite file'
+                : message.total > 0
+                  ? `Compressing the next images after ${message.processed.toLocaleString()} of ${message.total.toLocaleString()}`
+                  : 'Compressing the first image batch; SQLite compaction follows the final batch'
+              updateHeartbeat(message.finalBatch ? 'finalizing' : 'compressing', detail)
+              if (latest) emit(latest, 'running', heartbeatPhase, heartbeatDetail)
+              return
+            }
+
+            latest = { ...message, currentVaultSize: before.size }
+            const detail = message.finalized
+              ? 'SQLite compaction complete; checking the vault size'
+              : `Processed ${message.processed.toLocaleString()} of ${message.total.toLocaleString()} images`
+            updateHeartbeat(message.finalized ? 'reopening' : 'compressing', detail)
+            emit(latest, 'running', heartbeatPhase, heartbeatDetail)
+          }
+        )
+      } finally {
+        clearInterval(heartbeat)
+      }
+
+      const after = await stat(vaultPath)
+      const response: CompressVaultResponse = {
+        ...lastBatch,
+        originalVaultSize,
+        currentVaultSize: after.size
+      }
+      latest = response
+
+      emit(response, 'running', 'reopening', 'Reopening the compacted vault')
+      await this.reopenNativeHandle(vaultPath, this.password)
+      this.vaultPath = vaultPath
+      this.lockMode = lockMode
+      this.clearRuntimeCaches()
+      emit(response, 'completed', 'completed', 'Vault compression complete')
+      return response
+    } catch (error) {
+      if (latest) emit(latest, 'error', 'error', errorSummary(error))
+      if (!this.nativeOpen && vaultPath) {
+        try {
+          await this.reopenNativeHandle(vaultPath, this.password)
+          this.vaultPath = vaultPath
+          this.lockMode = lockMode
+        } catch {
+          this.vaultPath = null
+          this.lockMode = null
+          this.password = undefined
+        }
+      }
+      throw mapNativeError(error)
+    }
   }
 
   async migrateVaultSchema(

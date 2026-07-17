@@ -87,6 +87,25 @@ impl NativeVaultStore {
         self.with_store(|store| store.cancel_tag_rebuild())
     }
 
+    #[napi(js_name = "compressionConfig")]
+    pub fn compression_config(&self) -> Result<NativeCompressionConfig> {
+        self.with_store(|store| store.compression_config())
+            .map(Into::into)
+    }
+
+    #[napi(js_name = "compressVaultBatch")]
+    pub fn compress_vault_batch(
+        &self,
+        algorithm: String,
+        original_vault_size: Option<i64>,
+        limit: u32,
+    ) -> Result<NativeCompressionBatch> {
+        self.with_store(|store| {
+            store.compress_vault_batch(&algorithm, original_vault_size, limit as usize)
+        })
+        .map(Into::into)
+    }
+
     #[napi]
     pub fn load_thumbnail_page(
         &self,

@@ -82,6 +82,44 @@ pub struct NativeTagRebuildBatch {
     pub finalized: bool,
 }
 
+#[napi(object)]
+pub struct NativeCompressionConfig {
+    pub algorithm: String,
+    pub original_vault_size: Option<i64>,
+    pub original_payload_bytes: i64,
+    pub stored_payload_bytes: i64,
+}
+
+#[napi(object)]
+pub struct NativeCompressionBatch {
+    pub processed: u32,
+    pub remaining: u32,
+    pub total: u32,
+    pub finalized: bool,
+}
+
+impl From<CompressionConfig> for NativeCompressionConfig {
+    fn from(config: CompressionConfig) -> Self {
+        Self {
+            algorithm: config.algorithm,
+            original_vault_size: config.original_vault_size,
+            original_payload_bytes: config.original_payload_bytes,
+            stored_payload_bytes: config.stored_payload_bytes,
+        }
+    }
+}
+
+impl From<CompressionBatch> for NativeCompressionBatch {
+    fn from(batch: CompressionBatch) -> Self {
+        Self {
+            processed: batch.processed,
+            remaining: batch.remaining,
+            total: batch.total,
+            finalized: batch.finalized,
+        }
+    }
+}
+
 impl From<MigrationBatch> for NativeMigrationBatch {
     fn from(batch: MigrationBatch) -> Self {
         Self {

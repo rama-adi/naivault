@@ -1,5 +1,6 @@
 export * from './api'
 export * from './bulk-ingest'
+export * from './compression'
 export * from './gallery'
 export * from './image'
 export * from './import'

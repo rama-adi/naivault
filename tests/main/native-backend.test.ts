@@ -510,6 +510,60 @@ describe('NativeVaultBackend temp vault slice', () => {
       backend.loadThumbnailPage({ sessionId: session.id, limit: 10 })
     ).resolves.toMatchObject({ total: 2 })
   })
+
+  it('rewrites vault payloads in a background worker and preserves exact bytes', async () => {
+    const vaultPath = await tempVaultPath()
+    const backend = new NativeVaultBackend()
+    const session = await backend.createVault({ vaultPath, lockMode: 'open' })
+    const image = new Uint8Array(256 * 1024).fill(0x5a)
+    const thumbnail = new Uint8Array(4 * 1024).fill(0x2a)
+
+    for (let index = 0; index < 40; index += 1) {
+      await backend.insertImage({
+        sessionId: session.id,
+        imageId: `compress-${index}`,
+        metadataCommentJson: metadata('compressible scene', 'subject'),
+        imageType: 'application/octet-stream',
+        image,
+        thumbnail,
+        createdAt: index + 1
+      })
+    }
+
+    const before = await backend.getVaultCompression({ sessionId: session.id })
+    const progress: number[] = []
+    let settled = false
+    const rewrite = backend
+      .compressVault({ sessionId: session.id, algorithm: 'zstd' }, (event) => {
+        if (event.state === 'running' && event.processed > 0) progress.push(event.processed)
+      })
+      .finally(() => {
+        settled = true
+      })
+    const timerFiredWhilePending = await new Promise<boolean>((resolve) => {
+      setTimeout(() => resolve(!settled), 5)
+    })
+    const result = await rewrite
+
+    expect(timerFiredWhilePending).toBe(true)
+    expect(progress).toContain(4)
+    expect(progress).toContain(40)
+    expect(result).toMatchObject({
+      algorithm: 'zstd',
+      processed: 40,
+      remaining: 0,
+      total: 40,
+      finalized: true,
+      originalVaultSize: before.currentVaultSize
+    })
+    expect(result.currentVaultSize).toBeLessThan(result.originalVaultSize)
+    await expect(
+      backend.loadFullImage({ sessionId: session.id, imageId: 'compress-0' })
+    ).resolves.toMatchObject({ data: image })
+    await expect(
+      backend.loadThumbnailPage({ sessionId: session.id, imageIds: ['compress-0'], limit: 1 })
+    ).resolves.toMatchObject({ items: [{ thumbnail }] })
+  })
 })
 
 function createNoisyPng(width: number, height: number): Uint8Array {

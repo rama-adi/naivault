@@ -6,6 +6,7 @@ NaiVault schema v2 keeps the v1 image, caption, category, and join tables intact
 - `vault_metadata` key `backcompat_target` with unencrypted JSON-ish value `1` or `null`.
 - `v2_image_metadata(image_id, metadata_json)` for encrypted zstd-compressed NovelAI generation metadata.
 - `v2_captions` and `v2_image_captions` for the v2 caption/tag index used by gallery reads.
+- Per-row `image_codec` and `thumbnail_codec` markers for transparent, crash-safe payload compression.
 
 ## Compatibility
 
@@ -15,6 +16,25 @@ v1 forward compatibility is now opt-in per vault:
 
 - `backcompat_target = 1` means v2 also maintains the legacy `images.base_caption`, `images.charas_caption`, `captions`, and `image_captions` data expected by v1 readers.
 - `backcompat_target = null` means v2 writes compact v2 metadata and v2 indexes only. During migration, NaiVault discards old legacy caption/base-caption payloads after backfilling them into v2 storage. The legacy image columns remain present because the v1 table shape requires them, but they are intentionally emptied and no longer a metadata source.
+
+## Vault payload compression
+
+Vault compression is configured through `vault_metadata`:
+
+- `compression_algorithm` is `none`, `zstd`, or `zstd-max` and controls new image and thumbnail
+  writes. `zstd-max` uses level 19 for the highest byte-exact savings at greater rewrite cost.
+- `original_vault_size` records the vault file size immediately before its first compression rewrite.
+
+The `images` table stores `image_codec`, `thumbnail_codec`, `image_original_size`, and
+`thumbnail_original_size` per row. Per-row codecs keep partially rewritten vaults readable after an
+interruption. Zstandard encoding happens before AES-GCM encryption; reads decrypt and then decode,
+returning the exact bytes supplied to native storage. Rewrites run in batches in a dedicated Node
+worker, publish cumulative progress, and `VACUUM` only after every row reaches the selected codec so
+the final on-disk size reflects reclaimed SQLite pages. Within each four-row batch, decrypt,
+compression, and re-encryption run on a reusable Rust pool. The compression budget is capped at
+eight active threads, drops to four or two row workers for larger payloads, and lets zstd-max use
+native zstd workers when a short batch leaves CPU capacity idle. SQLite selection and transaction
+writes remain serialized.
 
 ## Migration
 

@@ -22,6 +22,13 @@ import type {
   BulkIngestScanResponse
 } from './bulk-ingest'
 import type {
+  CompressVaultRequest,
+  CompressVaultResponse,
+  CompressionProgressEvent,
+  GetVaultCompressionRequest,
+  VaultCompressionConfig
+} from './compression'
+import type {
   CloseVaultRequest,
   CloseVaultResponse,
   CreateVaultRequest,
@@ -66,6 +73,9 @@ export interface NaiVaultApi {
   openVault(request: OpenVaultRequest): Promise<VaultSession>
   closeVault(request?: CloseVaultRequest): Promise<CloseVaultResponse>
   getSession(): Promise<VaultSession | null>
+  getVaultCompression(request: GetVaultCompressionRequest): Promise<VaultCompressionConfig>
+  compressVault(request: CompressVaultRequest): Promise<CompressVaultResponse>
+  onCompressionProgress(listener: (event: CompressionProgressEvent) => void): () => void
   migrateVaultSchema(request: MigrateVaultSchemaRequest): Promise<MigrateVaultSchemaResponse>
   onMigrationProgress(listener: (event: MigrationProgressEvent) => void): () => void
   rebuildTags(request: RebuildTagsRequest): Promise<RebuildTagsResponse>

@@ -77,6 +77,7 @@ pub fn initialize_schema(conn: &Connection) -> Result<(), StoreError> {
     )?;
 
     migrate_add_created_at_columns(conn)?;
+    migrate_add_compression_columns(conn)?;
     conn.execute_batch(
         "
         CREATE INDEX IF NOT EXISTS idx_images_created_at ON images(created_at DESC);
@@ -89,6 +90,34 @@ pub fn initialize_schema(conn: &Connection) -> Result<(), StoreError> {
         CREATE INDEX IF NOT EXISTS idx_v2_image_captions_image_id ON v2_image_captions(image_id);
         CREATE INDEX IF NOT EXISTS idx_v2_image_captions_caption_id_image_id ON v2_image_captions(caption_id, image_id);
         ",
+    )?;
+    Ok(())
+}
+
+fn migrate_add_compression_columns(conn: &Connection) -> Result<(), StoreError> {
+    ensure_column(
+        conn,
+        "images",
+        "image_codec",
+        "ALTER TABLE images ADD COLUMN image_codec INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "images",
+        "thumbnail_codec",
+        "ALTER TABLE images ADD COLUMN thumbnail_codec INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "images",
+        "image_original_size",
+        "ALTER TABLE images ADD COLUMN image_original_size INTEGER NULL",
+    )?;
+    ensure_column(
+        conn,
+        "images",
+        "thumbnail_original_size",
+        "ALTER TABLE images ADD COLUMN thumbnail_original_size INTEGER NULL",
     )?;
     Ok(())
 }

@@ -18,6 +18,8 @@ import {
   type CheckVaultPathsExistResponse,
   type CloseVaultRequest,
   type CloseVaultResponse,
+  type CompressVaultRequest,
+  type CompressVaultResponse,
   type CopyFullImageRequest,
   type CopyFullImageResponse,
   type CreateVaultRequest,
@@ -27,6 +29,7 @@ import {
   type DeleteImageResponse,
   type FullImage,
   type FullImageRequest,
+  type GetVaultCompressionRequest,
   type ImageMetadataRequest,
   type ImportImageFileRequest,
   type ImportImageFileResponse,
@@ -46,9 +49,11 @@ import {
   type TagSummary,
   type ThumbnailPage,
   type ThumbnailPageRequest,
+  type VaultCompressionConfig,
   type VaultSession
 } from '../../shared'
 import { createIpcCaller, type Invoke } from './ipc-client'
+import { subscribeToCompressionProgress } from './compression-events'
 import { subscribeToMigrationProgress, type IpcEventSource } from './migration-events'
 import { subscribeToTagRebuildProgress } from './tag-rebuild-events'
 
@@ -66,6 +71,11 @@ export function createNaiVaultPreloadApi(
     closeVault: (request?: CloseVaultRequest) =>
       call<CloseVaultResponse>(naivaultIpcChannels.closeVault, request),
     getSession: () => call<VaultSession | null>(naivaultIpcChannels.getSession),
+    getVaultCompression: (request: GetVaultCompressionRequest) =>
+      call<VaultCompressionConfig>(naivaultIpcChannels.getVaultCompression, request),
+    compressVault: (request: CompressVaultRequest) =>
+      call<CompressVaultResponse>(naivaultIpcChannels.compressVault, request),
+    onCompressionProgress: (listener) => subscribeToCompressionProgress(listener, eventSource),
     migrateVaultSchema: (request: MigrateVaultSchemaRequest) =>
       call<MigrateVaultSchemaResponse>(naivaultIpcChannels.migrateVaultSchema, request),
     onMigrationProgress: (listener) => subscribeToMigrationProgress(listener, eventSource),

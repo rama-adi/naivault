@@ -3,6 +3,7 @@ import { nativeModuleCandidates } from '../native-module'
 import type {
   NativeCaption,
   NativeCategory,
+  NativeCompressionConfig,
   NativeFullImage,
   NativeTagSummary,
   NativeThumbnailPage,
@@ -38,6 +39,7 @@ export interface NativeStoreWorkerOperations {
   createVault: [string, 'open' | 'password', string | undefined, NativeStoreSessionInfo]
   openVault: [string, string | undefined, NativeStoreSessionInfo]
   close: [void]
+  compressionConfig: [NativeCompressionConfig]
   loadThumbnailPage: [number, number, string | undefined, NativeThumbnailPage]
   loadThumbnailSummaryPage: [number, number, string | undefined, NativeThumbnailSummaryPage]
   loadFilteredThumbnailSummaryPage: [
@@ -218,6 +220,7 @@ function nativeStoreWorkerSource(): string {
         return sessionInfo()
       },
       close() { if (store) store.close(); store = null },
+      compressionConfig() { return requireStore().compressionConfig() },
       loadThumbnailPage(limit, offset, categoryId) { return requireStore().loadThumbnailPage(limit, offset, categoryId) },
       loadThumbnailSummaryPage(limit, offset, categoryId) { return requireStore().loadThumbnailSummaryPage(limit, offset, categoryId) },
       loadFilteredThumbnailSummaryPage(filter, limit, offset, categoryId) {

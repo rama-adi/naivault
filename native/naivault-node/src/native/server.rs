@@ -122,7 +122,13 @@ pub(crate) fn start(
     config: NativeServerConfig,
 ) -> std::result::Result<ServerHandle, StoreError> {
     let port = config.port.unwrap_or(0).min(u16::MAX as u32) as u16;
-    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).map_err(StoreError::server)?;
+    let lan_enabled = config.lan_enabled.unwrap_or(false);
+    let bind_address = if lan_enabled {
+        Ipv4Addr::UNSPECIFIED
+    } else {
+        Ipv4Addr::LOCALHOST
+    };
+    let listener = TcpListener::bind((bind_address, port)).map_err(StoreError::server)?;
     listener.set_nonblocking(true).map_err(StoreError::server)?;
     let bound_port = listener.local_addr().map_err(StoreError::server)?.port();
 
@@ -154,10 +160,14 @@ pub(crate) fn start(
         .map_err(StoreError::server)?;
 
     let local_address = format!("http://127.0.0.1:{bound_port}");
-    let network_addresses = local_ipv4_addresses()
-        .into_iter()
-        .map(|address| format!("http://{address}:{bound_port}"))
-        .collect();
+    let network_addresses = if lan_enabled {
+        local_ipv4_addresses()
+            .into_iter()
+            .map(|address| format!("http://{address}:{bound_port}"))
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(ServerHandle {
         shutdown,
         join: Some(join),
@@ -166,6 +176,7 @@ pub(crate) fn start(
             port: Some(bound_port as u32),
             local_address: Some(local_address),
             network_addresses,
+            lan_enabled,
             auth_required,
         },
     })
@@ -608,12 +619,15 @@ mod tests {
                 password: Some("gate".to_string()),
                 default_access: None,
                 item_rules: None,
+                lan_enabled: None,
             },
         )
         .unwrap();
         assert!(server.info.running);
         assert!(server.info.port.unwrap() > 0);
         assert!(server.info.auth_required);
+        assert!(!server.info.lan_enabled);
+        assert!(server.info.network_addresses.is_empty());
         server.stop();
     }
 
@@ -641,6 +655,7 @@ mod tests {
                 password: Some("gate".to_string()),
                 default_access: None,
                 item_rules: None,
+                lan_enabled: None,
             },
         )
         .unwrap();
@@ -692,6 +707,7 @@ mod tests {
                 password: None,
                 default_access: Some("none".to_string()),
                 item_rules: None,
+                lan_enabled: None,
             },
         )
         .unwrap();

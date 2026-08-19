@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { decode } from 'cbor-x'
 import { createNaiVaultError } from '../../../shared/errors'
+import { attachNovelAiMetadataToPng } from '../import-support'
 import type {
   AddCategoryResponse,
   AssignCategoryResponse,
@@ -11,6 +12,7 @@ import type {
   DeleteImageResponse,
   FullImage,
   FullImageRequest,
+  GalleryFilters,
   ImageMetadataRequest,
   ImportPreview,
   InsertImageResponse,
@@ -101,6 +103,7 @@ export class RemoteVaultBackend implements VaultBackend {
   }
 
   async loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage> {
+    if (request.filters) return this.loadFilteredThumbnailPage(request)
     const params = new URLSearchParams({
       limit: String(request.limit),
       offset: String(request.offset ?? 0)
@@ -117,6 +120,52 @@ export class RemoteVaultBackend implements VaultBackend {
       offset: request.offset ?? 0,
       total: page.total,
       nextOffset: page.next_offset
+    }
+  }
+
+  private async loadFilteredThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage> {
+    const summaries = await this.loadAllSummaries(request.categoryId)
+    const filtered: ThumbnailPage['items'] = []
+    for (const summary of summaries) {
+      const item = mapThumbnail(summary, false)
+      if (thumbnailMatchesFilters(item, request.filters ?? {})) filtered.push(item)
+    }
+    filtered.sort((left, right) =>
+      compareThumbnails(left, right, request.filters?.sort ?? 'newest')
+    )
+    const offset = request.offset ?? 0
+    const selected = filtered.slice(offset, offset + request.limit)
+    const includeBytes = request.includeThumbnailBytes !== false
+    let items = selected
+    if (includeBytes && selected.length > 0) {
+      const params = new URLSearchParams({
+        limit: String(selected.length),
+        ids: selected.map((item) => item.imageId).join(',')
+      })
+      const page = await this.requestCbor<RemotePage<RemoteThumbnail>>(`/v1/thumbnails?${params}`)
+      const byId = new Map(page.items.map((item) => [item.id, mapThumbnail(item, true)]))
+      items = selected.map((item) => byId.get(item.imageId) ?? item)
+    }
+    const nextOffset = offset + items.length
+    return {
+      items,
+      limit: request.limit,
+      offset,
+      total: filtered.length,
+      nextOffset: nextOffset < filtered.length ? nextOffset : undefined
+    }
+  }
+
+  private async loadAllSummaries(categoryId?: string): Promise<RemoteSummary[]> {
+    const items: RemoteSummary[] = []
+    let offset = 0
+    for (;;) {
+      const params = new URLSearchParams({ limit: '1000', offset: String(offset) })
+      if (categoryId) params.set('categoryId', categoryId)
+      const page = await this.requestCbor<RemotePage<RemoteSummary>>(`/v1/summaries?${params}`)
+      items.push(...page.items)
+      if (page.next_offset === undefined) return items
+      offset = page.next_offset
     }
   }
 
@@ -144,10 +193,16 @@ export class RemoteVaultBackend implements VaultBackend {
 
   async loadFullImage(request: FullImageRequest): Promise<FullImage> {
     const response = await this.request(`/v1/images/${encodeURIComponent(request.imageId)}/full`)
+    const mimeType = response.headers.get('content-type') ?? 'application/octet-stream'
+    const data = new Uint8Array(await response.arrayBuffer())
+    if (!request.includeMetadata || mimeType !== 'image/png') {
+      return { imageId: request.imageId, mimeType, data }
+    }
+    const metadata = await this.loadImageMetadata(request)
     return {
       imageId: request.imageId,
-      mimeType: response.headers.get('content-type') ?? 'application/octet-stream',
-      data: new Uint8Array(await response.arrayBuffer())
+      mimeType,
+      data: metadata ? attachNovelAiMetadataToPng(data, JSON.stringify(metadata)) : data
     }
   }
 
@@ -266,4 +321,53 @@ function mapThumbnail(
     captions,
     categories: row.categories.map(mapCategory)
   }
+}
+
+function thumbnailMatchesFilters(
+  item: ThumbnailPage['items'][number],
+  filters: Partial<GalleryFilters>
+): boolean {
+  const search = filters.search?.trim().toLowerCase()
+  if (search && !item.searchText?.includes(search)) return false
+  const caption = filters.captionText?.trim().toLowerCase()
+  if (caption && !item.searchText?.includes(caption)) return false
+  const cutoff = createdWithinCutoff(filters.createdWithin)
+  if (cutoff && new Date(item.createdAt).getTime() < cutoff) return false
+  const categoryIds = filters.categoryIds ?? []
+  const itemCategoryIds = new Set(item.categories.map((category) => category.id))
+  if (filters.categoryMode === 'categorized' && item.categories.length === 0) return false
+  if (filters.categoryMode === 'uncategorized' && item.categories.length > 0) return false
+  if (filters.categoryMode === 'selected_any' && !categoryIds.some((id) => itemCategoryIds.has(id)))
+    return false
+  if (
+    filters.categoryMode === 'selected_all' &&
+    (categoryIds.length === 0 || !categoryIds.every((id) => itemCategoryIds.has(id)))
+  )
+    return false
+  return true
+}
+
+function compareThumbnails(
+  left: ThumbnailPage['items'][number],
+  right: ThumbnailPage['items'][number],
+  sort: GalleryFilters['sort'] | undefined
+): number {
+  if (sort === 'oldest')
+    return new Date(left.createdAt).getTime() - new Date(right.createdAt).getTime()
+  if (sort === 'caption_asc')
+    return (left.primaryCaption ?? '').localeCompare(right.primaryCaption ?? '')
+  if (sort === 'caption_desc')
+    return (right.primaryCaption ?? '').localeCompare(left.primaryCaption ?? '')
+  return new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime()
+}
+
+function createdWithinCutoff(
+  createdWithin: GalleryFilters['createdWithin'] | undefined
+): number | null {
+  const now = Date.now()
+  if (createdWithin === '24h') return now - 86_400_000
+  if (createdWithin === '7d') return now - 604_800_000
+  if (createdWithin === '30d') return now - 2_592_000_000
+  if (createdWithin === '365d') return now - 31_536_000_000
+  return null
 }

@@ -238,6 +238,7 @@ describe('NaiVault main IPC contract', () => {
       port: 43123,
       localAddress: 'http://127.0.0.1:43123',
       networkAddresses: ['http://192.168.1.4:43123'],
+      lanEnabled: true,
       requiresPassword: true,
       defaultAccess: 'read' as const,
       itemRules: [],

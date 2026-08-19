@@ -272,6 +272,7 @@ function stoppedServerInfo(): VaultServerInfo {
   return {
     state: 'stopped',
     networkAddresses: [],
+    lanEnabled: false,
     requiresPassword: false,
     defaultAccess: 'read',
     itemRules: [],

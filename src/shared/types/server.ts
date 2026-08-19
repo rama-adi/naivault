@@ -12,6 +12,8 @@ export interface VaultServerInfo {
   port?: number
   localAddress?: string
   networkAddresses: string[]
+  /** Whether the embedded server is reachable from other devices on the LAN. */
+  lanEnabled: boolean
   requiresPassword: boolean
   defaultAccess: RemoteAccess
   itemRules: ItemAccessRule[]

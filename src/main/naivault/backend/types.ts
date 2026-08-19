@@ -289,6 +289,7 @@ export interface NativeServerConfig {
   password?: string
   defaultAccess?: 'none' | 'read' | 'write'
   itemRules?: Array<{ imageId: string; access: 'none' | 'read' | 'write' }>
+  lanEnabled?: boolean
 }
 
 export interface NativeServerInfo {
@@ -296,5 +297,6 @@ export interface NativeServerInfo {
   port?: number
   localAddress?: string
   networkAddresses: string[]
+  lanEnabled: boolean
   authRequired: boolean
 }

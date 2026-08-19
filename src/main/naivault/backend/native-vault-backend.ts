@@ -3,27 +3,13 @@ import { stat } from 'node:fs/promises'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { Worker } from 'node:worker_threads'
 import { createNaiVaultError, type NaiVaultErrorCode } from '../../../shared/errors'
-import {
-  attachNovelAiMetadataToPng,
-  generateThumbnailPayload,
-  parseNovelAiMetadata,
-  parsePng,
-  stripNovelAiMetadataFromPng,
-  THUMBNAIL_MAX_BYTES,
-  THUMBNAIL_MAX_EDGE
-} from '../import-support'
+import { stripNovelAiMetadataFromPng } from '../import-support'
 import {
   loadNativeModule as loadNativeModuleFromDisk,
   nativeModuleCandidates
 } from '../native-module'
-import { BackendFullImageCache, BackendThumbnailCache } from './cache'
 import type {
-  NativeCaption,
-  NativeCategory,
   NativeModule,
-  NativeTagSummary,
-  NativeThumbnail,
-  NativeThumbnailSummary,
   NativeServerInfo,
   VaultBackend,
   WorkerMigrationRequest,
@@ -34,10 +20,8 @@ import type {
   WorkerTagRebuildProgressMessage,
   WorkerTagRebuildRequest
 } from './types'
-import {
-  NativeStoreWorkerClient,
-  type NativeFilteredThumbnailSummaryFilter
-} from './native-store-worker-client'
+import { NativeStoreWorkerClient } from './native-store-worker-client'
+import { RemoteVaultBackend } from './remote-vault-backend'
 import type {
   AddCategoryRequest,
   AddCategoryResponse,
@@ -56,7 +40,6 @@ import type {
   AssignCategoryResponse,
   FullImage,
   FullImageRequest,
-  GalleryFilters,
   ImageMetadataRequest,
   InsertImageRequest,
   InsertImageResponse,
@@ -160,14 +143,6 @@ export class PlaceholderVaultBackend implements VaultBackend {
   }
 }
 
-const BACKEND_FULL_IMAGE_CACHE_LIMIT = 4
-const BACKEND_FULL_IMAGE_CACHE_BYTES = 256 * 1024 * 1024
-const BACKEND_THUMBNAIL_CACHE_LIMIT = 2000
-const BACKEND_THUMBNAIL_CACHE_BYTES = 64 * 1024 * 1024
-const LEGACY_THUMBNAIL_THRESHOLD_BYTES = THUMBNAIL_MAX_BYTES
-const LEGACY_THUMBNAIL_REPAIR_PAGE_SIZE = 8
-const LEGACY_THUMBNAIL_REPAIR_DELAY_MS = 75
-const FULL_IMAGE_URGENT_WINDOW_MS = 1000
 const FAST_MIGRATION_BATCH_SIZE = 2048
 const SAFE_MIGRATION_BATCH_SIZE = 256
 const TAG_REBUILD_BATCH_SIZE = 2048
@@ -428,20 +403,12 @@ export class NativeVaultBackend implements VaultBackend {
   private lockMode: VaultSession['lockMode'] | null = null
   private password: string | undefined
   private maintenancePromise: Promise<void> | null = null
-  private legacyRepairGeneration = 0
-  private fullImageUrgentUntil = 0
+  /** The desktop client reads through this private loopback server. */
+  private localReadBackend: RemoteVaultBackend | null = null
   private serverAccess: Pick<VaultServerInfo, 'defaultAccess' | 'itemRules'> = {
     defaultAccess: 'read',
     itemRules: []
   }
-  private readonly fullImageCache = new BackendFullImageCache(
-    BACKEND_FULL_IMAGE_CACHE_LIMIT,
-    BACKEND_FULL_IMAGE_CACHE_BYTES
-  )
-  private readonly thumbnailCache = new BackendThumbnailCache(
-    BACKEND_THUMBNAIL_CACHE_LIMIT,
-    BACKEND_THUMBNAIL_CACHE_BYTES
-  )
 
   async createVault(request: CreateVaultRequest): Promise<VaultSession> {
     if (request.lockMode === 'password' && !request.password) {
@@ -465,7 +432,7 @@ export class NativeVaultBackend implements VaultBackend {
       this.vaultPath = request.vaultPath
       this.lockMode = request.lockMode
       this.password = request.password
-      this.stopLegacyThumbnailRepair()
+      await this.startLocalServer()
       const session = createSession(request.vaultPath, request.lockMode)
       session.schemaVersion = nativeSession.schemaVersion
       session.backcompatTarget = nativeSession.backcompatTarget
@@ -496,7 +463,7 @@ export class NativeVaultBackend implements VaultBackend {
       session.schemaVersion = nativeSession.schemaVersion
       session.backcompatTarget = nativeSession.backcompatTarget
       session.needsMigration = nativeSession.needsMigration
-      this.scheduleLegacyThumbnailRepair()
+      await this.startLocalServer()
       return session
     } catch (error) {
       throw mapNativeError(error)
@@ -888,154 +855,7 @@ export class NativeVaultBackend implements VaultBackend {
     try {
       await this.waitForMaintenance()
       this.requireNativeOpen()
-      const offset = request.offset ?? 0
-      const includeThumbnailBytes = request.includeThumbnailBytes !== false
-      if (request.imageIds) {
-        const cachedItems: ThumbnailPage['items'][number][] = []
-        const missingIds: string[] = []
-        for (const id of request.imageIds) {
-          const cached = this.thumbnailCache.get(id)
-          if (cached && (includeThumbnailBytes ? cached.thumbnail.byteLength > 0 : true)) {
-            cachedItems.push(cached)
-          } else {
-            missingIds.push(id)
-          }
-        }
-
-        let loadedItems: ThumbnailPage['items'][number][] = []
-        let total = cachedItems.length
-        let nextOffset = request.offset
-
-        if (missingIds.length > 0) {
-          const page = await this.worker().call(
-            'loadThumbnailsByIds',
-            missingIds,
-            request.limit,
-            offset
-          )
-          const items = includeThumbnailBytes
-            ? await this.compactLegacyThumbnailItems(page.items)
-            : page.items
-          loadedItems = items.map((item) => mapThumbnail(item, includeThumbnailBytes))
-          total += page.total
-          nextOffset = page.nextOffset
-
-          if (includeThumbnailBytes) {
-            for (const item of loadedItems) {
-              this.thumbnailCache.set(item.imageId, item)
-            }
-          }
-        } else {
-          total = request.imageIds.length
-          nextOffset = undefined
-        }
-
-        const itemMap = new Map<string, ThumbnailPage['items'][number]>()
-        for (const item of cachedItems) itemMap.set(item.imageId, item)
-        for (const item of loadedItems) itemMap.set(item.imageId, item)
-
-        const orderedItems = request.imageIds
-          .map((id) => itemMap.get(id))
-          .filter((item): item is ThumbnailPage['items'][number] => item !== undefined)
-
-        return {
-          items: orderedItems,
-          limit: request.limit,
-          offset,
-          total,
-          nextOffset
-        }
-      }
-      if (request.filters) {
-        const nativeFilter = nativeSummaryFilter(request.filters)
-        if (!includeThumbnailBytes && nativeFilter) {
-          const page = await this.worker().call(
-            'loadFilteredThumbnailSummaryPage',
-            nativeFilter,
-            request.limit,
-            offset,
-            request.categoryId
-          )
-          return {
-            items: page.items.map(mapThumbnailSummary),
-            limit: request.limit,
-            offset,
-            total: page.total,
-            nextOffset: page.nextOffset
-          }
-        }
-        if (!includeThumbnailBytes) {
-          const page = await this.worker().call(
-            'loadFallbackFilteredThumbnailSummaryPage',
-            request.filters,
-            request.limit,
-            offset,
-            request.categoryId
-          )
-          return {
-            items: page.items.map(mapThumbnailSummary),
-            limit: request.limit,
-            offset,
-            total: page.total,
-            nextOffset: page.nextOffset
-          }
-        }
-        const nativeItems = await this.compactLegacyThumbnailItems(
-          await this.loadAllNativeThumbnails(request.categoryId)
-        )
-        const items: ThumbnailPage['items'] = []
-        for (const nativeItem of nativeItems) {
-          const item = mapThumbnail(nativeItem as NativeThumbnail, true)
-          if (thumbnailMatchesFilters(item, request.filters ?? {})) items.push(item)
-        }
-        items.sort((a, b) => compareThumbnails(a, b, request.filters?.sort ?? 'newest'))
-        const pageItems = items.slice(offset, offset + request.limit)
-        const nextOffset = offset + pageItems.length
-        return {
-          items: pageItems,
-          limit: request.limit,
-          offset,
-          total: items.length,
-          nextOffset: nextOffset < items.length ? nextOffset : undefined
-        }
-      }
-      if (!includeThumbnailBytes) {
-        const summaryPage = await this.worker().call(
-          'loadThumbnailSummaryPage',
-          request.limit,
-          offset,
-          request.categoryId
-        )
-        return {
-          items: summaryPage.items.map(mapThumbnailSummary),
-          limit: request.limit,
-          offset,
-          total: summaryPage.total,
-          nextOffset: summaryPage.nextOffset
-        }
-      }
-      const page = await this.worker().call(
-        'loadThumbnailPage',
-        request.limit,
-        offset,
-        request.categoryId
-      )
-      const items = includeThumbnailBytes
-        ? await this.compactLegacyThumbnailItems(page.items)
-        : page.items
-      const mappedItems = items.map((item) => mapThumbnail(item, includeThumbnailBytes))
-      if (includeThumbnailBytes) {
-        for (const item of mappedItems) {
-          this.thumbnailCache.set(item.imageId, item)
-        }
-      }
-      return {
-        items: mappedItems,
-        limit: request.limit,
-        offset,
-        total: page.total,
-        nextOffset: page.nextOffset
-      }
+      return this.localReader().loadThumbnailPage(request)
     } catch (error) {
       throw mapNativeError(error)
     }
@@ -1045,7 +865,7 @@ export class NativeVaultBackend implements VaultBackend {
     try {
       await this.waitForMaintenance()
       this.requireNativeOpen()
-      return (await this.worker().call('loadCaptions')).map((caption) => mapCaption(caption))
+      return this.localReader().loadCaptions()
     } catch (error) {
       throw mapNativeError(error)
     }
@@ -1055,7 +875,7 @@ export class NativeVaultBackend implements VaultBackend {
     try {
       await this.waitForMaintenance()
       this.requireNativeOpen()
-      return (await this.worker().call('loadTagSummaries')).map(mapTagSummary)
+      return this.localReader().loadTagSummaries()
     } catch (error) {
       throw mapNativeError(error)
     }
@@ -1065,7 +885,7 @@ export class NativeVaultBackend implements VaultBackend {
     try {
       await this.waitForMaintenance()
       this.requireNativeOpen()
-      return (await this.worker().call('loadCategories')).map(mapCategory)
+      return this.localReader().loadCategories()
     } catch (error) {
       throw mapNativeError(error)
     }
@@ -1074,26 +894,8 @@ export class NativeVaultBackend implements VaultBackend {
   async loadFullImage(request: FullImageRequest): Promise<FullImage> {
     try {
       await this.waitForMaintenance()
-      this.markFullImageUrgent()
-      const cached = request.includeMetadata ? null : this.fullImageCache.get(request.imageId)
-      if (cached) return cached
       this.requireNativeOpen()
-      const full = await this.worker().call('loadFullImage', request.imageId)
-      const metadataJson = request.includeMetadata
-        ? await this.worker().call('loadImageMetadata', request.imageId)
-        : null
-      const data =
-        full.mimeType === 'image/png' && metadataJson
-          ? attachNovelAiMetadataToPng(toUint8Array(full.data), metadataJson)
-          : toUint8Array(full.data)
-      const image = {
-        imageId: full.imageId,
-        mimeType: full.mimeType,
-        data
-      }
-      if (!request.includeMetadata) this.fullImageCache.set(request.imageId, image)
-      this.markFullImageUrgent()
-      return image
+      return this.localReader().loadFullImage(request)
     } catch (error) {
       throw mapNativeError(error)
     }
@@ -1103,11 +905,7 @@ export class NativeVaultBackend implements VaultBackend {
     try {
       await this.waitForMaintenance()
       this.requireNativeOpen()
-      const metadataJson = await this.worker().call('loadImageMetadata', request.imageId)
-      if (metadataJson) return parseNovelAiMetadata(metadataJson)
-      // V1 vaults have no v2_image_metadata row; reconstruct from captions.
-      const captions = await this.worker().call('loadImageCaptions', request.imageId)
-      return metadataFromNativeCaptions(captions)
+      return this.localReader().loadImageMetadata(request)
     } catch (error) {
       throw mapNativeError(error)
     }
@@ -1134,8 +932,6 @@ export class NativeVaultBackend implements VaultBackend {
         thumbnail,
         request.createdAt
       )
-      this.fullImageCache.delete(imageId)
-      this.thumbnailCache.delete(imageId)
       return { imageId }
     } catch (error) {
       throw mapNativeError(error)
@@ -1147,10 +943,6 @@ export class NativeVaultBackend implements VaultBackend {
       await this.waitForMaintenance()
       this.requireNativeOpen()
       const deleted = await this.worker().call('deleteImage', request.imageId)
-      if (deleted) {
-        this.fullImageCache.delete(request.imageId)
-        this.thumbnailCache.delete(request.imageId)
-      }
       return { deleted }
     } catch (error) {
       throw mapNativeError(error)
@@ -1172,7 +964,6 @@ export class NativeVaultBackend implements VaultBackend {
       await this.waitForMaintenance()
       this.requireNativeOpen()
       const deleted = await this.worker().call('deleteCategory', request.categoryId)
-      if (deleted) this.thumbnailCache.clear()
       return { deleted }
     } catch (error) {
       throw mapNativeError(error)
@@ -1184,7 +975,6 @@ export class NativeVaultBackend implements VaultBackend {
       await this.waitForMaintenance()
       this.requireNativeOpen()
       await this.worker().call('assignCategory', request.imageId, request.categoryId)
-      this.thumbnailCache.delete(request.imageId)
       return { assigned: true }
     } catch (error) {
       throw mapNativeError(error)
@@ -1208,18 +998,20 @@ export class NativeVaultBackend implements VaultBackend {
       defaultAccess: request.defaultAccess ?? 'read',
       itemRules: request.itemRules ?? []
     }
-    const info = await this.worker().call('startServer', {
-      port: request.preferredPort,
-      password: this.lockMode === 'password' ? this.password : undefined,
-      defaultAccess: this.serverAccess.defaultAccess,
-      itemRules: this.serverAccess.itemRules
-    })
+    const previous = await this.worker().call('serverStatus')
+    if (previous.running) await this.worker().call('stopServer')
+    const info = await this.startNativeServer(true, request.preferredPort)
+    await this.connectLocalReader(info)
     return mapServerInfo(info, this.serverAccess)
   }
 
   async stopVaultServer(): Promise<VaultServerInfo> {
-    if (this.nativeOpen) await this.worker().call('stopServer')
-    return stoppedServerInfo(this.serverAccess)
+    if (!this.nativeOpen) return stoppedServerInfo(this.serverAccess)
+    const previous = await this.worker().call('serverStatus')
+    if (previous.running) await this.worker().call('stopServer')
+    const info = await this.startNativeServer(false, previous.port)
+    await this.connectLocalReader(info)
+    return mapServerInfo(info, this.serverAccess)
   }
 
   async updateVaultServerAccess(request: UpdateVaultServerAccessRequest): Promise<VaultServerInfo> {
@@ -1227,12 +1019,8 @@ export class NativeVaultBackend implements VaultBackend {
     this.serverAccess = { defaultAccess: request.defaultAccess, itemRules: request.itemRules }
     if (previous.state !== 'running') return stoppedServerInfo(this.serverAccess)
     await this.worker().call('stopServer')
-    const info = await this.worker().call('startServer', {
-      port: previous.port,
-      password: this.lockMode === 'password' ? this.password : undefined,
-      defaultAccess: request.defaultAccess,
-      itemRules: request.itemRules
-    })
+    const info = await this.startNativeServer(previous.lanEnabled, previous.port)
+    await this.connectLocalReader(info)
     return mapServerInfo(info, this.serverAccess)
   }
 
@@ -1283,9 +1071,8 @@ export class NativeVaultBackend implements VaultBackend {
   }
 
   private async closeCurrent(): Promise<void> {
-    this.stopLegacyThumbnailRepair()
-    this.fullImageCache.clear()
-    this.thumbnailCache.clear()
+    await this.localReadBackend?.closeVault()
+    this.localReadBackend = null
     await this.closeNativeHandle()
     this.vaultPath = null
     this.lockMode = null
@@ -1301,117 +1088,45 @@ export class NativeVaultBackend implements VaultBackend {
   private async reopenNativeHandle(vaultPath: string, password?: string): Promise<void> {
     await this.worker().call('openVault', vaultPath, password)
     this.nativeOpen = true
+    await this.startLocalServer()
   }
 
   clearRuntimeCaches(): void {
-    this.stopLegacyThumbnailRepair()
-    this.fullImageCache.clear()
-    this.thumbnailCache.clear()
+    // Reads live behind the loopback server, which has no duplicate desktop cache.
   }
 
-  private markFullImageUrgent(): void {
-    this.fullImageUrgentUntil = Date.now() + FULL_IMAGE_URGENT_WINDOW_MS
+  private async startLocalServer(): Promise<void> {
+    const info = await this.startNativeServer(false)
+    await this.connectLocalReader(info)
   }
 
-  private stopLegacyThumbnailRepair(): void {
-    this.legacyRepairGeneration += 1
+  private async startNativeServer(lanEnabled: boolean, port?: number): Promise<NativeServerInfo> {
+    return this.worker().call('startServer', {
+      port,
+      password: this.lockMode === 'password' ? this.password : undefined,
+      defaultAccess: this.serverAccess.defaultAccess,
+      itemRules: this.serverAccess.itemRules,
+      lanEnabled
+    })
   }
 
-  private scheduleLegacyThumbnailRepair(): void {
-    const generation = ++this.legacyRepairGeneration
-    setTimeout(() => {
-      void this.repairLegacyThumbnails(generation)
-    }, LEGACY_THUMBNAIL_REPAIR_DELAY_MS)
+  private async connectLocalReader(info: NativeServerInfo): Promise<void> {
+    if (!info.localAddress)
+      throw createNaiVaultError('native_failure', 'Local server has no address')
+    const reader = new RemoteVaultBackend(info.localAddress)
+    await reader.connect(this.lockMode === 'password' ? this.password : undefined)
+    this.localReadBackend = reader
   }
 
-  private async repairLegacyThumbnails(generation: number): Promise<void> {
-    let offset = 0
-    while (this.nativeOpen && generation === this.legacyRepairGeneration) {
-      await this.waitForFullImageUrgencyToPass(generation)
-      if (!this.nativeOpen || generation !== this.legacyRepairGeneration) return
-
-      const page = await this.worker().call(
-        'loadThumbnailPage',
-        LEGACY_THUMBNAIL_REPAIR_PAGE_SIZE,
-        offset,
-        undefined
-      )
-      await this.compactLegacyThumbnailItems(page.items)
-
-      if (typeof page.nextOffset !== 'number') return
-      offset = page.nextOffset
-      await delay(LEGACY_THUMBNAIL_REPAIR_DELAY_MS)
-    }
-  }
-
-  private async waitForFullImageUrgencyToPass(generation: number): Promise<void> {
-    while (
-      this.nativeOpen &&
-      generation === this.legacyRepairGeneration &&
-      Date.now() < this.fullImageUrgentUntil
-    ) {
-      await delay(Math.max(16, this.fullImageUrgentUntil - Date.now()))
-    }
-  }
-
-  private async compactLegacyThumbnailItems(items: NativeThumbnail[]): Promise<NativeThumbnail[]> {
-    for (const item of items) {
-      const compacted = await this.compactLegacyThumbnail(item)
-      if (compacted) item.thumbnail = compacted
-    }
-    return items
-  }
-
-  private async compactLegacyThumbnail(item: NativeThumbnail): Promise<Uint8Array | null> {
-    if (item.thumbnail.byteLength <= LEGACY_THUMBNAIL_THRESHOLD_BYTES) return null
-
-    try {
-      const dimensions = parsePng(item.thumbnail)
-      if (
-        item.thumbnail.byteLength <= LEGACY_THUMBNAIL_THRESHOLD_BYTES &&
-        dimensions.width <= THUMBNAIL_MAX_EDGE &&
-        dimensions.height <= THUMBNAIL_MAX_EDGE
-      ) {
-        return null
-      }
-      const thumbnail = await generateThumbnailPayload(item.thumbnail, 'image/png', dimensions)
-      if (thumbnail.byteLength >= item.thumbnail.byteLength) return null
-      if (this.nativeOpen && (await this.worker().call('updateThumbnail', item.id, thumbnail))) {
-        return thumbnail
-      }
-    } catch {
-      return null
-    }
-
-    return null
-  }
-
-  private async loadAllNativeThumbnails(categoryId?: string): Promise<NativeThumbnail[]> {
-    const items: NativeThumbnail[] = []
-    let offset = 0
-    const limit = 500
-    for (let index = 0; index < 200; index += 1) {
-      const page = await this.worker().call('loadThumbnailPage', limit, offset, categoryId)
-      items.push(...page.items)
-      if (typeof page.nextOffset === 'number') {
-        offset = page.nextOffset
-        continue
-      }
-      const nextOffset = offset + page.items.length
-      if (page.items.length < limit || nextOffset >= page.total) break
-      offset = nextOffset
-    }
-    return items
+  private localReader(): RemoteVaultBackend {
+    if (!this.localReadBackend) throw createNaiVaultError('closed_session')
+    return this.localReadBackend
   }
 }
 
 function formatMemoryBytes(bytes: number): string {
   if (bytes < 1024 * 1024) return `${Math.max(0, Math.round(bytes / 1024)).toLocaleString()} KB`
   return `${(bytes / (1024 * 1024)).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} MB`
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 function createSession(vaultPath: string, lockMode: VaultSession['lockMode']): VaultSession {
@@ -1421,217 +1136,6 @@ function createSession(vaultPath: string, lockMode: VaultSession['lockMode']): V
     lockMode,
     openedAt: new Date().toISOString()
   }
-}
-
-function metadataFromNativeCaptions(captions: NativeCaption[]): NovelAIMetadata | null {
-  if (captions.length === 0) return null
-  const join = (type: string): string | undefined => {
-    const matches = captions
-      .filter((caption) => caption.captionType === type)
-      .map((caption) => caption.text)
-    return matches.length > 0 ? matches.join(', ') : undefined
-  }
-  const prompt = join('generic')
-  const undesiredContent = join('undesired')
-  const charaPrompt = join('chara')
-  const charaUndesired = join('chara_undesired')
-  const characterPrompts =
-    charaPrompt !== undefined || charaUndesired !== undefined
-      ? [{ index: 0, prompt: charaPrompt, undesiredContent: charaUndesired }]
-      : undefined
-  if (!prompt && !undesiredContent && !characterPrompts) return null
-  return {
-    prompt,
-    undesiredContent,
-    characterPrompts,
-    legacyUnifiedCharacters: characterPrompts !== undefined,
-    extra: {}
-  }
-}
-
-function mapCaption(caption: NativeCaption, imageId = ''): Caption {
-  return {
-    id: caption.id,
-    imageId: caption.imageId ?? imageId,
-    type: caption.captionType,
-    text: caption.text,
-    normalizedText: caption.text.trim().toLowerCase()
-  }
-}
-
-function mapTagSummary(tag: NativeTagSummary): TagSummary {
-  return {
-    type: tag.captionType,
-    text: tag.text,
-    normalizedText: tag.text.trim().toLowerCase(),
-    imageCount: tag.imageCount,
-    imageIds: tag.imageIds
-  }
-}
-
-function mapCategory(category: NativeCategory): Category {
-  return {
-    id: category.id,
-    title: category.title,
-    imageCount: category.imageCount
-  }
-}
-
-function mapThumbnail(
-  item: NativeThumbnail,
-  includeThumbnailBytes = true
-): ThumbnailPage['items'][number] {
-  const captions = item.captions.map((caption) => mapCaption(caption, item.id))
-  const primaryCaption =
-    captions.find((caption) => caption.type === 'generic')?.text ?? captions[0]?.text
-  return {
-    id: item.id,
-    imageId: item.id,
-    mimeType: 'image/png',
-    width: 0,
-    height: 0,
-    thumbnail: includeThumbnailBytes ? toUint8Array(item.thumbnail) : new Uint8Array(),
-    createdAt: unixSecondsToIso(item.createdAt),
-    primaryCaption,
-    searchText: buildSearchText(
-      item.id,
-      captions.map((caption) => caption.text),
-      item.categories.map((category) => category.title)
-    ),
-    captions,
-    categories: item.categories.map(mapCategory)
-  }
-}
-
-function mapThumbnailSummary(item: NativeThumbnailSummary): ThumbnailPage['items'][number] {
-  const categories = item.categories.map(mapCategory)
-  return {
-    id: item.id,
-    imageId: item.id,
-    mimeType: 'image/png',
-    width: 0,
-    height: 0,
-    thumbnail: new Uint8Array(),
-    createdAt: unixSecondsToIso(item.createdAt),
-    primaryCaption: item.primaryCaption,
-    searchText: buildSearchText(
-      item.id,
-      item.searchText ? [item.searchText] : [],
-      categories.map((category) => category.title)
-    ),
-    captions: [],
-    categories
-  }
-}
-
-function buildSearchText(imageId: string, captions: string[], categories: string[]): string {
-  return [imageId, ...captions, ...categories].join('\n').toLowerCase()
-}
-
-function thumbnailMatchesFilters(
-  item: ThumbnailPage['items'][number],
-  filters: Partial<GalleryFilters>
-): boolean {
-  const search = filters.search?.trim().toLowerCase()
-  if (search && !thumbnailMatchesSearch(item, search)) return false
-  if (filters.captionText) {
-    const captionText = filters.captionText.trim().toLowerCase()
-    if (item.captions.length === 0) {
-      if (!item.searchText?.includes(captionText)) return false
-    } else {
-      if (
-        !item.captions.some(
-          (caption) =>
-            (!filters.captionType || caption.type === filters.captionType) &&
-            caption.text.trim().toLowerCase() === captionText
-        )
-      ) {
-        return false
-      }
-    }
-  }
-  const minimumCreatedAt = createdWithinCutoff(filters.createdWithin)
-  if (minimumCreatedAt && new Date(item.createdAt).getTime() < minimumCreatedAt) return false
-
-  const categoryMode = filters.categoryMode ?? 'any'
-  const categoryIds = filters.categoryIds ?? []
-  const itemCategoryIds = new Set(item.categories.map((category) => category.id))
-  if (categoryMode === 'categorized' && item.categories.length === 0) return false
-  if (categoryMode === 'uncategorized' && item.categories.length > 0) return false
-  if (
-    categoryMode === 'selected_any' &&
-    !categoryIds.some((categoryId) => itemCategoryIds.has(categoryId))
-  ) {
-    return false
-  }
-  if (
-    categoryMode === 'selected_all' &&
-    (categoryIds.length === 0 ||
-      !categoryIds.every((categoryId) => itemCategoryIds.has(categoryId)))
-  ) {
-    return false
-  }
-  return true
-}
-
-/** Returns null for queries that still need the richer in-process caption/search fallback. */
-function nativeSummaryFilter(
-  filters: Partial<GalleryFilters>
-): NativeFilteredThumbnailSummaryFilter | null {
-  if (filters.search?.trim()) return null
-  const sort = filters.sort ?? 'newest'
-  if (sort !== 'newest' && sort !== 'oldest') return null
-
-  const captionText = filters.captionText?.trim()
-  const captionType = filters.captionType
-  if (Boolean(captionText) !== Boolean(captionType)) return null
-  const cutoff = createdWithinCutoff(filters.createdWithin)
-  return {
-    // The native store persists Unix seconds while renderer filters use milliseconds.
-    minCreatedAt: cutoff ? Math.floor(cutoff / 1000) : undefined,
-    sort,
-    categoryMode: filters.categoryMode ?? 'any',
-    categoryIds: filters.categoryIds ?? [],
-    captionType,
-    captionText: captionText || undefined
-  }
-}
-
-function thumbnailMatchesSearch(item: ThumbnailPage['items'][number], search: string): boolean {
-  return (
-    item.searchText?.includes(search) ||
-    item.imageId.toLowerCase().includes(search) ||
-    item.categories.some((category) => category.title.toLowerCase().includes(search)) ||
-    item.captions.some((caption) => caption.text.toLowerCase().includes(search))
-  )
-}
-
-function compareThumbnails(
-  a: ThumbnailPage['items'][number],
-  b: ThumbnailPage['items'][number],
-  sort: GalleryFilters['sort']
-): number {
-  if (sort === 'oldest') return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
-  if (sort === 'caption_asc')
-    return (primaryCaption(a) ?? '').localeCompare(primaryCaption(b) ?? '')
-  if (sort === 'caption_desc')
-    return (primaryCaption(b) ?? '').localeCompare(primaryCaption(a) ?? '')
-  return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-}
-
-function primaryCaption(item: ThumbnailPage['items'][number]): string | null {
-  return item.primaryCaption ?? item.captions.at(0)?.text ?? null
-}
-
-function createdWithinCutoff(
-  createdWithin: GalleryFilters['createdWithin'] | undefined
-): number | null {
-  const now = Date.now()
-  if (createdWithin === '24h') return now - 24 * 60 * 60 * 1000
-  if (createdWithin === '7d') return now - 7 * 24 * 60 * 60 * 1000
-  if (createdWithin === '30d') return now - 30 * 24 * 60 * 60 * 1000
-  if (createdWithin === '365d') return now - 365 * 24 * 60 * 60 * 1000
-  return null
 }
 
 function mapNativeError(error: unknown): ReturnType<typeof createNaiVaultError> {
@@ -1658,14 +1162,6 @@ function isNativeCode(error: unknown, code: NaiVaultErrorCode): boolean {
   )
 }
 
-function toUint8Array(value: Uint8Array): Uint8Array {
-  return new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
-}
-
-function unixSecondsToIso(value: number): string {
-  return new Date(value * 1000).toISOString()
-}
-
 function mapServerInfo(
   info: NativeServerInfo,
   access: Pick<VaultServerInfo, 'defaultAccess' | 'itemRules'>
@@ -1675,6 +1171,7 @@ function mapServerInfo(
     port: info.port,
     localAddress: info.localAddress,
     networkAddresses: info.networkAddresses,
+    lanEnabled: info.lanEnabled,
     requiresPassword: info.authRequired,
     defaultAccess: access.defaultAccess,
     itemRules: access.itemRules,
@@ -1688,6 +1185,7 @@ function stoppedServerInfo(
   return {
     state: 'stopped',
     networkAddresses: [],
+    lanEnabled: false,
     requiresPassword: false,
     defaultAccess: access.defaultAccess,
     itemRules: access.itemRules,

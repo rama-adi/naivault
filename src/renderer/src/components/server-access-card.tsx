@@ -50,7 +50,7 @@ export function ServerAccessCard({
     setError(null)
     try {
       setServer(
-        server?.state === 'running'
+        server?.lanEnabled
           ? await window.naivault.stopVaultServer({ sessionId })
           : await window.naivault.startVaultServer({
               sessionId,
@@ -87,10 +87,11 @@ export function ServerAccessCard({
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
-          <NetworkIcon className="size-5" /> Server Access
+          <NetworkIcon className="size-5" /> LAN Access
         </CardTitle>
         <CardDescription>
-          Open this local vault to your device or LAN. No cloud service is involved.
+          This vault is already available locally on this device. Open it to your LAN to let trusted
+          devices read it; no cloud service is involved.
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
@@ -103,13 +104,13 @@ export function ServerAccessCard({
         <div className="flex flex-wrap items-center gap-3">
           <Button onClick={() => void toggle()} disabled={busy}>
             {busy && <Loader2Icon className="animate-spin" data-icon="inline-start" />}
-            {server?.state === 'running' ? 'Close LAN access' : 'Open to LAN'}
+            {server?.lanEnabled ? 'Close LAN access' : 'Open to LAN'}
           </Button>
           <span className="text-sm text-muted-foreground">
-            {server?.state === 'running' ? 'Running' : 'Stopped'}
+            {server?.lanEnabled ? 'Open to LAN' : 'Local only'}
           </span>
         </div>
-        {server?.state === 'running' && (
+        {server?.lanEnabled && (
           <div className="flex flex-col gap-4">
             <Alert variant="destructive">
               <AlertTriangleIcon />
@@ -165,7 +166,7 @@ export function ServerAccessCard({
               <div className="flex flex-wrap items-center gap-3 pt-2">
                 <Button variant="destructive" disabled={busy} onClick={() => void onLock()}>
                   <LockIcon data-icon="inline-start" />
-                  Lock server
+                  Lock this app
                 </Button>
                 <FieldDescription>
                   Locks only this app/client. The server and other clients keep running.

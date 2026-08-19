@@ -112,6 +112,8 @@ pub struct NativeServerConfig {
     /// version and never enables mutation in this read-only server.
     pub default_access: Option<String>,
     pub item_rules: Option<Vec<NativeServerAccessRule>>,
+    /// Bind only to loopback unless the host explicitly opens the vault to LAN.
+    pub lan_enabled: Option<bool>,
 }
 
 #[napi(object)]
@@ -127,6 +129,7 @@ pub struct NativeServerInfo {
     pub port: Option<u32>,
     pub local_address: Option<String>,
     pub network_addresses: Vec<String>,
+    pub lan_enabled: bool,
     pub auth_required: bool,
 }
 

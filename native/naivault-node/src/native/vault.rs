@@ -61,6 +61,7 @@ impl NativeVaultStore {
                 port: existing.info.port,
                 local_address: existing.info.local_address.clone(),
                 network_addresses: existing.info.network_addresses.clone(),
+                lan_enabled: existing.info.lan_enabled,
                 auth_required: existing.info.auth_required,
             });
         }
@@ -79,6 +80,7 @@ impl NativeVaultStore {
             port: handle.info.port,
             local_address: handle.info.local_address.clone(),
             network_addresses: handle.info.network_addresses.clone(),
+            lan_enabled: handle.info.lan_enabled,
             auth_required: handle.info.auth_required,
         };
         *server = Some(handle);
@@ -111,6 +113,7 @@ impl NativeVaultStore {
                 port: handle.info.port,
                 local_address: handle.info.local_address.clone(),
                 network_addresses: handle.info.network_addresses.clone(),
+                lan_enabled: handle.info.lan_enabled,
                 auth_required: handle.info.auth_required,
             },
             None => NativeServerInfo {
@@ -118,6 +121,7 @@ impl NativeVaultStore {
                 port: None,
                 local_address: None,
                 network_addresses: Vec::new(),
+                lan_enabled: false,
                 auth_required: false,
             },
         })

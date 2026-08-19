@@ -1,0 +1,180 @@
+import { AlertTriangleIcon, Loader2Icon, LockIcon, NetworkIcon } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import type { RemoteAccess, VaultServerInfo, VaultSession } from '../../../shared'
+import { errorMessage } from '../lib/session-utils'
+import { Alert, AlertDescription } from './ui/alert'
+import { Button } from './ui/button'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card'
+import { Field, FieldContent, FieldDescription, FieldGroup, FieldLabel } from './ui/field'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select'
+
+export function ServerAccessCard({
+  session,
+  onLock
+}: {
+  session: VaultSession | null
+  onLock: () => Promise<void>
+}): React.JSX.Element | null {
+  const [server, setServer] = useState<VaultServerInfo | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (
+      !session ||
+      session.source === 'remote' ||
+      typeof window.naivault.getVaultServer !== 'function'
+    ) {
+      return undefined
+    }
+    let cancelled = false
+    window.naivault
+      .getVaultServer()
+      .then((info) => {
+        if (!cancelled) setServer(info)
+      })
+      .catch(() => {
+        if (!cancelled) setServer(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [session])
+
+  if (!session || session.source === 'remote') return null
+  const sessionId = session.id
+
+  async function toggle(): Promise<void> {
+    if (busy) return
+    setBusy(true)
+    setError(null)
+    try {
+      setServer(
+        server?.state === 'running'
+          ? await window.naivault.stopVaultServer({ sessionId })
+          : await window.naivault.startVaultServer({
+              sessionId,
+              defaultAccess: server?.defaultAccess ?? 'read'
+            })
+      )
+    } catch (caught) {
+      setError(errorMessage(caught))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function updateAccess(access: RemoteAccess): Promise<void> {
+    if (!server || busy) return
+    setBusy(true)
+    setError(null)
+    try {
+      setServer(
+        await window.naivault.updateVaultServerAccess({
+          sessionId,
+          defaultAccess: access,
+          itemRules: server.itemRules
+        })
+      )
+    } catch (caught) {
+      setError(errorMessage(caught))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <NetworkIcon className="size-5" /> Server Access
+        </CardTitle>
+        <CardDescription>
+          Open this local vault to your device or LAN. No cloud service is involved.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-4">
+        {error && (
+          <Alert variant="destructive">
+            <AlertTriangleIcon />
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
+        <div className="flex flex-wrap items-center gap-3">
+          <Button onClick={() => void toggle()} disabled={busy}>
+            {busy && <Loader2Icon className="animate-spin" data-icon="inline-start" />}
+            {server?.state === 'running' ? 'Close LAN access' : 'Open to LAN'}
+          </Button>
+          <span className="text-sm text-muted-foreground">
+            {server?.state === 'running' ? 'Running' : 'Stopped'}
+          </span>
+        </div>
+        {server?.state === 'running' && (
+          <div className="flex flex-col gap-4">
+            <Alert variant="destructive">
+              <AlertTriangleIcon />
+              <AlertDescription>
+                The v1 LAN transport uses HTTP. Use it only on a trusted private network until
+                certificate-pinned TLS is available.
+              </AlertDescription>
+            </Alert>
+            <FieldGroup>
+              <Field orientation="horizontal">
+                <FieldLabel>Local address</FieldLabel>
+                <FieldContent>
+                  <p className="select-text font-mono text-xs">
+                    {server.localAddress ?? 'Unavailable'}
+                  </p>
+                </FieldContent>
+              </Field>
+              <Field orientation="horizontal">
+                <FieldLabel>Network address</FieldLabel>
+                <FieldContent>
+                  <div className="flex flex-col gap-1">
+                    {server.networkAddresses.map((address) => (
+                      <p key={address} className="select-text font-mono text-xs">
+                        {address}
+                      </p>
+                    ))}
+                  </div>
+                </FieldContent>
+              </Field>
+              <Field orientation="horizontal">
+                <FieldLabel>Default access</FieldLabel>
+                <FieldContent>
+                  <Select
+                    value={server.defaultAccess}
+                    disabled={busy}
+                    onValueChange={(value) => void updateAccess(value as RemoteAccess)}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">No access</SelectItem>
+                      <SelectItem value="read">Read only</SelectItem>
+                      <SelectItem value="write">Read/write policy</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <FieldDescription>
+                    Remote writes are reserved by the policy but disabled in the read-only v1
+                    transport.
+                  </FieldDescription>
+                </FieldContent>
+              </Field>
+              <div className="flex flex-wrap items-center gap-3 pt-2">
+                <Button variant="destructive" disabled={busy} onClick={() => void onLock()}>
+                  <LockIcon data-icon="inline-start" />
+                  Lock server
+                </Button>
+                <FieldDescription>
+                  Locks only this app/client. The server and other clients keep running.
+                </FieldDescription>
+              </div>
+            </FieldGroup>
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  )
+}

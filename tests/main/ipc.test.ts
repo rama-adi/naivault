@@ -225,6 +225,55 @@ describe('NaiVault main IPC contract', () => {
     })
   })
 
+  it('locks only the local hosted client while LAN access keeps running', async () => {
+    const session: VaultSession = {
+      id: 'host-session',
+      vaultPath: '/tmp/host.naivl',
+      lockMode: 'password',
+      openedAt: '2026-08-20T00:00:00.000Z'
+    }
+    const backend = createBackend(session)
+    const runningServer = {
+      state: 'running' as const,
+      port: 43123,
+      localAddress: 'http://127.0.0.1:43123',
+      networkAddresses: ['http://192.168.1.4:43123'],
+      requiresPassword: true,
+      defaultAccess: 'read' as const,
+      itemRules: [],
+      protocolVersion: 1 as const
+    }
+    backend.getVaultServer = vi.fn(async () => runningServer)
+    backend.startVaultServer = vi.fn(async () => runningServer)
+    backend.validateHostedVaultPassword = vi.fn(async (password) => password === 'correct')
+    const handlers = createIpcHarness(backend)
+
+    await invoke(handlers, naivaultIpcChannels.openVault, {
+      vaultPath: session.vaultPath,
+      password: 'correct'
+    })
+    await expect(
+      invoke(handlers, naivaultIpcChannels.startVaultServer, { sessionId: session.id })
+    ).resolves.toEqual({ ok: true, value: runningServer })
+    await expect(
+      invoke(handlers, naivaultIpcChannels.lockVaultServer, { sessionId: session.id })
+    ).resolves.toEqual({ ok: true, value: undefined })
+    await expect(invoke(handlers, naivaultIpcChannels.getSession)).resolves.toEqual({
+      ok: true,
+      value: null
+    })
+    await expect(invoke(handlers, naivaultIpcChannels.getVaultServer)).resolves.toEqual({
+      ok: true,
+      value: runningServer
+    })
+    await expect(
+      invoke(handlers, naivaultIpcChannels.unlockVaultServer, { password: 'wrong' })
+    ).resolves.toMatchObject({ ok: false, error: { code: 'wrong_password' } })
+    await expect(
+      invoke(handlers, naivaultIpcChannels.unlockVaultServer, { password: 'correct' })
+    ).resolves.toEqual({ ok: true, value: session })
+  })
+
   it('forwards vault compression progress to the invoking renderer', async () => {
     const session: VaultSession = {
       id: 'session-1',

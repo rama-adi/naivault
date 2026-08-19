@@ -5,6 +5,9 @@ export interface VaultSession {
   vaultPath: string
   lockMode: VaultLockMode
   openedAt: string
+  source?: 'local' | 'remote'
+  remoteHost?: string
+  remoteAccess?: 'read' | 'write'
   schemaVersion?: number
   backcompatTarget?: number | null
   needsMigration?: boolean

@@ -67,12 +67,28 @@ import type {
   RebuildTagsResponse,
   TagRebuildProgressEvent
 } from './tag-rebuild'
+import type {
+  ConnectRemoteVaultRequest,
+  LockVaultServerRequest,
+  StartVaultServerRequest,
+  StopVaultServerRequest,
+  UnlockVaultServerRequest,
+  UpdateVaultServerAccessRequest,
+  VaultServerInfo
+} from './server'
 
 export interface NaiVaultApi {
   createVault(request: CreateVaultRequest): Promise<VaultSession>
   openVault(request: OpenVaultRequest): Promise<VaultSession>
   closeVault(request?: CloseVaultRequest): Promise<CloseVaultResponse>
   getSession(): Promise<VaultSession | null>
+  connectRemoteVault(request: ConnectRemoteVaultRequest): Promise<VaultSession>
+  getVaultServer(): Promise<VaultServerInfo>
+  startVaultServer(request: StartVaultServerRequest): Promise<VaultServerInfo>
+  stopVaultServer(request: StopVaultServerRequest): Promise<VaultServerInfo>
+  updateVaultServerAccess(request: UpdateVaultServerAccessRequest): Promise<VaultServerInfo>
+  lockVaultServer(request: LockVaultServerRequest): Promise<void>
+  unlockVaultServer(request: UnlockVaultServerRequest): Promise<VaultSession>
   getVaultCompression(request: GetVaultCompressionRequest): Promise<VaultCompressionConfig>
   compressVault(request: CompressVaultRequest): Promise<CompressVaultResponse>
   onCompressionProgress(listener: (event: CompressionProgressEvent) => void): () => void

@@ -1,0 +1,763 @@
+//! Small, dependency-light HTTP server for the unlocked native vault.
+//!
+//! It deliberately owns no SQLite connection: every request borrows the same
+//! `VaultStore` mutex used by N-API.  This keeps the vault key and SQLite
+//! lifecycle in one place and makes `NativeVaultStore::close` authoritative.
+
+use super::*;
+use base64::Engine;
+use rand::RngCore;
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+use subtle::ConstantTimeEq;
+
+const PROTOCOL_VERSION: u8 = 1;
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Reserved for the write route/ACL rollout after read-only v1.
+pub(crate) enum RemotePermission {
+    None,
+    Read,
+    Write,
+}
+
+/// The read path is intentionally centralized here.  The v1 policy is
+/// default-allow for reads; later client/item ACL records can replace this
+/// implementation without changing routes.
+#[derive(Debug, Clone)]
+pub(crate) struct AccessPolicy {
+    pub default_permission: RemotePermission,
+    item_permissions: HashMap<String, RemotePermission>,
+}
+
+impl Default for AccessPolicy {
+    fn default() -> Self {
+        Self {
+            default_permission: RemotePermission::Read,
+            item_permissions: HashMap::new(),
+        }
+    }
+}
+
+impl AccessPolicy {
+    fn from_config(config: &NativeServerConfig) -> std::result::Result<Self, StoreError> {
+        let default_permission =
+            parse_permission(config.default_access.as_deref().unwrap_or("read"))?;
+        let mut item_permissions = HashMap::new();
+        for rule in config.item_rules.as_deref().unwrap_or_default() {
+            if rule.image_id.is_empty() {
+                return Err(StoreError::InvalidMetadata(
+                    "empty server access rule image id",
+                ));
+            }
+            item_permissions.insert(rule.image_id.clone(), parse_permission(&rule.access)?);
+        }
+        Ok(Self {
+            default_permission,
+            item_permissions,
+        })
+    }
+
+    pub(crate) fn permits_item(&self, item_id: &str, requested: RemotePermission) -> bool {
+        let granted = self
+            .item_permissions
+            .get(item_id)
+            .copied()
+            .unwrap_or(self.default_permission);
+        matches!(granted, RemotePermission::Write)
+            || matches!(
+                (granted, requested),
+                (RemotePermission::Read, RemotePermission::Read)
+            )
+    }
+
+    fn is_unrestricted(&self) -> bool {
+        matches!(self.default_permission, RemotePermission::Read)
+            && self.item_permissions.is_empty()
+    }
+}
+
+fn parse_permission(value: &str) -> std::result::Result<RemotePermission, StoreError> {
+    match value {
+        "none" => Ok(RemotePermission::None),
+        "read" => Ok(RemotePermission::Read),
+        "write" => Ok(RemotePermission::Write),
+        _ => Err(StoreError::InvalidMetadata("invalid server access rule")),
+    }
+}
+
+pub(crate) struct ServerHandle {
+    shutdown: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+    pub(crate) info: NativeServerInfo,
+}
+
+impl ServerHandle {
+    pub(crate) fn stop(mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+struct ServerState {
+    store: Arc<Mutex<Option<VaultStore>>>,
+    password_hash: Option<[u8; 32]>,
+    bearer_token: String,
+    policy: AccessPolicy,
+}
+
+pub(crate) fn start(
+    store: Arc<Mutex<Option<VaultStore>>>,
+    config: NativeServerConfig,
+) -> std::result::Result<ServerHandle, StoreError> {
+    let port = config.port.unwrap_or(0).min(u16::MAX as u32) as u16;
+    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).map_err(StoreError::server)?;
+    listener.set_nonblocking(true).map_err(StoreError::server)?;
+    let bound_port = listener.local_addr().map_err(StoreError::server)?.port();
+
+    let policy = AccessPolicy::from_config(&config)?;
+    let mut token_bytes = [0_u8; 32];
+    rand::thread_rng().fill_bytes(&mut token_bytes);
+    let bearer_token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token_bytes);
+    let password_hash = config
+        .password
+        .filter(|value| !value.is_empty())
+        .map(|password| {
+            let digest = Sha256::digest(password.as_bytes());
+            let mut hash = [0_u8; 32];
+            hash.copy_from_slice(&digest);
+            hash
+        });
+    let auth_required = password_hash.is_some();
+    let state = Arc::new(ServerState {
+        store,
+        password_hash,
+        bearer_token,
+        policy,
+    });
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let loop_shutdown = shutdown.clone();
+    let join = thread::Builder::new()
+        .name("naivault-http-server".to_string())
+        .spawn(move || serve(listener, state, loop_shutdown))
+        .map_err(StoreError::server)?;
+
+    let local_address = format!("http://127.0.0.1:{bound_port}");
+    let network_addresses = local_ipv4_addresses()
+        .into_iter()
+        .map(|address| format!("http://{address}:{bound_port}"))
+        .collect();
+    Ok(ServerHandle {
+        shutdown,
+        join: Some(join),
+        info: NativeServerInfo {
+            running: true,
+            port: Some(bound_port as u32),
+            local_address: Some(local_address),
+            network_addresses,
+            auth_required,
+        },
+    })
+}
+
+fn serve(listener: TcpListener, state: Arc<ServerState>, shutdown: Arc<AtomicBool>) {
+    while !shutdown.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let state = state.clone();
+                thread::spawn(move || handle_connection(stream, state));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    let request = match read_request(&mut stream) {
+        Ok(request) => request,
+        Err(_) => {
+            let _ = write_response(&mut stream, 400, "text/plain", b"Bad Request");
+            return;
+        }
+    };
+    let response = route(request, &state);
+    let _ = write_response(&mut stream, response.0, response.1, &response.2);
+}
+
+struct Request {
+    method: String,
+    path: String,
+    query: HashMap<String, String>,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+fn read_request(stream: &mut TcpStream) -> std::io::Result<Request> {
+    let mut bytes = Vec::with_capacity(4096);
+    let mut chunk = [0_u8; 4096];
+    let header_end;
+    loop {
+        let count = stream.read(&mut chunk)?;
+        if count == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "headers",
+            ));
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+        if bytes.len() > MAX_REQUEST_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "too large",
+            ));
+        }
+        if let Some(index) = bytes.windows(4).position(|value| value == b"\r\n\r\n") {
+            header_end = index + 4;
+            break;
+        }
+    }
+    let header_text = std::str::from_utf8(&bytes[..header_end])
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "header utf8"))?
+        .to_owned();
+    let mut lines = header_text.split("\r\n");
+    let start = lines
+        .next()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "request line"))?;
+    let mut start_parts = start.split_whitespace();
+    let method = start_parts.next().unwrap_or_default().to_string();
+    let target = start_parts.next().unwrap_or_default();
+    let version = start_parts.next().unwrap_or_default();
+    if method.is_empty()
+        || target.is_empty()
+        || !version.starts_with("HTTP/")
+        || start_parts.next().is_some()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "request line",
+        ));
+    }
+    let mut headers = HashMap::new();
+    for line in lines.filter(|line| !line.is_empty()) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+    }
+    let content_length = headers
+        .get("content-length")
+        .map(|value| value.parse::<usize>())
+        .transpose()
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "content length"))?
+        .unwrap_or(0);
+    if content_length > MAX_REQUEST_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "too large",
+        ));
+    }
+    while bytes.len() < header_end + content_length {
+        let count = stream.read(&mut chunk)?;
+        if count == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "body",
+            ));
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+    let (path, raw_query) = target.split_once('?').unwrap_or((target, ""));
+    Ok(Request {
+        method,
+        path: path.to_string(),
+        query: parse_query(raw_query),
+        headers,
+        body: bytes[header_end..header_end + content_length].to_vec(),
+    })
+}
+
+fn route(request: Request, state: &ServerState) -> (u16, &'static str, Vec<u8>) {
+    if request.method == "GET" && request.path == "/v1/info" {
+        return json_response(json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "authRequired": state.password_hash.is_some(),
+            "mode": "read-only"
+        }));
+    }
+    if request.method == "POST" && request.path == "/v1/auth" {
+        return authenticate(&request.body, state);
+    }
+    if !is_authorized(&request, state) {
+        return json_error(401, "unauthorized");
+    }
+
+    let result = match (request.method.as_str(), request.path.as_str()) {
+        ("GET", "/v1/summaries") => with_store(state, |store| {
+            let (limit, offset, category) = page_params(&request.query)?;
+            let mut page = store.load_thumbnail_summary(limit, offset, category.as_deref())?;
+            if !state.policy.is_unrestricted() {
+                page.items
+                    .retain(|item| state.policy.permits_item(&item.id, RemotePermission::Read));
+                // We deliberately avoid reporting hidden rows. A later SQL ACL
+                // table will make the filtered total/page cursor exact.
+                page.total = page.items.len();
+                page.next_offset = None;
+            }
+            cbor_response(&page)
+        }),
+        ("GET", "/v1/thumbnails") => with_store(state, |store| {
+            let (limit, offset, category) = page_params(&request.query)?;
+            let ids = request.query.get("ids").map(|raw| {
+                raw.split(',')
+                    .filter(|id| !id.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<_>>()
+            });
+            let mut page = match (ids, category) {
+                (Some(ids), _) => store.load_thumbnails_by_ids(&ids, limit, offset)?,
+                (None, Some(category)) => {
+                    store.load_thumbnails_by_category_id(&category, limit, offset)?
+                }
+                (None, None) => store.load_thumbnails(limit, offset)?,
+            };
+            if !state.policy.is_unrestricted() {
+                page.items
+                    .retain(|item| state.policy.permits_item(&item.id, RemotePermission::Read));
+                page.total = page.items.len();
+                page.next_offset = None;
+            }
+            cbor_response(&page)
+        }),
+        ("GET", "/v1/categories") => with_store(state, |store| {
+            // Category rows currently expose aggregate counts without their
+            // member IDs. Until ACL predicates move into SQL, suppress this
+            // aggregate under a restrictive item policy rather than leak it.
+            if state.policy.is_unrestricted() {
+                Ok(json_response(store.load_categories()?))
+            } else {
+                Ok(json_response(Vec::<CategoryRecord>::new()))
+            }
+        }),
+        ("GET", "/v1/tags") => with_store(state, |store| {
+            let mut tags = store.load_tag_summaries()?;
+            for tag in &mut tags {
+                tag.image_ids
+                    .retain(|image_id| state.policy.permits_item(image_id, RemotePermission::Read));
+                tag.image_count = tag.image_ids.len() as u32;
+            }
+            tags.retain(|tag| !tag.image_ids.is_empty());
+            Ok(json_response(tags))
+        }),
+        ("GET", "/v1/captions") => with_store(state, |store| {
+            let mut captions = store.load_captions()?;
+            captions.retain(|caption| {
+                state
+                    .policy
+                    .permits_item(&caption.image_id, RemotePermission::Read)
+            });
+            Ok(json_response(captions))
+        }),
+        _ if request.method == "GET" && request.path.starts_with("/v1/images/") => {
+            image_route(&request.path, state)
+        }
+        _ => Ok(json_error(404, "not_found")),
+    };
+    match result {
+        Ok(response) => response,
+        Err(_) => json_error(500, "server_error"),
+    }
+}
+
+fn image_route(
+    path: &str,
+    state: &ServerState,
+) -> std::result::Result<(u16, &'static str, Vec<u8>), StoreError> {
+    let suffix = &path["/v1/images/".len()..];
+    let (id, action) = suffix
+        .rsplit_once('/')
+        .ok_or(StoreError::InvalidMetadata("image route"))?;
+    if id.is_empty() || !state.policy.permits_item(id, RemotePermission::Read) {
+        return Ok(json_error(404, "not_found"));
+    }
+    match action {
+        "metadata" => with_store(state, |store| {
+            let metadata = store.load_image_metadata_json(id)?;
+            Ok(match metadata {
+                Some(value) => (200, "application/json", value.into_bytes()),
+                None => json_error(404, "not_found"),
+            })
+        }),
+        "full" => with_store(state, |store| {
+            let (mime, bytes, _) = store.load_full_image_bytes(id)?;
+            Ok((200, content_type(&mime), bytes))
+        }),
+        _ => Ok(json_error(404, "not_found")),
+    }
+}
+
+fn with_store<T>(
+    state: &ServerState,
+    action: impl FnOnce(&VaultStore) -> std::result::Result<T, StoreError>,
+) -> std::result::Result<T, StoreError> {
+    let guard = state
+        .store
+        .lock()
+        .map_err(|_| StoreError::InvalidMetadata("vault mutex poisoned"))?;
+    let store = guard
+        .as_ref()
+        .ok_or(StoreError::InvalidMetadata("vault closed"))?;
+    action(store)
+}
+
+fn authenticate(body: &[u8], state: &ServerState) -> (u16, &'static str, Vec<u8>) {
+    #[derive(Deserialize)]
+    struct AuthRequest {
+        password: Option<String>,
+    }
+    let submitted = serde_json::from_slice::<AuthRequest>(body)
+        .ok()
+        .and_then(|value| value.password);
+    let allowed = match (&state.password_hash, submitted) {
+        (None, _) => true,
+        (Some(expected), Some(password)) => {
+            bool::from(expected.ct_eq(Sha256::digest(password.as_bytes()).as_slice()))
+        }
+        _ => false,
+    };
+    if allowed {
+        json_response(json!({ "token": state.bearer_token }))
+    } else {
+        json_error(401, "unauthorized")
+    }
+}
+
+fn is_authorized(request: &Request, state: &ServerState) -> bool {
+    request
+        .headers
+        .get("authorization")
+        .is_some_and(|header| header.strip_prefix("Bearer ") == Some(state.bearer_token.as_str()))
+}
+
+fn page_params(
+    query: &HashMap<String, String>,
+) -> std::result::Result<(usize, usize, Option<String>), StoreError> {
+    let parse = |key: &str, default: usize| -> std::result::Result<usize, StoreError> {
+        query.get(key).map_or(Ok(default), |value| {
+            value
+                .parse()
+                .map_err(|_| StoreError::InvalidMetadata("page parameter"))
+        })
+    };
+    Ok((
+        parse("limit", 100)?.clamp(1, 1000),
+        parse("offset", 0)?,
+        query.get("categoryId").cloned(),
+    ))
+}
+
+fn cbor_response(
+    value: &impl serde::Serialize,
+) -> std::result::Result<(u16, &'static str, Vec<u8>), StoreError> {
+    serde_cbor::to_vec(value)
+        .map(|bytes| (200, "application/cbor", bytes))
+        .map_err(|_| StoreError::InvalidMetadata("cbor encode"))
+}
+
+fn json_response(value: impl serde::Serialize) -> (u16, &'static str, Vec<u8>) {
+    match serde_json::to_vec(&value) {
+        Ok(bytes) => (200, "application/json", bytes),
+        Err(_) => json_error(500, "server_error"),
+    }
+}
+
+fn json_error(status: u16, code: &str) -> (u16, &'static str, Vec<u8>) {
+    (
+        status,
+        "application/json",
+        serde_json::to_vec(&json!({ "error": code })).unwrap_or_default(),
+    )
+}
+
+fn content_type(mime: &str) -> &'static str {
+    match mime {
+        "image/png" => "image/png",
+        "image/jpeg" => "image/jpeg",
+        "image/webp" => "image/webp",
+        _ => "application/octet-stream",
+    }
+}
+
+fn write_response(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        _ => "Internal Server Error",
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(body)
+}
+
+fn parse_query(query: &str) -> HashMap<String, String> {
+    query
+        .split('&')
+        .filter_map(|part| {
+            part.split_once('=')
+                .or_else(|| (!part.is_empty()).then_some((part, "")))
+        })
+        .map(|(key, value)| (percent_decode(key), percent_decode(value)))
+        .collect()
+}
+
+fn percent_decode(value: &str) -> String {
+    let mut out = Vec::with_capacity(value.len());
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                out.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(if bytes[index] == b'+' {
+            b' '
+        } else {
+            bytes[index]
+        });
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex(value: u8) -> Option<u8> {
+    match value {
+        b'0'..=b'9' => Some(value - b'0'),
+        b'a'..=b'f' => Some(value - b'a' + 10),
+        b'A'..=b'F' => Some(value - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn local_ipv4_addresses() -> Vec<IpAddr> {
+    // Connecting a UDP socket does not send traffic, but lets the OS select the
+    // interface that would reach the LAN. The loopback address is presented
+    // separately in `local_address`.
+    let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
+        return Vec::new();
+    };
+    if socket.connect((Ipv4Addr::new(192, 0, 2, 1), 80)).is_ok() {
+        if let Ok(SocketAddr::V4(address)) = socket.local_addr() {
+            if !address.ip().is_loopback() {
+                return vec![IpAddr::V4(*address.ip())];
+            }
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn policy_is_default_read_only_and_has_a_write_hook() {
+        let policy = AccessPolicy::default();
+        assert!(policy.permits_item("item", RemotePermission::Read));
+        assert!(!policy.permits_item("item", RemotePermission::Write));
+    }
+
+    #[test]
+    fn starts_on_an_ephemeral_port_and_stops() {
+        let dir = tempdir().unwrap();
+        let connection = Connection::open(dir.path().join("server.naivl")).unwrap();
+        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
+        let shared = Arc::new(Mutex::new(Some(store)));
+        let server = start(
+            shared,
+            NativeServerConfig {
+                port: Some(0),
+                password: Some("gate".to_string()),
+                default_access: None,
+                item_rules: None,
+            },
+        )
+        .unwrap();
+        assert!(server.info.running);
+        assert!(server.info.port.unwrap() > 0);
+        assert!(server.info.auth_required);
+        server.stop();
+    }
+
+    #[test]
+    fn password_gate_does_not_accept_an_invalid_password() {
+        let state = ServerState {
+            store: Arc::new(Mutex::new(None)),
+            password_hash: Some(Sha256::digest(b"gate").into()),
+            bearer_token: "token".to_string(),
+            policy: AccessPolicy::default(),
+        };
+        assert_eq!(authenticate(br#"{"password":"wrong"}"#, &state).0, 401);
+        assert_eq!(authenticate(br#"{"password":"gate"}"#, &state).0, 200);
+    }
+
+    #[test]
+    fn live_server_requires_a_bearer_token_after_authentication() {
+        let dir = tempdir().unwrap();
+        let connection = Connection::open(dir.path().join("server-auth.naivl")).unwrap();
+        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
+        let server = start(
+            Arc::new(Mutex::new(Some(store))),
+            NativeServerConfig {
+                port: Some(0),
+                password: Some("gate".to_string()),
+                default_access: None,
+                item_rules: None,
+            },
+        )
+        .unwrap();
+        let port = server.info.port.unwrap();
+        assert_eq!(
+            request(
+                port,
+                "GET /v1/categories HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            )
+            .0,
+            401
+        );
+        let auth = request(
+            port,
+            "POST /v1/auth HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 19\r\n\r\n{\"password\":\"gate\"}",
+        );
+        assert_eq!(auth.0, 200);
+        let body: serde_json::Value = serde_json::from_slice(&auth.1).unwrap();
+        let token = body["token"].as_str().unwrap();
+        let categories = request(
+            port,
+            &format!(
+                "GET /v1/categories HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+        assert_eq!(categories.0, 200);
+        server.stop();
+    }
+
+    #[test]
+    fn item_acl_hides_unreadable_summary_and_full_image() {
+        let dir = tempdir().unwrap();
+        let connection = Connection::open(dir.path().join("server-acl.naivl")).unwrap();
+        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
+        store
+            .insert_image(crate::metadata::ImageInput {
+                id: Some("hidden"),
+                metadata_comment_json: r#"{"prompt":"hidden"}"#,
+                image_type: "image/png",
+                image_bytes: b"image",
+                thumbnail_bytes: b"thumb",
+                created_at: Some(1),
+            })
+            .unwrap();
+        let server = start(
+            Arc::new(Mutex::new(Some(store))),
+            NativeServerConfig {
+                port: Some(0),
+                password: None,
+                default_access: Some("none".to_string()),
+                item_rules: None,
+            },
+        )
+        .unwrap();
+        let port = server.info.port.unwrap();
+        let auth = request(
+            port,
+            "POST /v1/auth HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        );
+        let token = serde_json::from_slice::<serde_json::Value>(&auth.1).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let summaries = request(
+            port,
+            &format!(
+                "GET /v1/summaries HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+        assert_eq!(summaries.0, 200);
+        let page: serde_cbor::Value = serde_cbor::from_slice(&summaries.1).unwrap();
+        let serde_cbor::Value::Map(fields) = page else {
+            panic!("summary response must be a map")
+        };
+        let items = fields
+            .get(&serde_cbor::Value::Text("items".to_string()))
+            .unwrap();
+        assert!(matches!(items, serde_cbor::Value::Array(values) if values.is_empty()));
+        for path in ["categories", "tags", "captions"] {
+            let response = request(
+                port,
+                &format!(
+                    "GET /v1/{path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+                ),
+            );
+            assert_eq!(response.0, 200);
+            let rows: Vec<serde_json::Value> = serde_json::from_slice(&response.1).unwrap();
+            assert!(rows.is_empty(), "{path} must not leak hidden item data");
+        }
+        let full = request(
+            port,
+            &format!(
+                "GET /v1/images/hidden/full HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+        assert_eq!(full.0, 404);
+        server.stop();
+    }
+
+    fn request(port: u32, request: &str) -> (u16, Vec<u8>) {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port as u16)).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        let header_end = response
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let status = std::str::from_utf8(&response[..header_end])
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, response[header_end..].to_vec())
+    }
+}

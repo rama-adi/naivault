@@ -16,4 +16,12 @@ pub enum StoreError {
     PasswordNotExpected,
     #[error("invalid metadata: {0}")]
     InvalidMetadata(&'static str),
+    #[error("server error: {0}")]
+    Server(String),
+}
+
+impl StoreError {
+    pub(crate) fn server(error: std::io::Error) -> Self {
+        Self::Server(error.to_string())
+    }
 }

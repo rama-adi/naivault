@@ -34,7 +34,10 @@ import type {
   ThumbnailPage,
   ThumbnailPageRequest,
   VaultCompressionConfig,
-  VaultSession
+  VaultSession,
+  StartVaultServerRequest,
+  UpdateVaultServerAccessRequest,
+  VaultServerInfo
 } from '../../../shared/types'
 
 export interface VaultBackend {
@@ -66,6 +69,11 @@ export interface VaultBackend {
   deleteCategory(request: DeleteCategoryRequest): Promise<DeleteCategoryResponse>
   assignCategory(request: AssignCategoryRequest): Promise<AssignCategoryResponse>
   previewImport(request: ImportPreviewRequest): Promise<ImportPreview>
+  getVaultServer?(): Promise<VaultServerInfo>
+  startVaultServer?(request: StartVaultServerRequest): Promise<VaultServerInfo>
+  stopVaultServer?(): Promise<VaultServerInfo>
+  updateVaultServerAccess?(request: UpdateVaultServerAccessRequest): Promise<VaultServerInfo>
+  validateHostedVaultPassword?(password?: string): Promise<boolean>
 }
 
 export interface NativeVaultStore {
@@ -274,4 +282,19 @@ export interface NativeFullImage {
   mimeType: string
   data: Uint8Array
   createdAt: number
+}
+
+export interface NativeServerConfig {
+  port?: number
+  password?: string
+  defaultAccess?: 'none' | 'read' | 'write'
+  itemRules?: Array<{ imageId: string; access: 'none' | 'read' | 'write' }>
+}
+
+export interface NativeServerInfo {
+  running: boolean
+  port?: number
+  localAddress?: string
+  networkAddresses: string[]
+  authRequired: boolean
 }

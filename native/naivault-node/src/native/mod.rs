@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::imageops;
@@ -19,6 +19,7 @@ use crate::store::{
 
 mod connection;
 mod errors;
+mod server;
 mod thumbnail;
 mod types;
 mod vault;

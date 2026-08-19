@@ -1,0 +1,269 @@
+import { randomUUID } from 'node:crypto'
+import { decode } from 'cbor-x'
+import { createNaiVaultError } from '../../../shared/errors'
+import type {
+  AddCategoryResponse,
+  AssignCategoryResponse,
+  Caption,
+  Category,
+  CompressVaultResponse,
+  DeleteCategoryResponse,
+  DeleteImageResponse,
+  FullImage,
+  FullImageRequest,
+  ImageMetadataRequest,
+  ImportPreview,
+  InsertImageResponse,
+  MigrateVaultSchemaResponse,
+  NovelAIMetadata,
+  RebuildTagsResponse,
+  TagSummary,
+  ThumbnailPage,
+  ThumbnailPageRequest,
+  VaultCompressionConfig,
+  VaultSession
+} from '../../../shared/types'
+import type { VaultBackend } from './types'
+
+interface RemoteCaption {
+  id: string
+  image_id: string
+  text: string
+  caption_type: string
+}
+
+interface RemoteCategory {
+  id: string
+  title: string
+  image_count?: number
+}
+
+interface RemoteSummary {
+  id: string
+  created_at: number
+  primary_caption?: string
+  search_text: string
+  categories: RemoteCategory[]
+}
+
+interface RemoteThumbnail extends RemoteSummary {
+  thumbnail: Uint8Array
+  captions: RemoteCaption[]
+}
+
+interface RemotePage<T> {
+  items: T[]
+  total: number
+  next_offset?: number
+}
+
+export class RemoteVaultBackend implements VaultBackend {
+  private token: string | null = null
+  private session: VaultSession | null = null
+
+  constructor(private readonly endpoint: string) {}
+
+  async connect(password?: string): Promise<VaultSession> {
+    const info = await this.requestJson<{ protocolVersion: number; authRequired: boolean }>(
+      '/v1/info',
+      false
+    )
+    if (info.protocolVersion !== 1) throw createNaiVaultError('invalid_vault', 'Protocol mismatch')
+    const auth = await this.requestJson<{ token: string }>('/v1/auth', false, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ password })
+    })
+    this.token = auth.token
+    this.session = {
+      id: randomUUID(),
+      vaultPath: this.endpoint,
+      lockMode: info.authRequired ? 'password' : 'open',
+      openedAt: new Date().toISOString(),
+      source: 'remote',
+      remoteHost: this.endpoint,
+      remoteAccess: 'read'
+    }
+    return this.session
+  }
+
+  async createVault(): Promise<VaultSession> {
+    throw createNaiVaultError('not_implemented')
+  }
+
+  async openVault(): Promise<VaultSession> {
+    throw createNaiVaultError('not_implemented')
+  }
+
+  async closeVault(): Promise<void> {
+    this.token = null
+    this.session = null
+  }
+
+  async loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage> {
+    const params = new URLSearchParams({
+      limit: String(request.limit),
+      offset: String(request.offset ?? 0)
+    })
+    if (request.categoryId) params.set('categoryId', request.categoryId)
+    if (request.imageIds?.length) params.set('ids', request.imageIds.join(','))
+    const includeBytes = request.includeThumbnailBytes !== false
+    const page = await this.requestCbor<RemotePage<RemoteSummary | RemoteThumbnail>>(
+      `/v1/${includeBytes ? 'thumbnails' : 'summaries'}?${params}`
+    )
+    return {
+      items: page.items.map((item) => mapThumbnail(item, includeBytes)),
+      limit: request.limit,
+      offset: request.offset ?? 0,
+      total: page.total,
+      nextOffset: page.next_offset
+    }
+  }
+
+  async loadCaptions(): Promise<Caption[]> {
+    return (await this.requestJson<RemoteCaption[]>('/v1/captions')).map(mapCaption)
+  }
+
+  async loadTagSummaries(): Promise<TagSummary[]> {
+    const rows =
+      await this.requestJson<
+        Array<{ text: string; caption_type: string; image_count: number; image_ids: string[] }>
+      >('/v1/tags')
+    return rows.map((row) => ({
+      text: row.text,
+      normalizedText: row.text.trim().toLowerCase(),
+      type: row.caption_type,
+      imageCount: row.image_count,
+      imageIds: row.image_ids
+    }))
+  }
+
+  async loadCategories(): Promise<Category[]> {
+    return (await this.requestJson<RemoteCategory[]>('/v1/categories')).map(mapCategory)
+  }
+
+  async loadFullImage(request: FullImageRequest): Promise<FullImage> {
+    const response = await this.request(`/v1/images/${encodeURIComponent(request.imageId)}/full`)
+    return {
+      imageId: request.imageId,
+      mimeType: response.headers.get('content-type') ?? 'application/octet-stream',
+      data: new Uint8Array(await response.arrayBuffer())
+    }
+  }
+
+  async loadImageMetadata(request: ImageMetadataRequest): Promise<NovelAIMetadata | null> {
+    return this.requestJson<NovelAIMetadata | null>(
+      `/v1/images/${encodeURIComponent(request.imageId)}/metadata`
+    )
+  }
+
+  async getVaultCompression(): Promise<VaultCompressionConfig> {
+    throw createNaiVaultError('not_implemented')
+  }
+  async compressVault(): Promise<CompressVaultResponse> {
+    throw createNaiVaultError('not_implemented')
+  }
+  async migrateVaultSchema(): Promise<MigrateVaultSchemaResponse> {
+    throw createNaiVaultError('not_implemented')
+  }
+  async rebuildTags(): Promise<RebuildTagsResponse> {
+    throw createNaiVaultError('not_implemented')
+  }
+  async insertImage(): Promise<InsertImageResponse> {
+    throw createNaiVaultError('not_implemented')
+  }
+  async deleteImage(): Promise<DeleteImageResponse> {
+    throw createNaiVaultError('not_implemented')
+  }
+  async addCategory(): Promise<AddCategoryResponse> {
+    throw createNaiVaultError('not_implemented')
+  }
+  async deleteCategory(): Promise<DeleteCategoryResponse> {
+    throw createNaiVaultError('not_implemented')
+  }
+  async assignCategory(): Promise<AssignCategoryResponse> {
+    throw createNaiVaultError('not_implemented')
+  }
+  async previewImport(): Promise<ImportPreview> {
+    throw createNaiVaultError('not_implemented')
+  }
+
+  private async requestJson<T>(path: string, authenticated = true, init?: RequestInit): Promise<T> {
+    const response = await this.request(path, authenticated, init)
+    return (await response.json()) as T
+  }
+
+  private async requestCbor<T>(path: string): Promise<T> {
+    const response = await this.request(path)
+    return decode(new Uint8Array(await response.arrayBuffer())) as T
+  }
+
+  private async request(
+    path: string,
+    authenticated = true,
+    init: RequestInit = {}
+  ): Promise<Response> {
+    const headers = new Headers(init.headers)
+    if (authenticated) {
+      if (!this.token) throw createNaiVaultError('closed_session')
+      headers.set('authorization', `Bearer ${this.token}`)
+    }
+    let response: Response
+    try {
+      response = await fetch(new URL(path, `${this.endpoint}/`), { ...init, headers })
+    } catch (error) {
+      throw createNaiVaultError('native_failure', error)
+    }
+    if (response.ok) return response
+    if (response.status === 401) throw createNaiVaultError('wrong_password')
+    if (response.status === 404) throw createNaiVaultError('invalid_vault')
+    throw createNaiVaultError('native_failure', `Remote server returned ${response.status}`)
+  }
+}
+
+export function normalizeRemoteEndpoint(host: string): string {
+  const withScheme = /^[a-z][a-z\d+.-]*:\/\//i.test(host) ? host : `http://${host}`
+  const url = new URL(withScheme)
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw createNaiVaultError('invalid_vault', 'Server address must use HTTP or HTTPS')
+  }
+  url.pathname = ''
+  url.search = ''
+  url.hash = ''
+  return url.toString().replace(/\/$/, '')
+}
+
+function mapCategory(row: RemoteCategory): Category {
+  return { id: row.id, title: row.title, imageCount: row.image_count }
+}
+
+function mapCaption(row: RemoteCaption): Caption {
+  return {
+    id: row.id,
+    imageId: row.image_id,
+    text: row.text,
+    normalizedText: row.text.trim().toLowerCase(),
+    type: row.caption_type
+  }
+}
+
+function mapThumbnail(
+  row: RemoteSummary | RemoteThumbnail,
+  includeBytes: boolean
+): ThumbnailPage['items'][number] {
+  const thumbnail = 'thumbnail' in row ? row.thumbnail : new Uint8Array()
+  const captions = 'captions' in row ? row.captions.map(mapCaption) : []
+  return {
+    id: row.id,
+    imageId: row.id,
+    mimeType: 'image/png',
+    width: 0,
+    height: 0,
+    thumbnail: includeBytes ? thumbnail : new Uint8Array(),
+    createdAt: new Date(row.created_at * 1000).toISOString(),
+    primaryCaption: row.primary_caption,
+    searchText: row.search_text,
+    captions,
+    categories: row.categories.map(mapCategory)
+  }
+}

@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { Worker } from 'node:worker_threads'
 import { createNaiVaultError, type NaiVaultErrorCode } from '../../../shared/errors'
 import {
@@ -24,6 +24,7 @@ import type {
   NativeTagSummary,
   NativeThumbnail,
   NativeThumbnailSummary,
+  NativeServerInfo,
   VaultBackend,
   WorkerMigrationRequest,
   WorkerProgressMessage,
@@ -73,7 +74,10 @@ import type {
   ThumbnailPage,
   ThumbnailPageRequest,
   VaultCompressionConfig,
-  VaultSession
+  VaultSession,
+  StartVaultServerRequest,
+  UpdateVaultServerAccessRequest,
+  VaultServerInfo
 } from '../../../shared/types'
 
 export type { VaultBackend } from './types'
@@ -426,6 +430,10 @@ export class NativeVaultBackend implements VaultBackend {
   private maintenancePromise: Promise<void> | null = null
   private legacyRepairGeneration = 0
   private fullImageUrgentUntil = 0
+  private serverAccess: Pick<VaultServerInfo, 'defaultAccess' | 'itemRules'> = {
+    defaultAccess: 'read',
+    itemRules: []
+  }
   private readonly fullImageCache = new BackendFullImageCache(
     BACKEND_FULL_IMAGE_CACHE_LIMIT,
     BACKEND_FULL_IMAGE_CACHE_BYTES
@@ -1187,6 +1195,55 @@ export class NativeVaultBackend implements VaultBackend {
     throw createNaiVaultError('not_implemented')
   }
 
+  async getVaultServer(): Promise<VaultServerInfo> {
+    if (!this.nativeOpen) return stoppedServerInfo(this.serverAccess)
+    const info = await this.worker().call('serverStatus')
+    return mapServerInfo(info, this.serverAccess)
+  }
+
+  async startVaultServer(request: StartVaultServerRequest): Promise<VaultServerInfo> {
+    await this.waitForMaintenance()
+    this.requireNativeOpen()
+    this.serverAccess = {
+      defaultAccess: request.defaultAccess ?? 'read',
+      itemRules: request.itemRules ?? []
+    }
+    const info = await this.worker().call('startServer', {
+      port: request.preferredPort,
+      password: this.lockMode === 'password' ? this.password : undefined,
+      defaultAccess: this.serverAccess.defaultAccess,
+      itemRules: this.serverAccess.itemRules
+    })
+    return mapServerInfo(info, this.serverAccess)
+  }
+
+  async stopVaultServer(): Promise<VaultServerInfo> {
+    if (this.nativeOpen) await this.worker().call('stopServer')
+    return stoppedServerInfo(this.serverAccess)
+  }
+
+  async updateVaultServerAccess(request: UpdateVaultServerAccessRequest): Promise<VaultServerInfo> {
+    const previous = await this.getVaultServer()
+    this.serverAccess = { defaultAccess: request.defaultAccess, itemRules: request.itemRules }
+    if (previous.state !== 'running') return stoppedServerInfo(this.serverAccess)
+    await this.worker().call('stopServer')
+    const info = await this.worker().call('startServer', {
+      port: previous.port,
+      password: this.lockMode === 'password' ? this.password : undefined,
+      defaultAccess: request.defaultAccess,
+      itemRules: request.itemRules
+    })
+    return mapServerInfo(info, this.serverAccess)
+  }
+
+  async validateHostedVaultPassword(password?: string): Promise<boolean> {
+    if (this.lockMode === 'open') return !password
+    if (!this.password || !password) return false
+    const expected = Buffer.from(this.password)
+    const candidate = Buffer.from(password)
+    return expected.byteLength === candidate.byteLength && timingSafeEqual(expected, candidate)
+  }
+
   private worker(): NativeStoreWorkerClient {
     this.nativeWorker ??= new NativeStoreWorkerClient(() => {
       // A worker crash invalidates its SQLite handle. Clear the main-side view of
@@ -1607,4 +1664,33 @@ function toUint8Array(value: Uint8Array): Uint8Array {
 
 function unixSecondsToIso(value: number): string {
   return new Date(value * 1000).toISOString()
+}
+
+function mapServerInfo(
+  info: NativeServerInfo,
+  access: Pick<VaultServerInfo, 'defaultAccess' | 'itemRules'>
+): VaultServerInfo {
+  return {
+    state: info.running ? 'running' : 'stopped',
+    port: info.port,
+    localAddress: info.localAddress,
+    networkAddresses: info.networkAddresses,
+    requiresPassword: info.authRequired,
+    defaultAccess: access.defaultAccess,
+    itemRules: access.itemRules,
+    protocolVersion: 1
+  }
+}
+
+function stoppedServerInfo(
+  access: Pick<VaultServerInfo, 'defaultAccess' | 'itemRules'>
+): VaultServerInfo {
+  return {
+    state: 'stopped',
+    networkAddresses: [],
+    requiresPassword: false,
+    defaultAccess: access.defaultAccess,
+    itemRules: access.itemRules,
+    protocolVersion: 1
+  }
 }

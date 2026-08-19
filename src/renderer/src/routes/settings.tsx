@@ -34,11 +34,12 @@ import { refreshGalleryCache } from '../stores/gallery-cache'
 import { ensureTagsCache, invalidateTagsCache } from '../stores/tags-cache'
 import { useVaultSession } from './session'
 import { VaultCompressionCard } from './vault-compression-card'
+import { ServerAccessCard } from '../components/server-access-card'
 
 type TagRebuildPhase = 'idle' | 'rebuilding' | 'resyncing' | 'done' | 'error'
 
 export function SettingsPage(): React.JSX.Element {
-  const { session, reloadCategories } = useVaultSession()
+  const { session, reloadCategories, lockServer } = useVaultSession()
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [phase, setPhase] = useState<TagRebuildPhase>('idle')
   const [progress, setProgress] = useState({ current: 0, total: 0, detail: '' })
@@ -48,6 +49,7 @@ export function SettingsPage(): React.JSX.Element {
   const canRebuildTags = Boolean(session)
   const tagBusy = phase === 'rebuilding' || phase === 'resyncing'
   const busy = tagBusy || compressionBusy
+  const isRemoteSession = session?.source === 'remote'
 
   useEffect(() => {
     if (!session) return undefined
@@ -183,81 +185,86 @@ export function SettingsPage(): React.JSX.Element {
           </CardContent>
         </Card>
       </div>
-      <VaultCompressionCard
-        session={session}
-        disabled={tagBusy}
-        onBusyChange={setCompressionBusy}
-      />
-      <Card>
-        <CardHeader>
-          <CardTitle>Tag index</CardTitle>
-          <CardDescription>
-            Rebuild tag summaries from every image in this vault. Images and their metadata are not
-            changed.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-4">
-          {error && (
-            <Alert variant="destructive">
-              <AlertTriangleIcon />
-              <AlertTitle>Tag rebuild failed</AlertTitle>
-              <AlertDescription>{error}</AlertDescription>
-            </Alert>
-          )}
-          {phase === 'done' && (
-            <Alert>
-              <CheckCircle2Icon />
-              <AlertTitle>Tag rebuild complete</AlertTitle>
-              <AlertDescription>
-                {rebuiltTagCount === null
-                  ? 'The tag index, categories, and gallery are refreshed.'
-                  : `${rebuiltTagCount} tag${rebuiltTagCount === 1 ? '' : 's'} rebuilt and all views are refreshed.`}
-              </AlertDescription>
-            </Alert>
-          )}
-          {tagBusy && (
-            <section
-              className="flex flex-col gap-2"
-              aria-labelledby="tag-rebuild-progress-title"
-              aria-live="polite"
-              role="status"
-            >
-              <div className="flex items-center justify-between gap-3 text-sm">
-                <span id="tag-rebuild-progress-title" className="font-medium">
-                  {phase === 'resyncing' ? 'Refreshing views' : 'Rebuilding tags'}
-                </span>
-                {progress.total > 0 && (
-                  <span className="tabular-nums text-muted-foreground">
-                    {progress.current} of {progress.total}
+      {!isRemoteSession && <ServerAccessCard session={session} onLock={lockServer} />}
+      {!isRemoteSession && (
+        <VaultCompressionCard
+          session={session}
+          disabled={tagBusy}
+          onBusyChange={setCompressionBusy}
+        />
+      )}
+      {!isRemoteSession && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Tag index</CardTitle>
+            <CardDescription>
+              Rebuild tag summaries from every image in this vault. Images and their metadata are
+              not changed.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-4">
+            {error && (
+              <Alert variant="destructive">
+                <AlertTriangleIcon />
+                <AlertTitle>Tag rebuild failed</AlertTitle>
+                <AlertDescription>{error}</AlertDescription>
+              </Alert>
+            )}
+            {phase === 'done' && (
+              <Alert>
+                <CheckCircle2Icon />
+                <AlertTitle>Tag rebuild complete</AlertTitle>
+                <AlertDescription>
+                  {rebuiltTagCount === null
+                    ? 'The tag index, categories, and gallery are refreshed.'
+                    : `${rebuiltTagCount} tag${rebuiltTagCount === 1 ? '' : 's'} rebuilt and all views are refreshed.`}
+                </AlertDescription>
+              </Alert>
+            )}
+            {tagBusy && (
+              <section
+                className="flex flex-col gap-2"
+                aria-labelledby="tag-rebuild-progress-title"
+                aria-live="polite"
+                role="status"
+              >
+                <div className="flex items-center justify-between gap-3 text-sm">
+                  <span id="tag-rebuild-progress-title" className="font-medium">
+                    {phase === 'resyncing' ? 'Refreshing views' : 'Rebuilding tags'}
                   </span>
+                  {progress.total > 0 && (
+                    <span className="tabular-nums text-muted-foreground">
+                      {progress.current} of {progress.total}
+                    </span>
+                  )}
+                </div>
+                <Progress value={progressPercent} aria-label="Tag rebuild progress" />
+                <p className="text-xs text-muted-foreground" aria-live="polite">
+                  {progress.detail || 'Working…'}
+                </p>
+              </section>
+            )}
+            <div className="flex flex-wrap items-center gap-3">
+              <Button
+                onClick={() => setConfirmOpen(true)}
+                disabled={!canRebuildTags || busy}
+                aria-describedby="tag-rebuild-help"
+              >
+                {tagBusy ? (
+                  <Loader2Icon className="animate-spin" data-icon="inline-start" />
+                ) : (
+                  <RefreshCwIcon data-icon="inline-start" />
                 )}
-              </div>
-              <Progress value={progressPercent} aria-label="Tag rebuild progress" />
-              <p className="text-xs text-muted-foreground" aria-live="polite">
-                {progress.detail || 'Working…'}
-              </p>
-            </section>
-          )}
-          <div className="flex flex-wrap items-center gap-3">
-            <Button
-              onClick={() => setConfirmOpen(true)}
-              disabled={!canRebuildTags || busy}
-              aria-describedby="tag-rebuild-help"
-            >
-              {tagBusy ? (
-                <Loader2Icon className="animate-spin" data-icon="inline-start" />
-              ) : (
-                <RefreshCwIcon data-icon="inline-start" />
-              )}
-              {tagBusy ? 'Rebuilding tags' : 'Rebuild tags from scratch'}
-            </Button>
-            <FieldDescription id="tag-rebuild-help">
-              This can take a while for large vaults. Do not navigate away or close NaiVault until
-              it completes.
-            </FieldDescription>
-          </div>
-        </CardContent>
-      </Card>
+                {tagBusy ? 'Rebuilding tags' : 'Rebuild tags from scratch'}
+              </Button>
+              <FieldDescription id="tag-rebuild-help">
+                This can take a while for large vaults. Do not navigate away or close NaiVault until
+                it completes.
+              </FieldDescription>
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
         <AlertDialogContent>

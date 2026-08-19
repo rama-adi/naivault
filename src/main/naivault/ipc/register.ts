@@ -49,7 +49,14 @@ import type {
   ThumbnailPage,
   ThumbnailPageRequest,
   VaultCompressionConfig,
-  VaultSession
+  VaultSession,
+  LockVaultServerRequest,
+  StartVaultServerRequest,
+  StopVaultServerRequest,
+  UnlockVaultServerRequest,
+  UpdateVaultServerAccessRequest,
+  VaultServerInfo,
+  ConnectRemoteVaultRequest
 } from '../../../shared'
 import { naivaultIpcChannels } from '../../../shared'
 import {
@@ -89,6 +96,45 @@ export function registerNaiVaultIpcHandlers(
   )
   ipcMain.handle(naivaultIpcChannels.getSession, () =>
     asResult<[], VaultSession | null>(service.getSession.bind(service), [])
+  )
+  ipcMain.handle(
+    naivaultIpcChannels.connectRemoteVault,
+    (_event, request: ConnectRemoteVaultRequest) =>
+      asResult<[ConnectRemoteVaultRequest], VaultSession>(
+        service.connectRemoteVault.bind(service),
+        [request]
+      )
+  )
+  ipcMain.handle(naivaultIpcChannels.getVaultServer, () =>
+    asResult<[], VaultServerInfo>(service.getVaultServer.bind(service), [])
+  )
+  ipcMain.handle(naivaultIpcChannels.startVaultServer, (_event, request: StartVaultServerRequest) =>
+    asResult<[StartVaultServerRequest], VaultServerInfo>(service.startVaultServer.bind(service), [
+      request
+    ])
+  )
+  ipcMain.handle(naivaultIpcChannels.stopVaultServer, (_event, request: StopVaultServerRequest) =>
+    asResult<[StopVaultServerRequest], VaultServerInfo>(service.stopVaultServer.bind(service), [
+      request
+    ])
+  )
+  ipcMain.handle(
+    naivaultIpcChannels.updateVaultServerAccess,
+    (_event, request: UpdateVaultServerAccessRequest) =>
+      asResult<[UpdateVaultServerAccessRequest], VaultServerInfo>(
+        service.updateVaultServerAccess.bind(service),
+        [request]
+      )
+  )
+  ipcMain.handle(naivaultIpcChannels.lockVaultServer, (_event, request: LockVaultServerRequest) =>
+    asResult<[LockVaultServerRequest], void>(service.lockVaultServer.bind(service), [request])
+  )
+  ipcMain.handle(
+    naivaultIpcChannels.unlockVaultServer,
+    (_event, request: UnlockVaultServerRequest) =>
+      asResult<[UnlockVaultServerRequest], VaultSession>(service.unlockVaultServer.bind(service), [
+        request
+      ])
   )
   ipcMain.handle(
     naivaultIpcChannels.getVaultCompression,

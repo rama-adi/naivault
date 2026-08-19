@@ -100,6 +100,36 @@ pub struct NativeCompressionBatch {
     pub queued_bytes: i64,
 }
 
+/// The host passes the active vault password so every client must independently
+/// authenticate before receiving a short-lived bearer token. The server keeps
+/// only a hash for its lifetime.
+#[napi(object)]
+pub struct NativeServerConfig {
+    /// `0` (or omitted) asks the OS for an available port.
+    pub port: Option<u32>,
+    pub password: Option<String>,
+    /// `read` (default) or `none`. Write is reserved for a later protocol
+    /// version and never enables mutation in this read-only server.
+    pub default_access: Option<String>,
+    pub item_rules: Option<Vec<NativeServerAccessRule>>,
+}
+
+#[napi(object)]
+pub struct NativeServerAccessRule {
+    pub image_id: String,
+    /// `none` or `read`.
+    pub access: String,
+}
+
+#[napi(object)]
+pub struct NativeServerInfo {
+    pub running: bool,
+    pub port: Option<u32>,
+    pub local_address: Option<String>,
+    pub network_addresses: Vec<String>,
+    pub auth_required: bool,
+}
+
 impl From<CompressionConfig> for NativeCompressionConfig {
     fn from(config: CompressionConfig) -> Self {
         Self {

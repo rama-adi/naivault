@@ -2,7 +2,8 @@ use super::*;
 
 #[napi]
 pub struct NativeVaultStore {
-    inner: Mutex<Option<VaultStore>>,
+    inner: Arc<Mutex<Option<VaultStore>>>,
+    server: Mutex<Option<server::ServerHandle>>,
 }
 
 #[napi]
@@ -18,7 +19,8 @@ impl NativeVaultStore {
         configure_connection(&conn).map_err(map_db_open_error)?;
         let store = VaultStore::create(conn, mode, password.as_deref()).map_err(map_store_error)?;
         Ok(Self {
-            inner: Mutex::new(Some(store)),
+            inner: Arc::new(Mutex::new(Some(store))),
+            server: Mutex::new(None),
         })
     }
 
@@ -31,18 +33,94 @@ impl NativeVaultStore {
         configure_connection(&conn).map_err(map_db_open_error)?;
         let store = VaultStore::unlock(conn, password.as_deref()).map_err(map_store_error)?;
         Ok(Self {
-            inner: Mutex::new(Some(store)),
+            inner: Arc::new(Mutex::new(Some(store))),
+            server: Mutex::new(None),
         })
     }
 
     #[napi]
     pub fn close(&self) -> Result<()> {
+        self.stop_server()?;
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| code_error("native_failure", "vault mutex poisoned"))?;
         *guard = None;
         Ok(())
+    }
+
+    #[napi(js_name = "startServer")]
+    pub fn start_server(&self, config: NativeServerConfig) -> Result<NativeServerInfo> {
+        let mut server = self
+            .server
+            .lock()
+            .map_err(|_| code_error("native_failure", "server mutex poisoned"))?;
+        if let Some(existing) = server.as_ref() {
+            return Ok(NativeServerInfo {
+                running: true,
+                port: existing.info.port,
+                local_address: existing.info.local_address.clone(),
+                network_addresses: existing.info.network_addresses.clone(),
+                auth_required: existing.info.auth_required,
+            });
+        }
+        // Fail before binding if this N-API object was already closed.
+        if self
+            .inner
+            .lock()
+            .map_err(|_| code_error("native_failure", "vault mutex poisoned"))?
+            .is_none()
+        {
+            return Err(code_error("closed_session", "vault session is closed"));
+        }
+        let handle = server::start(self.inner.clone(), config).map_err(map_store_error)?;
+        let info = NativeServerInfo {
+            running: true,
+            port: handle.info.port,
+            local_address: handle.info.local_address.clone(),
+            network_addresses: handle.info.network_addresses.clone(),
+            auth_required: handle.info.auth_required,
+        };
+        *server = Some(handle);
+        Ok(info)
+    }
+
+    #[napi(js_name = "stopServer")]
+    pub fn stop_server(&self) -> Result<bool> {
+        let handle = self
+            .server
+            .lock()
+            .map_err(|_| code_error("native_failure", "server mutex poisoned"))?
+            .take();
+        if let Some(handle) = handle {
+            handle.stop();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    #[napi(js_name = "serverStatus")]
+    pub fn server_status(&self) -> Result<NativeServerInfo> {
+        let server = self
+            .server
+            .lock()
+            .map_err(|_| code_error("native_failure", "server mutex poisoned"))?;
+        Ok(match server.as_ref() {
+            Some(handle) => NativeServerInfo {
+                running: true,
+                port: handle.info.port,
+                local_address: handle.info.local_address.clone(),
+                network_addresses: handle.info.network_addresses.clone(),
+                auth_required: handle.info.auth_required,
+            },
+            None => NativeServerInfo {
+                running: false,
+                port: None,
+                local_address: None,
+                network_addresses: Vec::new(),
+                auth_required: false,
+            },
+        })
     }
 
     #[napi]

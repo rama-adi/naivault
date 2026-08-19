@@ -7,7 +7,9 @@ import type {
   NativeFullImage,
   NativeTagSummary,
   NativeThumbnailPage,
-  NativeThumbnailSummaryPage
+  NativeThumbnailSummaryPage,
+  NativeServerConfig,
+  NativeServerInfo
 } from './types'
 
 export interface NativeStoreSessionInfo {
@@ -78,6 +80,9 @@ export interface NativeStoreWorkerOperations {
   addCategory: [string, string]
   deleteCategory: [string, boolean]
   assignCategory: [string, string, boolean]
+  startServer: [NativeServerConfig, NativeServerInfo]
+  stopServer: [boolean]
+  serverStatus: [NativeServerInfo]
 }
 
 type Request = { id: number; operation: string; args: unknown[] }
@@ -278,7 +283,10 @@ function nativeStoreWorkerSource(): string {
       deleteImage(imageId) { return requireStore().deleteImage(imageId) },
       addCategory(title) { return requireStore().addCategory(title) },
       deleteCategory(categoryId) { return requireStore().deleteCategory(categoryId) },
-      assignCategory(imageId, categoryId) { return requireStore().assignCategory(imageId, categoryId) }
+      assignCategory(imageId, categoryId) { return requireStore().assignCategory(imageId, categoryId) },
+      startServer(config) { return requireStore().startServer(config) },
+      stopServer() { return requireStore().stopServer() },
+      serverStatus() { return requireStore().serverStatus() }
     }
 
     parentPort.on('message', ({ id, operation, args }) => {

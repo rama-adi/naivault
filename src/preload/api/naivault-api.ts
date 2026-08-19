@@ -50,7 +50,14 @@ import {
   type ThumbnailPage,
   type ThumbnailPageRequest,
   type VaultCompressionConfig,
-  type VaultSession
+  type VaultSession,
+  type ConnectRemoteVaultRequest,
+  type LockVaultServerRequest,
+  type StartVaultServerRequest,
+  type StopVaultServerRequest,
+  type UnlockVaultServerRequest,
+  type UpdateVaultServerAccessRequest,
+  type VaultServerInfo
 } from '../../shared'
 import { createIpcCaller, type Invoke } from './ipc-client'
 import { subscribeToCompressionProgress } from './compression-events'
@@ -71,6 +78,19 @@ export function createNaiVaultPreloadApi(
     closeVault: (request?: CloseVaultRequest) =>
       call<CloseVaultResponse>(naivaultIpcChannels.closeVault, request),
     getSession: () => call<VaultSession | null>(naivaultIpcChannels.getSession),
+    connectRemoteVault: (request: ConnectRemoteVaultRequest) =>
+      call<VaultSession>(naivaultIpcChannels.connectRemoteVault, request),
+    getVaultServer: () => call<VaultServerInfo>(naivaultIpcChannels.getVaultServer),
+    startVaultServer: (request: StartVaultServerRequest) =>
+      call<VaultServerInfo>(naivaultIpcChannels.startVaultServer, request),
+    stopVaultServer: (request: StopVaultServerRequest) =>
+      call<VaultServerInfo>(naivaultIpcChannels.stopVaultServer, request),
+    updateVaultServerAccess: (request: UpdateVaultServerAccessRequest) =>
+      call<VaultServerInfo>(naivaultIpcChannels.updateVaultServerAccess, request),
+    lockVaultServer: (request: LockVaultServerRequest) =>
+      call<void>(naivaultIpcChannels.lockVaultServer, request),
+    unlockVaultServer: (request: UnlockVaultServerRequest) =>
+      call<VaultSession>(naivaultIpcChannels.unlockVaultServer, request),
     getVaultCompression: (request: GetVaultCompressionRequest) =>
       call<VaultCompressionConfig>(naivaultIpcChannels.getVaultCompression, request),
     compressVault: (request: CompressVaultRequest) =>

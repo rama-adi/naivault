@@ -5,6 +5,7 @@ import {
   KeyRoundIcon,
   Loader2Icon,
   LockKeyholeIcon,
+  NetworkIcon,
   PlusIcon,
   SaveIcon,
   ShieldCheckIcon,
@@ -40,6 +41,7 @@ import {
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '../components/ui/field'
 import { Input } from '../components/ui/input'
 import { Skeleton } from '../components/ui/skeleton'
+import { RemoteClientDialog, type RemoteClientConnection } from '../components/remote-client-dialog'
 import { ToggleGroup, ToggleGroupItem } from '../components/ui/toggle-group'
 import {
   canSubmitCreate,
@@ -55,6 +57,11 @@ import {
   type RecentVault,
   useVaultSession
 } from './session'
+import {
+  clearRecentRemoteClients,
+  loadRecentRemoteClients,
+  type RecentRemoteClient
+} from '../stores/remote-clients'
 
 const WELCOME_FLAG = 'naivault.hasSeenWelcome'
 const WELCOME_FEATURES: Array<{
@@ -139,7 +146,8 @@ interface RecentPasswordState {
 }
 
 export function LockedSplash(): React.JSX.Element {
-  const { openVault } = useVaultSession()
+  const { openVault, connectRemote } = useVaultSession()
+  const { unlockHosted } = useVaultSession()
   const navigate = useNavigate()
   const [showWelcome, setShowWelcome] = useState(() => {
     if (typeof window === 'undefined') return false
@@ -156,6 +164,29 @@ export function LockedSplash(): React.JSX.Element {
     vaultPath: null
   })
   const [pendingRecentPath, setPendingRecentPath] = useState<string | null>(null)
+  const [remoteOpen, setRemoteOpen] = useState(false)
+  const [remoteHost, setRemoteHost] = useState('')
+  const [hostedAvailable, setHostedAvailable] = useState(false)
+  const [hostedUnlockOpen, setHostedUnlockOpen] = useState(false)
+  const [hostedPassword, setHostedPassword] = useState('')
+  const [hostedBusy, setHostedBusy] = useState(false)
+  const [hostedError, setHostedError] = useState<string | null>(null)
+
+  useEffect(() => {
+    const getServer = window.naivault.getVaultServer
+    if (typeof getServer !== 'function') return undefined
+    let cancelled = false
+    getServer()
+      .then((info) => {
+        if (!cancelled) setHostedAvailable(info.state === 'running')
+      })
+      .catch(() => {
+        if (!cancelled) setHostedAvailable(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
   const continueAfterOpen = (): void => {
     navigate('/items', { replace: true })
   }
@@ -227,8 +258,30 @@ export function LockedSplash(): React.JSX.Element {
                 onClick={() => setCreateOpen(true)}
                 disabled={pendingRecentPath !== null}
               />
+              <SplashActionCard
+                icon={NetworkIcon}
+                title="Connect to Server"
+                description="Browse a vault shared by another NaiVault app."
+                onClick={() => setRemoteOpen(true)}
+                disabled={pendingRecentPath !== null}
+              />
             </div>
+            {hostedAvailable && (
+              <SplashActionCard
+                icon={LockKeyholeIcon}
+                title="Unlock Hosted Vault"
+                description="Unlock this app's hosted vault without stopping the server."
+                onClick={() => setHostedUnlockOpen(true)}
+                disabled={pendingRecentPath !== null}
+              />
+            )}
             <RecentVaultsList onSelect={handleRecentSelect} pendingVaultPath={pendingRecentPath} />
+            <RecentRemoteClientsList
+              onSelect={(host) => {
+                setRemoteHost(host)
+                setRemoteOpen(true)
+              }}
+            />
           </section>
         </div>
       </main>
@@ -247,6 +300,73 @@ export function LockedSplash(): React.JSX.Element {
         onOpened={continueAfterOpen}
       />
       <CreateVaultDialog open={createOpen} onOpenChange={setCreateOpen} />
+      <RemoteClientDialog
+        open={remoteOpen}
+        onOpenChange={setRemoteOpen}
+        initialHost={remoteHost}
+        onConnect={async (connection: RemoteClientConnection) => {
+          await connectRemote(connection)
+          continueAfterOpen()
+        }}
+      />
+      <Dialog open={hostedUnlockOpen} onOpenChange={setHostedUnlockOpen}>
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Unlock Hosted Vault</DialogTitle>
+            <DialogDescription>
+              Unlock this client only. The server and any other connected clients keep running.
+            </DialogDescription>
+          </DialogHeader>
+          <form
+            className="flex flex-col gap-5"
+            onSubmit={async (event) => {
+              event.preventDefault()
+              if (hostedBusy) return
+              setHostedBusy(true)
+              setHostedError(null)
+              try {
+                await unlockHosted(hostedPassword)
+                setHostedUnlockOpen(false)
+                continueAfterOpen()
+              } catch (caught) {
+                setHostedError(errorMessage(caught))
+              } finally {
+                setHostedBusy(false)
+              }
+            }}
+          >
+            <FieldGroup>
+              <Field>
+                <FieldLabel htmlFor="hosted-vault-password">Vault password (optional)</FieldLabel>
+                <Input
+                  id="hosted-vault-password"
+                  type="password"
+                  value={hostedPassword}
+                  onChange={(event) => setHostedPassword(event.target.value)}
+                  autoComplete="current-password"
+                  autoFocus
+                  disabled={hostedBusy}
+                />
+              </Field>
+              {hostedError && <FieldError>{hostedError}</FieldError>}
+            </FieldGroup>
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="ghost"
+                disabled={hostedBusy}
+                onClick={() => setHostedUnlockOpen(false)}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" disabled={hostedBusy}>
+                {hostedBusy && <Loader2Icon className="animate-spin" data-icon="inline-start" />}
+                {hostedBusy ? 'Unlocking...' : 'Unlock'}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
       <WelcomeDialog open={showWelcome} onClose={dismissWelcome} />
     </LockedPageChrome>
   )
@@ -367,6 +487,54 @@ function RecentVaultsList({
             </li>
           )
         })}
+      </ul>
+    </div>
+  )
+}
+
+function RecentRemoteClientsList({
+  onSelect
+}: {
+  onSelect: (host: string) => void
+}): React.JSX.Element | null {
+  const [recent, setRecent] = useState<RecentRemoteClient[]>(() => loadRecentRemoteClients())
+  if (recent.length === 0) return null
+
+  const clear = (): void => {
+    clearRecentRemoteClients()
+    setRecent([])
+  }
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+          Recent servers
+        </p>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+          onClick={clear}
+        >
+          <Trash2Icon data-icon="inline-start" />
+          Clear
+        </Button>
+      </div>
+      <ul className="flex flex-col gap-1">
+        {recent.map((entry) => (
+          <li key={entry.host}>
+            <button
+              type="button"
+              className="flex w-full items-center gap-2 rounded-md border bg-card px-3 py-2 text-left text-sm hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
+              onClick={() => onSelect(entry.host)}
+            >
+              <NetworkIcon className="size-4 shrink-0 text-muted-foreground" />
+              <span className="truncate font-medium">{entry.host}</span>
+            </button>
+          </li>
+        ))}
       </ul>
     </div>
   )

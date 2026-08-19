@@ -38,32 +38,50 @@ import type {
   ThumbnailPage,
   ThumbnailPageRequest,
   VaultCompressionConfig,
-  VaultSession
+  VaultSession,
+  LockVaultServerRequest,
+  StartVaultServerRequest,
+  StopVaultServerRequest,
+  UnlockVaultServerRequest,
+  UpdateVaultServerAccessRequest,
+  VaultServerInfo,
+  ConnectRemoteVaultRequest
 } from '../../shared/types'
 import type { VaultBackend } from './backend'
+import { RemoteVaultBackend, normalizeRemoteEndpoint } from './backend/remote-vault-backend'
 import { previewImportFile, readImportImageForInsert } from './import-support'
 
 export class NaiVaultSessionService {
   private activeSession: VaultSession | null = null
+  private uiLocked = false
+  private backend: VaultBackend
 
-  constructor(private readonly backend: VaultBackend) {}
+  constructor(private readonly localBackend: VaultBackend) {
+    this.backend = localBackend
+  }
 
   async createVault(request: CreateVaultRequest): Promise<VaultSession> {
+    await this.useLocalBackend()
     const session = await this.backend.createVault(request)
     this.activeSession = session
+    this.uiLocked = false
     return session
   }
 
   async openVault(request: OpenVaultRequest): Promise<VaultSession> {
+    await this.useLocalBackend()
     const session = await this.backend.openVault(request)
     this.activeSession = session
+    this.uiLocked = false
     return session
   }
 
   async closeVault(request: CloseVaultRequest = {}): Promise<CloseVaultResponse> {
     const session = this.requireActiveSession(request.sessionId)
     await this.backend.closeVault(session)
+    this.backend = this.localBackend
     this.activeSession = null
+    this.uiLocked = false
     return { closed: true }
   }
 
@@ -104,6 +122,57 @@ export class NaiVaultSessionService {
   }
 
   getSession(): VaultSession | null {
+    return this.uiLocked ? null : this.activeSession
+  }
+
+  async connectRemoteVault(request: ConnectRemoteVaultRequest): Promise<VaultSession> {
+    if (this.activeSession) await this.backend.closeVault(this.activeSession)
+    const endpoint = normalizeRemoteEndpoint(request.host)
+    const remote = new RemoteVaultBackend(endpoint)
+    const session = await remote.connect(request.password)
+    this.backend = remote
+    this.activeSession = session
+    this.uiLocked = false
+    return session
+  }
+
+  async getVaultServer(): Promise<VaultServerInfo> {
+    if (!this.backend.getVaultServer) return stoppedServerInfo()
+    return this.backend.getVaultServer()
+  }
+
+  async startVaultServer(request: StartVaultServerRequest): Promise<VaultServerInfo> {
+    this.requireActiveSession(request.sessionId)
+    if (!this.backend.startVaultServer) throw createNaiVaultError('not_implemented')
+    return this.backend.startVaultServer(request)
+  }
+
+  async stopVaultServer(request: StopVaultServerRequest): Promise<VaultServerInfo> {
+    this.requireActiveSession(request.sessionId)
+    if (!this.backend.stopVaultServer) throw createNaiVaultError('not_implemented')
+    return this.backend.stopVaultServer()
+  }
+
+  async updateVaultServerAccess(request: UpdateVaultServerAccessRequest): Promise<VaultServerInfo> {
+    this.requireActiveSession(request.sessionId)
+    if (!this.backend.updateVaultServerAccess) throw createNaiVaultError('not_implemented')
+    return this.backend.updateVaultServerAccess(request)
+  }
+
+  async lockVaultServer(request: LockVaultServerRequest): Promise<void> {
+    this.requireActiveSession(request.sessionId)
+    const server = await this.getVaultServer()
+    if (server.state !== 'running') throw createNaiVaultError('closed_session')
+    this.uiLocked = true
+  }
+
+  async unlockVaultServer(request: UnlockVaultServerRequest): Promise<VaultSession> {
+    if (!this.activeSession || !this.uiLocked) throw createNaiVaultError('closed_session')
+    const valid = this.backend.validateHostedVaultPassword
+      ? await this.backend.validateHostedVaultPassword(request.password)
+      : false
+    if (!valid) throw createNaiVaultError('wrong_password')
+    this.uiLocked = false
     return this.activeSession
   }
 
@@ -189,5 +258,23 @@ export class NaiVaultSessionService {
     if (sessionId && sessionId !== this.activeSession.id)
       throw createNaiVaultError('closed_session')
     return this.activeSession
+  }
+
+  private async useLocalBackend(): Promise<void> {
+    if (this.backend === this.localBackend) return
+    if (this.activeSession) await this.backend.closeVault(this.activeSession)
+    this.backend = this.localBackend
+    this.activeSession = null
+  }
+}
+
+function stoppedServerInfo(): VaultServerInfo {
+  return {
+    state: 'stopped',
+    networkAddresses: [],
+    requiresPassword: false,
+    defaultAccess: 'read',
+    itemRules: [],
+    protocolVersion: 1
   }
 }

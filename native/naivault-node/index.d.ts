@@ -4,6 +4,9 @@ export declare class NativeVaultStore {
   static createVault(vaultPath: string, lockMode: string, password?: string | undefined | null): NativeVaultStore
   static openVault(vaultPath: string, password?: string | undefined | null): NativeVaultStore
   close(): void
+  startServer(config: NativeServerConfig): NativeServerInfo
+  stopServer(): boolean
+  serverStatus(): NativeServerInfo
   schemaVersion(): number
   needsSchemaMigration(): boolean
   backcompatTarget(): number | null
@@ -75,6 +78,37 @@ export interface NativeMigrationBatch {
   remaining: number
   total: number
   finalized: boolean
+}
+
+export interface NativeServerAccessRule {
+  imageId: string
+  /** `none` or `read`. */
+  access: string
+}
+
+/**
+ * The host passes the active vault password so every client must independently
+ * authenticate before receiving a short-lived bearer token. The server keeps
+ * only a hash for its lifetime.
+ */
+export interface NativeServerConfig {
+  /** `0` (or omitted) asks the OS for an available port. */
+  port?: number
+  password?: string
+  /**
+   * `read` (default) or `none`. Write is reserved for a later protocol
+   * version and never enables mutation in this read-only server.
+   */
+  defaultAccess?: string
+  itemRules?: Array<NativeServerAccessRule>
+}
+
+export interface NativeServerInfo {
+  running: boolean
+  port?: number
+  localAddress?: string
+  networkAddresses: Array<string>
+  authRequired: boolean
 }
 
 export interface NativeTagRebuildBatch {

@@ -1,10 +1,16 @@
 /* eslint-disable react-refresh/only-export-components */
 import { ReactNode, useEffect } from 'react'
 import { create } from 'zustand'
-import type { Category, VaultLockMode, VaultSession } from '../../../shared'
+import type {
+  Category,
+  ConnectRemoteVaultRequest,
+  VaultLockMode,
+  VaultSession
+} from '../../../shared'
 import { errorMessage, normalizeVaultPath } from '../lib/session-utils'
 import { clearGalleryCache } from '../stores/gallery-cache'
 import { clearTagsCache } from '../stores/tags-cache'
+import { rememberRecentRemoteClient } from '../stores/remote-clients'
 
 export type SessionStatus = 'checking' | 'locked' | 'unlocked'
 
@@ -31,8 +37,11 @@ interface SessionState {
 interface SessionActions {
   createVault: (request: CreateVaultFormState) => Promise<VaultSession>
   openVault: (request: OpenVaultFormState) => Promise<VaultSession>
+  connectRemote: (request: ConnectRemoteVaultRequest) => Promise<VaultSession>
+  unlockHosted: (password?: string) => Promise<VaultSession>
   migrateVaultSchema: (backcompatTarget: number | null) => Promise<void>
   lockVault: () => Promise<void>
+  lockServer: () => Promise<void>
   reloadCategories: () => Promise<void>
   restoreSession: (shouldApply?: () => boolean) => Promise<void>
   resetSessionStore: () => void
@@ -74,7 +83,8 @@ const useSessionStore = create<SessionStore>((set, get) => {
       categoriesStatus: currentSessionId === nextSession.id ? get().categoriesStatus : 'idle',
       categoriesError: currentSessionId === nextSession.id ? get().categoriesError : null
     })
-    rememberRecentVault(nextSession.vaultPath, nextSession.lockMode)
+    if (nextSession.source !== 'remote')
+      rememberRecentVault(nextSession.vaultPath, nextSession.lockMode)
   }
 
   return {
@@ -113,6 +123,23 @@ const useSessionStore = create<SessionStore>((set, get) => {
       activateSession(nextSession)
       return nextSession
     },
+    async connectRemote(request): Promise<VaultSession> {
+      const nextSession = await window.naivault.connectRemoteVault({
+        host: request.host.trim(),
+        password: request.password || undefined
+      })
+      activateSession(nextSession)
+      if (nextSession.remoteHost) rememberRecentRemoteClient(nextSession.remoteHost)
+      else rememberRecentRemoteClient(request.host)
+      return nextSession
+    },
+    async unlockHosted(password): Promise<VaultSession> {
+      const nextSession = await window.naivault.unlockVaultServer({
+        password: password || undefined
+      })
+      activateSession(nextSession)
+      return nextSession
+    },
     async migrateVaultSchema(backcompatTarget): Promise<void> {
       const { session } = get()
       if (!session) return
@@ -138,6 +165,13 @@ const useSessionStore = create<SessionStore>((set, get) => {
       await window.naivault.closeVault(
         currentSessionId ? { sessionId: currentSessionId } : undefined
       )
+    },
+    async lockServer(): Promise<void> {
+      const currentSessionId = get().session?.id
+      if (!currentSessionId) return
+      await window.naivault.lockVaultServer({ sessionId: currentSessionId })
+      clearSensitiveState()
+      set({ status: 'locked' })
     },
     async reloadCategories(): Promise<void> {
       const { session } = get()
@@ -209,8 +243,11 @@ export function useVaultSession(): SessionContextValue {
     categoriesError: useSessionStore((state) => state.categoriesError),
     createVault: useSessionStore((state) => state.createVault),
     openVault: useSessionStore((state) => state.openVault),
+    connectRemote: useSessionStore((state) => state.connectRemote),
+    unlockHosted: useSessionStore((state) => state.unlockHosted),
     migrateVaultSchema: useSessionStore((state) => state.migrateVaultSchema),
     lockVault: useSessionStore((state) => state.lockVault),
+    lockServer: useSessionStore((state) => state.lockServer),
     reloadCategories: useSessionStore((state) => state.reloadCategories),
     restoreSession: useSessionStore((state) => state.restoreSession)
   }

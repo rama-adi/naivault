@@ -1,0 +1,53 @@
+import type { VaultSession } from './vault'
+
+export type RemoteAccess = 'none' | 'read' | 'write'
+
+export interface ItemAccessRule {
+  imageId: string
+  access: RemoteAccess
+}
+
+export interface VaultServerInfo {
+  state: 'stopped' | 'running'
+  port?: number
+  localAddress?: string
+  networkAddresses: string[]
+  requiresPassword: boolean
+  defaultAccess: RemoteAccess
+  itemRules: ItemAccessRule[]
+  protocolVersion: 1
+}
+
+export interface StartVaultServerRequest {
+  sessionId: string
+  preferredPort?: number
+  defaultAccess?: RemoteAccess
+  itemRules?: ItemAccessRule[]
+}
+
+export interface StopVaultServerRequest {
+  sessionId: string
+}
+
+export interface UpdateVaultServerAccessRequest {
+  sessionId: string
+  defaultAccess: RemoteAccess
+  itemRules: ItemAccessRule[]
+}
+
+export interface ConnectRemoteVaultRequest {
+  host: string
+  password?: string
+}
+
+export interface ConnectRemoteVaultResponse {
+  session: VaultSession
+}
+
+export interface LockVaultServerRequest {
+  sessionId: string
+}
+
+export interface UnlockVaultServerRequest {
+  password?: string
+}

@@ -20,7 +20,7 @@ use std::time::Duration;
 use subtle::ConstantTimeEq;
 
 const PROTOCOL_VERSION: u8 = 1;
-const MAX_REQUEST_BYTES: usize = 64 * 1024;
+const MAX_REQUEST_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)] // Reserved for the write route/ACL rollout after read-only v1.
@@ -81,7 +81,13 @@ impl AccessPolicy {
     }
 
     fn is_unrestricted(&self) -> bool {
-        matches!(self.default_permission, RemotePermission::Read)
+        // `write` is reserved for a future mutation route, but it already
+        // grants read access to every item. It must not trigger conservative
+        // category suppression for otherwise unrestricted LAN clients.
+        matches!(
+            self.default_permission,
+            RemotePermission::Read | RemotePermission::Write
+        )
             && self.item_permissions.is_empty()
     }
 }
@@ -198,6 +204,11 @@ fn serve(listener: TcpListener, state: Arc<ServerState>, shutdown: Arc<AtomicBoo
 }
 
 fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
+    // The listener is nonblocking so the shutdown flag can be observed, but
+    // accepted sockets inherit that mode on macOS. Response bodies can be much
+    // larger than a socket buffer, so switch back before `write_all` sends an
+    // image or thumbnail page.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     let request = match read_request(&mut stream) {
@@ -308,7 +319,7 @@ fn route(request: Request, state: &ServerState) -> (u16, &'static str, Vec<u8>) 
         return json_response(json!({
             "protocolVersion": PROTOCOL_VERSION,
             "authRequired": state.password_hash.is_some(),
-            "mode": "read-only"
+            "mode": if state.policy.permits_item("__vault_write__", RemotePermission::Write) { "write" } else { "read-only" }
         }));
     }
     if request.method == "POST" && request.path == "/v1/auth" {
@@ -319,6 +330,33 @@ fn route(request: Request, state: &ServerState) -> (u16, &'static str, Vec<u8>) 
     }
 
     let result = match (request.method.as_str(), request.path.as_str()) {
+        ("POST", "/v1/images") => write_route(&request, state, |store| {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct InsertRequest { image_id: Option<String>, metadata_comment_json: String, image_type: String, image_base64: String, thumbnail_base64: String, created_at: Option<i64> }
+            let body: InsertRequest = serde_json::from_slice(&request.body).map_err(|_| StoreError::InvalidMetadata("insert request"))?;
+            let image = base64::engine::general_purpose::STANDARD.decode(body.image_base64).map_err(|_| StoreError::InvalidMetadata("image payload"))?;
+            let thumbnail = base64::engine::general_purpose::STANDARD.decode(body.thumbnail_base64).map_err(|_| StoreError::InvalidMetadata("thumbnail payload"))?;
+            let id = store.insert_image(ImageInput { id: body.image_id.as_deref(), metadata_comment_json: &body.metadata_comment_json, image_type: &body.image_type, image_bytes: &image, thumbnail_bytes: &thumbnail, created_at: body.created_at })?;
+            Ok(json_response(json!({"imageId": id})))
+        }),
+        ("POST", "/v1/categories") => write_route(&request, state, |store| {
+            #[derive(Deserialize)] struct CategoryRequest { title: String }
+            let body: CategoryRequest = serde_json::from_slice(&request.body).map_err(|_| StoreError::InvalidMetadata("category request"))?;
+            Ok(json_response(json!({"categoryId": store.add_category(&body.title)?})))
+        }),
+        ("DELETE", path) if path.starts_with("/v1/images/") => write_route(&request, state, |store| {
+            Ok(json_response(json!({"deleted": store.delete_image(path.trim_start_matches("/v1/images/"))?})))
+        }),
+        ("DELETE", path) if path.starts_with("/v1/categories/") => write_route(&request, state, |store| {
+            Ok(json_response(json!({"deleted": store.delete_category(path.trim_start_matches("/v1/categories/"))?})))
+        }),
+        ("POST", path) if path.starts_with("/v1/images/") && path.ends_with("/categories/") => write_route(&request, state, |store| {
+            let image_id = path.trim_start_matches("/v1/images/").trim_end_matches("/categories/");
+            let category_id = std::str::from_utf8(&request.body).map_err(|_| StoreError::InvalidMetadata("category id"))?;
+            store.assign_image_to_category(image_id, category_id)?;
+            Ok(json_response(json!({"assigned": true})))
+        }),
         ("GET", "/v1/summaries") => with_store(state, |store| {
             let (limit, offset, category) = page_params(&request.query)?;
             let mut page = store.load_thumbnail_summary(limit, offset, category.as_deref())?;
@@ -393,6 +431,11 @@ fn route(request: Request, state: &ServerState) -> (u16, &'static str, Vec<u8>) 
         Ok(response) => response,
         Err(_) => json_error(500, "server_error"),
     }
+}
+
+fn write_route<T>(_request: &Request, state: &ServerState, action: impl FnOnce(&VaultStore) -> std::result::Result<T, StoreError>) -> std::result::Result<T, StoreError> {
+    if !state.policy.permits_item("__vault_write__", RemotePermission::Write) { return Err(StoreError::InvalidMetadata("write access denied")); }
+    with_store(state, action)
 }
 
 fn image_route(
@@ -604,6 +647,19 @@ mod tests {
         let policy = AccessPolicy::default();
         assert!(policy.permits_item("item", RemotePermission::Read));
         assert!(!policy.permits_item("item", RemotePermission::Write));
+    }
+
+    #[test]
+    fn write_default_is_unrestricted_for_read_metadata() {
+        let policy = AccessPolicy::from_config(&NativeServerConfig {
+            port: None,
+            password: None,
+            default_access: Some("write".to_string()),
+            item_rules: None,
+            lan_enabled: None,
+        })
+        .unwrap();
+        assert!(policy.is_unrestricted());
     }
 
     #[test]

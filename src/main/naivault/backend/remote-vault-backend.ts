@@ -1,21 +1,26 @@
 import { randomUUID } from 'node:crypto'
 import { decode } from 'cbor-x'
 import { createNaiVaultError } from '../../../shared/errors'
-import { attachNovelAiMetadataToPng } from '../import-support'
+import { attachNovelAiMetadataToPng, parseNovelAiMetadata } from '../import-support'
 import type {
   AddCategoryResponse,
+  AddCategoryRequest,
   AssignCategoryResponse,
+  AssignCategoryRequest,
   Caption,
   Category,
   CompressVaultResponse,
   DeleteCategoryResponse,
+  DeleteCategoryRequest,
   DeleteImageResponse,
+  DeleteImageRequest,
   FullImage,
   FullImageRequest,
   GalleryFilters,
   ImageMetadataRequest,
   ImportPreview,
   InsertImageResponse,
+  InsertImageRequest,
   MigrateVaultSchemaResponse,
   NovelAIMetadata,
   RebuildTagsResponse,
@@ -49,7 +54,7 @@ interface RemoteSummary {
 }
 
 interface RemoteThumbnail extends RemoteSummary {
-  thumbnail: Uint8Array
+  thumbnail: Uint8Array | number[]
   captions: RemoteCaption[]
 }
 
@@ -66,15 +71,21 @@ export class RemoteVaultBackend implements VaultBackend {
   constructor(private readonly endpoint: string) {}
 
   async connect(password?: string): Promise<VaultSession> {
-    const info = await this.requestJson<{ protocolVersion: number; authRequired: boolean }>(
+    const info = await this.requestJson<{ protocolVersion: number; authRequired: boolean; mode?: string }>(
       '/v1/info',
       false
     )
     if (info.protocolVersion !== 1) throw createNaiVaultError('invalid_vault', 'Protocol mismatch')
+    const authBody = JSON.stringify({ password })
     const auth = await this.requestJson<{ token: string }>('/v1/auth', false, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ password })
+      headers: {
+        'content-type': 'application/json',
+        // The compact Rust HTTP reader deliberately accepts fixed-length
+        // requests only; explicit length also avoids fetch choosing chunked.
+        'content-length': String(Buffer.byteLength(authBody))
+      },
+      body: authBody
     })
     this.token = auth.token
     this.session = {
@@ -84,7 +95,7 @@ export class RemoteVaultBackend implements VaultBackend {
       openedAt: new Date().toISOString(),
       source: 'remote',
       remoteHost: this.endpoint,
-      remoteAccess: 'read'
+      remoteAccess: info.mode === 'write' ? 'write' : 'read'
     }
     return this.session
   }
@@ -119,7 +130,7 @@ export class RemoteVaultBackend implements VaultBackend {
       limit: request.limit,
       offset: request.offset ?? 0,
       total: page.total,
-      nextOffset: page.next_offset
+      nextOffset: page.next_offset ?? undefined
     }
   }
 
@@ -164,13 +175,15 @@ export class RemoteVaultBackend implements VaultBackend {
       if (categoryId) params.set('categoryId', categoryId)
       const page = await this.requestCbor<RemotePage<RemoteSummary>>(`/v1/summaries?${params}`)
       items.push(...page.items)
-      if (page.next_offset === undefined) return items
+      if (page.next_offset == null) return items
       offset = page.next_offset
     }
   }
 
   async loadCaptions(): Promise<Caption[]> {
-    return (await this.requestJson<RemoteCaption[]>('/v1/captions')).map(mapCaption)
+    return (await this.requestJson<RemoteCaption[]>('/v1/captions')).map((caption) =>
+      mapCaption(caption)
+    )
   }
 
   async loadTagSummaries(): Promise<TagSummary[]> {
@@ -198,7 +211,9 @@ export class RemoteVaultBackend implements VaultBackend {
     if (!request.includeMetadata || mimeType !== 'image/png') {
       return { imageId: request.imageId, mimeType, data }
     }
-    const metadata = await this.loadImageMetadata(request)
+    const metadata = await this.requestJson<Record<string, unknown> | null>(
+      `/v1/images/${encodeURIComponent(request.imageId)}/metadata`
+    )
     return {
       imageId: request.imageId,
       mimeType,
@@ -207,9 +222,10 @@ export class RemoteVaultBackend implements VaultBackend {
   }
 
   async loadImageMetadata(request: ImageMetadataRequest): Promise<NovelAIMetadata | null> {
-    return this.requestJson<NovelAIMetadata | null>(
+    const metadata = await this.requestJson<Record<string, unknown> | null>(
       `/v1/images/${encodeURIComponent(request.imageId)}/metadata`
     )
+    return metadata ? parseNovelAiMetadata(JSON.stringify(metadata)) : null
   }
 
   async getVaultCompression(): Promise<VaultCompressionConfig> {
@@ -224,20 +240,27 @@ export class RemoteVaultBackend implements VaultBackend {
   async rebuildTags(): Promise<RebuildTagsResponse> {
     throw createNaiVaultError('not_implemented')
   }
-  async insertImage(): Promise<InsertImageResponse> {
-    throw createNaiVaultError('not_implemented')
+  async insertImage(request: InsertImageRequest): Promise<InsertImageResponse> {
+    return this.writeJson('/v1/images', {
+      imageId: request.imageId,
+      metadataCommentJson: request.metadataCommentJson,
+      imageType: request.imageType,
+      imageBase64: Buffer.from(request.image).toString('base64'),
+      thumbnailBase64: Buffer.from(request.thumbnail).toString('base64'),
+      createdAt: request.createdAt
+    })
   }
-  async deleteImage(): Promise<DeleteImageResponse> {
-    throw createNaiVaultError('not_implemented')
+  async deleteImage(request: DeleteImageRequest): Promise<DeleteImageResponse> {
+    return this.requestJson(`/v1/images/${encodeURIComponent(request.imageId)}`, true, { method: 'DELETE' })
   }
-  async addCategory(): Promise<AddCategoryResponse> {
-    throw createNaiVaultError('not_implemented')
+  async addCategory(request: AddCategoryRequest): Promise<AddCategoryResponse> {
+    return this.writeJson('/v1/categories', { title: request.title })
   }
-  async deleteCategory(): Promise<DeleteCategoryResponse> {
-    throw createNaiVaultError('not_implemented')
+  async deleteCategory(request: DeleteCategoryRequest): Promise<DeleteCategoryResponse> {
+    return this.requestJson(`/v1/categories/${encodeURIComponent(request.categoryId)}`, true, { method: 'DELETE' })
   }
-  async assignCategory(): Promise<AssignCategoryResponse> {
-    throw createNaiVaultError('not_implemented')
+  async assignCategory(request: AssignCategoryRequest): Promise<AssignCategoryResponse> {
+    return this.requestJson(`/v1/images/${encodeURIComponent(request.imageId)}/categories/`, true, { method: 'POST', body: request.categoryId, headers: { 'content-length': String(Buffer.byteLength(request.categoryId)) } })
   }
   async previewImport(): Promise<ImportPreview> {
     throw createNaiVaultError('not_implemented')
@@ -246,6 +269,11 @@ export class RemoteVaultBackend implements VaultBackend {
   private async requestJson<T>(path: string, authenticated = true, init?: RequestInit): Promise<T> {
     const response = await this.request(path, authenticated, init)
     return (await response.json()) as T
+  }
+
+  private async writeJson<T>(path: string, value: unknown): Promise<T> {
+    const body = JSON.stringify(value)
+    return this.requestJson(path, true, { method: 'POST', headers: { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body)) }, body })
   }
 
   private async requestCbor<T>(path: string): Promise<T> {
@@ -292,10 +320,10 @@ function mapCategory(row: RemoteCategory): Category {
   return { id: row.id, title: row.title, imageCount: row.image_count }
 }
 
-function mapCaption(row: RemoteCaption): Caption {
+function mapCaption(row: RemoteCaption, imageId = row.image_id): Caption {
   return {
     id: row.id,
-    imageId: row.image_id,
+    imageId,
     text: row.text,
     normalizedText: row.text.trim().toLowerCase(),
     type: row.caption_type
@@ -306,8 +334,9 @@ function mapThumbnail(
   row: RemoteSummary | RemoteThumbnail,
   includeBytes: boolean
 ): ThumbnailPage['items'][number] {
-  const thumbnail = 'thumbnail' in row ? row.thumbnail : new Uint8Array()
-  const captions = 'captions' in row ? row.captions.map(mapCaption) : []
+  const thumbnail = 'thumbnail' in row ? new Uint8Array(row.thumbnail) : new Uint8Array()
+  const captions =
+    'captions' in row ? row.captions.map((caption) => mapCaption(caption, row.id)) : []
   return {
     id: row.id,
     imageId: row.id,

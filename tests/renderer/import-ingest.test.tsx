@@ -143,7 +143,7 @@ describe('renderer import and bulk ingest', () => {
     const api = renderBulk()
 
     expect(await screen.findByRole('heading', { name: 'Bulk Ingest' })).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Import PNG' }))
+    await user.click(screen.getByRole('button', { name: /Import Single PNG/ }))
 
     expect(await screen.findByRole('heading', { name: 'Import Preview' })).toBeInTheDocument()
     expect(screen.getByText('Metadata ready')).toBeInTheDocument()
@@ -164,9 +164,9 @@ describe('renderer import and bulk ingest', () => {
     const api = renderBulk()
 
     // Start gating intro screen
-    await user.click(await screen.findByRole('button', { name: 'Start Bulk Ingest' }))
+    await user.click(await screen.findByRole('button', { name: /Start Bulk Ingest/ }))
     await screen.findByText('/tmp/naivault-bulk-test/UPLOAD IMAGES HERE')
-    await user.click(screen.getByRole('button', { name: 'Scan' }))
+    await user.click(screen.getAllByRole('button', { name: 'Scan folder' })[0])
 
     expect(await screen.findByText('first.png')).toBeInTheDocument()
     expect(screen.getByText('missing.png')).toBeInTheDocument()
@@ -214,7 +214,7 @@ describe('renderer import and bulk ingest', () => {
       }))
     })
 
-    await user.click(await screen.findByRole('button', { name: 'Import PNG' }))
+    await user.click(await screen.findByRole('button', { name: /Import Single PNG/ }))
     const dialog = await screen.findByRole('dialog')
     expect(within(dialog).getByText('Missing metadata')).toBeInTheDocument()
     expect(within(dialog).getByRole('button', { name: 'Save to vault' })).toBeDisabled()

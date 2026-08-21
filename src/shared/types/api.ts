@@ -69,7 +69,9 @@ import type {
 } from './tag-rebuild'
 import type {
   ConnectRemoteVaultRequest,
+  DiscoveredRemoteVault,
   LockVaultServerRequest,
+  ScanRemoteVaultsRequest,
   StartVaultServerRequest,
   StopVaultServerRequest,
   UnlockVaultServerRequest,
@@ -83,6 +85,7 @@ export interface NaiVaultApi {
   closeVault(request?: CloseVaultRequest): Promise<CloseVaultResponse>
   getSession(): Promise<VaultSession | null>
   connectRemoteVault(request: ConnectRemoteVaultRequest): Promise<VaultSession>
+  scanRemoteVaults(request?: ScanRemoteVaultsRequest): Promise<DiscoveredRemoteVault[]>
   getVaultServer(): Promise<VaultServerInfo>
   startVaultServer(request: StartVaultServerRequest): Promise<VaultServerInfo>
   stopVaultServer(request: StopVaultServerRequest): Promise<VaultServerInfo>

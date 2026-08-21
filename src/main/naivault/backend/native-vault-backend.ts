@@ -60,6 +60,8 @@ import type {
   VaultSession,
   StartVaultServerRequest,
   UpdateVaultServerAccessRequest,
+  ScanRemoteVaultsRequest,
+  DiscoveredRemoteVault,
   VaultServerInfo
 } from '../../../shared/types'
 
@@ -1067,6 +1069,14 @@ export class NativeVaultBackend implements VaultBackend {
     const expected = Buffer.from(this.password)
     const candidate = Buffer.from(password)
     return expected.byteLength === candidate.byteLength && timingSafeEqual(expected, candidate)
+  }
+
+  /**
+   * LAN discovery needs no open vault: the scan is a module-level native call
+   * that only broadcasts and listens, so it also works from the splash screen.
+   */
+  async scanRemoteVaults(request: ScanRemoteVaultsRequest): Promise<DiscoveredRemoteVault[]> {
+    return this.worker().call('scanLanVaults', request.timeoutMs)
   }
 
   private worker(): NativeStoreWorkerClient {

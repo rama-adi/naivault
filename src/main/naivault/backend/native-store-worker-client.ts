@@ -8,6 +8,7 @@ import type {
   NativeTagSummary,
   NativeThumbnailPage,
   NativeThumbnailSummaryPage,
+  NativeVaultScanResult,
   NativeServerConfig,
   NativeServerInfo
 } from './types'
@@ -83,6 +84,7 @@ export interface NativeStoreWorkerOperations {
   startServer: [NativeServerConfig, NativeServerInfo]
   stopServer: [boolean]
   serverStatus: [NativeServerInfo]
+  scanLanVaults: [number | undefined, NativeVaultScanResult[]]
 }
 
 /**
@@ -97,6 +99,7 @@ type NativeStoreWorkerReply =
   | NativeCaption[]
   | NativeTagSummary[]
   | NativeCategory[]
+  | NativeVaultScanResult[]
   | NativeFullImage
   | string[]
   | string
@@ -310,7 +313,8 @@ function nativeStoreWorkerSource(): string {
       assignCategory(imageId, categoryId) { return requireStore().assignCategory(imageId, categoryId) },
       startServer(config) { return requireStore().startServer(config) },
       stopServer() { return requireStore().stopServer() },
-      serverStatus() { return requireStore().serverStatus() }
+      serverStatus() { return requireStore().serverStatus() },
+      scanLanVaults(timeoutMs) { return native.scanLanVaults(timeoutMs) }
     }
 
     parentPort.on('message', ({ id, operation, args }) => {

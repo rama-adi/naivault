@@ -164,3 +164,26 @@ export interface NativeThumbnailSummaryPage {
   total: number
   nextOffset?: number
 }
+
+/**
+ * One LAN vault found by `scanLanVaults`. Replies from several interfaces of
+ * the same server collapse into one entry keyed by `instanceId`.
+ */
+export interface NativeVaultScanResult {
+  /** Base URLs like `http://192.168.1.20:49523`; try each until one connects. */
+  addresses: Array<string>
+  /** HTTP port of the vault server (also embedded in each address). */
+  port: number
+  /** Stable for one server run; dedupe scan results with it. */
+  instanceId: string
+  authRequired: boolean
+  protocolVersion: number
+}
+
+/**
+ * Broadcast-probes the LAN for running vault servers and waits up to
+ * `timeoutMs` (default 2000) for replies. Only servers started with
+ * `lanEnabled: true` answer; each result carries every reachable base URL,
+ * plus whether the server requires `/v1/auth` before serving data.
+ */
+export declare function scanLanVaults(timeoutMs?: number | undefined | null): Array<NativeVaultScanResult>

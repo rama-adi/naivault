@@ -52,7 +52,9 @@ import {
   type VaultCompressionConfig,
   type VaultSession,
   type ConnectRemoteVaultRequest,
+  type DiscoveredRemoteVault,
   type LockVaultServerRequest,
+  type ScanRemoteVaultsRequest,
   type StartVaultServerRequest,
   type StopVaultServerRequest,
   type UnlockVaultServerRequest,
@@ -80,6 +82,8 @@ export function createNaiVaultPreloadApi(
     getSession: () => call<VaultSession | null>(naivaultIpcChannels.getSession),
     connectRemoteVault: (request: ConnectRemoteVaultRequest) =>
       call<VaultSession>(naivaultIpcChannels.connectRemoteVault, request),
+    scanRemoteVaults: (request?: ScanRemoteVaultsRequest) =>
+      call<DiscoveredRemoteVault[]>(naivaultIpcChannels.scanRemoteVaults, request),
     getVaultServer: () => call<VaultServerInfo>(naivaultIpcChannels.getVaultServer),
     startVaultServer: (request: StartVaultServerRequest) =>
       call<VaultServerInfo>(naivaultIpcChannels.startVaultServer, request),

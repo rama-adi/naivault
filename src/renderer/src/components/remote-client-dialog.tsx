@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useState } from 'react'
-import { Loader2Icon, NetworkIcon } from 'lucide-react'
+import { Loader2Icon, NetworkIcon, RadarIcon, ServerIcon } from 'lucide-react'
+import type { DiscoveredRemoteVault } from '../../../shared'
 import { Button } from './ui/button'
 import {
   Dialog,
@@ -24,6 +25,11 @@ interface RemoteClientDialogProps {
   onConnect: (connection: RemoteClientConnection) => Promise<void>
   initialHost?: string
   initialError?: string | null
+  /**
+   * Optional LAN discovery transport. When supplied, a scan control lists the
+   * vault servers that answer; picking one fills the address field.
+   */
+  onScan?: () => Promise<DiscoveredRemoteVault[]>
 }
 
 /**
@@ -35,12 +41,16 @@ export function RemoteClientDialog({
   onOpenChange,
   onConnect,
   initialHost = '',
-  initialError = null
+  initialError = null,
+  onScan
 }: RemoteClientDialogProps): React.JSX.Element {
   const [host, setHost] = useState(initialHost)
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(initialError)
+  const [scanning, setScanning] = useState(false)
+  const [scanResults, setScanResults] = useState<DiscoveredRemoteVault[] | null>(null)
+  const [scanError, setScanError] = useState<string | null>(null)
 
   useEffect(() => {
     if (!open) return
@@ -49,6 +59,9 @@ export function RemoteClientDialog({
       setPassword('')
       setError(initialError)
       setBusy(false)
+      setScanning(false)
+      setScanResults(null)
+      setScanError(null)
     }, 0)
     return () => window.clearTimeout(timer)
   }, [initialError, initialHost, open])
@@ -68,6 +81,26 @@ export function RemoteClientDialog({
     } finally {
       setBusy(false)
     }
+  }
+
+  async function handleScan(): Promise<void> {
+    if (!onScan || scanning || busy) return
+    setScanning(true)
+    setScanError(null)
+    try {
+      setScanResults(await onScan())
+    } catch (caught) {
+      setScanResults(null)
+      setScanError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setScanning(false)
+    }
+  }
+
+  function pickAddress(address: string): void {
+    if (busy) return
+    setHost(address)
+    setError(null)
   }
 
   return (
@@ -98,9 +131,60 @@ export function RemoteClientDialog({
                 disabled={busy}
               />
               <FieldDescription>
-                Include the port when connecting over your network.
+                Include the port when connecting over your network, or scan below.
               </FieldDescription>
             </Field>
+            {onScan && (
+              <Field>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={handleScan}
+                  disabled={busy || scanning}
+                >
+                  {scanning && <Loader2Icon className="animate-spin" data-icon="inline-start" />}
+                  {!scanning && <RadarIcon data-icon="inline-start" />}
+                  {scanning ? 'Scanning the local network...' : 'Scan local network'}
+                </Button>
+                {scanError && <FieldError>{scanError}</FieldError>}
+                {scanResults !== null && scanResults.length === 0 && (
+                  <FieldDescription>
+                    No vault servers answered. Make sure LAN access is open on the other device, or
+                    enter the address manually.
+                  </FieldDescription>
+                )}
+                {scanResults !== null && scanResults.length > 0 && (
+                  <div
+                    className="flex flex-col gap-1"
+                    role="listbox"
+                    aria-label="Discovered vault servers"
+                  >
+                    {scanResults.map((vault) =>
+                      vault.addresses.map((address) => (
+                        <button
+                          key={`${vault.instanceId}-${address}`}
+                          type="button"
+                          role="option"
+                          aria-selected={host === address}
+                          onClick={() => pickAddress(address)}
+                          className="flex items-center gap-2 rounded-md border border-ring px-3 py-2 text-left text-sm hover:bg-accent disabled:opacity-50"
+                          disabled={busy}
+                        >
+                          <ServerIcon className="size-4 shrink-0 text-muted-foreground" />
+                          <span className="font-mono">{address}</span>
+                          {vault.authRequired && (
+                            <span className="ml-auto text-xs text-muted-foreground">password</span>
+                          )}
+                        </button>
+                      ))
+                    )}
+                    <FieldDescription>
+                      Pick a server to fill its address, then connect below.
+                    </FieldDescription>
+                  </div>
+                )}
+              </Field>
+            )}
             <Field>
               <FieldLabel htmlFor="remote-client-password">Password (optional)</FieldLabel>
               <Input

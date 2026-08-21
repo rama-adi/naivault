@@ -37,6 +37,8 @@ import type {
   VaultSession,
   StartVaultServerRequest,
   UpdateVaultServerAccessRequest,
+  ScanRemoteVaultsRequest,
+  DiscoveredRemoteVault,
   VaultServerInfo
 } from '../../../shared/types'
 
@@ -73,6 +75,7 @@ export interface VaultBackend {
   startVaultServer?(request: StartVaultServerRequest): Promise<VaultServerInfo>
   stopVaultServer?(): Promise<VaultServerInfo>
   updateVaultServerAccess?(request: UpdateVaultServerAccessRequest): Promise<VaultServerInfo>
+  scanRemoteVaults?(request: ScanRemoteVaultsRequest): Promise<DiscoveredRemoteVault[]>
   validateHostedVaultPassword?(password?: string): Promise<boolean>
 }
 
@@ -299,4 +302,12 @@ export interface NativeServerInfo {
   networkAddresses: string[]
   lanEnabled: boolean
   authRequired: boolean
+}
+
+export interface NativeVaultScanResult {
+  addresses: string[]
+  port: number
+  instanceId: string
+  authRequired: boolean
+  protocolVersion: number
 }

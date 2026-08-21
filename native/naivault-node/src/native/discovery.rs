@@ -1,0 +1,294 @@
+//! UDP broadcast discovery for LAN vault servers.
+//!
+//! A vault server started with `lan_enabled: true` binds one extra UDP socket
+//! on [`DISCOVERY_PORT`] and answers a fixed probe datagram with its HTTP port.
+//! Clients call `scanLanVaults` instead of typing an address by hand.
+//!
+//! The reply reveals only what a port scan of the already-open HTTP listener
+//! would reveal: that an authenticated naivault server listens at `ip:port`.
+//! No vault data ever flows through this channel. Known limitations of this
+//! v1 protocol: one responder per host (the fixed UDP port is exclusive), and
+//! networks with client isolation ("AP isolation") drop broadcast packets, so
+//! manual entry stays available as a fallback.
+
+use super::server::PROTOCOL_VERSION;
+use super::*;
+use base64::Engine;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// Fixed UDP port both sides must agree on. Chosen below the usual ephemeral
+/// range so ordinary outgoing connections cannot collide with the binder.
+pub(crate) const DISCOVERY_PORT: u16 = 47474;
+
+const PROBE: &[u8] = b"NAIVAULT-DISCOVER-V1";
+const MAX_PACKET_BYTES: usize = 512;
+const PROBE_INTERVAL: Duration = Duration::from_millis(250);
+const RECV_TICK: Duration = Duration::from_millis(100);
+const SCAN_DEFAULT_TIMEOUT_MS: u32 = 2_000;
+const SCAN_MIN_TIMEOUT_MS: u32 = 250;
+const SCAN_MAX_TIMEOUT_MS: u32 = 15_000;
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscoveryPayload {
+    protocol_version: u32,
+    port: u16,
+    instance_id: String,
+    auth_required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiscoveredVault {
+    pub instance_id: String,
+    pub http_port: u16,
+    pub auth_required: bool,
+    /// Base URLs (`http://ip:port`), one per interface address that answered.
+    pub addresses: Vec<String>,
+}
+
+/// Spawns the LAN responder thread for a running HTTP server.
+///
+/// Best effort by design: when the fixed discovery port is already taken
+/// (another vault server on this host), discovery silently stays with that
+/// first server instead of failing the new one.
+pub(crate) fn spawn_responder(
+    http_port: u16,
+    auth_required: bool,
+    shutdown: Arc<AtomicBool>,
+) -> Option<JoinHandle<()>> {
+    spawn_responder_on(DISCOVERY_PORT, http_port, auth_required, shutdown)
+}
+
+fn spawn_responder_on(
+    discovery_port: u16,
+    http_port: u16,
+    auth_required: bool,
+    shutdown: Arc<AtomicBool>,
+) -> Option<JoinHandle<()>> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, discovery_port)).ok()?;
+    let _ = socket.set_broadcast(true);
+    let _ = socket.set_read_timeout(Some(RECV_TICK));
+
+    let mut instance_bytes = [0_u8; 16];
+    rand::thread_rng().fill_bytes(&mut instance_bytes);
+    let payload = DiscoveryPayload {
+        protocol_version: u32::from(PROTOCOL_VERSION),
+        port: http_port,
+        instance_id: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(instance_bytes),
+        auth_required,
+    };
+    let response = serde_json::to_vec(&payload).ok()?;
+
+    thread::Builder::new()
+        .name("naivault-discovery".to_string())
+        .spawn(move || respond_loop(socket, response, shutdown))
+        .ok()
+}
+
+fn respond_loop(socket: UdpSocket, response: Vec<u8>, shutdown: Arc<AtomicBool>) {
+    while !shutdown.load(Ordering::Acquire) {
+        let mut packet = [0_u8; MAX_PACKET_BYTES];
+        match socket.recv_from(&mut packet) {
+            Ok((count, source)) => {
+                if packet[..count] == *PROBE {
+                    let _ = socket.send_to(&response, source);
+                }
+            }
+            // The read timeout is the tick that re-checks the shutdown flag.
+            Err(_) => continue,
+        }
+    }
+}
+
+/// Probes `target` and collects replies until `timeout` elapses.
+pub(crate) fn scan(
+    target: (Ipv4Addr, u16),
+    timeout: Duration,
+) -> std::result::Result<Vec<DiscoveredVault>, StoreError> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(StoreError::server)?;
+    socket.set_broadcast(true).map_err(StoreError::server)?;
+    socket
+        .set_read_timeout(Some(RECV_TICK))
+        .map_err(StoreError::server)?;
+
+    let deadline = Instant::now() + timeout;
+    let mut last_send = Instant::now() - PROBE_INTERVAL;
+    let mut found: HashMap<String, DiscoveredVault> = HashMap::new();
+    while Instant::now() < deadline {
+        if last_send.elapsed() >= PROBE_INTERVAL {
+            // UDP and ARP both lose packets; re-probing over the window keeps
+            // a single dropped datagram from producing an empty result.
+            let _ = socket.send_to(PROBE, target);
+            last_send = Instant::now();
+        }
+        let mut packet = [0_u8; MAX_PACKET_BYTES];
+        match socket.recv_from(&mut packet) {
+            Ok((count, source)) => record_response(&mut found, &packet[..count], source),
+            Err(error)
+                if error.kind() == ErrorKind::WouldBlock || error.kind() == ErrorKind::TimedOut => {
+            }
+            Err(error) => return Err(StoreError::server(error)),
+        }
+    }
+
+    let mut results: Vec<DiscoveredVault> = found.into_values().collect();
+    results.sort_by(|left, right| left.instance_id.cmp(&right.instance_id));
+    Ok(results)
+}
+
+fn record_response(
+    found: &mut HashMap<String, DiscoveredVault>,
+    packet: &[u8],
+    source: SocketAddr,
+) {
+    let Ok(payload) = serde_json::from_slice::<DiscoveryPayload>(packet) else {
+        return;
+    };
+    if payload.protocol_version != u32::from(PROTOCOL_VERSION)
+        || payload.port == 0
+        || payload.instance_id.is_empty()
+        || payload.instance_id.len() > 128
+    {
+        return;
+    }
+    let IpAddr::V4(ip) = source.ip() else {
+        return;
+    };
+
+    let entry = found
+        .entry(payload.instance_id.clone())
+        .or_insert_with(|| DiscoveredVault {
+            instance_id: payload.instance_id,
+            http_port: payload.port,
+            auth_required: payload.auth_required,
+            addresses: Vec::new(),
+        });
+    let address = format!("http://{ip}:{}", entry.http_port);
+    if !entry.addresses.contains(&address) {
+        entry.addresses.push(address);
+    }
+}
+
+/// Broadcast-probes the LAN for running vault servers and waits up to
+/// `timeoutMs` (default 2000) for replies. Only servers started with
+/// `lanEnabled: true` answer; each result carries every reachable base URL,
+/// plus whether the server requires `/v1/auth` before serving data.
+#[napi]
+pub fn scan_lan_vaults(timeout_ms: Option<u32>) -> Result<Vec<NativeVaultScanResult>> {
+    let timeout = Duration::from_millis(u64::from(
+        timeout_ms
+            .unwrap_or(SCAN_DEFAULT_TIMEOUT_MS)
+            .clamp(SCAN_MIN_TIMEOUT_MS, SCAN_MAX_TIMEOUT_MS),
+    ));
+    scan((Ipv4Addr::BROADCAST, DISCOVERY_PORT), timeout)
+        .map(|vaults| {
+            vaults
+                .into_iter()
+                .map(NativeVaultScanResult::from)
+                .collect()
+        })
+        .map_err(map_store_error)
+}
+
+impl From<DiscoveredVault> for NativeVaultScanResult {
+    fn from(vault: DiscoveredVault) -> Self {
+        Self {
+            addresses: vault.addresses,
+            port: u32::from(vault.http_port),
+            instance_id: vault.instance_id,
+            auth_required: vault.auth_required,
+            protocol_version: u32::from(PROTOCOL_VERSION),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_records_only_valid_matching_responses() {
+        let mut found = HashMap::new();
+        let source = SocketAddr::from(([192, 168, 1, 50], 40_000));
+        let valid = br#"{"protocolVersion":1,"port":8000,"instanceId":"abc","authRequired":true}"#;
+
+        record_response(&mut found, valid, source);
+        record_response(
+            &mut found,
+            valid,
+            SocketAddr::from(([192, 168, 1, 51], 40_000)),
+        );
+        assert_eq!(found.len(), 1);
+        let vault = found.get("abc").unwrap();
+        assert_eq!(vault.http_port, 8000);
+        assert!(vault.auth_required);
+        assert_eq!(vault.addresses.len(), 2);
+
+        // Duplicate replies for the same interface must not add entries.
+        record_response(&mut found, valid, source);
+        assert_eq!(found.get("abc").unwrap().addresses.len(), 2);
+
+        let wrong_version =
+            br#"{"protocolVersion":99,"port":8000,"instanceId":"def","authRequired":false}"#;
+        record_response(&mut found, wrong_version, source);
+        let zero_port =
+            br#"{"protocolVersion":1,"port":0,"instanceId":"ghi","authRequired":false}"#;
+        record_response(&mut found, zero_port, source);
+        let empty_instance =
+            br#"{"protocolVersion":1,"port":8000,"instanceId":"","authRequired":false}"#;
+        record_response(&mut found, empty_instance, source);
+        record_response(&mut found, b"not json at all", source);
+        assert_eq!(found.len(), 1, "invalid payloads must be ignored");
+    }
+
+    #[test]
+    fn scan_discovers_a_running_responder_over_unicast() {
+        // Grab a free UDP port, release it, then run the responder there so
+        // parallel test runs never fight over the fixed well-known port.
+        let discovery_port = free_udp_port();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let join = spawn_responder_on(discovery_port, 48_311, true, shutdown.clone())
+            .expect("responder must bind a free ephemeral port");
+
+        let mut discovered = None;
+        for _ in 0..25 {
+            let hits = scan(
+                (Ipv4Addr::LOCALHOST, discovery_port),
+                Duration::from_millis(150),
+            )
+            .expect("scan must not fail");
+            if let Some(first) = hits.into_iter().next() {
+                discovered = Some(first);
+                break;
+            }
+        }
+        let vault = discovered.expect("responder must answer probes");
+
+        assert_eq!(vault.http_port, 48_311);
+        assert!(vault.auth_required);
+        assert!(!vault.instance_id.is_empty());
+        assert!(
+            vault
+                .addresses
+                .iter()
+                .any(|url| url.starts_with("http://127.0.0.1:")),
+            "the reply's source address must appear as a reachable URL"
+        );
+
+        shutdown.store(true, Ordering::Release);
+        join.join().unwrap();
+    }
+
+    fn free_udp_port() -> u16 {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket.local_addr().unwrap().port()
+    }
+}

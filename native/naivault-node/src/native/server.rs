@@ -19,7 +19,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 
-const PROTOCOL_VERSION: u8 = 1;
+pub(crate) const PROTOCOL_VERSION: u8 = 1;
 const MAX_REQUEST_BYTES: usize = 128 * 1024 * 1024;
 
 type Response = (u16, &'static str, Vec<u8>);
@@ -104,14 +104,16 @@ fn parse_permission(value: &str) -> std::result::Result<RemotePermission, StoreE
 
 pub(crate) struct ServerHandle {
     shutdown: Arc<AtomicBool>,
-    join: Option<JoinHandle<()>>,
+    /// The HTTP accept loop, plus the discovery responder when the server is
+    /// LAN-visible. All threads observe the same shutdown flag.
+    joins: Vec<JoinHandle<()>>,
     pub(crate) info: NativeServerInfo,
 }
 
 impl ServerHandle {
     pub(crate) fn stop(mut self) {
         self.shutdown.store(true, Ordering::Release);
-        if let Some(join) = self.join.take() {
+        for join in self.joins.drain(..) {
             let _ = join.join();
         }
     }
@@ -180,6 +182,17 @@ pub(crate) fn start(
         .name("naivault-http-server".to_string())
         .spawn(move || serve(listener, state, loop_shutdown))
         .map_err(StoreError::server)?;
+    let mut joins = vec![join];
+
+    // LAN discovery is best effort: if another vault server on this host owns
+    // the fixed UDP discovery port, that one answers scans instead. Loopback
+    // servers never respond to LAN probes, so they spawn no responder.
+    if lan_enabled
+        && let Some(responder) =
+            super::discovery::spawn_responder(bound_port, auth_required, shutdown.clone())
+    {
+        joins.push(responder);
+    }
 
     let local_address = format!("http://127.0.0.1:{bound_port}");
     let network_addresses = if lan_enabled {
@@ -192,7 +205,7 @@ pub(crate) fn start(
     };
     Ok(ServerHandle {
         shutdown,
-        join: Some(join),
+        joins,
         info: NativeServerInfo {
             running: true,
             port: Some(bound_port as u32),

@@ -8,6 +8,7 @@ export const naivaultIpcChannels = {
   closeVault: 'naivault:vault:close',
   getSession: 'naivault:session:get',
   connectRemoteVault: 'naivault:remote:connect',
+  scanRemoteVaults: 'naivault:remote:scan',
   getVaultServer: 'naivault:server:get',
   startVaultServer: 'naivault:server:start',
   stopVaultServer: 'naivault:server:stop',

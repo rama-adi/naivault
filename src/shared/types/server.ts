@@ -46,6 +46,25 @@ export interface ConnectRemoteVaultResponse {
   session: VaultSession
 }
 
+export interface ScanRemoteVaultsRequest {
+  /** How long to wait for replies; defaults to 2000ms inside the native module. */
+  timeoutMs?: number
+}
+
+/**
+ * One LAN vault found by scanning. A server answers once per network
+ * interface, so several addresses can belong to the same vault; try them in
+ * order until one connects.
+ */
+export interface DiscoveredRemoteVault {
+  addresses: string[]
+  port: number
+  /** Stable for one server run; use it to dedupe repeated scans. */
+  instanceId: string
+  authRequired: boolean
+  protocolVersion: number
+}
+
 export interface LockVaultServerRequest {
   sessionId: string
 }

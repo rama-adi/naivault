@@ -291,6 +291,34 @@ describe('NaiVault main IPC contract', () => {
     ).resolves.toEqual({ ok: true, value: session })
   })
 
+  it('scans the local network for vault servers without an active session', async () => {
+    const session: VaultSession = {
+      id: 'scan-session',
+      vaultPath: '/tmp/scan.naivl',
+      lockMode: 'open',
+      openedAt: '2026-08-22T00:00:00.000Z'
+    }
+    const backend = createBackend(session)
+    const discovered = [
+      {
+        addresses: ['http://192.168.1.4:43123'],
+        port: 43123,
+        instanceId: 'instance-1',
+        authRequired: true,
+        protocolVersion: 1
+      }
+    ]
+    backend.scanRemoteVaults = vi.fn(async () => discovered)
+    const handlers = createIpcHarness(backend)
+
+    // Deliberately no openVault call first: discovery must work from the
+    // locked splash screen before any vault is unlocked.
+    await expect(
+      invoke(handlers, naivaultIpcChannels.scanRemoteVaults, { timeoutMs: 500 })
+    ).resolves.toEqual({ ok: true, value: discovered })
+    expect(backend.scanRemoteVaults).toHaveBeenCalledWith({ timeoutMs: 500 })
+  })
+
   it('forwards vault compression progress to the invoking renderer', async () => {
     const session: VaultSession = {
       id: 'session-1',

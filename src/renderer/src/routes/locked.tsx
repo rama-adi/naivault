@@ -307,6 +307,7 @@ export function LockedSplash(): React.JSX.Element {
         open={remoteOpen}
         onOpenChange={setRemoteOpen}
         initialHost={remoteHost}
+        onScan={() => window.naivault.scanRemoteVaults()}
         onConnect={async (connection: RemoteClientConnection) => {
           await connectRemote(connection)
           continueAfterOpen()

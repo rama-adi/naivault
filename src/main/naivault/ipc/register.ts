@@ -56,7 +56,9 @@ import type {
   UnlockVaultServerRequest,
   UpdateVaultServerAccessRequest,
   VaultServerInfo,
-  ConnectRemoteVaultRequest
+  ConnectRemoteVaultRequest,
+  ScanRemoteVaultsRequest,
+  DiscoveredRemoteVault
 } from '../../../shared'
 import { naivaultIpcChannels } from '../../../shared'
 import {
@@ -119,6 +121,14 @@ export function registerNaiVaultIpcHandlers(
     (_event, request: ConnectRemoteVaultRequest) =>
       asResult<[ConnectRemoteVaultRequest], VaultSession>(
         service.connectRemoteVault.bind(service),
+        [request]
+      )
+  )
+  ipcMain.handle(
+    naivaultIpcChannels.scanRemoteVaults,
+    (_event, request?: ScanRemoteVaultsRequest) =>
+      asResult<[ScanRemoteVaultsRequest | undefined], DiscoveredRemoteVault[]>(
+        service.scanRemoteVaults.bind(service),
         [request]
       )
   )

@@ -133,6 +133,20 @@ pub struct NativeServerInfo {
     pub auth_required: bool,
 }
 
+/// One LAN vault found by `scanLanVaults`. Replies from several interfaces of
+/// the same server collapse into one entry keyed by `instanceId`.
+#[napi(object)]
+pub struct NativeVaultScanResult {
+    /// Base URLs like `http://192.168.1.20:49523`; try each until one connects.
+    pub addresses: Vec<String>,
+    /// HTTP port of the vault server (also embedded in each address).
+    pub port: u32,
+    /// Stable for one server run; dedupe scan results with it.
+    pub instance_id: String,
+    pub auth_required: bool,
+    pub protocol_version: u32,
+}
+
 impl From<CompressionConfig> for NativeCompressionConfig {
     fn from(config: CompressionConfig) -> Self {
         Self {

@@ -18,6 +18,7 @@ use crate::store::{
 };
 
 mod connection;
+mod discovery;
 mod errors;
 mod server;
 mod thumbnail;
@@ -31,6 +32,7 @@ pub(crate) use connection::configure_connection;
 pub(crate) use errors::*;
 pub(crate) use types::native_category;
 
+pub use discovery::scan_lan_vaults;
 pub use thumbnail::generate_thumbnail_payload;
 pub use types::*;
 pub use vault::NativeVaultStore;

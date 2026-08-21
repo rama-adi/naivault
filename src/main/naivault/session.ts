@@ -45,7 +45,9 @@ import type {
   UnlockVaultServerRequest,
   UpdateVaultServerAccessRequest,
   VaultServerInfo,
-  ConnectRemoteVaultRequest
+  ConnectRemoteVaultRequest,
+  ScanRemoteVaultsRequest,
+  DiscoveredRemoteVault
 } from '../../shared/types'
 import type { VaultBackend } from './backend'
 import { RemoteVaultBackend, normalizeRemoteEndpoint } from './backend/remote-vault-backend'
@@ -174,6 +176,12 @@ export class NaiVaultSessionService {
     if (!valid) throw createNaiVaultError('wrong_password')
     this.uiLocked = false
     return this.activeSession
+  }
+
+  /** LAN discovery needs no active session; it only listens for UDP replies. */
+  async scanRemoteVaults(request?: ScanRemoteVaultsRequest): Promise<DiscoveredRemoteVault[]> {
+    if (!this.backend.scanRemoteVaults) throw createNaiVaultError('not_implemented')
+    return this.backend.scanRemoteVaults(request ?? {})
   }
 
   async loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage> {

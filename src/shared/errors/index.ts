@@ -1,14 +1,17 @@
 export const naivaultErrorMessages = {
-  not_implemented: 'NaiVault backend operation is not implemented yet.',
-  closed_session: 'The vault session is closed.',
-  missing_password: 'A password is required for this vault.',
-  unexpected_password: 'This vault does not accept a password.',
-  wrong_password: 'The password is incorrect.',
-  missing_file: 'The vault file does not exist.',
-  invalid_vault: 'The selected file is not a valid NaiVault vault.',
-  invalid_import: 'The selected image cannot be imported.',
-  missing_metadata: 'The selected image does not contain NovelAI metadata.',
-  native_failure: 'The native vault backend failed.'
+  not_implemented: 'This action is not available for remote or read-only vault sessions.',
+  closed_session: 'This vault session has ended. Reopen the vault and try again.',
+  missing_password: 'This vault is password protected. Enter its password first.',
+  unexpected_password: 'This vault has no password, so leave the password field empty.',
+  wrong_password: 'That password is incorrect. Check it and try again.',
+  missing_file: 'The vault file no longer exists at that location.',
+  invalid_vault: 'That is not a valid NaiVault vault. Check the file path or server address.',
+  invalid_import: 'This image cannot be imported. Use a PNG file with NovelAI metadata.',
+  missing_metadata: 'This PNG has no NovelAI metadata to import.',
+  access_denied:
+    'The host is blocking changes from other devices. On the host, set LAN default access to Read/write, then retry.',
+  native_failure:
+    'The vault engine hit an unexpected error. Try again, and restart the app if it keeps happening.'
 } as const
 
 export type NaiVaultErrorCode = keyof typeof naivaultErrorMessages

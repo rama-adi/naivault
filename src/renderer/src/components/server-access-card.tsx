@@ -164,8 +164,8 @@ export function ServerAccessCard({
                     </SelectContent>
                   </Select>
                   <FieldDescription>
-                    Remote writes are reserved by the policy but disabled in the read-only v1
-                    transport.
+                    Read/write lets other devices add or remove images on this vault over the
+                    network. Keep Read only if other devices should just browse.
                   </FieldDescription>
                 </FieldContent>
               </Field>

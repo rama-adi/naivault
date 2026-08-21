@@ -340,6 +340,11 @@ export class RemoteVaultBackend implements VaultBackend {
     }
     if (response.ok) return response
     if (response.status === 401) throw createNaiVaultError('wrong_password')
+    if (response.status === 403) {
+      // The host's access policy rejects this action; the message tells the
+      // user exactly which switch to change on the host machine.
+      throw createNaiVaultError('access_denied')
+    }
     if (response.status === 404) throw createNaiVaultError('invalid_vault')
     throw createNaiVaultError('native_failure', `Remote server returned ${response.status}`)
   }

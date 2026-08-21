@@ -173,7 +173,7 @@ describe('NaiVault main IPC contract', () => {
       ok: false,
       error: {
         code: 'not_implemented',
-        message: 'NaiVault backend operation is not implemented yet.'
+        message: 'This action is not available for remote or read-only vault sessions.'
       }
     })
   })
@@ -236,7 +236,7 @@ describe('NaiVault main IPC contract', () => {
       ok: false,
       error: {
         code: 'closed_session',
-        message: 'The vault session is closed.'
+        message: 'This vault session has ended. Reopen the vault and try again.'
       }
     })
   })

@@ -224,7 +224,7 @@ function nativeStoreWorkerSource(): string {
 
     function requireStore() {
       if (!store) {
-        const error = new Error('Vault session is closed')
+        const error = new Error('This vault session has ended. Reopen the vault and try again.')
         error.code = 'closed_session'
         throw error
       }

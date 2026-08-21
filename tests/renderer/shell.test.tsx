@@ -378,7 +378,7 @@ describe('renderer shell create and open dialogs', () => {
       if (!request.password) {
         throw new NaiVaultApiError({
           code: 'missing_password',
-          message: 'A password is required for this vault.'
+          message: 'This vault is password protected. Enter its password first.'
         })
       }
       return activeSession

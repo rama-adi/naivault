@@ -214,20 +214,25 @@ export function BulkIngestPage(): React.JSX.Element {
       for (const row of validRows) {
         if (controller.signal.aborted) break
         setProgress({ current: imported, total: validRows.length, fileName: row.relativePath })
-        const response = await window.naivault.importImageFile({
-          sessionId: session.id,
-          filePath: row.filePath
-        })
-        if (selectedCategories.length > 0) {
-          await Promise.all(
-            selectedCategories.map((category) =>
-              window.naivault.assignCategory({
-                sessionId: session.id,
-                imageId: response.imageId,
-                categoryId: category.id
-              })
+        try {
+          const response = await window.naivault.importImageFile({
+            sessionId: session.id,
+            filePath: row.filePath
+          })
+          if (selectedCategories.length > 0) {
+            await Promise.all(
+              selectedCategories.map((category) =>
+                window.naivault.assignCategory({
+                  sessionId: session.id,
+                  imageId: response.imageId,
+                  categoryId: category.id
+                })
+              )
             )
-          )
+          }
+        } catch (error) {
+          // Name the failing file so users can fix or drop just that row.
+          throw new Error(`${row.relativePath}: ${errorMessage(error as CaughtError)}`)
         }
         imported += 1
       }

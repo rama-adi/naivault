@@ -18,6 +18,8 @@ pub enum StoreError {
     InvalidMetadata(&'static str),
     #[error("internal error: {0}")]
     Internal(&'static str),
+    #[error("remote write access denied by the vault access policy")]
+    WriteDenied,
     #[error("server error: {0}")]
     Server(String),
 }

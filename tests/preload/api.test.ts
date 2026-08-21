@@ -250,7 +250,7 @@ describe('NaiVault preload API contract', () => {
         ok: false,
         error: {
           code: 'closed_session',
-          message: 'The vault session is closed.'
+          message: 'This vault session has ended. Reopen the vault and try again.'
         }
       }
     })
@@ -259,7 +259,7 @@ describe('NaiVault preload API contract', () => {
     await expect(api.loadCaptions('session-1')).rejects.toMatchObject({
       name: 'NaiVaultApiError',
       code: 'closed_session',
-      message: 'The vault session is closed.'
+      message: 'This vault session has ended. Reopen the vault and try again.'
     })
     await expect(api.loadCaptions('session-1')).rejects.toBeInstanceOf(NaiVaultApiError)
   })

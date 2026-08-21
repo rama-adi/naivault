@@ -578,3 +578,4 @@ if (!nativeBinding) {
 module.exports = nativeBinding
 module.exports.NativeVaultStore = nativeBinding.NativeVaultStore
 module.exports.generateThumbnailPayload = nativeBinding.generateThumbnailPayload
+module.exports.scanLanVaults = nativeBinding.scanLanVaults

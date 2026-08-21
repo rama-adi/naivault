@@ -494,13 +494,16 @@ fn route(request: Request, state: &ServerState) -> Response {
     };
     match result {
         Ok(response) => response,
+        // Client faults get distinct statuses so remote backends can show
+        // actionable messages instead of a generic server error.
+        Err(StoreError::WriteDenied) => json_error(403, "forbidden"),
+        Err(StoreError::InvalidMetadata(_)) => json_error(400, "bad_request"),
         Err(_) => json_error(500, "server_error"),
     }
 }
 
-/// Gates mutation routes behind the vault-level write permission, which no
-/// current configuration grants; the route set exists so the ACL rollout can
-/// enable writes without new protocol routes.
+/// Gates mutation routes behind the vault-level write permission, which only
+/// takes effect when the host selects the read/write access policy.
 fn write_route<T>(
     state: &ServerState,
     action: impl FnOnce(&VaultStore) -> std::result::Result<T, StoreError>,
@@ -509,7 +512,7 @@ fn write_route<T>(
         .policy
         .permits_item("__vault_write__", RemotePermission::Write)
     {
-        return Err(StoreError::InvalidMetadata("write access denied"));
+        return Err(StoreError::WriteDenied);
     }
     with_store(state, action)
 }
@@ -881,6 +884,101 @@ mod tests {
             ),
         );
         assert_eq!(full.0, 404);
+        server.stop();
+    }
+
+    #[test]
+    fn remote_insert_roundtrip_works_when_the_policy_grants_writes() {
+        let dir = tempdir().unwrap();
+        let connection = Connection::open(dir.path().join("server-write.naivl")).unwrap();
+        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
+        let server = start(
+            Arc::new(Mutex::new(Some(store))),
+            NativeServerConfig {
+                port: Some(0),
+                password: None,
+                default_access: Some("write".to_string()),
+                item_rules: None,
+                lan_enabled: None,
+            },
+        )
+        .unwrap();
+        let port = server.info.port.unwrap();
+
+        // Exactly what RemoteVaultBackend.send: authenticate, then POST a
+        // camelCase JSON insert with base64 payloads.
+        let auth = request(
+            port,
+            "POST /v1/auth HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert_eq!(auth.0, 200);
+        let token = serde_json::from_slice::<serde_json::Value>(&auth.1).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let body = r#"{"imageId":"bulk-1","metadataCommentJson":"{\"prompt\":\"test\"}","imageType":"image/png","imageBase64":"aW1hZ2UtYnl0ZXM=","thumbnailBase64":"dGh1bWI=","createdAt":42}"#;
+        let response = request(
+            port,
+            &format!(
+                "POST /v1/images HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert_eq!(response.0, 200, "insert must succeed under write policy");
+        let inserted: serde_json::Value = serde_json::from_slice(&response.1).unwrap();
+        assert_eq!(inserted["imageId"], "bulk-1");
+
+        // The inserted image must be readable back through the item routes.
+        let full = request(
+            port,
+            &format!(
+                "GET /v1/images/bulk-1/full HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+        assert_eq!(full.0, 200);
+        assert_eq!(&full.1, b"image-bytes");
+        server.stop();
+    }
+
+    #[test]
+    fn remote_insert_is_rejected_without_write_access() {
+        let dir = tempdir().unwrap();
+        let connection = Connection::open(dir.path().join("server-readonly.naivl")).unwrap();
+        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
+        let server = start(
+            Arc::new(Mutex::new(Some(store))),
+            NativeServerConfig {
+                port: Some(0),
+                password: None,
+                default_access: None, // defaults to read
+                item_rules: None,
+                lan_enabled: None,
+            },
+        )
+        .unwrap();
+        let port = server.info.port.unwrap();
+        let auth = request(
+            port,
+            "POST /v1/auth HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        let token = serde_json::from_slice::<serde_json::Value>(&auth.1).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let body = r#"{"imageType":"image/png","imageBase64":"aQ==","thumbnailBase64":"aQ=="}"#;
+        let response = request(
+            port,
+            &format!(
+                "POST /v1/images HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        // Denials must be explicit so remote clients can show an actionable
+        // message instead of a generic server failure.
+        assert_eq!(response.0, 403);
+        let body: serde_json::Value = serde_json::from_slice(&response.1).unwrap();
+        assert_eq!(body["error"], "forbidden");
         server.stop();
     }
 

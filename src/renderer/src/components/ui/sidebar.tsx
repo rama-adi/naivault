@@ -69,7 +69,7 @@ function SidebarProvider({
   const open = openProp ?? _open
   const setOpen = React.useCallback(
     (value: boolean | ((value: boolean) => boolean)) => {
-      const openState = typeof value === 'function' ? value(open) : value
+      const openState = value instanceof Function ? value(open) : value
       if (setOpenProp) {
         setOpenProp(openState)
       } else {
@@ -127,7 +127,7 @@ function SidebarProvider({
             '--sidebar-width': SIDEBAR_WIDTH,
             '--sidebar-width-icon': SIDEBAR_WIDTH_ICON,
             ...style
-          } as React.CSSProperties
+          } satisfies React.CSSProperties
         }
         className={cn(
           'group/sidebar-wrapper flex min-h-svh w-full has-data-[variant=inset]:bg-sidebar',
@@ -183,7 +183,7 @@ function Sidebar({
           style={
             {
               '--sidebar-width': SIDEBAR_WIDTH_MOBILE
-            } as React.CSSProperties
+            } satisfies React.CSSProperties
           }
           side={side}
         >
@@ -498,7 +498,8 @@ function SidebarMenuButton({
     return button
   }
 
-  if (typeof tooltip === 'string') {
+  // A plain string is shorthand for the tooltip content's children.
+  if (!(tooltip instanceof Object)) {
     tooltip = {
       children: tooltip
     }
@@ -583,7 +584,7 @@ function SidebarMenuSkeleton({
         style={
           {
             '--skeleton-width': width
-          } as React.CSSProperties
+          } satisfies React.CSSProperties
         }
       />
     </div>

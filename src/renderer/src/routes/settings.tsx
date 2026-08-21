@@ -29,7 +29,13 @@ import {
   FieldLabel
 } from '../components/ui/field'
 import { Progress } from '../components/ui/progress'
-import { errorMessage, formatDate, lockModeLabel, vaultName } from '../lib/session-utils'
+import {
+  errorMessage,
+  type CaughtError,
+  formatDate,
+  lockModeLabel,
+  vaultName
+} from '../lib/session-utils'
 import { refreshGalleryCache } from '../stores/gallery-cache'
 import { ensureTagsCache, invalidateTagsCache } from '../stores/tags-cache'
 import { useVaultSession } from './session'
@@ -92,7 +98,8 @@ export function SettingsPage(): React.JSX.Element {
       setPhase('done')
       setProgress((current) => ({ ...current, detail: 'Tags and vault views are up to date' }))
     } catch (caught) {
-      setError(errorMessage(caught))
+      // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+      setError(errorMessage(caught as CaughtError))
       setPhase('error')
     }
   }

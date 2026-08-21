@@ -1,7 +1,7 @@
 import { LockIcon } from 'lucide-react'
 import { ReactNode, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { errorMessage } from '../lib/session-utils'
+import { errorMessage, type CaughtError } from '../lib/session-utils'
 import { useVaultSession } from '../routes/session'
 import {
   AlertDialog,
@@ -36,7 +36,8 @@ export function LockConfirmDialog({
       setOpen(false)
       navigate('/', { replace: true })
     } catch (nextError) {
-      setError(errorMessage(nextError))
+      // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+      setError(errorMessage(nextError as CaughtError))
     } finally {
       setBusy(false)
     }

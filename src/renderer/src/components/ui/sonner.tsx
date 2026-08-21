@@ -25,7 +25,7 @@ const Toaster = ({ ...props }: ToasterProps): React.JSX.Element => {
           '--normal-text': 'var(--popover-foreground)',
           '--normal-border': 'var(--border)',
           '--border-radius': 'var(--radius)'
-        } as React.CSSProperties
+        } satisfies React.CSSProperties
       }
       toastOptions={{
         classNames: {

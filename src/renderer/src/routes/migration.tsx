@@ -30,7 +30,7 @@ import {
 } from '../components/ui/field'
 import { Progress } from '../components/ui/progress'
 import { usePlatform } from '../hooks/use-platform'
-import { errorMessage, vaultName } from '../lib/session-utils'
+import { errorMessage, type CaughtError, vaultName } from '../lib/session-utils'
 import { cn } from '../lib/utils'
 import { clearGalleryCache } from '../stores/gallery-cache'
 import { useVaultSession } from './session'
@@ -116,7 +116,8 @@ export function MigrationPage(): React.JSX.Element {
       setPhase('done')
     } catch (caught) {
       setPhase('error')
-      setError(errorMessage(caught))
+      // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+      setError(errorMessage(caught as CaughtError))
     }
   }
 

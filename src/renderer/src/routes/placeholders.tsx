@@ -18,13 +18,13 @@ import {
 
 type PlaceholderKind = 'items' | 'bulk' | 'tags' | 'categories' | 'category'
 
-const icons: Record<PlaceholderKind, LucideIcon> = {
+const icons = {
   items: ImageIcon,
   bulk: UploadIcon,
   tags: TagsIcon,
   categories: BoxesIcon,
   category: FolderOpenIcon
-}
+} satisfies Record<PlaceholderKind, LucideIcon>
 
 export function PlaceholderPage({
   page,

@@ -7,7 +7,7 @@ import type {
   VaultLockMode,
   VaultSession
 } from '../../../shared'
-import { errorMessage, normalizeVaultPath } from '../lib/session-utils'
+import { errorMessage, normalizeVaultPath, type CaughtError } from '../lib/session-utils'
 import { clearGalleryCache } from '../stores/gallery-cache'
 import { clearTagsCache } from '../stores/tags-cache'
 import { rememberRecentRemoteClient } from '../stores/remote-clients'
@@ -187,10 +187,11 @@ const useSessionStore = create<SessionStore>((set, get) => {
         set({ categories: nextCategories, categoriesStatus: 'ready' })
       } catch (error) {
         if (get().session?.id !== session.id) return
+        // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
         set({
           categories: [],
           categoriesStatus: 'error',
-          categoriesError: errorMessage(error)
+          categoriesError: errorMessage(error as CaughtError)
         })
       }
     },
@@ -263,7 +264,7 @@ const RECENT_VAULTS_KEY = 'naivault.recentVaults'
 const RECENT_VAULTS_LIMIT = 5
 
 function rememberRecentVault(vaultPath: string, lockMode: VaultLockMode): void {
-  if (typeof window === 'undefined') return
+  if (!('window' in globalThis)) return
   try {
     const existing = loadRecentVaults()
     const next: RecentVault[] = [
@@ -277,27 +278,29 @@ function rememberRecentVault(vaultPath: string, lockMode: VaultLockMode): void {
 }
 
 export function loadRecentVaults(): RecentVault[] {
-  if (typeof window === 'undefined') return []
+  if (!('window' in globalThis)) return []
   try {
     const raw = window.localStorage.getItem(RECENT_VAULTS_KEY)
     if (!raw) return []
-    const parsed = JSON.parse(raw) as unknown
+    const parsed: unknown = JSON.parse(raw)
     if (!Array.isArray(parsed)) return []
-    return parsed.filter(
-      (entry): entry is RecentVault =>
-        typeof entry === 'object' &&
-        entry !== null &&
-        typeof (entry as RecentVault).vaultPath === 'string' &&
-        ((entry as RecentVault).lockMode === 'open' ||
-          (entry as RecentVault).lockMode === 'password')
-    )
+    return parsed.filter((entry): entry is RecentVault => {
+      if (!(entry instanceof Object)) return false
+      if (!('vaultPath' in entry) || !('lockMode' in entry)) return false
+      // Identity under string coercion accepts exactly the primitive text values JSON.parse can
+      // produce, so a corrupted entry with a non-string vaultPath is still dropped.
+      return (
+        entry.vaultPath === String(entry.vaultPath) &&
+        (entry.lockMode === 'open' || entry.lockMode === 'password')
+      )
+    })
   } catch {
     return []
   }
 }
 
 export function clearRecentVaults(): void {
-  if (typeof window === 'undefined') return
+  if (!('window' in globalThis)) return
   try {
     window.localStorage.removeItem(RECENT_VAULTS_KEY)
   } catch {
@@ -306,7 +309,7 @@ export function clearRecentVaults(): void {
 }
 
 export function persistRecentVaults(entries: RecentVault[]): void {
-  if (typeof window === 'undefined') return
+  if (!('window' in globalThis)) return
   try {
     if (entries.length === 0) {
       window.localStorage.removeItem(RECENT_VAULTS_KEY)

@@ -24,7 +24,7 @@ import {
 import { Field, FieldDescription, FieldGroup, FieldLabel } from '../components/ui/field'
 import { Input } from '../components/ui/input'
 import { Skeleton } from '../components/ui/skeleton'
-import { errorMessage } from '../lib/session-utils'
+import { errorMessage, type CaughtError } from '../lib/session-utils'
 import { refreshGalleryCache } from '../stores/gallery-cache'
 import { useVaultSession } from './session'
 
@@ -78,7 +78,8 @@ export function ManageCategoriesPage(): React.JSX.Element {
       await reloadCategories()
       inputRef.current?.focus()
     } catch (error) {
-      setFeedback({ kind: 'error', message: errorMessage(error) })
+      // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+      setFeedback({ kind: 'error', message: errorMessage(error as CaughtError) })
     } finally {
       setAddBusy(false)
     }
@@ -98,7 +99,8 @@ export function ManageCategoriesPage(): React.JSX.Element {
       await refreshGalleryCache(session.id)
       await reloadCategories()
     } catch (error) {
-      setFeedback({ kind: 'error', message: errorMessage(error) })
+      // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+      setFeedback({ kind: 'error', message: errorMessage(error as CaughtError) })
     } finally {
       setPendingDeleteId(null)
     }

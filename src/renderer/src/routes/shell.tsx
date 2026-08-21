@@ -389,7 +389,7 @@ function ShellNavItem({
           <PrivacyText hidden={privacyMode}>{label}</PrivacyText>
         </NavLink>
       </SidebarMenuButton>
-      {typeof badge === 'number' && <SidebarMenuBadge>{badge}</SidebarMenuBadge>}
+      {badge !== undefined && <SidebarMenuBadge>{badge}</SidebarMenuBadge>}
     </SidebarMenuItem>
   )
 }

@@ -1,7 +1,7 @@
 import { AlertTriangleIcon, Loader2Icon, LockIcon, NetworkIcon } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { RemoteAccess, VaultServerInfo, VaultSession } from '../../../shared'
-import { errorMessage } from '../lib/session-utils'
+import { errorMessage, type CaughtError } from '../lib/session-utils'
 import { Alert, AlertDescription } from './ui/alert'
 import { Button } from './ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card'
@@ -23,7 +23,8 @@ export function ServerAccessCard({
     if (
       !session ||
       session.source === 'remote' ||
-      typeof window.naivault.getVaultServer !== 'function'
+      !('getVaultServer' in window.naivault) ||
+      !(window.naivault.getVaultServer instanceof Function)
     ) {
       return undefined
     }
@@ -58,7 +59,8 @@ export function ServerAccessCard({
             })
       )
     } catch (caught) {
-      setError(errorMessage(caught))
+      // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+      setError(errorMessage(caught as CaughtError))
     } finally {
       setBusy(false)
     }
@@ -77,7 +79,8 @@ export function ServerAccessCard({
         })
       )
     } catch (caught) {
-      setError(errorMessage(caught))
+      // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+      setError(errorMessage(caught as CaughtError))
     } finally {
       setBusy(false)
     }
@@ -146,7 +149,10 @@ export function ServerAccessCard({
                   <Select
                     value={server.defaultAccess}
                     disabled={busy}
-                    onValueChange={(value) => void updateAccess(value as RemoteAccess)}
+                    onValueChange={(value) => {
+                      // SAFETY: Radix Select emits the SelectItem string values declared below, all valid RemoteAccess.
+                      void updateAccess(value as RemoteAccess)
+                    }}
                   >
                     <SelectTrigger>
                       <SelectValue />

@@ -14,7 +14,7 @@ import {
 import { toast } from 'sonner'
 import type { NovelAIMetadata, Thumbnail } from '../../../../shared'
 import { shouldIgnoreAppShortcutTarget } from '../../lib/keyboard-shortcuts'
-import { errorMessage } from '../../lib/session-utils'
+import { errorMessage, type CaughtError } from '../../lib/session-utils'
 import { cn } from '../../lib/utils'
 import {
   assignCachedCategory,
@@ -336,7 +336,8 @@ export function GalleryView({
         setFullImageError(null)
       } catch (loadError) {
         if (cancelled || fullImageRequestIdRef.current !== requestId) return
-        setFullImageError(errorMessage(loadError))
+        // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+        setFullImageError(errorMessage(loadError as CaughtError))
         setFullImageStatus('error')
       }
     }
@@ -438,9 +439,10 @@ export function GalleryView({
     }
     if (failedCount > 0) {
       const firstFailure = results.find((result) => result.status === 'rejected')
+      // SAFETY: allSettled rejection reasons here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
       toast.error(
         firstFailure?.status === 'rejected'
-          ? errorMessage(firstFailure.reason)
+          ? errorMessage(firstFailure.reason as CaughtError)
           : `${failedCount} image${failedCount === 1 ? '' : 's'} could not be deleted`
       )
     }
@@ -467,7 +469,8 @@ export function GalleryView({
         ids.length === 1 ? 'Copied full-size image' : `Copied ${ids.length} full-size images`
       )
     } catch (copyError) {
-      toast.error(errorMessage(copyError))
+      // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+      toast.error(errorMessage(copyError as CaughtError))
     }
   }, [selectedIds, sessionId])
 
@@ -490,7 +493,8 @@ export function GalleryView({
         if (category) assignCachedCategory(sessionId, ids, category)
         await onCategoriesChanged?.()
       } catch (assignError) {
-        toast.error(errorMessage(assignError))
+        // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+        toast.error(errorMessage(assignError as CaughtError))
       }
     },
     [categories, onCategoriesChanged, selectedIds, sessionId]

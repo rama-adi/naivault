@@ -129,7 +129,7 @@ export class BoundedFullImageSourceCache {
 
     const requestGeneration = this.generation
     let resolvePromise: (source: FullImageSource) => void = () => undefined
-    let rejectPromise: (error: unknown) => void = () => undefined
+    let rejectPromise: (error: Error) => void = () => undefined
     const promise = new Promise<FullImageSource>((resolve, reject) => {
       resolvePromise = resolve
       rejectPromise = reject
@@ -217,7 +217,7 @@ export class BoundedFullImageSourceCache {
 
   private evict(): void {
     while (this.entries.size > this.maxEntries) {
-      const oldest = this.entries.keys().next().value as string | undefined
+      const oldest = this.entries.keys().next().value
       if (!oldest) return
       this.entries.delete(oldest)
     }
@@ -232,7 +232,7 @@ interface PendingFullImageSourceLoad {
   generation: number
   promise: Promise<FullImageSource>
   resolve: (source: FullImageSource) => void
-  reject: (error: unknown) => void
+  reject: (error: Error) => void
 }
 
 function priorityRank(priority: FullImageLoadPriority): number {
@@ -265,10 +265,10 @@ export async function loadFullImageSource(
 }
 
 function decodeImageSource(src: string): Promise<void> {
-  if (typeof Image === 'undefined') return Promise.resolve()
+  if (!('Image' in globalThis)) return Promise.resolve()
   const image = new Image()
   image.decoding = 'async'
-  if (typeof image.decode === 'function') {
+  if (image.decode instanceof Function) {
     image.src = src
     return image.decode()
   }

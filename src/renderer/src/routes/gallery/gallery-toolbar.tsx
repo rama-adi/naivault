@@ -68,7 +68,7 @@ export function ThumbnailHydrationStatus({
   return (
     <p className="text-xs text-muted-foreground" role="status" aria-live="polite">
       Loading thumbnails: {loadedCount}
-      {typeof totalCount === 'number' ? ` of ${totalCount}` : ''} loaded
+      {totalCount !== null ? ` of ${totalCount}` : ''} loaded
     </p>
   )
 }
@@ -272,7 +272,10 @@ function FilterPopoverContent({
       <FilterField label="Sort">
         <Select
           value={filters.sort}
-          onValueChange={(sort) => updateFilters({ sort: sort as GalleryFilters['sort'] })}
+          onValueChange={(sort) => {
+            // SAFETY: the select options above enumerate exactly the GalleryFilters['sort'] variants
+            updateFilters({ sort: sort as GalleryFilters['sort'] })
+          }}
         >
           <SelectTrigger size="sm" aria-label="Sort images" className="w-full">
             <SelectValue />
@@ -290,9 +293,10 @@ function FilterPopoverContent({
       <FilterField label="Created within">
         <Select
           value={filters.createdWithin}
-          onValueChange={(createdWithin) =>
+          onValueChange={(createdWithin) => {
+            // SAFETY: the select options above enumerate exactly the GalleryFilters['createdWithin'] variants
             updateFilters({ createdWithin: createdWithin as GalleryFilters['createdWithin'] })
-          }
+          }}
         >
           <SelectTrigger size="sm" aria-label="Created within" className="w-full">
             <SelectValue />
@@ -311,9 +315,10 @@ function FilterPopoverContent({
       <FilterField label="Category filter">
         <Select
           value={filters.categoryMode}
-          onValueChange={(categoryMode) =>
+          onValueChange={(categoryMode) => {
+            // SAFETY: the select options above enumerate exactly the GalleryFilters['categoryMode'] variants
             updateFilters({ categoryMode: categoryMode as GalleryFilters['categoryMode'] })
-          }
+          }}
         >
           <SelectTrigger size="sm" aria-label="Category mode" className="w-full">
             <SelectValue />
@@ -385,7 +390,11 @@ export function GalleryHeaderControls({
         <ToggleGroup
           type="single"
           value={mode}
-          onValueChange={(value) => value && setMode(value as GalleryMode)}
+          onValueChange={(value) => {
+            if (!value) return
+            // SAFETY: the toggle items above enumerate exactly the GalleryMode variants
+            setMode(value as GalleryMode)
+          }}
           variant="outline"
           size="sm"
           aria-label="Gallery mode"

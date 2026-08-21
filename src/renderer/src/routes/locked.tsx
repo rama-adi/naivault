@@ -47,7 +47,8 @@ import {
   canSubmitCreate,
   defaultVaultPath,
   errorMessage,
-  isMissingPasswordError
+  isMissingPasswordError,
+  type CaughtError
 } from '../lib/session-utils'
 import {
   clearRecentVaults,
@@ -150,7 +151,7 @@ export function LockedSplash(): React.JSX.Element {
   const { unlockHosted } = useVaultSession()
   const navigate = useNavigate()
   const [showWelcome, setShowWelcome] = useState(() => {
-    if (typeof window === 'undefined') return false
+    if (!('window' in globalThis)) return false
     try {
       return !window.localStorage?.getItem(WELCOME_FLAG)
     } catch {
@@ -174,7 +175,7 @@ export function LockedSplash(): React.JSX.Element {
 
   useEffect(() => {
     const getServer = window.naivault.getVaultServer
-    if (typeof getServer !== 'function') return undefined
+    if (!(getServer instanceof Function)) return undefined
     let cancelled = false
     getServer()
       .then((info) => {
@@ -215,10 +216,12 @@ export function LockedSplash(): React.JSX.Element {
       await openVault({ vaultPath, lockMode: 'open', password: '' })
       continueAfterOpen()
     } catch (nextError) {
-      if (isMissingPasswordError(nextError)) {
+      // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+      const failure = nextError as CaughtError
+      if (isMissingPasswordError(failure)) {
         setRecentPasswordState({ open: true, vaultPath })
       } else {
-        setOpenState({ open: true, vaultPath, error: errorMessage(nextError) })
+        setOpenState({ open: true, vaultPath, error: errorMessage(failure) })
       }
     } finally {
       setPendingRecentPath(null)
@@ -329,7 +332,8 @@ export function LockedSplash(): React.JSX.Element {
                 setHostedUnlockOpen(false)
                 continueAfterOpen()
               } catch (caught) {
-                setHostedError(errorMessage(caught))
+                // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+                setHostedError(errorMessage(caught as CaughtError))
               } finally {
                 setHostedBusy(false)
               }
@@ -647,7 +651,8 @@ function RecentVaultPasswordDialog({
       onOpenChange(false)
       onOpened(session.needsMigration)
     } catch (nextError) {
-      setError(errorMessage(nextError))
+      // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+      setError(errorMessage(nextError as CaughtError))
       setPassword('')
     } finally {
       setBusy(false)
@@ -753,7 +758,8 @@ function OpenVaultDialog({
         setSelectedFileName(extractFileName(result.vaultPath))
       }
     } catch (nextError) {
-      setError(errorMessage(nextError))
+      // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+      setError(errorMessage(nextError as CaughtError))
     } finally {
       setSelectingPath(false)
     }
@@ -773,12 +779,14 @@ function OpenVaultDialog({
       onOpenChange(false)
       onOpened(session.needsMigration)
     } catch (nextError) {
-      if (!requirePassword && isMissingPasswordError(nextError)) {
+      // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+      const failure = nextError as CaughtError
+      if (!requirePassword && isMissingPasswordError(failure)) {
         setRequirePassword(true)
         setPassword('')
         setError('This vault is password protected. Enter the password below to unlock it.')
       } else {
-        setError(errorMessage(nextError))
+        setError(errorMessage(failure))
       }
     } finally {
       setBusy(false)
@@ -908,7 +916,8 @@ function CreateVaultDialog({
         setSelectedFileName(extractFileName(result.vaultPath))
       }
     } catch (nextError) {
-      setError(errorMessage(nextError))
+      // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+      setError(errorMessage(nextError as CaughtError))
     } finally {
       setSelectingPath(false)
     }
@@ -924,7 +933,8 @@ function CreateVaultDialog({
       onOpenChange(false)
       navigate('/items', { replace: true })
     } catch (nextError) {
-      setError(errorMessage(nextError))
+      // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+      setError(errorMessage(nextError as CaughtError))
     } finally {
       setBusy(false)
     }
@@ -1036,7 +1046,11 @@ function LockModeFields({
         <ToggleGroup
           type="single"
           value={lockMode}
-          onValueChange={(value) => value && onLockModeChange(value as VaultLockMode)}
+          onValueChange={(value) => {
+            if (!value) return
+            // SAFETY: the toggle items above enumerate exactly the VaultLockMode variants
+            onLockModeChange(value as VaultLockMode)
+          }}
           variant="outline"
           className="w-full sm:w-auto"
           aria-label="Lock mode"

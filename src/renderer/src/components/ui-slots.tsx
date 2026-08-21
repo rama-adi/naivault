@@ -17,15 +17,21 @@ interface UiSlotItemRegistration {
   sequence: number
 }
 
+/** The outlets exposed for every UI slot name, keyed by that name. */
+interface UiSlotOutlets {
+  navigationToolbar: UiSlotItemRegistration[]
+  inspector: UiSlotItemRegistration[]
+}
+
 interface UiSlotsStore {
   slots: Map<UiSlotName, Map<string, UiSlotItemRegistration>>
-  outlets: Record<UiSlotName, UiSlotItemRegistration[]>
+  outlets: UiSlotOutlets
   registerItem: (slot: UiSlotName, item: UiSlotItemRegistration) => () => void
   updateItem: (slot: UiSlotName, item: UiSlotItemRegistration) => void
   resetSlots: () => void
 }
 
-const emptyOutlets = (): Record<UiSlotName, UiSlotItemRegistration[]> => ({
+const emptyOutlets = (): UiSlotOutlets => ({
   navigationToolbar: [],
   inspector: []
 })
@@ -168,9 +174,7 @@ function SlotItem({ children }: { children: ReactNode }): React.JSX.Element {
   return <>{children}</>
 }
 
-function buildOutlets(
-  slots: Map<UiSlotName, Map<string, UiSlotItemRegistration>>
-): Record<UiSlotName, UiSlotItemRegistration[]> {
+function buildOutlets(slots: Map<UiSlotName, Map<string, UiSlotItemRegistration>>): UiSlotOutlets {
   return {
     navigationToolbar: sortedItemsForSlot(slots, 'navigationToolbar'),
     inspector: sortedItemsForSlot(slots, 'inspector')

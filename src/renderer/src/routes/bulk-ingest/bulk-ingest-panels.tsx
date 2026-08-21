@@ -353,6 +353,7 @@ function useObjectUrl(bytes?: Uint8Array, mimeType?: string): string | null {
       setUrl(null)
       return
     }
+    // SAFETY: Uint8Array wraps an ArrayBuffer view, which Blob accepts as a part at runtime.
     const next = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mimeType }))
     setUrl(next)
     return () => URL.revokeObjectURL(next)

@@ -42,7 +42,7 @@ import {
 import { Progress } from '../../components/ui/progress'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../../components/ui/tooltip'
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from '../../components/ui/sidebar'
-import { errorMessage } from '../../lib/session-utils'
+import { errorMessage, type CaughtError } from '../../lib/session-utils'
 import { refreshGalleryCache } from '../../stores/gallery-cache'
 import { invalidateTagsCache } from '../../stores/tags-cache'
 import { useVaultSession } from '../session'
@@ -100,7 +100,8 @@ export function BulkIngestPage(): React.JSX.Element {
       setPhase('ready')
       await window.naivault.openBulkIngestFolder({ folderPath: nextFolder.folderPath })
     } catch (error) {
-      setFolderError(errorMessage(error))
+      // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+      setFolderError(errorMessage(error as CaughtError))
       setPhase('folder_error')
     } finally {
       folderOperationRef.current = false
@@ -127,7 +128,8 @@ export function BulkIngestPage(): React.JSX.Element {
       setPhase('ready')
       toast.success(`Scanned ${response.rows.length} supported image file(s).`)
     } catch (error) {
-      toast.error(errorMessage(error))
+      // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+      toast.error(errorMessage(error as CaughtError))
       setPhase('ready')
     } finally {
       folderOperationRef.current = false
@@ -146,7 +148,8 @@ export function BulkIngestPage(): React.JSX.Element {
       await createFolder()
       toast.success('Temp folder reset.')
     } catch (error) {
-      toast.error(errorMessage(error))
+      // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+      toast.error(errorMessage(error as CaughtError))
       setPhase('ready')
     } finally {
       resetOperationRef.current = false
@@ -167,7 +170,8 @@ export function BulkIngestPage(): React.JSX.Element {
       setSinglePreview(preview)
       setSingleDialogOpen(true)
     } catch (error) {
-      toast.error(errorMessage(error))
+      // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+      toast.error(errorMessage(error as CaughtError))
     } finally {
       setSingleBusy(false)
       singleOperationRef.current = false
@@ -190,7 +194,8 @@ export function BulkIngestPage(): React.JSX.Element {
       await reloadCategories()
       invalidateTagsCache()
     } catch (error) {
-      toast.error(errorMessage(error))
+      // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+      toast.error(errorMessage(error as CaughtError))
     } finally {
       setSingleBusy(false)
       singleOperationRef.current = false
@@ -246,7 +251,8 @@ export function BulkIngestPage(): React.JSX.Element {
         setPhase('ready')
       }
     } catch (error) {
-      toast.error(errorMessage(error))
+      // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+      toast.error(errorMessage(error as CaughtError))
       setPhase('ready')
     } finally {
       abortRef.current = null
@@ -271,6 +277,7 @@ export function BulkIngestPage(): React.JSX.Element {
       event.preventDefault()
       setDragActive(false)
       if (!folder) return
+      // SAFETY: Electron's bridge exposes the absolute filesystem `path` on dropped File objects.
       const files = Array.from(event.dataTransfer.files) as Array<File & { path?: string }>
       const filePaths = files
         .map((file) => file.path)
@@ -291,7 +298,8 @@ export function BulkIngestPage(): React.JSX.Element {
         )
         await scanFolder()
       } catch (error) {
-        toast.error(errorMessage(error))
+        // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+        toast.error(errorMessage(error as CaughtError))
       }
     },
     [folder, scanFolder]

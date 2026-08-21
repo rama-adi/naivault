@@ -30,7 +30,7 @@ import {
   SelectTrigger,
   SelectValue
 } from '../components/ui/select'
-import { errorMessage } from '../lib/session-utils'
+import { errorMessage, type CaughtError } from '../lib/session-utils'
 
 type CompressionPhase = 'loading' | 'idle' | 'running' | 'done' | 'error'
 
@@ -54,11 +54,11 @@ const initialState: CompressionState = {
   confirmOpen: false
 }
 
-const compressionLabels: Record<CompressionAlgorithm, string> = {
+const compressionLabels = {
   none: 'None (original bytes)',
   zstd: 'Zstandard (byte-exact)',
   'zstd-max': 'Zstandard Maximum (byte-exact)'
-}
+} satisfies Record<CompressionAlgorithm, string>
 
 export function VaultCompressionCard({
   session,
@@ -114,11 +114,12 @@ export function VaultCompressionCard({
       })
       .catch((caught) => {
         if (!active) return
+        // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
         setState((current) => ({
           ...current,
           sessionId,
           phase: 'error',
-          error: errorMessage(caught)
+          error: errorMessage(caught as CaughtError)
         }))
       })
 
@@ -168,9 +169,10 @@ export function VaultCompressionCard({
         phase: 'done'
       }))
     } catch (caught) {
+      // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
       setState((current) => ({
         ...current,
-        error: errorMessage(caught),
+        error: errorMessage(caught as CaughtError),
         phase: 'error'
       }))
     }
@@ -208,12 +210,13 @@ export function VaultCompressionCard({
               <FieldLabel htmlFor="vault-compression-algorithm">Compression algorithm</FieldLabel>
               <Select
                 value={state.algorithm}
-                onValueChange={(value) =>
+                onValueChange={(value) => {
+                  // SAFETY: the select options above enumerate exactly the CompressionAlgorithm variants
                   setState((current) => ({
                     ...current,
                     algorithm: value as CompressionAlgorithm
                   }))
-                }
+                }}
                 disabled={!session || loading || busy}
               >
                 <SelectTrigger id="vault-compression-algorithm" className="w-full max-w-sm">

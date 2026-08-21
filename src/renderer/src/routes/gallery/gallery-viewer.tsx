@@ -161,7 +161,7 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
       cancelReflowAnimations()
       const animations: Animation[] = []
       for (const tile of element.querySelectorAll<HTMLElement>('[data-image-id]')) {
-        if (typeof tile.animate !== 'function') continue
+        if (!(tile.animate instanceof Function)) continue
         const imageId = tile.dataset.imageId
         const beforeRect = imageId ? beforeRects.get(imageId) : undefined
         if (!beforeRect) {

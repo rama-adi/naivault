@@ -59,19 +59,30 @@ pub(crate) struct DiscoveredVault {
 
 /// Spawns one LAN responder thread per discovery port that is still free.
 ///
-/// Best effort by design: when a discovery port is already taken, that socket
-/// is skipped instead of failing the server. Binding several ports also lets
-/// multiple LAN-enabled vault servers on one host stay discoverable at the
-/// same time — each takes the next free port in [`DISCOVERY_PORTS`].
+/// All responders of one server share a single `instance_id`, so scanners see
+/// their replies as one vault even though every listed port answers. Best
+/// effort by design: an already-taken port is skipped instead of failing the
+/// server. Binding several ports also lets multiple LAN-enabled vault servers
+/// on one host stay discoverable at the same time — each takes the next free
+/// port while remaining distinguishable by its own id.
 pub(crate) fn spawn_responder(
     http_port: u16,
     auth_required: bool,
     shutdown: Arc<AtomicBool>,
 ) -> Vec<JoinHandle<()>> {
+    let mut instance_bytes = [0_u8; 16];
+    rand::thread_rng().fill_bytes(&mut instance_bytes);
+    let instance_id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(instance_bytes);
     DISCOVERY_PORTS
         .iter()
         .filter_map(|discovery_port| {
-            spawn_responder_on(*discovery_port, http_port, auth_required, shutdown.clone())
+            spawn_responder_on(
+                *discovery_port,
+                http_port,
+                auth_required,
+                &instance_id,
+                shutdown.clone(),
+            )
         })
         .collect()
 }
@@ -80,18 +91,17 @@ fn spawn_responder_on(
     discovery_port: u16,
     http_port: u16,
     auth_required: bool,
+    instance_id: &str,
     shutdown: Arc<AtomicBool>,
 ) -> Option<JoinHandle<()>> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, discovery_port)).ok()?;
     let _ = socket.set_broadcast(true);
     let _ = socket.set_read_timeout(Some(RECV_TICK));
 
-    let mut instance_bytes = [0_u8; 16];
-    rand::thread_rng().fill_bytes(&mut instance_bytes);
     let payload = DiscoveryPayload {
         protocol_version: u32::from(PROTOCOL_VERSION),
         port: http_port,
-        instance_id: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(instance_bytes),
+        instance_id: instance_id.to_string(),
         auth_required,
     };
     let response = serde_json::to_vec(&payload).ok()?;
@@ -269,7 +279,7 @@ mod tests {
         // parallel test runs never fight over the fixed well-known port.
         let discovery_port = free_udp_port();
         let shutdown = Arc::new(AtomicBool::new(false));
-        let join = spawn_responder_on(discovery_port, 48_311, true, shutdown.clone())
+        let join = spawn_responder_on(discovery_port, 48_311, true, "instance-1", shutdown.clone())
             .expect("responder must bind a free ephemeral port");
 
         let mut discovered = None;
@@ -289,12 +299,10 @@ mod tests {
 
         assert_eq!(vault.http_port, 48_311);
         assert!(vault.auth_required);
-        assert!(!vault.instance_id.is_empty());
+        assert_eq!(vault.instance_id, "instance-1");
+        assert_eq!(vault.addresses.len(), 1);
         assert!(
-            vault
-                .addresses
-                .iter()
-                .any(|url| url.starts_with("http://127.0.0.1:")),
+            vault.addresses[0].starts_with("http://127.0.0.1:"),
             "the reply's source address must appear as a reachable URL"
         );
 
@@ -303,16 +311,48 @@ mod tests {
     }
 
     #[test]
-    fn scan_probes_backup_ports_and_finds_every_responder() {
-        // Two vault servers on one host: the first takes the primary
-        // discovery port, the second lands on a backup. A single scan must
-        // find both because it probes every listed port.
+    fn replies_from_backup_ports_collapse_into_one_entry() {
+        // Regression test: one server answers on every discovery port with the
+        // SAME instance id, and a scan must report it once — not once per port.
         let primary = free_udp_port();
         let backup = free_udp_port();
         let shutdown = Arc::new(AtomicBool::new(false));
-        let first = spawn_responder_on(primary, 48_311, false, shutdown.clone())
+        let first =
+            spawn_responder_on(primary, 48_311, false, "shared-id", shutdown.clone()).unwrap();
+        let second =
+            spawn_responder_on(backup, 48_311, false, "shared-id", shutdown.clone()).unwrap();
+
+        let mut found = Vec::new();
+        for _ in 0..25 {
+            found = scan(
+                Ipv4Addr::LOCALHOST,
+                &[primary, backup],
+                Duration::from_millis(150),
+            )
+            .expect("scan must not fail");
+            if !found.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(found.len(), 1, "one vault must appear exactly once");
+        assert_eq!(found[0].addresses.len(), 1);
+
+        shutdown.store(true, Ordering::Release);
+        first.join().unwrap();
+        second.join().unwrap();
+    }
+
+    #[test]
+    fn scan_probes_backup_ports_and_finds_every_responder() {
+        // Two distinct vault servers on one host: each takes a different free
+        // discovery port and keeps its own instance id. A single scan must
+        // find both, exactly once.
+        let primary = free_udp_port();
+        let backup = free_udp_port();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let first = spawn_responder_on(primary, 48_311, false, "vault-a", shutdown.clone())
             .expect("first responder must bind");
-        let second = spawn_responder_on(backup, 48_312, true, shutdown.clone())
+        let second = spawn_responder_on(backup, 48_312, true, "vault-b", shutdown.clone())
             .expect("second responder must bind");
 
         let mut found = Vec::new();
@@ -335,9 +375,11 @@ mod tests {
             ports
         };
         assert_eq!(http_ports, vec![48_311, 48_312]);
-        // Distinct servers must keep distinct instance ids even when scanned
-        // in one pass.
-        assert_ne!(found[0].instance_id, found[1].instance_id);
+        let instance_ids: Vec<&str> = found
+            .iter()
+            .map(|vault| vault.instance_id.as_str())
+            .collect();
+        assert_eq!(instance_ids, vec!["vault-a", "vault-b"]);
 
         shutdown.store(true, Ordering::Release);
         first.join().unwrap();

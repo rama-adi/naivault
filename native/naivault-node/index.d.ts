@@ -184,6 +184,8 @@ export interface NativeVaultScanResult {
  * Broadcast-probes the LAN for running vault servers and waits up to
  * `timeoutMs` (default 2000) for replies. Only servers started with
  * `lanEnabled: true` answer; each result carries every reachable base URL,
- * plus whether the server requires `/v1/auth` before serving data.
+ * plus whether the server requires `/v1/auth` before serving data. Probes go
+ * to every discovery port, so a vault whose primary port is occupied stays
+ * findable.
  */
 export declare function scanLanVaults(timeoutMs?: number | undefined | null): Array<NativeVaultScanResult>

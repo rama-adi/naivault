@@ -184,14 +184,16 @@ pub(crate) fn start(
         .map_err(StoreError::server)?;
     let mut joins = vec![join];
 
-    // LAN discovery is best effort: if another vault server on this host owns
-    // the fixed UDP discovery port, that one answers scans instead. Loopback
-    // servers never respond to LAN probes, so they spawn no responder.
-    if lan_enabled
-        && let Some(responder) =
-            super::discovery::spawn_responder(bound_port, auth_required, shutdown.clone())
-    {
-        joins.push(responder);
+    // LAN discovery is best effort: each free discovery port gets a responder,
+    // so a vault whose primary port is taken (by another vault on this host)
+    // stays discoverable on a backup port. Loopback servers never respond to
+    // LAN probes, so they spawn no responder.
+    if lan_enabled {
+        joins.extend(super::discovery::spawn_responder(
+            bound_port,
+            auth_required,
+            shutdown.clone(),
+        ));
     }
 
     let local_address = format!("http://127.0.0.1:{bound_port}");

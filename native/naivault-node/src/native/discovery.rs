@@ -1,15 +1,16 @@
 //! UDP broadcast discovery for LAN vault servers.
 //!
-//! A vault server started with `lan_enabled: true` binds one extra UDP socket
-//! on [`DISCOVERY_PORT`] and answers a fixed probe datagram with its HTTP port.
-//! Clients call `scanLanVaults` instead of typing an address by hand.
+//! A vault server started with `lan_enabled: true` binds extra UDP sockets on
+//! the [`DISCOVERY_PORTS`] list (first free entry wins) and answers a fixed
+//! probe datagram with its HTTP port. Clients call `scanLanVaults` instead of
+//! typing an address by hand.
 //!
 //! The reply reveals only what a port scan of the already-open HTTP listener
 //! would reveal: that an authenticated naivault server listens at `ip:port`.
 //! No vault data ever flows through this channel. Known limitations of this
-//! v1 protocol: one responder per host (the fixed UDP port is exclusive), and
-//! networks with client isolation ("AP isolation") drop broadcast packets, so
-//! manual entry stays available as a fallback.
+//! v1 protocol: at most one responder per listed port per host, and networks
+//! with client isolation ("AP isolation") drop broadcast packets, so manual
+//! entry stays available as a fallback.
 
 use super::server::PROTOCOL_VERSION;
 use super::*;
@@ -24,9 +25,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// Fixed UDP port both sides must agree on. Chosen below the usual ephemeral
+/// Fixed UDP ports both sides must agree on, chosen below the usual ephemeral
 /// range so ordinary outgoing connections cannot collide with the binder.
-pub(crate) const DISCOVERY_PORT: u16 = 47474;
+/// The first entry is the primary; the rest are backups for hosts where
+/// something else already owns an earlier port.
+pub(crate) const DISCOVERY_PORTS: [u16; 3] = [47_474, 47_475, 47_476];
 
 const PROBE: &[u8] = b"NAIVAULT-DISCOVER-V1";
 const MAX_PACKET_BYTES: usize = 512;
@@ -54,17 +57,23 @@ pub(crate) struct DiscoveredVault {
     pub addresses: Vec<String>,
 }
 
-/// Spawns the LAN responder thread for a running HTTP server.
+/// Spawns one LAN responder thread per discovery port that is still free.
 ///
-/// Best effort by design: when the fixed discovery port is already taken
-/// (another vault server on this host), discovery silently stays with that
-/// first server instead of failing the new one.
+/// Best effort by design: when a discovery port is already taken, that socket
+/// is skipped instead of failing the server. Binding several ports also lets
+/// multiple LAN-enabled vault servers on one host stay discoverable at the
+/// same time — each takes the next free port in [`DISCOVERY_PORTS`].
 pub(crate) fn spawn_responder(
     http_port: u16,
     auth_required: bool,
     shutdown: Arc<AtomicBool>,
-) -> Option<JoinHandle<()>> {
-    spawn_responder_on(DISCOVERY_PORT, http_port, auth_required, shutdown)
+) -> Vec<JoinHandle<()>> {
+    DISCOVERY_PORTS
+        .iter()
+        .filter_map(|discovery_port| {
+            spawn_responder_on(*discovery_port, http_port, auth_required, shutdown.clone())
+        })
+        .collect()
 }
 
 fn spawn_responder_on(
@@ -110,7 +119,8 @@ fn respond_loop(socket: UdpSocket, response: Vec<u8>, shutdown: Arc<AtomicBool>)
 
 /// Probes `target` and collects replies until `timeout` elapses.
 pub(crate) fn scan(
-    target: (Ipv4Addr, u16),
+    target_ip: Ipv4Addr,
+    ports: &[u16],
     timeout: Duration,
 ) -> std::result::Result<Vec<DiscoveredVault>, StoreError> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(StoreError::server)?;
@@ -126,7 +136,9 @@ pub(crate) fn scan(
         if last_send.elapsed() >= PROBE_INTERVAL {
             // UDP and ARP both lose packets; re-probing over the window keeps
             // a single dropped datagram from producing an empty result.
-            let _ = socket.send_to(PROBE, target);
+            for port in ports {
+                let _ = socket.send_to(PROBE, (target_ip, *port));
+            }
             last_send = Instant::now();
         }
         let mut packet = [0_u8; MAX_PACKET_BYTES];
@@ -180,7 +192,9 @@ fn record_response(
 /// Broadcast-probes the LAN for running vault servers and waits up to
 /// `timeoutMs` (default 2000) for replies. Only servers started with
 /// `lanEnabled: true` answer; each result carries every reachable base URL,
-/// plus whether the server requires `/v1/auth` before serving data.
+/// plus whether the server requires `/v1/auth` before serving data. Probes go
+/// to every discovery port, so a vault whose primary port is occupied stays
+/// findable.
 #[napi]
 pub fn scan_lan_vaults(timeout_ms: Option<u32>) -> Result<Vec<NativeVaultScanResult>> {
     let timeout = Duration::from_millis(u64::from(
@@ -188,7 +202,7 @@ pub fn scan_lan_vaults(timeout_ms: Option<u32>) -> Result<Vec<NativeVaultScanRes
             .unwrap_or(SCAN_DEFAULT_TIMEOUT_MS)
             .clamp(SCAN_MIN_TIMEOUT_MS, SCAN_MAX_TIMEOUT_MS),
     ));
-    scan((Ipv4Addr::BROADCAST, DISCOVERY_PORT), timeout)
+    scan(Ipv4Addr::BROADCAST, &DISCOVERY_PORTS, timeout)
         .map(|vaults| {
             vaults
                 .into_iter()
@@ -261,7 +275,8 @@ mod tests {
         let mut discovered = None;
         for _ in 0..25 {
             let hits = scan(
-                (Ipv4Addr::LOCALHOST, discovery_port),
+                Ipv4Addr::LOCALHOST,
+                &[discovery_port],
                 Duration::from_millis(150),
             )
             .expect("scan must not fail");
@@ -285,6 +300,48 @@ mod tests {
 
         shutdown.store(true, Ordering::Release);
         join.join().unwrap();
+    }
+
+    #[test]
+    fn scan_probes_backup_ports_and_finds_every_responder() {
+        // Two vault servers on one host: the first takes the primary
+        // discovery port, the second lands on a backup. A single scan must
+        // find both because it probes every listed port.
+        let primary = free_udp_port();
+        let backup = free_udp_port();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let first = spawn_responder_on(primary, 48_311, false, shutdown.clone())
+            .expect("first responder must bind");
+        let second = spawn_responder_on(backup, 48_312, true, shutdown.clone())
+            .expect("second responder must bind");
+
+        let mut found = Vec::new();
+        for _ in 0..25 {
+            found = scan(
+                Ipv4Addr::LOCALHOST,
+                &[primary, backup],
+                Duration::from_millis(150),
+            )
+            .expect("scan must not fail");
+            if found.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(found.len(), 2, "both responders must be discovered");
+
+        let http_ports = {
+            let mut ports: Vec<u16> = found.iter().map(|vault| vault.http_port).collect();
+            ports.sort_unstable();
+            ports
+        };
+        assert_eq!(http_ports, vec![48_311, 48_312]);
+        // Distinct servers must keep distinct instance ids even when scanned
+        // in one pass.
+        assert_ne!(found[0].instance_id, found[1].instance_id);
+
+        shutdown.store(true, Ordering::Release);
+        first.join().unwrap();
+        second.join().unwrap();
     }
 
     fn free_udp_port() -> u16 {

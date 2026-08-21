@@ -17,10 +17,12 @@ export function exposePreloadBridge(bridge: PreloadBridge): void {
     return
   }
 
-  if (typeof window === 'undefined') return
+  // Without context isolation the preload script shares the page's main world,
+  // so the bridge is attached directly onto the window global. The probe goes
+  // through `globalThis` so non-browser runtimes fail the check instead of
+  // raising a ReferenceError.
+  if (!globalThis.window) return
 
-  const target = window as unknown as PreloadBridge
-  target.electron = bridge.electron
-  target.api = bridge.api
-  target.naivault = bridge.naivault
+  // Same member set and order as the contextBridge.exposeInMainWorld calls.
+  Object.assign(window, bridge)
 }

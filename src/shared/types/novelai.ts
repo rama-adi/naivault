@@ -11,10 +11,28 @@ export interface NovelAIPromptCaption {
   char_captions?: NovelAIPromptCaption[]
 }
 
+/**
+ * Any value that may appear inside a raw NovelAI metadata payload decoded from
+ * PNG text chunks. NovelAI writes open-ended JSON there, so unrecognized keys
+ * are preserved under this concrete recursive value contract instead of
+ * `unknown`.
+ */
+export type NovelAIMetadataValue =
+  | string
+  | number
+  | boolean
+  | null
+  | undefined
+  | NovelAIMetadataValue[]
+  | { [key: string]: NovelAIMetadataValue }
+  | NovelAIPromptCaption
+
+export type NovelAIMetadataExtra = Record<string, NovelAIMetadataValue>
+
 export interface NovelAIPromptStructure {
   caption?: NovelAIPromptCaption
   characters?: NovelAIPromptCaption[]
-  [key: string]: unknown
+  [key: string]: NovelAIMetadataValue
 }
 
 export interface NovelAIMetadata {
@@ -41,7 +59,7 @@ export interface NovelAIMetadata {
   loraUnetWeights?: unknown[]
   loraClipWeights?: unknown[]
   version?: number | string
-  extra: Record<string, unknown>
+  extra: NovelAIMetadataExtra
 }
 
 export interface NovelAICharacterPrompt {

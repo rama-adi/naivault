@@ -33,27 +33,48 @@ export class NaiVaultApiError extends Error implements NaiVaultError {
   }
 }
 
-export function createNaiVaultError(code: NaiVaultErrorCode, cause?: unknown): NaiVaultError {
+/** Values that may be attached as diagnostic context to a {@link NaiVaultError}. */
+export type NaiVaultErrorCause = Error | string
+
+export function createNaiVaultError(
+  code: NaiVaultErrorCode,
+  cause?: NaiVaultErrorCause
+): NaiVaultError {
   return {
     code,
     message: naivaultErrorMessages[code],
-    cause: cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : undefined
+    cause: cause instanceof Error ? cause.message : cause
   }
 }
 
-export function isNaiVaultError(value: unknown): value is NaiVaultError {
-  if (!value || typeof value !== 'object') return false
+/**
+ * Shape of an error envelope as it crosses the IPC boundary, before validation.
+ * Every field is optional because untrusted payloads may omit or mistype them.
+ */
+export interface NaiVaultSerializedError {
+  code?: string
+  message?: string
+  cause?: string
+}
 
-  const maybeError = value as Partial<NaiVaultError>
+export function isNaiVaultError(
+  value: NaiVaultSerializedError | Error | string | null | undefined
+): value is NaiVaultError {
+  if (!value || !(value instanceof Object)) return false
+  if (!('code' in value) || !('message' in value)) return false
+
   return (
-    typeof maybeError.code === 'string' &&
-    maybeError.code in naivaultErrorMessages &&
-    typeof maybeError.message === 'string'
+    value.code !== undefined && value.code in naivaultErrorMessages && value.message !== undefined
   )
 }
 
-export function normalizeNaiVaultError(value: unknown): NaiVaultError {
-  return isNaiVaultError(value) ? value : createNaiVaultError('native_failure', value)
+export function normalizeNaiVaultError(
+  value: NaiVaultSerializedError | Error | string | null | undefined
+): NaiVaultError {
+  if (isNaiVaultError(value)) return value
+  if (value instanceof Error) return createNaiVaultError('native_failure', value)
+  if (value instanceof Object) return createNaiVaultError('native_failure')
+  return createNaiVaultError('native_failure', value ?? undefined)
 }
 
 export function unwrapNaiVaultResult<T>(result: NaiVaultResult<T>): T {

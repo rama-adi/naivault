@@ -45,7 +45,9 @@ function packagedNativeModuleCandidates(resourcesPath: string | undefined): stri
 
 function formatLoadErrors(errors: unknown[]): string {
   return errors
-    .map((error) => (error instanceof Error ? error.message : String(error)))
-    .filter(Boolean)
+    .flatMap((error) => {
+      const message = error instanceof Error ? error.message : String(error)
+      return message ? [message] : []
+    })
     .join(' | ')
 }

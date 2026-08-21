@@ -83,7 +83,7 @@ export function TagsPage(): React.JSX.Element {
 
   const sortedTags = useMemo(() => {
     if (sortMode === 'alpha') return filteredTags
-    return [...filteredTags].sort(
+    return filteredTags.toSorted(
       (a, b) =>
         tagTypeOrder(a.type) - tagTypeOrder(b.type) ||
         b.imageCount - a.imageCount ||

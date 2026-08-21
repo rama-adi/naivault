@@ -1,4 +1,4 @@
-import { useEffect, useRef, type HTMLAttributes, type ReactNode } from 'react'
+import { useEffect, useState, type HTMLAttributes, type ReactNode } from 'react'
 import { create } from 'zustand'
 
 import { cn } from '../lib/utils'
@@ -115,18 +115,14 @@ export function useUiSlotItem(
   { id, order = 0 }: UiSlotItemOptions = {}
 ): void {
   const registerItem = useUiSlotsStore((state) => state.registerItem)
-  const itemRef = useRef<{ id: string; sequence: number } | null>(null)
-  if (itemRef.current == null) {
-    itemRef.current = {
-      id: id ?? `ui-slot-item-${nextSlotItemId++}`,
-      sequence: nextSlotItemSequence++
-    }
-  }
+  // One-time identity per mounted item. useState's lazy initializer replaces the old
+  // null-guarded ref write during render so render stays pure under Strict Mode replays.
+  const [item] = useState(() => ({
+    id: id ?? `ui-slot-item-${nextSlotItemId++}`,
+    sequence: nextSlotItemSequence++
+  }))
 
   useEffect(() => {
-    const item = itemRef.current
-    if (!item) return undefined
-
     return registerItem(name, {
       id: item.id,
       sequence: item.sequence,
@@ -139,15 +135,13 @@ export function useUiSlotItem(
   }, [registerItem, name, order])
 
   useEffect(() => {
-    const item = itemRef.current
-    if (!item) return
     useUiSlotsStore.getState().updateItem(name, {
       id: item.id,
       sequence: item.sequence,
       order,
       node
     })
-  }, [name, node, order])
+  }, [name, node, order, item])
 }
 
 export function UiSlotOutlet({
@@ -185,7 +179,7 @@ function sortedItemsForSlot(
   slots: Map<UiSlotName, Map<string, UiSlotItemRegistration>>,
   name: UiSlotName
 ): UiSlotItemRegistration[] {
-  return [...(slots.get(name)?.values() ?? [])].sort(
+  return Array.from(slots.get(name)?.values() ?? []).toSorted(
     (a, b) => a.order - b.order || a.sequence - b.sequence
   )
 }

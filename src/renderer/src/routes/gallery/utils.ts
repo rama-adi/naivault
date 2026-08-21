@@ -279,13 +279,17 @@ function decodeImageSource(src: string): Promise<void> {
   })
 }
 
+// Formatters are expensive to build; construct once per locale resolution at module load.
+const dateTimeFormatter = new Intl.DateTimeFormat(undefined, {
+  dateStyle: 'medium',
+  timeStyle: 'short'
+})
+const relativeTimeFormatter = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' })
+
 export function formatDate(value: string): string {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return value
-  return new Intl.DateTimeFormat(undefined, {
-    dateStyle: 'medium',
-    timeStyle: 'short'
-  }).format(date)
+  return dateTimeFormatter.format(date)
 }
 
 export function relativeTime(value: string): string {
@@ -300,7 +304,7 @@ export function relativeTime(value: string): string {
     ['minute', 60],
     ['second', 1]
   ]
-  const formatter = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' })
+  const formatter = relativeTimeFormatter
   for (const [unit, amount] of divisions) {
     if (Math.abs(seconds) >= amount || unit === 'second') {
       return formatter.format(Math.round(seconds / amount), unit)

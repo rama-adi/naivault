@@ -1,5 +1,5 @@
-import { clipboard, nativeImage } from 'electron'
-import type { IpcMain } from 'electron'
+import { clipboard, dialog as electronDialog, nativeImage } from 'electron'
+import type { Clipboard, IpcMain } from 'electron'
 import type {
   Caption,
   Category,
@@ -72,13 +72,30 @@ import {
   checkVaultPathsExist,
   selectCreateVaultPath,
   selectImportFile,
-  selectOpenVaultPath
+  selectOpenVaultPath,
+  type DialogApis
 } from './dialog-handlers'
 import { asResult } from './result'
 
+/**
+ * The native Electron surface the IPC handlers depend on. Dependency injection
+ * seam: tests pass fakes; production uses the real Electron modules.
+ */
+export interface NaiVaultNativeApis extends DialogApis {
+  clipboard: Pick<Clipboard, 'writeImage'>
+  nativeImage: typeof nativeImage
+}
+
+const defaultNativeApis: NaiVaultNativeApis = {
+  clipboard,
+  dialog: electronDialog,
+  nativeImage
+}
+
 export function registerNaiVaultIpcHandlers(
   ipcMain: Pick<IpcMain, 'handle'>,
-  backend: VaultBackend = new PlaceholderVaultBackend()
+  backend: VaultBackend = new PlaceholderVaultBackend(),
+  nativeApis: NaiVaultNativeApis = defaultNativeApis
 ): NaiVaultSessionService {
   const service = new NaiVaultSessionService(backend)
 
@@ -200,11 +217,11 @@ export function registerNaiVaultIpcHandlers(
     asResult<[CopyFullImageRequest], CopyFullImageResponse>(
       async (copyRequest) => {
         const image = await service.loadFullImage(copyRequest)
-        const clipboardImage = nativeImage.createFromBuffer(Buffer.from(image.data), {
+        const clipboardImage = nativeApis.nativeImage.createFromBuffer(Buffer.from(image.data), {
           width: image.width,
           height: image.height
         })
-        clipboard.writeImage(clipboardImage)
+        nativeApis.clipboard.writeImage(clipboardImage)
         return { copied: true }
       },
       [request]
@@ -238,13 +255,13 @@ export function registerNaiVaultIpcHandlers(
     )
   )
   ipcMain.handle(naivaultIpcChannels.selectCreateVaultPath, () =>
-    asResult<[], SelectVaultPathResponse>(selectCreateVaultPath, [])
+    asResult<[], SelectVaultPathResponse>(() => selectCreateVaultPath(nativeApis), [])
   )
   ipcMain.handle(naivaultIpcChannels.selectOpenVaultPath, () =>
-    asResult<[], SelectVaultPathResponse>(selectOpenVaultPath, [])
+    asResult<[], SelectVaultPathResponse>(() => selectOpenVaultPath(nativeApis), [])
   )
   ipcMain.handle(naivaultIpcChannels.selectImportFile, () =>
-    asResult<[], SelectImportFileResponse>(selectImportFile, [])
+    asResult<[], SelectImportFileResponse>(() => selectImportFile(nativeApis), [])
   )
   ipcMain.handle(
     naivaultIpcChannels.checkVaultPathsExist,

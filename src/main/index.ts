@@ -22,21 +22,25 @@ protocol.registerSchemesAsPrivileged([
 
 function createWindow(): void {
   // Create the browser window.
-  const mainWindow = new BrowserWindow({
+  const windowOptions: Electron.BrowserWindowConstructorOptions = {
     width: 900,
     height: 670,
     show: false,
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#252525' : '#ffffff',
     autoHideMenuBar: true,
-    ...(process.platform === 'darwin'
-      ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 16, y: 18 } }
-      : {}),
-    ...(process.platform === 'linux' ? { icon } : {}),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       sandbox: false
     }
-  })
+  }
+  if (process.platform === 'darwin') {
+    windowOptions.titleBarStyle = 'hiddenInset'
+    windowOptions.trafficLightPosition = { x: 16, y: 18 }
+  }
+  if (process.platform === 'linux') {
+    windowOptions.icon = icon
+  }
+  const mainWindow = new BrowserWindow(windowOptions)
 
   mainWindow.on('ready-to-show', () => {
     mainWindow.show()

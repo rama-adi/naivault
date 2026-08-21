@@ -19,6 +19,19 @@ import type {
   NovelAIMetadata
 } from '../../shared/types'
 
+/**
+ * A decoded JSON document: exactly the values `JSON.parse` can produce.
+ * Field-level shapes are validated against this closed universe by the
+ * json* decoders below instead of probing representations ad hoc.
+ */
+export type JsonValue =
+  | string
+  | number
+  | boolean
+  | null
+  | JsonValue[]
+  | { [key: string]: JsonValue }
+
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
 const BULK_FOLDER_NAME = 'UPLOAD IMAGES HERE'
 export const THUMBNAIL_MAX_EDGE = 384
@@ -195,8 +208,12 @@ export async function readImportImageForInsert(filePath: string): Promise<{
 }
 
 export function parseNovelAiMetadata(commentJson: string): NovelAIMetadata {
-  const parsed = JSON.parse(commentJson) as Record<string, unknown>
-  const camel = camelizeKeys(parsed) as Record<string, unknown>
+  // SAFETY: the comment chunk is a NovelAI metadata JSON document and
+  // JSON.parse yields exactly that data model; every field read below goes
+  // through the json* decoders, which validate against the closed JsonValue
+  // universe before use.
+  const parsed = JSON.parse(commentJson) as Record<string, JsonValue>
+  const camel = camelizeKeys(parsed)
   const promptStructure = objectValue(camel['promptStructure']) ?? objectValue(camel['v4Prompt'])
   const negativePromptStructure =
     objectValue(camel['negativePromptStructure']) ?? objectValue(camel['v4NegativePrompt'])
@@ -220,6 +237,9 @@ export function parseNovelAiMetadata(commentJson: string): NovelAIMetadata {
     cfgScale,
     requestType: stringValue(camel['requestType']),
     signedHash: stringValue(camel['signedHash']),
+    // SAFETY: promptStructure is the validated object decoder result for the
+    // metadata's prompt-structure field; NovelAIPromptStructure models that
+    // same field with permissive optional properties.
     promptStructure: promptStructure as NovelAIMetadata['promptStructure'],
     referenceInformationExtractedMultiple: arrayValue(
       camel['referenceInformationExtractedMultiple']
@@ -234,11 +254,13 @@ export function parseNovelAiMetadata(commentJson: string): NovelAIMetadata {
   }
 }
 
-export function parsePng(buffer: Uint8Array): {
+export interface ParsedPng {
   width: number
   height: number
   text: Map<string, string>
-} {
+}
+
+export function parsePng(buffer: Uint8Array): ParsedPng {
   const bytes = Buffer.from(buffer)
   if (bytes.length < 24 || !bytes.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)) {
     throw createNaiVaultError('invalid_import', 'File is not a PNG image.')
@@ -595,15 +617,15 @@ function captionsFromMetadata(metadata: NovelAIMetadata): Caption[] {
 }
 
 function baseCaptionFromStructure(
-  structure: Record<string, unknown> | undefined
+  structure: Record<string, JsonValue> | undefined
 ): string | undefined {
   const caption = objectValue(structure?.['caption'])
   return stringValue(caption?.['baseCaption']) ?? stringValue(caption?.['base_caption'])
 }
 
 function characterPromptsFromStructures(
-  promptStructure: Record<string, unknown> | undefined,
-  negativePromptStructure: Record<string, unknown> | undefined
+  promptStructure: Record<string, JsonValue> | undefined,
+  negativePromptStructure: Record<string, JsonValue> | undefined
 ): NovelAIMetadata['characterPrompts'] {
   const promptCharacters = characterRowsFromStructure(promptStructure)
   const negativeCharacters = characterRowsFromStructure(negativePromptStructure)
@@ -618,18 +640,76 @@ function characterPromptsFromStructures(
 }
 
 function characterRowsFromStructure(
-  structure: Record<string, unknown> | undefined
-): Record<string, unknown>[] {
+  structure: Record<string, JsonValue> | undefined
+): Record<string, JsonValue>[] {
   const caption = objectValue(structure?.['caption'])
   const rows =
     arrayValue(caption?.['charCaptions']) ??
     arrayValue(caption?.['char_captions']) ??
     arrayValue(caption?.['characters'])
-  return rows?.filter(isRecord) ?? []
+  return rows?.filter(isJsonObject) ?? []
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
+/**
+ * JSON decoders for the NovelAI metadata document. Each decoder accepts a
+ * decoded `JsonValue` and narrows it to a concrete JSON kind without probing
+ * representations: objects by their prototype, numbers via the non-coercing
+ * Number.isFinite, arrays via Array.isArray.
+ */
+
+function isJsonObject(value: JsonValue | undefined): value is Record<string, JsonValue> {
+  return (
+    value !== null &&
+    value !== undefined &&
+    !Array.isArray(value) &&
+    // JSON.parse only produces plain objects, so on this domain the prototype
+    // separates objects from string/number/boolean primitives exactly; the
+    // boxed wrappers those primitives auto-create have String/Number/Boolean
+    // prototypes instead.
+    Object.getPrototypeOf(value) === Object.prototype
+  )
+}
+
+function isJsonString(value: JsonValue | undefined): value is string {
+  return value !== null && value !== undefined && Object.getPrototypeOf(value) === String.prototype
+}
+
+function isJsonNumber(value: JsonValue | undefined): value is number {
+  // Number.isFinite does not coerce, so on JSON-parsed input it is true
+  // exactly for finite numbers (JSON cannot encode NaN or Infinity).
+  return Number.isFinite(value)
+}
+
+function camelizeKeys(record: Record<string, JsonValue>): Record<string, JsonValue> {
+  return Object.fromEntries(
+    Object.entries(record).map(([key, entry]) => [snakeToCamel(key), camelizeValue(entry)])
+  )
+}
+
+function camelizeValue(value: JsonValue): JsonValue {
+  if (Array.isArray(value)) return value.map(camelizeValue)
+  const record = isJsonObject(value) ? value : undefined
+  return record ? camelizeKeys(record) : value
+}
+
+function snakeToCamel(value: string): string {
+  return value.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase())
+}
+
+function stringValue(value: JsonValue | undefined): string | undefined {
+  return isJsonString(value) ? value : undefined
+}
+
+function numberValue(value: JsonValue | undefined): number | undefined {
+  return isJsonNumber(value) ? value : undefined
+}
+
+function arrayValue(value: JsonValue | undefined): JsonValue[] | undefined {
+  return Array.isArray(value) ? value : undefined
+}
+
+function objectValue(value: JsonValue | undefined): Record<string, JsonValue> | undefined {
+  return isJsonObject(value) ? value : undefined
 }
 
 function createCaption(type: string, text: string): Caption {
@@ -640,36 +720,6 @@ function createCaption(type: string, text: string): Caption {
     text,
     normalizedText: text.trim().toLowerCase()
   }
-}
-
-function camelizeKeys(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(camelizeKeys)
-  if (!value || typeof value !== 'object') return value
-  return Object.fromEntries(
-    Object.entries(value).map(([key, entry]) => [snakeToCamel(key), camelizeKeys(entry)])
-  )
-}
-
-function snakeToCamel(value: string): string {
-  return value.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase())
-}
-
-function stringValue(value: unknown): string | undefined {
-  return typeof value === 'string' ? value : undefined
-}
-
-function numberValue(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
-}
-
-function arrayValue(value: unknown): unknown[] | undefined {
-  return Array.isArray(value) ? value : undefined
-}
-
-function objectValue(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
 }
 
 export function isInsideBulkFolder(folderPath: string, candidatePath: string): boolean {

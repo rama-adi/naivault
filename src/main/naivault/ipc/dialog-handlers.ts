@@ -1,4 +1,4 @@
-import { dialog } from 'electron'
+import { dialog, type Dialog } from 'electron'
 import { existsSync } from 'node:fs'
 import type {
   CheckVaultPathsExistRequest,
@@ -7,8 +7,17 @@ import type {
   SelectVaultPathResponse
 } from '../../../shared'
 
-export async function selectCreateVaultPath(): Promise<SelectVaultPathResponse> {
-  const result = await dialog.showSaveDialog({
+/** The native dialog surface the vault path pickers depend on. */
+export interface DialogApis {
+  dialog: Pick<Dialog, 'showOpenDialog' | 'showSaveDialog'>
+}
+
+const defaultDialogApis: DialogApis = { dialog }
+
+export async function selectCreateVaultPath(
+  dialogApis: DialogApis = defaultDialogApis
+): Promise<SelectVaultPathResponse> {
+  const result = await dialogApis.dialog.showSaveDialog({
     title: 'Create NaiVault Vault',
     defaultPath: 'naivault.naivl',
     filters: [{ name: 'NaiVault vaults', extensions: ['naivl'] }],
@@ -17,8 +26,10 @@ export async function selectCreateVaultPath(): Promise<SelectVaultPathResponse> 
   return { vaultPath: result.canceled ? null : (result.filePath ?? null) }
 }
 
-export async function selectOpenVaultPath(): Promise<SelectVaultPathResponse> {
-  const result = await dialog.showOpenDialog({
+export async function selectOpenVaultPath(
+  dialogApis: DialogApis = defaultDialogApis
+): Promise<SelectVaultPathResponse> {
+  const result = await dialogApis.dialog.showOpenDialog({
     title: 'Open NaiVault Vault',
     properties: ['openFile'],
     filters: [{ name: 'NaiVault vaults', extensions: ['naivl'] }]
@@ -30,13 +41,15 @@ export function checkVaultPathsExist(
   request: CheckVaultPathsExistRequest
 ): CheckVaultPathsExistResponse {
   const existing = request.vaultPaths.filter(
-    (vaultPath) => typeof vaultPath === 'string' && vaultPath.length > 0 && existsSync(vaultPath)
+    (vaultPath) => vaultPath.length > 0 && existsSync(vaultPath)
   )
   return { existing }
 }
 
-export async function selectImportFile(): Promise<SelectImportFileResponse> {
-  const result = await dialog.showOpenDialog({
+export async function selectImportFile(
+  dialogApis: DialogApis = defaultDialogApis
+): Promise<SelectImportFileResponse> {
+  const result = await dialogApis.dialog.showOpenDialog({
     properties: ['openFile'],
     filters: [{ name: 'PNG images with NovelAI metadata', extensions: ['png'] }]
   })

@@ -85,9 +85,32 @@ export interface NativeStoreWorkerOperations {
   serverStatus: [NativeServerInfo]
 }
 
+/**
+ * Every payload the store worker can attach to a successful reply: exactly the
+ * result types declared by the operations in `NativeStoreWorkerOperations`.
+ */
+type NativeStoreWorkerReply =
+  | NativeStoreSessionInfo
+  | NativeCompressionConfig
+  | NativeThumbnailPage
+  | NativeThumbnailSummaryPage
+  | NativeCaption[]
+  | NativeTagSummary[]
+  | NativeCategory[]
+  | NativeFullImage
+  | string[]
+  | string
+  | boolean
+  | undefined
+
+interface PendingReply {
+  resolve: (value: NativeStoreWorkerReply) => void
+  reject: (error: Error) => void
+}
+
 type Request = { id: number; operation: string; args: unknown[] }
 type Response =
-  | { id: number; ok: true; value: unknown }
+  | { id: number; ok: true; value: NativeStoreWorkerReply }
   | { id: number; ok: false; error: { message: string; code?: string } }
 
 export class NativeStoreWorkerError extends Error {
@@ -109,10 +132,7 @@ export class NativeStoreWorkerError extends Error {
 export class NativeStoreWorkerClient {
   private worker: Worker | null = null
   private nextId = 1
-  private readonly pending = new Map<
-    number,
-    { resolve: (value: unknown) => void; reject: (error: Error) => void }
-  >()
+  private readonly pending = new Map<number, PendingReply>()
 
   constructor(private readonly onFailure?: (error: Error) => void) {}
 
@@ -145,10 +165,14 @@ export class NativeStoreWorkerClient {
     NativeStoreWorkerOperations[Operation] extends [...unknown[], infer Result] ? Result : never
   > {
     const id = this.nextId++
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject })
+    const reply = new Promise<NativeStoreWorkerReply>((resolve, reject) => {
+      this.pending.set(id, { resolve, reject })
       this.getWorker().postMessage({ id, operation, args } satisfies Request)
-    }) as Promise<
+    })
+    // SAFETY: the worker handler for `operation` resolves this id with exactly
+    // the result type declared for that operation in NativeStoreWorkerOperations;
+    // the wider reply union only exists because all operations share one channel.
+    return reply as Promise<
       NativeStoreWorkerOperations[Operation] extends [...unknown[], infer Result] ? Result : never
     >
   }

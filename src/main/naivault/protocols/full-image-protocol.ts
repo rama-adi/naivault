@@ -22,11 +22,9 @@ export function registerFullImageProtocol(service: NaiVaultSessionService): void
       })
       const thumbnail = page.items[0]
       if (!thumbnail) return new Response('Not found', { status: 404 })
-      const body = Buffer.from(
-        thumbnail.thumbnail.buffer,
-        thumbnail.thumbnail.byteOffset,
-        thumbnail.thumbnail.byteLength
-      ) as unknown as BodyInit
+      // Copied into a standalone ArrayBuffer so the response outlives the
+      // cached thumbnail entry it came from.
+      const body = new Uint8Array(thumbnail.thumbnail)
       return new Response(body, {
         headers: {
           'content-type': thumbnail.mimeType,
@@ -36,11 +34,9 @@ export function registerFullImageProtocol(service: NaiVaultSessionService): void
     }
 
     const image = await service.loadFullImage({ sessionId, imageId })
-    const body = Buffer.from(
-      image.data.buffer,
-      image.data.byteOffset,
-      image.data.byteLength
-    ) as unknown as BodyInit
+    // Copied into a standalone ArrayBuffer so the response outlives the
+    // cache entry it came from.
+    const body = new Uint8Array(image.data)
     return new Response(body, {
       headers: {
         'content-type': image.mimeType,

@@ -439,7 +439,9 @@ export class NativeVaultBackend implements VaultBackend {
       session.needsMigration = false
       return session
     } catch (error) {
-      throw mapNativeError(error)
+      // SAFETY: errors rejected across the worker RPC are Errors whose vault
+      // code travels on `code` or as a `<code>:` message prefix.
+      throw mapNativeError(error as NativeStoreError)
     }
   }
 
@@ -466,7 +468,9 @@ export class NativeVaultBackend implements VaultBackend {
       await this.startLocalServer()
       return session
     } catch (error) {
-      throw mapNativeError(error)
+      // SAFETY: errors rejected across the worker RPC are Errors whose vault
+      // code travels on `code` or as a `<code>:` message prefix.
+      throw mapNativeError(error as NativeStoreError)
     }
   }
 
@@ -491,7 +495,9 @@ export class NativeVaultBackend implements VaultBackend {
         currentVaultSize: file.size
       }
     } catch (error) {
-      throw mapNativeError(error)
+      // SAFETY: errors rejected across the worker RPC are Errors whose vault
+      // code travels on `code` or as a `<code>:` message prefix.
+      throw mapNativeError(error as NativeStoreError)
     }
   }
 
@@ -638,7 +644,8 @@ export class NativeVaultBackend implements VaultBackend {
       emit(response, 'completed', 'completed', 'Vault compression complete')
       return response
     } catch (error) {
-      if (latest) emit(latest, 'error', 'error', errorSummary(error))
+      const summary = error instanceof Error ? error.message : String(error)
+      if (latest) emit(latest, 'error', 'error', summary)
       if (!this.nativeOpen && vaultPath) {
         try {
           await this.reopenNativeHandle(vaultPath, this.password)
@@ -650,7 +657,9 @@ export class NativeVaultBackend implements VaultBackend {
           this.password = undefined
         }
       }
-      throw mapNativeError(error)
+      // SAFETY: errors rejected across the worker RPC are Errors whose vault
+      // code travels on `code` or as a `<code>:` message prefix.
+      throw mapNativeError(error as NativeStoreError)
     }
   }
 
@@ -754,8 +763,10 @@ export class NativeVaultBackend implements VaultBackend {
             handleWorkerProgress
           )
         } catch (safeError) {
+          const fastSummary = fastError instanceof Error ? fastError.message : String(fastError)
+          const safeSummary = safeError instanceof Error ? safeError.message : String(safeError)
           throw new Error(
-            `Fast migration failed: ${errorSummary(fastError)}; fallback migration failed: ${errorSummary(safeError)}`
+            `Fast migration failed: ${fastSummary}; fallback migration failed: ${safeSummary}`
           )
         }
       }
@@ -779,7 +790,9 @@ export class NativeVaultBackend implements VaultBackend {
           this.password = undefined
         }
       }
-      throw mapNativeError(error)
+      // SAFETY: errors rejected across the worker RPC are Errors whose vault
+      // code travels on `code` or as a `<code>:` message prefix.
+      throw mapNativeError(error as NativeStoreError)
     }
   }
 
@@ -847,7 +860,9 @@ export class NativeVaultBackend implements VaultBackend {
           this.password = undefined
         }
       }
-      throw mapNativeError(error)
+      // SAFETY: errors rejected across the worker RPC are Errors whose vault
+      // code travels on `code` or as a `<code>:` message prefix.
+      throw mapNativeError(error as NativeStoreError)
     }
   }
 
@@ -857,7 +872,9 @@ export class NativeVaultBackend implements VaultBackend {
       this.requireNativeOpen()
       return this.localReader().loadThumbnailPage(request)
     } catch (error) {
-      throw mapNativeError(error)
+      // SAFETY: errors rejected across the worker RPC are Errors whose vault
+      // code travels on `code` or as a `<code>:` message prefix.
+      throw mapNativeError(error as NativeStoreError)
     }
   }
 
@@ -867,7 +884,9 @@ export class NativeVaultBackend implements VaultBackend {
       this.requireNativeOpen()
       return this.localReader().loadCaptions()
     } catch (error) {
-      throw mapNativeError(error)
+      // SAFETY: errors rejected across the worker RPC are Errors whose vault
+      // code travels on `code` or as a `<code>:` message prefix.
+      throw mapNativeError(error as NativeStoreError)
     }
   }
 
@@ -877,7 +896,9 @@ export class NativeVaultBackend implements VaultBackend {
       this.requireNativeOpen()
       return this.localReader().loadTagSummaries()
     } catch (error) {
-      throw mapNativeError(error)
+      // SAFETY: errors rejected across the worker RPC are Errors whose vault
+      // code travels on `code` or as a `<code>:` message prefix.
+      throw mapNativeError(error as NativeStoreError)
     }
   }
 
@@ -887,7 +908,9 @@ export class NativeVaultBackend implements VaultBackend {
       this.requireNativeOpen()
       return this.localReader().loadCategories()
     } catch (error) {
-      throw mapNativeError(error)
+      // SAFETY: errors rejected across the worker RPC are Errors whose vault
+      // code travels on `code` or as a `<code>:` message prefix.
+      throw mapNativeError(error as NativeStoreError)
     }
   }
 
@@ -897,7 +920,9 @@ export class NativeVaultBackend implements VaultBackend {
       this.requireNativeOpen()
       return this.localReader().loadFullImage(request)
     } catch (error) {
-      throw mapNativeError(error)
+      // SAFETY: errors rejected across the worker RPC are Errors whose vault
+      // code travels on `code` or as a `<code>:` message prefix.
+      throw mapNativeError(error as NativeStoreError)
     }
   }
 
@@ -907,7 +932,9 @@ export class NativeVaultBackend implements VaultBackend {
       this.requireNativeOpen()
       return this.localReader().loadImageMetadata(request)
     } catch (error) {
-      throw mapNativeError(error)
+      // SAFETY: errors rejected across the worker RPC are Errors whose vault
+      // code travels on `code` or as a `<code>:` message prefix.
+      throw mapNativeError(error as NativeStoreError)
     }
   }
 
@@ -934,7 +961,9 @@ export class NativeVaultBackend implements VaultBackend {
       )
       return { imageId }
     } catch (error) {
-      throw mapNativeError(error)
+      // SAFETY: errors rejected across the worker RPC are Errors whose vault
+      // code travels on `code` or as a `<code>:` message prefix.
+      throw mapNativeError(error as NativeStoreError)
     }
   }
 
@@ -945,7 +974,9 @@ export class NativeVaultBackend implements VaultBackend {
       const deleted = await this.worker().call('deleteImage', request.imageId)
       return { deleted }
     } catch (error) {
-      throw mapNativeError(error)
+      // SAFETY: errors rejected across the worker RPC are Errors whose vault
+      // code travels on `code` or as a `<code>:` message prefix.
+      throw mapNativeError(error as NativeStoreError)
     }
   }
 
@@ -955,7 +986,9 @@ export class NativeVaultBackend implements VaultBackend {
       this.requireNativeOpen()
       return { categoryId: await this.worker().call('addCategory', request.title) }
     } catch (error) {
-      throw mapNativeError(error)
+      // SAFETY: errors rejected across the worker RPC are Errors whose vault
+      // code travels on `code` or as a `<code>:` message prefix.
+      throw mapNativeError(error as NativeStoreError)
     }
   }
 
@@ -966,7 +999,9 @@ export class NativeVaultBackend implements VaultBackend {
       const deleted = await this.worker().call('deleteCategory', request.categoryId)
       return { deleted }
     } catch (error) {
-      throw mapNativeError(error)
+      // SAFETY: errors rejected across the worker RPC are Errors whose vault
+      // code travels on `code` or as a `<code>:` message prefix.
+      throw mapNativeError(error as NativeStoreError)
     }
   }
 
@@ -977,7 +1012,9 @@ export class NativeVaultBackend implements VaultBackend {
       await this.worker().call('assignCategory', request.imageId, request.categoryId)
       return { assigned: true }
     } catch (error) {
-      throw mapNativeError(error)
+      // SAFETY: errors rejected across the worker RPC are Errors whose vault
+      // code travels on `code` or as a `<code>:` message prefix.
+      throw mapNativeError(error as NativeStoreError)
     }
   }
 
@@ -1138,7 +1175,16 @@ function createSession(vaultPath: string, lockMode: VaultSession['lockMode']): V
   }
 }
 
-function mapNativeError(error: unknown): ReturnType<typeof createNaiVaultError> {
+/**
+ * An error crossing the native store boundary: worker RPC rejections are
+ * `NativeStoreWorkerError` instances and addon failures surface as Errors
+ * carrying their vault code either on `code` or as a `<code>:` message prefix.
+ */
+interface NativeStoreError extends Error {
+  code?: string
+}
+
+function mapNativeError(error: NativeStoreError): ReturnType<typeof createNaiVaultError> {
   if (isNativeCode(error, 'closed_session')) return createNaiVaultError('closed_session', error)
   if (isNativeCode(error, 'missing_password')) return createNaiVaultError('missing_password', error)
   if (isNativeCode(error, 'unexpected_password')) {
@@ -1151,15 +1197,8 @@ function mapNativeError(error: unknown): ReturnType<typeof createNaiVaultError> 
   return createNaiVaultError('native_failure', error)
 }
 
-function errorSummary(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
-function isNativeCode(error: unknown, code: NaiVaultErrorCode): boolean {
-  return (
-    error instanceof Error &&
-    ((error as Error & { code?: string }).code === code || error.message.startsWith(`${code}:`))
-  )
+function isNativeCode(error: NativeStoreError, code: NaiVaultErrorCode): boolean {
+  return error instanceof Error && (error.code === code || error.message.startsWith(`${code}:`))
 }
 
 function mapServerInfo(

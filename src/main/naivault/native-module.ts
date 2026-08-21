@@ -9,6 +9,10 @@ export function loadNativeModule<T>(): T {
 
   for (const modulePath of candidates) {
     try {
+      // SAFETY: createRequire returns whatever addon the path resolves to; the
+      // caller of loadNativeModule declares its shape as T (e.g. the
+      // NativeImageSupportModule interface below) after building it with
+      // "pnpm native:build".
       return requireNative(modulePath) as T
     } catch (error) {
       errors.push(error)

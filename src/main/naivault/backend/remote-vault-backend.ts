@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { decode } from 'cbor-x'
 import { createNaiVaultError } from '../../../shared/errors'
-import { attachNovelAiMetadataToPng, parseNovelAiMetadata } from '../import-support'
+import { attachNovelAiMetadataToPng, parseNovelAiMetadata, type JsonValue } from '../import-support'
 import type {
   AddCategoryResponse,
   AddCategoryRequest,
@@ -64,6 +64,21 @@ interface RemotePage<T> {
   next_offset?: number
 }
 
+/** Body sent to `POST /v1/images`. */
+interface RemoteInsertImagePayload {
+  imageId?: string
+  metadataCommentJson: string
+  imageType: string
+  imageBase64: string
+  thumbnailBase64: string
+  createdAt?: number
+}
+
+/** Body sent to `POST /v1/categories`. */
+interface RemoteAddCategoryPayload {
+  title: string
+}
+
 export class RemoteVaultBackend implements VaultBackend {
   private token: string | null = null
   private session: VaultSession | null = null
@@ -71,10 +86,11 @@ export class RemoteVaultBackend implements VaultBackend {
   constructor(private readonly endpoint: string) {}
 
   async connect(password?: string): Promise<VaultSession> {
-    const info = await this.requestJson<{ protocolVersion: number; authRequired: boolean; mode?: string }>(
-      '/v1/info',
-      false
-    )
+    const info = await this.requestJson<{
+      protocolVersion: number
+      authRequired: boolean
+      mode?: string
+    }>('/v1/info', false)
     if (info.protocolVersion !== 1) throw createNaiVaultError('invalid_vault', 'Protocol mismatch')
     const authBody = JSON.stringify({ password })
     const auth = await this.requestJson<{ token: string }>('/v1/auth', false, {
@@ -211,7 +227,7 @@ export class RemoteVaultBackend implements VaultBackend {
     if (!request.includeMetadata || mimeType !== 'image/png') {
       return { imageId: request.imageId, mimeType, data }
     }
-    const metadata = await this.requestJson<Record<string, unknown> | null>(
+    const metadata = await this.requestJson<Record<string, JsonValue> | null>(
       `/v1/images/${encodeURIComponent(request.imageId)}/metadata`
     )
     return {
@@ -222,7 +238,7 @@ export class RemoteVaultBackend implements VaultBackend {
   }
 
   async loadImageMetadata(request: ImageMetadataRequest): Promise<NovelAIMetadata | null> {
-    const metadata = await this.requestJson<Record<string, unknown> | null>(
+    const metadata = await this.requestJson<Record<string, JsonValue> | null>(
       `/v1/images/${encodeURIComponent(request.imageId)}/metadata`
     )
     return metadata ? parseNovelAiMetadata(JSON.stringify(metadata)) : null
@@ -251,16 +267,24 @@ export class RemoteVaultBackend implements VaultBackend {
     })
   }
   async deleteImage(request: DeleteImageRequest): Promise<DeleteImageResponse> {
-    return this.requestJson(`/v1/images/${encodeURIComponent(request.imageId)}`, true, { method: 'DELETE' })
+    return this.requestJson(`/v1/images/${encodeURIComponent(request.imageId)}`, true, {
+      method: 'DELETE'
+    })
   }
   async addCategory(request: AddCategoryRequest): Promise<AddCategoryResponse> {
     return this.writeJson('/v1/categories', { title: request.title })
   }
   async deleteCategory(request: DeleteCategoryRequest): Promise<DeleteCategoryResponse> {
-    return this.requestJson(`/v1/categories/${encodeURIComponent(request.categoryId)}`, true, { method: 'DELETE' })
+    return this.requestJson(`/v1/categories/${encodeURIComponent(request.categoryId)}`, true, {
+      method: 'DELETE'
+    })
   }
   async assignCategory(request: AssignCategoryRequest): Promise<AssignCategoryResponse> {
-    return this.requestJson(`/v1/images/${encodeURIComponent(request.imageId)}/categories/`, true, { method: 'POST', body: request.categoryId, headers: { 'content-length': String(Buffer.byteLength(request.categoryId)) } })
+    return this.requestJson(`/v1/images/${encodeURIComponent(request.imageId)}/categories/`, true, {
+      method: 'POST',
+      body: request.categoryId,
+      headers: { 'content-length': String(Buffer.byteLength(request.categoryId)) }
+    })
   }
   async previewImport(): Promise<ImportPreview> {
     throw createNaiVaultError('not_implemented')
@@ -268,16 +292,31 @@ export class RemoteVaultBackend implements VaultBackend {
 
   private async requestJson<T>(path: string, authenticated = true, init?: RequestInit): Promise<T> {
     const response = await this.request(path, authenticated, init)
+    // SAFETY: callers pass the documented response contract for each endpoint
+    // (RemotePage, RemoteCaption, Record<string, JsonValue>, ...); the server
+    // replies with JSON bodies by protocol.
     return (await response.json()) as T
   }
 
-  private async writeJson<T>(path: string, value: unknown): Promise<T> {
-    const body = JSON.stringify(value)
-    return this.requestJson(path, true, { method: 'POST', headers: { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body)) }, body })
+  private async writeJson<T>(
+    path: string,
+    payload: RemoteInsertImagePayload | RemoteAddCategoryPayload
+  ): Promise<T> {
+    const body = JSON.stringify(payload)
+    return this.requestJson(path, true, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-length': String(Buffer.byteLength(body))
+      },
+      body
+    })
   }
 
   private async requestCbor<T>(path: string): Promise<T> {
     const response = await this.request(path)
+    // SAFETY: callers pass the documented CBOR contract for each endpoint;
+    // cbor-x decode yields the plain data model those contracts describe.
     return decode(new Uint8Array(await response.arrayBuffer())) as T
   }
 
@@ -295,7 +334,9 @@ export class RemoteVaultBackend implements VaultBackend {
     try {
       response = await fetch(new URL(path, `${this.endpoint}/`), { ...init, headers })
     } catch (error) {
-      throw createNaiVaultError('native_failure', error)
+      // fetch rejections are always Error instances; the fallback keeps the
+      // shared NaiVaultErrorCause contract total.
+      throw createNaiVaultError('native_failure', error instanceof Error ? error : String(error))
     }
     if (response.ok) return response
     if (response.status === 401) throw createNaiVaultError('wrong_password')

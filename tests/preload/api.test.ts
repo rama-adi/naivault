@@ -1,24 +1,55 @@
+import type { IpcRenderer, IpcRendererEvent } from 'electron'
 import { describe, expect, it, vi } from 'vitest'
-import type { NaiVaultResult, VaultSession } from '../../src/shared'
+import { createNaiVaultPreloadApi } from '../../src/preload/api'
+import {
+  NaiVaultApiError,
+  type CompressionProgressEvent,
+  type MigrationProgressEvent,
+  type NaiVaultResult,
+  type TagRebuildProgressEvent,
+  type VaultSession
+} from '../../src/shared'
 
-const electronMocks = vi.hoisted(() => ({
-  on: vi.fn(),
-  removeListener: vi.fn(),
-  invoke: vi.fn()
-}))
+interface RecordedSubscription<P> {
+  channel: string
+  handler: (event: IpcRendererEvent, ...args: P[]) => void
+  deliver: (progress: P) => void
+}
 
-vi.mock('electron', () => ({
-  contextBridge: { exposeInMainWorld: vi.fn() },
-  ipcRenderer: electronMocks
-}))
+/**
+ * A faithful fake for the exported `IpcEventSource` contract
+ * (`Pick<IpcRenderer, 'on' | 'removeListener'>`): subscriptions are recorded so
+ * tests can deliver progress payloads through the very handler Electron would
+ * invoke, and unsubscribe identity can be asserted without module mocking.
+ */
+class FakeProgressEvents<P> implements Pick<IpcRenderer, 'on' | 'removeListener'> {
+  readonly subscriptions: RecordedSubscription<P>[] = []
+  readonly removals: RecordedSubscription<P>[] = []
 
-vi.mock('@electron-toolkit/preload', () => ({
-  electronAPI: {}
-}))
+  on(channel: string, listener: (event: IpcRendererEvent, ...args: P[]) => void): this {
+    // SAFETY: every NaiVault progress handler ignores its IpcRendererEvent and
+    // reads only the payload argument delivered after it.
+    const emptyEvent = {} as IpcRendererEvent
+    this.subscriptions.push({
+      channel,
+      handler: listener,
+      deliver: (progress) => listener(emptyEvent, progress)
+    })
+    return this
+  }
+
+  removeListener(channel: string, listener: (event: IpcRendererEvent, ...args: P[]) => void): this {
+    const recorded = this.subscriptions.find(
+      (subscription) => subscription.channel === channel && subscription.handler === listener
+    )
+    if (!recorded) throw new Error(`removeListener called for unknown handler on ${channel}`)
+    this.removals.push(recorded)
+    return this
+  }
+}
 
 describe('NaiVault preload API contract', () => {
   it('exposes typed methods that call IPC and unwrap successful results', async () => {
-    const { createNaiVaultPreloadApi } = await import('../../src/preload/index')
     const session: VaultSession = {
       id: 'session-1',
       vaultPath: '/tmp/demo.naivl',
@@ -35,7 +66,6 @@ describe('NaiVault preload API contract', () => {
   })
 
   it('passes binary store operations through IPC without base64 conversion', async () => {
-    const { createNaiVaultPreloadApi } = await import('../../src/preload/index')
     const image = new Uint8Array([1, 2, 3])
     const invoke = vi.fn(async (): Promise<NaiVaultResult<{ imageId: string }>> => {
       return { ok: true, value: { imageId: 'image-1' } }
@@ -61,7 +91,6 @@ describe('NaiVault preload API contract', () => {
   })
 
   it('exposes import and bulk ingest IPC calls', async () => {
-    const { createNaiVaultPreloadApi } = await import('../../src/preload/index')
     const invoke = vi.fn(async (): Promise<NaiVaultResult<unknown>> => {
       return { ok: true, value: { filePath: null } }
     })
@@ -97,34 +126,39 @@ describe('NaiVault preload API contract', () => {
     })
   })
 
-  it('subscribes to migration progress events and returns an unsubscribe handler', async () => {
-    const { createNaiVaultPreloadApi } = await import('../../src/preload/index')
+  it('subscribes to migration progress events and returns an unsubscribe handler', () => {
     const invoke = vi.fn(async (): Promise<NaiVaultResult<unknown>> => ({ ok: true, value: null }))
-    const api = createNaiVaultPreloadApi(invoke)
+    const source = new FakeProgressEvents<MigrationProgressEvent>()
+    const api = createNaiVaultPreloadApi(invoke, source)
     const listener = vi.fn()
 
     const unsubscribe = api.onMigrationProgress(listener)
 
-    expect(electronMocks.on).toHaveBeenCalledWith(
-      'naivault:vault:migrate-schema:progress',
-      expect.any(Function)
-    )
-    const handler = electronMocks.on.mock.calls.at(-1)?.[1] as (
-      event: unknown,
-      progress: unknown
-    ) => void
-    handler({}, { sessionId: 'session-1', progress: 25 })
-    expect(listener).toHaveBeenCalledWith({ sessionId: 'session-1', progress: 25 })
+    expect(source.subscriptions).toHaveLength(1)
+    const subscription = source.subscriptions[0]
+    expect(subscription?.channel).toBe('naivault:vault:migrate-schema:progress')
+    subscription?.deliver({
+      sessionId: 'session-1',
+      state: 'running',
+      workId: 'backfill_metadata',
+      label: 'Migrating image metadata',
+      progress: 25,
+      completedWorkIds: []
+    })
+    expect(listener).toHaveBeenCalledWith({
+      sessionId: 'session-1',
+      state: 'running',
+      workId: 'backfill_metadata',
+      label: 'Migrating image metadata',
+      progress: 25,
+      completedWorkIds: []
+    })
 
     unsubscribe()
-    expect(electronMocks.removeListener).toHaveBeenCalledWith(
-      'naivault:vault:migrate-schema:progress',
-      handler
-    )
+    expect(source.removals).toEqual([subscription])
   })
 
-  it('calls compression IPC and subscribes to compression progress', async () => {
-    const { createNaiVaultPreloadApi } = await import('../../src/preload/index')
+  it('calls compression IPC and subscribes to compression progress', () => {
     const invoke = vi.fn(
       async (): Promise<NaiVaultResult<unknown>> => ({
         ok: true,
@@ -141,11 +175,12 @@ describe('NaiVault preload API contract', () => {
         }
       })
     )
-    const api = createNaiVaultPreloadApi(invoke)
+    const source = new FakeProgressEvents<CompressionProgressEvent>()
+    const api = createNaiVaultPreloadApi(invoke, source)
     const listener = vi.fn()
 
-    await api.getVaultCompression({ sessionId: 'session-1' })
-    await api.compressVault({ sessionId: 'session-1', algorithm: 'zstd-max' })
+    void api.getVaultCompression({ sessionId: 'session-1' })
+    void api.compressVault({ sessionId: 'session-1', algorithm: 'zstd-max' })
     const unsubscribe = api.onCompressionProgress(listener)
 
     expect(invoke).toHaveBeenCalledWith('naivault:vault:compression:get', {
@@ -155,56 +190,49 @@ describe('NaiVault preload API contract', () => {
       sessionId: 'session-1',
       algorithm: 'zstd-max'
     })
-    expect(electronMocks.on).toHaveBeenCalledWith(
-      'naivault:vault:compression:progress',
-      expect.any(Function)
-    )
-    const handler = electronMocks.on.mock.calls.at(-1)?.[1] as (
-      event: unknown,
-      progress: unknown
-    ) => void
-    handler(
-      {},
-      {
-        sessionId: 'session-1',
-        state: 'running',
-        phase: 'compressing',
-        progress: 50,
-        detail: 'Compressing the first image batch · 2s in this step'
-      }
-    )
-    expect(listener).toHaveBeenCalledWith({
+    expect(source.subscriptions).toHaveLength(1)
+    const subscription = source.subscriptions[0]
+    expect(subscription?.channel).toBe('naivault:vault:compression:progress')
+    const progressEvent: CompressionProgressEvent = {
+      algorithm: 'zstd-max',
+      originalVaultSize: 100,
+      currentVaultSize: 60,
+      originalPayloadBytes: 80,
+      storedPayloadBytes: 40,
+      processed: 2,
+      remaining: 0,
+      total: 2,
+      finalized: false,
       sessionId: 'session-1',
       state: 'running',
       phase: 'compressing',
       progress: 50,
       detail: 'Compressing the first image batch · 2s in this step'
-    })
+    }
+    subscription?.deliver(progressEvent)
+    expect(listener).toHaveBeenCalledWith(progressEvent)
 
     unsubscribe()
-    expect(electronMocks.removeListener).toHaveBeenCalledWith(
-      'naivault:vault:compression:progress',
-      handler
-    )
+    expect(source.removals).toEqual([subscription])
   })
 
-  it('subscribes to tag rebuild progress events and returns an unsubscribe handler', async () => {
-    const { createNaiVaultPreloadApi } = await import('../../src/preload/index')
+  it('subscribes to tag rebuild progress events and returns an unsubscribe handler', () => {
     const invoke = vi.fn(async (): Promise<NaiVaultResult<unknown>> => ({ ok: true, value: null }))
-    const api = createNaiVaultPreloadApi(invoke)
+    const source = new FakeProgressEvents<TagRebuildProgressEvent>()
+    const api = createNaiVaultPreloadApi(invoke, source)
     const listener = vi.fn()
 
     const unsubscribe = api.onTagRebuildProgress(listener)
 
-    expect(electronMocks.on).toHaveBeenCalledWith(
-      'naivault:tags:rebuild:progress',
-      expect.any(Function)
-    )
-    const handler = electronMocks.on.mock.calls.at(-1)?.[1] as (
-      event: unknown,
-      progress: unknown
-    ) => void
-    handler({}, { sessionId: 'session-1', phase: 'rebuilding', current: 2, total: 8 })
+    expect(source.subscriptions).toHaveLength(1)
+    const subscription = source.subscriptions[0]
+    expect(subscription?.channel).toBe('naivault:tags:rebuild:progress')
+    subscription?.deliver({
+      sessionId: 'session-1',
+      phase: 'rebuilding',
+      current: 2,
+      total: 8
+    })
     expect(listener).toHaveBeenCalledWith({
       sessionId: 'session-1',
       phase: 'rebuilding',
@@ -213,14 +241,10 @@ describe('NaiVault preload API contract', () => {
     })
 
     unsubscribe()
-    expect(electronMocks.removeListener).toHaveBeenCalledWith(
-      'naivault:tags:rebuild:progress',
-      handler
-    )
+    expect(source.removals).toEqual([subscription])
   })
 
   it('throws NaiVaultApiError with normalized error details for failed results', async () => {
-    const { NaiVaultApiError, createNaiVaultPreloadApi } = await import('../../src/preload/index')
     const invoke = vi.fn(async (): Promise<NaiVaultResult<never>> => {
       return {
         ok: false,

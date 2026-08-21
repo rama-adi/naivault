@@ -19,17 +19,14 @@ import type {
 interface Deferred<T> {
   promise: Promise<T>
   resolve: (value: T) => void
-  reject: (error: unknown) => void
 }
 
 function deferred<T>(): Deferred<T> {
   let resolve!: (value: T) => void
-  let reject!: (error: unknown) => void
-  const promise = new Promise<T>((promiseResolve, promiseReject) => {
+  const promise = new Promise<T>((promiseResolve) => {
     resolve = promiseResolve
-    reject = promiseReject
   })
-  return { promise, resolve, reject }
+  return { promise, resolve }
 }
 
 const activeSession: VaultSession = {

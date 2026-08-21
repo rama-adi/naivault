@@ -14,6 +14,7 @@ import {
   estimateGridTileHeight,
   estimateGridTileWidth
 } from '../../src/renderer/src/routes/gallery/utils'
+import type { FullImageSource } from '../../src/renderer/src/routes/gallery/types'
 import {
   clearGalleryCache,
   ensureGalleryCache,
@@ -43,17 +44,14 @@ const activeSession: VaultSession = {
 interface Deferred<T> {
   promise: Promise<T>
   resolve: (value: T) => void
-  reject: (error: unknown) => void
 }
 
 function deferred<T>(): Deferred<T> {
   let resolve!: (value: T) => void
-  let reject!: (error: unknown) => void
-  const promise = new Promise<T>((nextResolve, nextReject) => {
+  const promise = new Promise<T>((nextResolve) => {
     resolve = nextResolve
-    reject = nextReject
   })
-  return { promise, resolve, reject }
+  return { promise, resolve }
 }
 
 class ResizeObserverMock {
@@ -332,7 +330,7 @@ describe('renderer gallery grid', () => {
 
     expect(await screen.findAllByLabelText('Loading thumbnails')).toHaveLength(9)
     expect(screen.getByTestId('gallery-loading-grid')).toHaveClass('gap-y-5')
-    expect(screen.getAllByTestId('gallery-loading-tile')[0]).toHaveClass('rounded-lg', 'border')
+    expect(screen.getAllByTestId('gallery-loading-tile')[0]).toHaveClass('rounded-sm', 'border')
 
     thumbnailPage.resolve(page([], { total: 0 }))
     expect(await screen.findByText('No images yet')).toBeInTheDocument()
@@ -476,7 +474,7 @@ describe('renderer gallery grid', () => {
     await user.click(within(grid).getAllByTestId('thumbnail-tile')[0])
     expect(screen.getByText('1 selected')).toBeInTheDocument()
 
-    const searchInput = screen.getByLabelText('Search captions') as HTMLInputElement
+    const searchInput = screen.getByLabelText<HTMLInputElement>('Search captions')
 
     await user.type(searchInput, 'Prompt')
     await user.keyboard('{Control>}a{/Control}')
@@ -959,7 +957,7 @@ function thumbnail(
   }
 }
 
-function fullImageSource(imageId: string): { imageId: string; src: string } {
+function fullImageSource(imageId: string): FullImageSource {
   return {
     imageId,
     src: `naivault-image://full?sessionId=${activeSession.id}&imageId=${imageId}`

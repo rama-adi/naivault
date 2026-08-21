@@ -1,4 +1,25 @@
+import type { IpcMain, IpcMainInvokeEvent } from 'electron'
 import { describe, expect, it, vi } from 'vitest'
+
+import type { VaultBackend } from '../../src/main/naivault/backend'
+import { registerNaiVaultIpcHandlers } from '../../src/main/naivault/ipc'
+import type {
+  Caption,
+  Category,
+  CompressionProgressEvent,
+  FullImage,
+  FullImageRequest,
+  InsertImageRequest,
+  ImportPreview,
+  ImportPreviewRequest,
+  MigrationProgressEvent,
+  NovelAIMetadata,
+  TagRebuildProgressEvent,
+  TagSummary,
+  ThumbnailPage,
+  VaultSession
+} from '../../src/shared'
+import { naivaultIpcChannels } from '../../src/shared'
 
 const electronMocks = vi.hoisted(() => ({
   createFromBuffer: vi.fn(() => ({ nativeImage: true })),
@@ -7,45 +28,40 @@ const electronMocks = vi.hoisted(() => ({
   showSaveDialog: vi.fn()
 }))
 
-vi.mock('electron', () => ({
-  clipboard: { writeImage: electronMocks.writeImage },
-  dialog: {
-    showOpenDialog: electronMocks.showOpenDialog,
-    showSaveDialog: electronMocks.showSaveDialog
-  },
-  nativeImage: { createFromBuffer: electronMocks.createFromBuffer }
-}))
+type IpcHandleListener = Parameters<Pick<IpcMain, 'handle'>['handle']>[1]
 
-import type { VaultBackend } from '../../src/main/naivault/backend'
-import { registerNaiVaultIpcHandlers } from '../../src/main/naivault/ipc'
-import type {
-  Caption,
-  Category,
-  FullImage,
-  FullImageRequest,
-  InsertImageRequest,
-  ImportPreview,
-  ImportPreviewRequest,
-  NovelAIMetadata,
-  TagSummary,
-  ThumbnailPage,
-  VaultSession
-} from '../../src/shared'
-import { naivaultIpcChannels } from '../../src/shared'
-
-type RegisteredHandler = (_event: unknown, ...args: unknown[]) => Promise<unknown>
-
-function createIpcHarness(backend?: VaultBackend): Map<string, RegisteredHandler> {
-  const handlers = new Map<string, RegisteredHandler>()
+function createIpcHarness(backend?: VaultBackend): Map<string, IpcHandleListener> {
+  const handlers = new Map<string, IpcHandleListener>()
   registerNaiVaultIpcHandlers(
     {
-      handle: (channel, handler) => {
-        handlers.set(channel, handler as RegisteredHandler)
+      handle: (channel, listener) => {
+        handlers.set(channel, listener)
       }
     },
-    backend
+    backend,
+    {
+      clipboard: { writeImage: electronMocks.writeImage },
+      dialog: {
+        showOpenDialog: electronMocks.showOpenDialog,
+        showSaveDialog: electronMocks.showSaveDialog
+      },
+      nativeImage: { createFromBuffer: electronMocks.createFromBuffer }
+    }
   )
   return handlers
+}
+
+type IpcProgressSender = {
+  send: (
+    channel: string,
+    payload: CompressionProgressEvent | MigrationProgressEvent | TagRebuildProgressEvent
+  ) => void
+}
+
+function ipcEvent(sender: IpcProgressSender = { send: vi.fn() }): IpcMainInvokeEvent {
+  // SAFETY: the registered handlers only read `event.sender.send` for progress
+  // fan-out; no other IpcMainInvokeEvent surface is exercised by these channels.
+  return { sender } as IpcMainInvokeEvent
 }
 
 function createBackend(session: VaultSession): VaultBackend {
@@ -126,13 +142,13 @@ function createBackend(session: VaultSession): VaultBackend {
 }
 
 async function invoke<T>(
-  handlers: Map<string, RegisteredHandler>,
+  handlers: Map<string, IpcHandleListener>,
   channel: string,
   ...args: unknown[]
 ): Promise<T> {
   const handler = handlers.get(channel)
   if (!handler) throw new Error(`Missing handler ${channel}`)
-  return (await handler({ sender: { send: vi.fn() } }, ...args)) as T
+  return handler(ipcEvent(), ...args)
 }
 
 describe('NaiVault main IPC contract', () => {
@@ -291,7 +307,7 @@ describe('NaiVault main IPC contract', () => {
     if (!handler) throw new Error('Missing compression handler')
 
     await expect(
-      handler({ sender }, { sessionId: session.id, algorithm: 'zstd-max' })
+      handler(ipcEvent(sender), { sessionId: session.id, algorithm: 'zstd-max' })
     ).resolves.toMatchObject({
       ok: true,
       value: { algorithm: 'zstd-max', finalized: true, currentVaultSize: 60 }
@@ -323,7 +339,7 @@ describe('NaiVault main IPC contract', () => {
     const handler = handlers.get(naivaultIpcChannels.rebuildTags)
     if (!handler) throw new Error('Missing tag rebuild handler')
 
-    await expect(handler({ sender }, { sessionId: session.id })).resolves.toEqual({
+    await expect(handler(ipcEvent(sender), { sessionId: session.id })).resolves.toEqual({
       ok: true,
       value: { rebuiltCount: 3 }
     })

@@ -193,7 +193,26 @@ async function measure(
   }
 }
 
-async function writeResults(results: unknown): Promise<void> {
+interface BenchmarkReport {
+  generatedAt: string
+  fixture: {
+    imageCount: number
+    lockMode: string
+    vaultPathKind: 'tempdir'
+    destructiveWrites: false
+  }
+  swiftBaseline: { status: string; note: string }
+  storageAudit: {
+    vaultFileBytes: number
+    meanVaultBytesPerImage: number
+  }
+  electronBaseline: {
+    runner: string
+    measurements: Measurement[]
+  }
+}
+
+async function writeResults(results: BenchmarkReport): Promise<void> {
   await mkdir(dirname(artifactPath), { recursive: true })
   await writeFile(artifactPath, `${JSON.stringify(results, null, 2)}\n`)
 }

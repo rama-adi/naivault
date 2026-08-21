@@ -234,7 +234,11 @@ async function expectLoadedGalleryImage(page: Page): Promise<void> {
         .getByTestId('thumbnail-tile')
         .first()
         .locator('img')
-        .evaluate((image) => (image as HTMLImageElement).currentSrc || image.getAttribute('src'))
+        .evaluate((image) => {
+          // SAFETY: the tile markup renders a plain <img> element, so the node
+          // Playwright hands back is an HTMLImageElement with currentSrc.
+          return (image as HTMLImageElement).currentSrc || image.getAttribute('src')
+        })
     )
     .toMatch(/^(blob:|data:|naivault-image:\/\/thumbnail\/)/)
 
@@ -244,7 +248,11 @@ async function expectLoadedGalleryImage(page: Page): Promise<void> {
         .getByTestId('thumbnail-tile')
         .first()
         .locator('img')
-        .evaluate((image) => (image as HTMLImageElement).naturalWidth)
+        .evaluate((image) => {
+          // SAFETY: the tile markup renders a plain <img> element, so the node
+          // Playwright hands back is an HTMLImageElement with naturalWidth.
+          return (image as HTMLImageElement).naturalWidth
+        })
     )
     .toBeGreaterThan(0)
 }

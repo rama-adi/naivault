@@ -3,8 +3,7 @@ import { Buffer } from 'node:buffer'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { deflateSync } from 'node:zlib'
-import { afterEach, describe, expect, it, vi } from 'vitest'
-vi.mock('electron', () => ({ shell: { openPath: vi.fn() } }))
+import { afterEach, describe, expect, it } from 'vitest'
 import { NativeVaultBackend } from '../../src/main/naivault/backend'
 import { extractNovelAiMetadataJson, parsePng } from '../../src/main/naivault/import-support'
 

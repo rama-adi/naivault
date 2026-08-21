@@ -2,23 +2,14 @@ import { useEffect, useState } from 'react'
 
 export type Platform = 'darwin' | 'win32' | 'linux' | 'web'
 
-interface ElectronProcessLike {
-  platform?: string
-}
-
-interface ElectronApiLike {
-  process?: ElectronProcessLike
-}
-
 function detectPlatform(): Platform {
-  if (typeof window !== 'undefined') {
-    const electron = (window as unknown as { electron?: ElectronApiLike }).electron
-    const nodePlatform = electron?.process?.platform
+  if ('window' in globalThis) {
+    const nodePlatform = window.electron?.process?.platform
     if (nodePlatform === 'darwin') return 'darwin'
     if (nodePlatform === 'win32') return 'win32'
     if (nodePlatform === 'linux') return 'linux'
   }
-  if (typeof navigator !== 'undefined') {
+  if ('navigator' in globalThis) {
     const ua = navigator.userAgent.toLowerCase()
     if (ua.includes('mac')) return 'darwin'
     if (ua.includes('win')) return 'win32'

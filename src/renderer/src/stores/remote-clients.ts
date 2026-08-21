@@ -8,13 +8,21 @@ const RECENT_REMOTE_CLIENTS_KEY = 'naivault.recentRemoteClients'
 const RECENT_REMOTE_CLIENTS_LIMIT = 5
 
 export function loadRecentRemoteClients(): RecentRemoteClient[] {
-  if (typeof window === 'undefined') return []
+  if (!('window' in globalThis)) return []
   try {
     const raw = window.localStorage.getItem(RECENT_REMOTE_CLIENTS_KEY)
     if (!raw) return []
     const parsed: unknown = JSON.parse(raw)
     if (!Array.isArray(parsed)) return []
-    return parsed.filter(isRecentRemoteClient).slice(0, RECENT_REMOTE_CLIENTS_LIMIT)
+    return parsed
+      .filter((entry): entry is RecentRemoteClient => {
+        if (!(entry instanceof Object)) return false
+        if (!('host' in entry) || !('connectedAt' in entry)) return false
+        // Identity under string coercion accepts exactly the primitive text values JSON.parse can
+        // produce, so a corrupted entry with a non-string host or connectedAt is still dropped.
+        return entry.host === String(entry.host) && entry.connectedAt === String(entry.connectedAt)
+      })
+      .slice(0, RECENT_REMOTE_CLIENTS_LIMIT)
   } catch {
     return []
   }
@@ -22,7 +30,7 @@ export function loadRecentRemoteClients(): RecentRemoteClient[] {
 
 export function rememberRecentRemoteClient(host: string): RecentRemoteClient[] {
   const normalizedHost = host.trim()
-  if (!normalizedHost || typeof window === 'undefined') return loadRecentRemoteClients()
+  if (!normalizedHost || !('window' in globalThis)) return loadRecentRemoteClients()
 
   const next: RecentRemoteClient[] = [
     { host: normalizedHost, connectedAt: new Date().toISOString() },
@@ -43,10 +51,4 @@ export function clearRecentRemoteClients(): void {
   } catch {
     // Ignore storage errors.
   }
-}
-
-function isRecentRemoteClient(value: unknown): value is RecentRemoteClient {
-  if (!value || typeof value !== 'object') return false
-  const candidate = value as Partial<RecentRemoteClient>
-  return typeof candidate.host === 'string' && typeof candidate.connectedAt === 'string'
 }

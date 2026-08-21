@@ -11,7 +11,7 @@ const usePrivacyModeStore = create<PrivacyModeStore>((set, get) => ({
   enabled: readInitialPrivacyMode(),
   setEnabled(enabled): void {
     if (get().enabled === enabled) return
-    if (typeof window !== 'undefined') {
+    if ('window' in globalThis) {
       window.localStorage.setItem(PRIVACY_MODE_KEY, enabled ? '1' : '0')
     }
     set({ enabled })
@@ -31,6 +31,6 @@ export function setPrivacyMode(enabled: boolean): void {
 }
 
 function readInitialPrivacyMode(): boolean {
-  if (typeof window === 'undefined') return false
+  if (!('window' in globalThis)) return false
   return window.localStorage.getItem(PRIVACY_MODE_KEY) === '1'
 }

@@ -1,4 +1,8 @@
-import { naivaultErrorMessages, type VaultLockMode } from '../../../shared'
+import {
+  naivaultErrorMessages,
+  type NaiVaultSerializedError,
+  type VaultLockMode
+} from '../../../shared'
 
 export const defaultVaultPath = '~/Documents/naivault.naivl'
 
@@ -37,7 +41,15 @@ export function formatDate(date: string | undefined): string {
   return parsed.toLocaleString()
 }
 
-export function errorMessage(error: unknown): string {
+/**
+ * Everything a `catch` clause can hand us in this app: real `Error` instances,
+ * structured-clone envelopes from the IPC bridge, ad-hoc thrown strings, or
+ * rejections with no reason at all. Callers assert with a `SAFETY:` comment at
+ * the boundary; these helpers remain the parsers.
+ */
+export type CaughtError = Error | NaiVaultSerializedError | string | undefined
+
+export function errorMessage(error: CaughtError): string {
   if (error instanceof Error) return error.message
   return String(error)
 }
@@ -45,9 +57,8 @@ export function errorMessage(error: unknown): string {
 // Electron's contextBridge clones errors via structured-clone, which only
 // preserves `name`/`message`/`stack` and drops custom properties like `code`.
 // Match on `code` when available, and fall back to the canonical message.
-export function isMissingPasswordError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false
-  const candidate = error as { code?: unknown; message?: unknown }
-  if (candidate.code === 'missing_password') return true
-  return candidate.message === naivaultErrorMessages.missing_password
+export function isMissingPasswordError(error: CaughtError): boolean {
+  if (!(error instanceof Object)) return false
+  if ('code' in error && error.code === 'missing_password') return true
+  return 'message' in error && error.message === naivaultErrorMessages.missing_password
 }

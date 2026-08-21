@@ -1,18 +1,29 @@
 import { useEffect, useState } from 'react'
+import type { IpcRendererEvent } from 'electron'
 
-interface IpcRendererLike {
-  on(channel: string, listener: (event: unknown, ...args: unknown[]) => void): void
-  removeListener(channel: string, listener: (event: unknown, ...args: unknown[]) => void): void
-  invoke(channel: string, ...args: unknown[]): Promise<unknown>
+/** The two fullscreen channels served by the main process over IPC. */
+interface FullscreenIpcRenderer {
+  on(
+    channel: 'window:fullscreen-changed',
+    listener: (event: IpcRendererEvent, fullscreen: boolean) => void
+  ): void
+  removeListener(
+    channel: 'window:fullscreen-changed',
+    listener: (event: IpcRendererEvent, fullscreen: boolean) => void
+  ): void
+  invoke(channel: 'window:is-fullscreen'): Promise<boolean>
 }
 
-interface ElectronApiLike {
-  ipcRenderer?: IpcRendererLike
+interface ElectronFullscreenApi {
+  ipcRenderer?: FullscreenIpcRenderer
 }
 
-function getIpc(): IpcRendererLike | null {
-  if (typeof window === 'undefined') return null
-  const electron = (window as unknown as { electron?: ElectronApiLike }).electron
+function getIpc(): FullscreenIpcRenderer | null {
+  if (!('window' in globalThis)) return null
+  // SAFETY: contextBridge exposes @electron-toolkit/preload's electronAPI on window.electron,
+  // and its IpcRenderer structurally satisfies FullscreenIpcRenderer; the main process sends
+  // plain booleans on both fullscreen channels.
+  const electron = (window as { electron?: ElectronFullscreenApi }).electron
   return electron?.ipcRenderer ?? null
 }
 
@@ -26,11 +37,11 @@ export function useIsFullscreen(): boolean {
     let active = true
 
     void ipc.invoke('window:is-fullscreen').then((value) => {
-      if (active) setFullscreen(Boolean(value))
+      if (active) setFullscreen(value)
     })
 
-    const listener = (_event: unknown, value: unknown): void => {
-      setFullscreen(Boolean(value))
+    const listener = (_event: IpcRendererEvent, value: boolean): void => {
+      setFullscreen(value)
     }
     ipc.on('window:fullscreen-changed', listener)
 

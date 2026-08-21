@@ -333,7 +333,7 @@ export function removeCachedThumbnails(sessionId: string, imageIds: string[]): v
         current.search,
         current.routeFilter
       ),
-      total: typeof current.total === 'number' ? Math.max(0, current.total - removedIds.size) : null
+      total: current.total === null ? null : Math.max(0, current.total - removedIds.size)
     })
   )
   invalidateTagsCache()
@@ -426,7 +426,7 @@ async function hydrateThumbnailCache(
           items: merged.items,
           byId: merged.byId,
           visibleImageIds,
-          total: typeof page.total === 'number' ? page.total : current.total,
+          total: page.total ?? current.total,
           nextOffset,
           complete,
           loading: !complete,
@@ -461,11 +461,16 @@ async function hydrateThumbnailCache(
   }
 }
 
+interface MergedGalleryItems {
+  items: Thumbnail[]
+  byId: Map<string, Thumbnail>
+}
+
 function mergeItems(
   current: Thumbnail[],
   byId: Map<string, Thumbnail>,
   page: ThumbnailPage
-): { items: Thumbnail[]; byId: Map<string, Thumbnail> } {
+): MergedGalleryItems {
   if (page.offset === 0 && current.length === 0) {
     const nextById = new Map<string, Thumbnail>()
     for (const item of page.items) nextById.set(item.imageId, item)
@@ -531,10 +536,10 @@ function resumeHydrationWaiters(control: HydrationControl): void {
 }
 
 function resolveNextOffset(page: ThumbnailPage): number | null {
-  if (typeof page.nextOffset === 'number') return page.nextOffset
+  if (page.nextOffset !== undefined) return page.nextOffset
   const nextOffset = page.offset + page.items.length
   if (page.items.length < page.limit) return null
-  if (typeof page.total === 'number' && nextOffset >= page.total) return null
+  if (page.total !== undefined && nextOffset >= page.total) return null
   return nextOffset
 }
 

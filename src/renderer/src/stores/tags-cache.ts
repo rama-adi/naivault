@@ -21,11 +21,14 @@ const useTagsStore = create<TagsCacheState>(() => initialState())
 
 const EMPTY_TAGS: TagSummary[] = []
 
-export function useTagsCache(sessionId: string): {
+/** The slice of the tags cache consumed by gallery UI for one session. */
+export interface TagsCacheView {
   tags: TagSummary[]
-  status: 'idle' | 'loading' | 'ready' | 'error'
+  status: TagsCacheState['status']
   error: string | null
-} {
+}
+
+export function useTagsCache(sessionId: string): TagsCacheView {
   const tags = useTagsStore((state) => (state.sessionId === sessionId ? state.tags : EMPTY_TAGS))
   const status = useTagsStore((state) => (state.sessionId === sessionId ? state.status : 'idle'))
   const error = useTagsStore((state) => (state.sessionId === sessionId ? state.error : null))

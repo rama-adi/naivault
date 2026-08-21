@@ -111,8 +111,21 @@ pub(crate) struct ServerHandle {
 }
 
 impl ServerHandle {
-    pub(crate) fn stop(mut self) {
+    /// Stops the server and waits for its threads to finish. The actual
+    /// release lives in [`Drop`], so this consuming method exists purely as
+    /// an explicit call-site marker: passing the handle here always frees
+    /// the ports before returning.
+    pub(crate) fn stop(self) {}
+}
+
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        // Joining is what makes the guarantee real: only once these return
+        // are the HTTP listener and every discovery responder socket closed,
+        // so the ports are rebindable the moment the handle is gone — no
+        // matter whether the handle was stopped explicitly or merely
+        // dropped (session replaced, object collected, app quitting).
         for join in self.joins.drain(..) {
             let _ = join.join();
         }
@@ -760,6 +773,66 @@ mod tests {
         assert!(!server.info.lan_enabled);
         assert!(server.info.network_addresses.is_empty());
         server.stop();
+    }
+
+    #[test]
+    fn dropping_the_server_releases_every_port_immediately() {
+        // Check the primary discovery port while nothing of ours owns it, so
+        // the post-conditions below only apply when this machine let us take
+        // it in the first place.
+        let discovery_port = super::discovery::DISCOVERY_PORTS[0];
+        let discovery_was_free = udp_bindable(discovery_port);
+
+        let dir = tempdir().unwrap();
+        let connection = Connection::open(dir.path().join("server-ports.naivl")).unwrap();
+        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
+        let server = start(
+            Arc::new(Mutex::new(Some(store))),
+            NativeServerConfig {
+                port: Some(0),
+                password: None,
+                default_access: None,
+                item_rules: None,
+                // LAN on so discovery responders hold real UDP ports too.
+                lan_enabled: Some(true),
+            },
+        )
+        .unwrap();
+        let http_port = u16::try_from(server.info.port.unwrap()).unwrap();
+
+        // While the server lives, its ports cannot be rebound. Probe with
+        // the same wildcard address the server used: macOS lets a specific
+        // IP coexist with a wildcard listener under SO_REUSEADDR, but never
+        // two wildcards.
+        assert!(
+            TcpListener::bind((Ipv4Addr::UNSPECIFIED, http_port)).is_err(),
+            "the running server must own its HTTP port"
+        );
+        if discovery_was_free {
+            assert!(
+                !udp_bindable(discovery_port),
+                "our responder must own the primary discovery port"
+            );
+        }
+
+        // Drop WITHOUT calling stop(): exactly the leak path this test pins.
+        drop(server);
+
+        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, http_port))
+            .expect("HTTP port must be rebindable right after drop");
+        drop(listener);
+        if discovery_was_free {
+            assert!(
+                udp_bindable(discovery_port),
+                "discovery responder socket must be closed once the handle is dropped"
+            );
+        }
+    }
+
+    /// Binds and immediately releases a UDP port; tells whether THIS process
+    /// could own it at this moment.
+    fn udp_bindable(port: u16) -> bool {
+        UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok()
     }
 
     #[test]

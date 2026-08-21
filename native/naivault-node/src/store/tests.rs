@@ -175,7 +175,7 @@ fn insert_queue_test_images(store: &VaultStore, image_sizes: &[usize]) {
                 metadata_comment_json: &sample_metadata(),
                 image_type: "application/octet-stream",
                 image_bytes: &vec![index as u8 + 1; image_size],
-                thumbnail_bytes: &vec![0x80 + index as u8; 128],
+                thumbnail_bytes: &[0x80 + index as u8; 128],
                 created_at: Some(index as i64 + 1),
             })
             .expect("insert queue test image");

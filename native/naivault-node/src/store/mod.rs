@@ -6,7 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 use crate::crypto::{
-    VAULT_KEY_LEN, decrypt_with_key, derive_kek, encrypt_with_key, new_salt, new_vault_key,
+    SALT_LEN, VAULT_KEY_LEN, decrypt_with_key, derive_kek, encrypt_with_key, new_salt,
+    new_vault_key,
 };
 use crate::error::StoreError;
 use crate::metadata::{
@@ -165,7 +166,7 @@ pub struct TagRebuildBatch {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CompressionConfig {
-    pub algorithm: String,
+    pub algorithm: &'static str,
     pub original_vault_size: Option<i64>,
     pub original_payload_bytes: i64,
     pub stored_payload_bytes: i64,
@@ -205,6 +206,9 @@ fn unix_timestamp_now() -> i64 {
 }
 
 fn legacy_metadata_json(base_caption: &str, charas_caption: &str) -> Result<String, StoreError> {
+    // Legacy v1 rows may hold truncated or hand-edited JSON. Migration must not
+    // fail whole batches over one bad row, so unrecoverable payloads degrade to
+    // "no character captions" and tag rebuild can repair the index later.
     let charas = serde_json::from_str::<Vec<crate::metadata::CharaCaptionPayload>>(charas_caption)
         .unwrap_or_default()
         .into_iter()

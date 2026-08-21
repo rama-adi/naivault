@@ -69,23 +69,12 @@ impl VaultStore {
         let tx = self.conn.unchecked_transaction()?;
         for (id, metadata_json) in backfill {
             self.store_metadata_json(&id, &metadata_json)?;
-            let parsed: serde_json::Value = serde_json::from_str(&metadata_json)?;
-            let base_caption = parsed
-                .get("prompt")
-                .and_then(|value| value.as_str())
-                .unwrap_or_default();
-            self.index_v2_caption_tokens(&id, base_caption, "generic", None)?;
-            if let Some(charas) = parsed
-                .pointer("/v4_prompt/caption/char_captions")
-                .and_then(|value| value.as_array())
-            {
-                for (idx, chara) in charas.iter().enumerate() {
-                    let caption = chara
-                        .get("char_caption")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or_default();
-                    self.index_v2_caption_tokens(&id, caption, "chara", Some(idx as i64))?;
-                }
+            // The backfill JSON was built from the same extractors below, so
+            // parsing it into CommentMetadata reproduces the original captions.
+            let parsed: CommentMetadata = serde_json::from_str(&metadata_json)?;
+            self.index_v2_caption_tokens(&id, extract_base_caption(&parsed), "generic", None)?;
+            for (idx, chara) in extract_chara_payload(&parsed).iter().enumerate() {
+                self.index_v2_caption_tokens(&id, &chara.captions, "chara", Some(idx as i64))?;
             }
         }
         tx.commit()?;

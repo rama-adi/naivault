@@ -136,7 +136,7 @@ pub struct NativeServerInfo {
 impl From<CompressionConfig> for NativeCompressionConfig {
     fn from(config: CompressionConfig) -> Self {
         Self {
-            algorithm: config.algorithm,
+            algorithm: config.algorithm.to_string(),
             original_vault_size: config.original_vault_size,
             original_payload_bytes: config.original_payload_bytes,
             stored_payload_bytes: config.stored_payload_bytes,

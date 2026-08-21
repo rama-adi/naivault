@@ -56,14 +56,7 @@ impl NativeVaultStore {
             .lock()
             .map_err(|_| code_error("native_failure", "server mutex poisoned"))?;
         if let Some(existing) = server.as_ref() {
-            return Ok(NativeServerInfo {
-                running: true,
-                port: existing.info.port,
-                local_address: existing.info.local_address.clone(),
-                network_addresses: existing.info.network_addresses.clone(),
-                lan_enabled: existing.info.lan_enabled,
-                auth_required: existing.info.auth_required,
-            });
+            return Ok(NativeServerInfo::from(existing));
         }
         // Fail before binding if this N-API object was already closed.
         if self
@@ -75,14 +68,7 @@ impl NativeVaultStore {
             return Err(code_error("closed_session", "vault session is closed"));
         }
         let handle = server::start(self.inner.clone(), config).map_err(map_store_error)?;
-        let info = NativeServerInfo {
-            running: true,
-            port: handle.info.port,
-            local_address: handle.info.local_address.clone(),
-            network_addresses: handle.info.network_addresses.clone(),
-            lan_enabled: handle.info.lan_enabled,
-            auth_required: handle.info.auth_required,
-        };
+        let info = NativeServerInfo::from(&handle);
         *server = Some(handle);
         Ok(info)
     }
@@ -108,14 +94,7 @@ impl NativeVaultStore {
             .lock()
             .map_err(|_| code_error("native_failure", "server mutex poisoned"))?;
         Ok(match server.as_ref() {
-            Some(handle) => NativeServerInfo {
-                running: true,
-                port: handle.info.port,
-                local_address: handle.info.local_address.clone(),
-                network_addresses: handle.info.network_addresses.clone(),
-                lan_enabled: handle.info.lan_enabled,
-                auth_required: handle.info.auth_required,
-            },
+            Some(handle) => NativeServerInfo::from(handle),
             None => NativeServerInfo {
                 running: false,
                 port: None,
@@ -207,32 +186,7 @@ impl NativeVaultStore {
             }
             None => store.load_thumbnails(limit as usize, offset as usize),
         })?;
-
-        let mut items = Vec::with_capacity(page.items.len());
-        for item in page.items {
-            items.push(NativeThumbnail {
-                id: item.id,
-                thumbnail: Buffer::from(item.thumbnail),
-                created_at: item.created_at,
-                captions: item
-                    .captions
-                    .into_iter()
-                    .map(|caption| NativeCaption {
-                        id: caption.id,
-                        image_id: String::new(),
-                        text: caption.text,
-                        caption_type: caption.caption_type,
-                    })
-                    .collect(),
-                categories: item.categories.into_iter().map(native_category).collect(),
-            });
-        }
-
-        Ok(NativeThumbnailPage {
-            items,
-            total: page.total as u32,
-            next_offset: page.next_offset.map(|value| value as u32),
-        })
+        Ok(native_thumbnail_page(page))
     }
 
     #[napi]
@@ -245,23 +199,7 @@ impl NativeVaultStore {
         let page = self.with_store(|store| {
             store.load_thumbnail_summary(limit as usize, offset as usize, category_id.as_deref())
         })?;
-
-        let mut items = Vec::with_capacity(page.items.len());
-        for item in page.items {
-            items.push(NativeThumbnailSummary {
-                id: item.id,
-                created_at: item.created_at,
-                primary_caption: item.primary_caption,
-                search_text: item.search_text,
-                categories: item.categories.into_iter().map(native_category).collect(),
-            });
-        }
-
-        Ok(NativeThumbnailSummaryPage {
-            items,
-            total: page.total as u32,
-            next_offset: page.next_offset.map(|value| value as u32),
-        })
+        Ok(native_thumbnail_summary_page(page))
     }
 
     #[napi(js_name = "loadFilteredThumbnailSummaryPage")]
@@ -317,32 +255,7 @@ impl NativeVaultStore {
         let page = self.with_store(|store| {
             store.load_thumbnails_by_ids(&image_ids, limit as usize, offset as usize)
         })?;
-
-        let mut items = Vec::with_capacity(page.items.len());
-        for item in page.items {
-            items.push(NativeThumbnail {
-                id: item.id,
-                thumbnail: Buffer::from(item.thumbnail),
-                created_at: item.created_at,
-                captions: item
-                    .captions
-                    .into_iter()
-                    .map(|caption| NativeCaption {
-                        id: caption.id,
-                        image_id: String::new(),
-                        text: caption.text,
-                        caption_type: caption.caption_type,
-                    })
-                    .collect(),
-                categories: item.categories.into_iter().map(native_category).collect(),
-            });
-        }
-
-        Ok(NativeThumbnailPage {
-            items,
-            total: page.total as u32,
-            next_offset: page.next_offset.map(|value| value as u32),
-        })
+        Ok(native_thumbnail_page(page))
     }
 
     #[napi]
@@ -441,6 +354,35 @@ impl NativeVaultStore {
     pub fn assign_category(&self, image_id: String, category_id: String) -> Result<bool> {
         self.with_store(|store| store.assign_image_to_category(&image_id, &category_id))?;
         Ok(true)
+    }
+}
+
+fn native_thumbnail_page(page: ThumbnailPage) -> NativeThumbnailPage {
+    NativeThumbnailPage {
+        items: page.items.into_iter().map(native_thumbnail).collect(),
+        total: page.total as u32,
+        next_offset: page.next_offset.map(|value| value as u32),
+    }
+}
+
+// Page payloads never carry the parent image id; clients pair caption rows
+// with the id of the page item that contains them.
+fn native_page_caption(caption: CaptionRecord) -> NativeCaption {
+    NativeCaption {
+        id: caption.id,
+        image_id: String::new(),
+        text: caption.text,
+        caption_type: caption.caption_type,
+    }
+}
+
+fn native_thumbnail(item: ThumbnailRecord) -> NativeThumbnail {
+    NativeThumbnail {
+        id: item.id,
+        thumbnail: Buffer::from(item.thumbnail),
+        created_at: item.created_at,
+        captions: item.captions.into_iter().map(native_page_caption).collect(),
+        categories: item.categories.into_iter().map(native_category).collect(),
     }
 }
 

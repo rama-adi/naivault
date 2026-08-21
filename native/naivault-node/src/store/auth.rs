@@ -77,7 +77,7 @@ impl VaultStore {
             }
             LockMode::MasterPassword => {
                 let password = master_password.ok_or(StoreError::MissingPassword)?;
-                let salt = read_fixed_meta::<16>(&conn, "kdf_salt")?;
+                let salt = read_fixed_meta::<{ SALT_LEN }>(&conn, "kdf_salt")?;
                 let memory_cost_kib = read_u32_meta(&conn, "kdf_memory_cost_kib")?;
                 let time_cost = read_u32_meta(&conn, "kdf_time_cost")?;
                 let parallelism = read_u32_meta(&conn, "kdf_parallelism")?;

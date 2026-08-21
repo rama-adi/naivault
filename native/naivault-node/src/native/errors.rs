@@ -22,6 +22,7 @@ pub(crate) fn map_store_error(error: StoreError) -> Error {
         }
         StoreError::Crypto => code_error("wrong_password", "password was incorrect"),
         StoreError::InvalidMetadata(message) => code_error("invalid_vault", message),
+        StoreError::Internal(message) => code_error("native_failure", message),
         StoreError::Server(message) => code_error("native_failure", message),
         StoreError::Db(error) => code_error("native_failure", error.to_string()),
         StoreError::Serde(error) => code_error("native_failure", error.to_string()),

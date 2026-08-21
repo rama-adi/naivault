@@ -1,6 +1,13 @@
 use super::*;
 use rusqlite::types::Value;
 
+/// Builds a comma-separated `?,?,?` list for SQL `IN (...)` clauses.
+fn placeholders(count: usize) -> String {
+    std::iter::repeat_n("?", count)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 impl VaultStore {
     pub(super) fn count_images(&self) -> Result<i64, StoreError> {
         let count = self
@@ -44,11 +51,7 @@ impl VaultStore {
             let thumbnail_codec: i64 = row.get(3)?;
             Ok((id, thumbnail_encrypted, created_at, thumbnail_codec))
         })?;
-
-        let mut rows_out = Vec::with_capacity(limit);
-        for row in rows {
-            rows_out.push(row?);
-        }
+        let rows_out = rows.collect::<Result<Vec<_>, _>>()?;
 
         self.build_thumbnail_page(rows_out, total, offset)
     }
@@ -84,11 +87,7 @@ impl VaultStore {
             let thumbnail_codec: i64 = row.get(3)?;
             Ok((id, thumbnail_encrypted, created_at, thumbnail_codec))
         })?;
-
-        let mut rows_out = Vec::with_capacity(limit);
-        for row in rows {
-            rows_out.push(row?);
-        }
+        let rows_out = rows.collect::<Result<Vec<_>, _>>()?;
 
         self.build_thumbnail_page(rows_out, total, offset)
     }
@@ -145,10 +144,7 @@ impl VaultStore {
         let rows = stmt.query_map(params_from_iter(page_values.iter()), |row| {
             Ok((row.get(0)?, row.get(1)?))
         })?;
-        let mut rows_out = Vec::with_capacity(limit);
-        for row in rows {
-            rows_out.push(row?);
-        }
+        let rows_out = rows.collect::<Result<Vec<_>, _>>()?;
         self.build_thumbnail_summary_page(rows_out, total, offset)
     }
 
@@ -183,13 +179,11 @@ impl VaultStore {
                 if filter.category_ids.is_empty() {
                     clauses.push("0".to_string());
                 } else {
-                    let placeholders = std::iter::repeat_n("?", filter.category_ids.len())
-                        .collect::<Vec<_>>()
-                        .join(",");
+                    let marks = placeholders(filter.category_ids.len());
                     clauses.push(format!(
                         "EXISTS (
                             SELECT 1 FROM category_images ci
-                            WHERE ci.image_id = i.id AND ci.category_id IN ({placeholders})
+                            WHERE ci.image_id = i.id AND ci.category_id IN ({marks})
                         )"
                     ));
                     values.extend(filter.category_ids.iter().cloned().map(Value::Text));
@@ -199,14 +193,12 @@ impl VaultStore {
                 if filter.category_ids.is_empty() {
                     clauses.push("0".to_string());
                 } else {
-                    let placeholders = std::iter::repeat_n("?", filter.category_ids.len())
-                        .collect::<Vec<_>>()
-                        .join(",");
+                    let marks = placeholders(filter.category_ids.len());
                     clauses.push(format!(
                         "(
                             SELECT COUNT(DISTINCT ci.category_id)
                             FROM category_images ci
-                            WHERE ci.image_id = i.id AND ci.category_id IN ({placeholders})
+                            WHERE ci.image_id = i.id AND ci.category_id IN ({marks})
                         ) = ?"
                     ));
                     values.extend(filter.category_ids.iter().cloned().map(Value::Text));
@@ -279,11 +271,7 @@ impl VaultStore {
             let created_at: i64 = row.get(1)?;
             Ok((id, created_at))
         })?;
-
-        let mut rows_out = Vec::with_capacity(limit);
-        for row in rows {
-            rows_out.push(row?);
-        }
+        let rows_out = rows.collect::<Result<Vec<_>, _>>()?;
 
         self.build_thumbnail_summary_page(rows_out, total, offset)
     }
@@ -316,11 +304,7 @@ impl VaultStore {
             let created_at: i64 = row.get(1)?;
             Ok((id, created_at))
         })?;
-
-        let mut rows_out = Vec::with_capacity(limit);
-        for row in rows {
-            rows_out.push(row?);
-        }
+        let rows_out = rows.collect::<Result<Vec<_>, _>>()?;
 
         self.build_thumbnail_summary_page(rows_out, total, offset)
     }
@@ -349,7 +333,7 @@ impl VaultStore {
     }
 
     pub fn load_image_captions(&self, image_id: &str) -> Result<Vec<CaptionRecord>, StoreError> {
-        let mut map = self.load_captions_for_images(std::slice::from_ref(&image_id.to_string()))?;
+        let mut map = self.load_captions_for_images(&[image_id])?;
         Ok(map.remove(image_id).unwrap_or_default())
     }
 
@@ -372,13 +356,11 @@ impl VaultStore {
             return self.build_thumbnail_page(Vec::new(), total, offset);
         }
 
-        let placeholders = std::iter::repeat_n("?", page_ids.len())
-            .collect::<Vec<_>>()
-            .join(",");
+        let marks = placeholders(page_ids.len());
         let sql = format!(
             "SELECT id, thumbnail, created_at, thumbnail_codec
              FROM images
-             WHERE id IN ({placeholders})"
+             WHERE id IN ({marks})"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(
@@ -392,11 +374,11 @@ impl VaultStore {
             },
         )?;
 
-        let mut rows_by_id = HashMap::with_capacity(page_ids.len());
-        for row in rows {
-            let (id, thumbnail, created_at, thumbnail_codec) = row?;
-            rows_by_id.insert(id, (thumbnail, created_at, thumbnail_codec));
-        }
+        let mut rows_by_id = rows
+            .map(|row| {
+                row.map(|(id, thumbnail, created_at, codec)| (id, (thumbnail, created_at, codec)))
+            })
+            .collect::<Result<HashMap<_, _>, _>>()?;
 
         let rows_out = page_ids
             .into_iter()
@@ -493,15 +475,14 @@ impl VaultStore {
         }
         drop(stmt);
 
-        let mut image_ids_by_caption = HashMap::with_capacity(tags.len());
+        let mut image_ids_by_caption: HashMap<String, Vec<String>> =
+            HashMap::with_capacity(tags.len());
         for chunk in tags.chunks(IN_QUERY_CHUNK_SIZE) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
+            let marks = placeholders(chunk.len());
             let sql = format!(
                 "SELECT DISTINCT caption_id, image_id
                  FROM {image_captions_table}
-                 WHERE caption_id IN ({placeholders})
+                 WHERE caption_id IN ({marks})
                  ORDER BY caption_id ASC, image_id ASC"
             );
             let mut stmt = self.conn.prepare(&sql)?;
@@ -511,7 +492,7 @@ impl VaultStore {
                 let image_id: String = row.get(1)?;
                 image_ids_by_caption
                     .entry(caption_id)
-                    .or_insert_with(Vec::new)
+                    .or_default()
                     .push(image_id);
             }
         }
@@ -550,7 +531,7 @@ impl VaultStore {
     ) -> Result<ThumbnailPage, StoreError> {
         let image_ids = rows
             .iter()
-            .map(|(id, _, _, _)| id.clone())
+            .map(|(id, _, _, _)| id.as_str())
             .collect::<Vec<_>>();
         let mut captions_by_image = self.load_captions_for_images(&image_ids)?;
         let mut categories_by_image = self.load_categories_for_images(&image_ids)?;
@@ -588,7 +569,7 @@ impl VaultStore {
         total: usize,
         offset: usize,
     ) -> Result<ThumbnailSummaryPage, StoreError> {
-        let image_ids = rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        let image_ids = rows.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>();
         let mut captions_by_image = self.load_captions_for_images(&image_ids)?;
         let mut categories_by_image = self.load_categories_for_images(&image_ids)?;
 
@@ -601,22 +582,18 @@ impl VaultStore {
                 .find(|caption| caption.caption_type == "generic")
                 .or_else(|| captions.first())
                 .map(|caption| caption.text.clone());
+            // Clients match summaries with a case-insensitive substring search,
+            // so precompute one lowercase blob per row.
             let mut search_text = String::new();
-            for caption in &captions {
+            for text in captions
+                .iter()
+                .map(|caption| &caption.text)
+                .chain(categories.iter().map(|category| &category.title))
+            {
                 if !search_text.is_empty() {
                     search_text.push('\n');
                 }
-                for ch in caption.text.chars().flat_map(char::to_lowercase) {
-                    search_text.push(ch);
-                }
-            }
-            for category in &categories {
-                if !search_text.is_empty() {
-                    search_text.push('\n');
-                }
-                for ch in category.title.chars().flat_map(char::to_lowercase) {
-                    search_text.push(ch);
-                }
+                search_text.push_str(&text.to_lowercase());
             }
             items.push(ThumbnailSummaryRecord {
                 id,
@@ -642,7 +619,7 @@ impl VaultStore {
 
     pub(super) fn load_captions_for_images(
         &self,
-        image_ids: &[String],
+        image_ids: &[&str],
     ) -> Result<HashMap<String, Vec<CaptionRecord>>, StoreError> {
         let mut grouped: HashMap<String, Vec<CaptionRecord>> = HashMap::new();
         if image_ids.is_empty() {
@@ -652,29 +629,29 @@ impl VaultStore {
 
         let mut text_cache: HashMap<String, String> = HashMap::new();
         for chunk in image_ids.chunks(IN_QUERY_CHUNK_SIZE) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
+            let marks = placeholders(chunk.len());
             let sql = format!(
                 "SELECT DISTINCT ic.image_id, c.id, c.text, c.type, c.created_at
                  FROM {image_captions_table} ic
                  INNER JOIN {captions_table} c ON c.id = ic.caption_id
-                 WHERE ic.image_id IN ({placeholders})
+                 WHERE ic.image_id IN ({marks})
                  ORDER BY ic.image_id ASC, c.type ASC, c.created_at DESC, c.rowid DESC"
             );
             let mut stmt = self.conn.prepare(&sql)?;
-            let mut rows = stmt.query(params_from_iter(chunk.iter().map(|id| id.as_str())))?;
+            let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
             while let Some(row) = rows.next()? {
                 let image_id: String = row.get(0)?;
                 let caption_id: String = row.get(1)?;
                 let encrypted_text: Vec<u8> = row.get(2)?;
                 let caption_type: String = row.get(3)?;
                 let created_at: i64 = row.get(4)?;
-                let text = match text_cache.get(&caption_id) {
-                    Some(existing) => existing.clone(),
-                    None => {
+                // Caption texts repeat across images; decrypt each once and
+                // clone the cached plaintext per row.
+                let text = match text_cache.entry(caption_id.clone()) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
                         let decrypted = self.decrypt_string(&encrypted_text)?;
-                        text_cache.insert(caption_id.clone(), decrypted.clone());
+                        entry.insert(decrypted.clone());
                         decrypted
                     }
                 };
@@ -701,7 +678,7 @@ impl VaultStore {
 
     pub(super) fn load_categories_for_images(
         &self,
-        image_ids: &[String],
+        image_ids: &[&str],
     ) -> Result<HashMap<String, Vec<CategoryRecord>>, StoreError> {
         let mut grouped: HashMap<String, Vec<CategoryRecord>> = HashMap::new();
         if image_ids.is_empty() {
@@ -710,28 +687,28 @@ impl VaultStore {
 
         let mut title_cache: HashMap<String, String> = HashMap::new();
         for chunk in image_ids.chunks(IN_QUERY_CHUNK_SIZE) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
+            let marks = placeholders(chunk.len());
             let sql = format!(
                 "SELECT ci.image_id, cat.id, cat.title, cat.created_at
                  FROM category_images ci
                  INNER JOIN categories cat ON cat.id = ci.category_id
-                 WHERE ci.image_id IN ({placeholders})
+                 WHERE ci.image_id IN ({marks})
                  ORDER BY ci.image_id ASC, cat.created_at DESC, cat.rowid DESC"
             );
             let mut stmt = self.conn.prepare(&sql)?;
-            let mut rows = stmt.query(params_from_iter(chunk.iter().map(|id| id.as_str())))?;
+            let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
             while let Some(row) = rows.next()? {
                 let image_id: String = row.get(0)?;
                 let category_id: String = row.get(1)?;
                 let encrypted_title: Vec<u8> = row.get(2)?;
                 let created_at: i64 = row.get(3)?;
-                let title = match title_cache.get(&category_id) {
-                    Some(existing) => existing.clone(),
-                    None => {
+                // Category titles repeat across images; decrypt each once and
+                // clone the cached plaintext per row.
+                let title = match title_cache.entry(category_id.clone()) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
                         let decrypted = self.decrypt_string(&encrypted_title)?;
-                        title_cache.insert(category_id.clone(), decrypted.clone());
+                        entry.insert(decrypted.clone());
                         decrypted
                     }
                 };

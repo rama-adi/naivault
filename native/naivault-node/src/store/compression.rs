@@ -103,7 +103,7 @@ impl VaultStore {
     }
 
     pub fn compression_config(&self) -> Result<CompressionConfig, StoreError> {
-        let algorithm = self.configured_compression()?.as_str().to_string();
+        let algorithm = self.configured_compression()?.as_str();
         let original_vault_size = get_meta(&self.conn, ORIGINAL_VAULT_SIZE_KEY)?
             .map(|raw| {
                 let text = std::str::from_utf8(&raw)
@@ -147,14 +147,13 @@ impl VaultStore {
         )?;
         if target != CompressionAlgorithm::None
             && let Some(size) = original_vault_size.filter(|size| *size >= 0)
+            && get_meta(&self.conn, ORIGINAL_VAULT_SIZE_KEY)?.is_none()
         {
-            if get_meta(&self.conn, ORIGINAL_VAULT_SIZE_KEY)?.is_none() {
-                set_meta(
-                    &self.conn,
-                    ORIGINAL_VAULT_SIZE_KEY,
-                    size.to_string().as_bytes(),
-                )?;
-            }
+            set_meta(
+                &self.conn,
+                ORIGINAL_VAULT_SIZE_KEY,
+                size.to_string().as_bytes(),
+            )?;
         }
 
         let target_codec = target.codec();
@@ -278,7 +277,7 @@ impl VaultStore {
 }
 
 pub(super) fn compression_worker_count(available_workers: usize) -> usize {
-    available_workers.max(1).min(MAX_COMPRESSION_WORKERS)
+    available_workers.clamp(1, MAX_COMPRESSION_WORKERS)
 }
 
 pub(super) fn adaptive_worker_count(pool_workers: usize, largest_row_bytes: usize) -> usize {

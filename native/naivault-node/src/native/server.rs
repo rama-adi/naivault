@@ -22,6 +22,8 @@ use subtle::ConstantTimeEq;
 const PROTOCOL_VERSION: u8 = 1;
 const MAX_REQUEST_BYTES: usize = 128 * 1024 * 1024;
 
+type Response = (u16, &'static str, Vec<u8>);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)] // Reserved for the write route/ACL rollout after read-only v1.
 pub(crate) enum RemotePermission {
@@ -87,8 +89,7 @@ impl AccessPolicy {
         matches!(
             self.default_permission,
             RemotePermission::Read | RemotePermission::Write
-        )
-            && self.item_permissions.is_empty()
+        ) && self.item_permissions.is_empty()
     }
 }
 
@@ -116,6 +117,19 @@ impl ServerHandle {
     }
 }
 
+impl From<&ServerHandle> for NativeServerInfo {
+    fn from(handle: &ServerHandle) -> Self {
+        Self {
+            running: true,
+            port: handle.info.port,
+            local_address: handle.info.local_address.clone(),
+            network_addresses: handle.info.network_addresses.clone(),
+            lan_enabled: handle.info.lan_enabled,
+            auth_required: handle.info.auth_required,
+        }
+    }
+}
+
 struct ServerState {
     store: Arc<Mutex<Option<VaultStore>>>,
     password_hash: Option<[u8; 32]>,
@@ -127,7 +141,9 @@ pub(crate) fn start(
     store: Arc<Mutex<Option<VaultStore>>>,
     config: NativeServerConfig,
 ) -> std::result::Result<ServerHandle, StoreError> {
-    let port = config.port.unwrap_or(0).min(u16::MAX as u32) as u16;
+    let requested_port = config.port.unwrap_or(0);
+    let port = u16::try_from(requested_port)
+        .map_err(|_| StoreError::InvalidMetadata("server port out of range"))?;
     let lan_enabled = config.lan_enabled.unwrap_or(false);
     let bind_address = if lan_enabled {
         Ipv4Addr::UNSPECIFIED
@@ -314,7 +330,7 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Request> {
     })
 }
 
-fn route(request: Request, state: &ServerState) -> (u16, &'static str, Vec<u8>) {
+fn route(request: Request, state: &ServerState) -> Response {
     if request.method == "GET" && request.path == "/v1/info" {
         return json_response(json!({
             "protocolVersion": PROTOCOL_VERSION,
@@ -330,33 +346,67 @@ fn route(request: Request, state: &ServerState) -> (u16, &'static str, Vec<u8>) 
     }
 
     let result = match (request.method.as_str(), request.path.as_str()) {
-        ("POST", "/v1/images") => write_route(&request, state, |store| {
+        ("POST", "/v1/images") => write_route(state, |store| {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
-            struct InsertRequest { image_id: Option<String>, metadata_comment_json: String, image_type: String, image_base64: String, thumbnail_base64: String, created_at: Option<i64> }
-            let body: InsertRequest = serde_json::from_slice(&request.body).map_err(|_| StoreError::InvalidMetadata("insert request"))?;
-            let image = base64::engine::general_purpose::STANDARD.decode(body.image_base64).map_err(|_| StoreError::InvalidMetadata("image payload"))?;
-            let thumbnail = base64::engine::general_purpose::STANDARD.decode(body.thumbnail_base64).map_err(|_| StoreError::InvalidMetadata("thumbnail payload"))?;
-            let id = store.insert_image(ImageInput { id: body.image_id.as_deref(), metadata_comment_json: &body.metadata_comment_json, image_type: &body.image_type, image_bytes: &image, thumbnail_bytes: &thumbnail, created_at: body.created_at })?;
+            struct InsertRequest {
+                image_id: Option<String>,
+                metadata_comment_json: String,
+                image_type: String,
+                image_base64: String,
+                thumbnail_base64: String,
+                created_at: Option<i64>,
+            }
+            let body: InsertRequest = serde_json::from_slice(&request.body)
+                .map_err(|_| StoreError::InvalidMetadata("insert request"))?;
+            let image = base64::engine::general_purpose::STANDARD
+                .decode(body.image_base64)
+                .map_err(|_| StoreError::InvalidMetadata("image payload"))?;
+            let thumbnail = base64::engine::general_purpose::STANDARD
+                .decode(body.thumbnail_base64)
+                .map_err(|_| StoreError::InvalidMetadata("thumbnail payload"))?;
+            let id = store.insert_image(ImageInput {
+                id: body.image_id.as_deref(),
+                metadata_comment_json: &body.metadata_comment_json,
+                image_type: &body.image_type,
+                image_bytes: &image,
+                thumbnail_bytes: &thumbnail,
+                created_at: body.created_at,
+            })?;
             Ok(json_response(json!({"imageId": id})))
         }),
-        ("POST", "/v1/categories") => write_route(&request, state, |store| {
-            #[derive(Deserialize)] struct CategoryRequest { title: String }
-            let body: CategoryRequest = serde_json::from_slice(&request.body).map_err(|_| StoreError::InvalidMetadata("category request"))?;
-            Ok(json_response(json!({"categoryId": store.add_category(&body.title)?})))
+        ("POST", "/v1/categories") => write_route(state, |store| {
+            #[derive(Deserialize)]
+            struct CategoryRequest {
+                title: String,
+            }
+            let body: CategoryRequest = serde_json::from_slice(&request.body)
+                .map_err(|_| StoreError::InvalidMetadata("category request"))?;
+            Ok(json_response(
+                json!({"categoryId": store.add_category(&body.title)?}),
+            ))
         }),
-        ("DELETE", path) if path.starts_with("/v1/images/") => write_route(&request, state, |store| {
-            Ok(json_response(json!({"deleted": store.delete_image(path.trim_start_matches("/v1/images/"))?})))
+        ("DELETE", path) if path.starts_with("/v1/images/") => write_route(state, |store| {
+            Ok(json_response(
+                json!({"deleted": store.delete_image(path.trim_start_matches("/v1/images/"))?}),
+            ))
         }),
-        ("DELETE", path) if path.starts_with("/v1/categories/") => write_route(&request, state, |store| {
-            Ok(json_response(json!({"deleted": store.delete_category(path.trim_start_matches("/v1/categories/"))?})))
+        ("DELETE", path) if path.starts_with("/v1/categories/") => write_route(state, |store| {
+            Ok(json_response(
+                json!({"deleted": store.delete_category(path.trim_start_matches("/v1/categories/"))?}),
+            ))
         }),
-        ("POST", path) if path.starts_with("/v1/images/") && path.ends_with("/categories/") => write_route(&request, state, |store| {
-            let image_id = path.trim_start_matches("/v1/images/").trim_end_matches("/categories/");
-            let category_id = std::str::from_utf8(&request.body).map_err(|_| StoreError::InvalidMetadata("category id"))?;
-            store.assign_image_to_category(image_id, category_id)?;
-            Ok(json_response(json!({"assigned": true})))
-        }),
+        ("POST", path) if path.starts_with("/v1/images/") && path.ends_with("/categories/") => {
+            write_route(state, |store| {
+                let image_id = path
+                    .trim_start_matches("/v1/images/")
+                    .trim_end_matches("/categories/");
+                let category_id = std::str::from_utf8(&request.body)
+                    .map_err(|_| StoreError::InvalidMetadata("category id"))?;
+                store.assign_image_to_category(image_id, category_id)?;
+                Ok(json_response(json!({"assigned": true})))
+            })
+        }
         ("GET", "/v1/summaries") => with_store(state, |store| {
             let (limit, offset, category) = page_params(&request.query)?;
             let mut page = store.load_thumbnail_summary(limit, offset, category.as_deref())?;
@@ -433,15 +483,23 @@ fn route(request: Request, state: &ServerState) -> (u16, &'static str, Vec<u8>) 
     }
 }
 
-fn write_route<T>(_request: &Request, state: &ServerState, action: impl FnOnce(&VaultStore) -> std::result::Result<T, StoreError>) -> std::result::Result<T, StoreError> {
-    if !state.policy.permits_item("__vault_write__", RemotePermission::Write) { return Err(StoreError::InvalidMetadata("write access denied")); }
+/// Gates mutation routes behind the vault-level write permission, which no
+/// current configuration grants; the route set exists so the ACL rollout can
+/// enable writes without new protocol routes.
+fn write_route<T>(
+    state: &ServerState,
+    action: impl FnOnce(&VaultStore) -> std::result::Result<T, StoreError>,
+) -> std::result::Result<T, StoreError> {
+    if !state
+        .policy
+        .permits_item("__vault_write__", RemotePermission::Write)
+    {
+        return Err(StoreError::InvalidMetadata("write access denied"));
+    }
     with_store(state, action)
 }
 
-fn image_route(
-    path: &str,
-    state: &ServerState,
-) -> std::result::Result<(u16, &'static str, Vec<u8>), StoreError> {
+fn image_route(path: &str, state: &ServerState) -> std::result::Result<Response, StoreError> {
     let suffix = &path["/v1/images/".len()..];
     let (id, action) = suffix
         .rsplit_once('/')
@@ -472,14 +530,12 @@ fn with_store<T>(
     let guard = state
         .store
         .lock()
-        .map_err(|_| StoreError::InvalidMetadata("vault mutex poisoned"))?;
-    let store = guard
-        .as_ref()
-        .ok_or(StoreError::InvalidMetadata("vault closed"))?;
+        .map_err(|_| StoreError::Internal("vault mutex poisoned"))?;
+    let store = guard.as_ref().ok_or(StoreError::Internal("vault closed"))?;
     action(store)
 }
 
-fn authenticate(body: &[u8], state: &ServerState) -> (u16, &'static str, Vec<u8>) {
+fn authenticate(body: &[u8], state: &ServerState) -> Response {
     #[derive(Deserialize)]
     struct AuthRequest {
         password: Option<String>,
@@ -525,26 +581,27 @@ fn page_params(
     ))
 }
 
-fn cbor_response(
-    value: &impl serde::Serialize,
-) -> std::result::Result<(u16, &'static str, Vec<u8>), StoreError> {
+fn cbor_response(value: &impl serde::Serialize) -> std::result::Result<Response, StoreError> {
     serde_cbor::to_vec(value)
         .map(|bytes| (200, "application/cbor", bytes))
-        .map_err(|_| StoreError::InvalidMetadata("cbor encode"))
+        .map_err(|_| StoreError::Internal("cbor encode"))
 }
 
-fn json_response(value: impl serde::Serialize) -> (u16, &'static str, Vec<u8>) {
+fn json_response(value: impl serde::Serialize) -> Response {
     match serde_json::to_vec(&value) {
         Ok(bytes) => (200, "application/json", bytes),
         Err(_) => json_error(500, "server_error"),
     }
 }
 
-fn json_error(status: u16, code: &str) -> (u16, &'static str, Vec<u8>) {
+fn json_error(status: u16, code: &str) -> Response {
+    // Serialization of a plain map cannot fail; keep a static fallback so an
+    // allocation failure still yields a well-formed error body.
     (
         status,
         "application/json",
-        serde_json::to_vec(&json!({ "error": code })).unwrap_or_default(),
+        serde_json::to_vec(&json!({ "error": code }))
+            .unwrap_or_else(|_| br#"{"error":"server_error"}"#.to_vec()),
     )
 }
 
@@ -594,12 +651,13 @@ fn percent_decode(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
-                out.push(high * 16 + low);
-                index += 3;
-                continue;
-            }
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2]))
+        {
+            out.push(high * 16 + low);
+            index += 3;
+            continue;
         }
         out.push(if bytes[index] == b'+' {
             b' '
@@ -627,12 +685,11 @@ fn local_ipv4_addresses() -> Vec<IpAddr> {
     let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
         return Vec::new();
     };
-    if socket.connect((Ipv4Addr::new(192, 0, 2, 1), 80)).is_ok() {
-        if let Ok(SocketAddr::V4(address)) = socket.local_addr() {
-            if !address.ip().is_loopback() {
-                return vec![IpAddr::V4(*address.ip())];
-            }
-        }
+    if socket.connect((Ipv4Addr::new(192, 0, 2, 1), 80)).is_ok()
+        && let Ok(SocketAddr::V4(address)) = socket.local_addr()
+        && !address.ip().is_loopback()
+    {
+        return vec![IpAddr::V4(*address.ip())];
     }
     Vec::new()
 }

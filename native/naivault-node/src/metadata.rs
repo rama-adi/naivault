@@ -56,13 +56,13 @@ pub struct CharacterCaption {
     pub centers: Option<serde_json::Value>,
 }
 
-pub fn extract_base_caption(parsed: &CommentMetadata) -> String {
+pub fn extract_base_caption(parsed: &CommentMetadata) -> &str {
     parsed
         .prompt_structure
         .as_ref()
         .and_then(|p| p.caption.as_ref())
-        .and_then(|c| c.base_caption.clone())
-        .or(parsed.prompt.clone())
+        .and_then(|c| c.base_caption.as_deref())
+        .or(parsed.prompt.as_deref())
         .unwrap_or_default()
 }
 
@@ -99,13 +99,13 @@ pub fn extract_chara_payload(parsed: &CommentMetadata) -> Vec<CharaCaptionPayloa
         .unwrap_or_default()
 }
 
-pub fn extract_undesired_content(parsed: &CommentMetadata) -> String {
+pub fn extract_undesired_content(parsed: &CommentMetadata) -> &str {
     parsed
         .negative_prompt_structure
         .as_ref()
         .and_then(|p| p.caption.as_ref())
-        .and_then(|c| c.base_caption.clone())
-        .or(parsed.uc.clone())
+        .and_then(|c| c.base_caption.as_deref())
+        .or(parsed.uc.as_deref())
         .unwrap_or_default()
 }
 

@@ -8,7 +8,7 @@ use crate::store::KdfParams;
 
 pub const VAULT_KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
-const SALT_LEN: usize = 16;
+pub(crate) const SALT_LEN: usize = 16;
 
 pub fn new_vault_key() -> [u8; VAULT_KEY_LEN] {
     let mut vault_key = [0_u8; VAULT_KEY_LEN];

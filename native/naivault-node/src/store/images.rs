@@ -21,7 +21,7 @@ impl VaultStore {
         let char_payload_json = serde_json::to_string(&char_payload)?;
 
         let encrypted_base =
-            self.encrypt_string(if legacy_backcompat { &base_caption } else { "" })?;
+            self.encrypt_string(if legacy_backcompat { base_caption } else { "" })?;
         let encrypted_chara = self.encrypt_string(if legacy_backcompat {
             &char_payload_json
         } else {
@@ -54,54 +54,56 @@ impl VaultStore {
         )?;
         self.store_metadata_json(&image_id, input.metadata_comment_json)?;
 
-        for token in split_caption_tokens(&base_caption) {
-            self.insert_caption_link(&image_id, &token, "generic", None, false)?;
-            if legacy_backcompat {
-                self.insert_caption_link(&image_id, &token, "generic", None, true)?;
-            }
-        }
-
+        self.index_caption_links(&image_id, base_caption, "generic", None, legacy_backcompat)?;
         for (idx, row) in char_payload.iter().enumerate() {
-            for token in split_caption_tokens(&row.captions) {
-                self.insert_caption_link(&image_id, &token, "chara", Some(idx as i64), false)?;
-                if legacy_backcompat {
-                    self.insert_caption_link(&image_id, &token, "chara", Some(idx as i64), true)?;
-                }
-            }
+            self.index_caption_links(
+                &image_id,
+                &row.captions,
+                "chara",
+                Some(idx as i64),
+                legacy_backcompat,
+            )?;
         }
-
-        for token in split_caption_tokens(&undesired_content) {
-            self.insert_caption_link(&image_id, &token, "undesired", None, false)?;
-            if legacy_backcompat {
-                self.insert_caption_link(&image_id, &token, "undesired", None, true)?;
-            }
-        }
-
+        self.index_caption_links(
+            &image_id,
+            undesired_content,
+            "undesired",
+            None,
+            legacy_backcompat,
+        )?;
         for (idx, row) in char_payload.iter().enumerate() {
-            if let Some(undesired) = row.undesired_content.as_ref() {
-                for token in split_caption_tokens(undesired) {
-                    self.insert_caption_link(
-                        &image_id,
-                        &token,
-                        "chara_undesired",
-                        Some(idx as i64),
-                        false,
-                    )?;
-                    if legacy_backcompat {
-                        self.insert_caption_link(
-                            &image_id,
-                            &token,
-                            "chara_undesired",
-                            Some(idx as i64),
-                            true,
-                        )?;
-                    }
-                }
+            if let Some(undesired) = row.undesired_content.as_deref() {
+                self.index_caption_links(
+                    &image_id,
+                    undesired,
+                    "chara_undesired",
+                    Some(idx as i64),
+                    legacy_backcompat,
+                )?;
             }
         }
 
         tx.commit()?;
         Ok(image_id)
+    }
+
+    /// Indexes caption tokens into the v2 tag tables, and additionally into
+    /// the legacy v1 tables while the vault still serves a v1 back-compat target.
+    fn index_caption_links(
+        &self,
+        image_id: &str,
+        caption: &str,
+        caption_type: &str,
+        chara_idx: Option<i64>,
+        include_legacy: bool,
+    ) -> Result<(), StoreError> {
+        for token in split_caption_tokens(caption) {
+            self.insert_caption_link(image_id, &token, caption_type, chara_idx, false)?;
+            if include_legacy {
+                self.insert_caption_link(image_id, &token, caption_type, chara_idx, true)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn load_image_metadata_json(&self, image_id: &str) -> Result<Option<String>, StoreError> {

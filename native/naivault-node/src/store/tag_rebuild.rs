@@ -282,7 +282,7 @@ impl VaultStore {
 
         self.index_caption_tokens_into_tables(
             image_id,
-            &base_caption,
+            base_caption,
             "generic",
             None,
             captions_table,
@@ -290,7 +290,7 @@ impl VaultStore {
         )?;
         self.index_caption_tokens_into_tables(
             image_id,
-            &undesired_content,
+            undesired_content,
             "undesired",
             None,
             captions_table,

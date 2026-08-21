@@ -16,6 +16,8 @@ pub enum StoreError {
     PasswordNotExpected,
     #[error("invalid metadata: {0}")]
     InvalidMetadata(&'static str),
+    #[error("internal error: {0}")]
+    Internal(&'static str),
     #[error("server error: {0}")]
     Server(String),
 }

@@ -1,9 +1,9 @@
 //! UDP broadcast discovery for LAN vault servers.
 //!
 //! A vault server started with `lan_enabled: true` binds extra UDP sockets on
-//! the [`DISCOVERY_PORTS`] list (first free entry wins) and answers a fixed
-//! probe datagram with its HTTP port. Clients call `scanLanVaults` instead of
-//! typing an address by hand.
+//! every free port in the [`DISCOVERY_PORTS`] list and answers a fixed probe
+//! datagram with its HTTP port. Clients call `scanLanVaults` instead of typing
+//! an address by hand.
 //!
 //! The reply reveals only what a port scan of the already-open HTTP listener
 //! would reveal: that an authenticated naivault server listens at `ip:port`.
@@ -127,9 +127,42 @@ fn respond_loop(socket: UdpSocket, response: Vec<u8>, shutdown: Arc<AtomicBool>)
     }
 }
 
-/// Probes `target` and collects replies until `timeout` elapses.
+/// The addresses a scan should probe: loopback plus one directed broadcast
+/// address per local network interface, and finally the limited broadcast
+/// address as a last resort.
+///
+/// Probing only `255.255.255.255` is unreliable: Wi-Fi access points drop it
+/// routinely, macOS sends it out of exactly one interface, and it never
+/// reaches a server on the same machine. Directed subnet broadcasts
+/// (`192.168.1.255`-style) are delivered normally on home networks, and the
+/// loopback probe keeps same-machine discovery working.
+pub(crate) fn discovery_targets() -> Vec<Ipv4Addr> {
+    let mut targets = vec![Ipv4Addr::LOCALHOST];
+    if let Ok(interfaces) = if_addrs::get_if_addrs() {
+        for interface in interfaces {
+            let if_addrs::IfAddr::V4(v4) = interface.addr else {
+                continue;
+            };
+            if v4.ip.is_loopback() {
+                continue;
+            }
+            // getifaddrs reports the configured broadcast address; when an
+            // interface lacks one (point-to-point links), derive it from the
+            // netmask instead.
+            let broadcast = v4
+                .broadcast
+                .unwrap_or_else(|| Ipv4Addr::from(u32::from(v4.ip) | !u32::from(v4.netmask)));
+            targets.push(broadcast);
+        }
+    }
+    targets.push(Ipv4Addr::BROADCAST);
+    targets.dedup();
+    targets
+}
+
+/// Probes every `target` and collects replies until `timeout` elapses.
 pub(crate) fn scan(
-    target_ip: Ipv4Addr,
+    targets: &[Ipv4Addr],
     ports: &[u16],
     timeout: Duration,
 ) -> std::result::Result<Vec<DiscoveredVault>, StoreError> {
@@ -145,9 +178,13 @@ pub(crate) fn scan(
     while Instant::now() < deadline {
         if last_send.elapsed() >= PROBE_INTERVAL {
             // UDP and ARP both lose packets; re-probing over the window keeps
-            // a single dropped datagram from producing an empty result.
-            for port in ports {
-                let _ = socket.send_to(PROBE, (target_ip, *port));
+            // a single dropped datagram from producing an empty result. Every
+            // target gets the probe on every port; unroutable targets simply
+            // never answer.
+            for target in targets {
+                for port in ports {
+                    let _ = socket.send_to(PROBE, (*target, *port));
+                }
             }
             last_send = Instant::now();
         }
@@ -203,8 +240,9 @@ fn record_response(
 /// `timeoutMs` (default 2000) for replies. Only servers started with
 /// `lanEnabled: true` answer; each result carries every reachable base URL,
 /// plus whether the server requires `/v1/auth` before serving data. Probes go
-/// to every discovery port, so a vault whose primary port is occupied stays
-/// findable.
+/// to every discovery port on every local subnet broadcast address, so a vault
+/// whose primary port is occupied stays findable and multi-subnet hosts stay
+/// reachable.
 #[napi]
 pub fn scan_lan_vaults(timeout_ms: Option<u32>) -> Result<Vec<NativeVaultScanResult>> {
     let timeout = Duration::from_millis(u64::from(
@@ -212,7 +250,8 @@ pub fn scan_lan_vaults(timeout_ms: Option<u32>) -> Result<Vec<NativeVaultScanRes
             .unwrap_or(SCAN_DEFAULT_TIMEOUT_MS)
             .clamp(SCAN_MIN_TIMEOUT_MS, SCAN_MAX_TIMEOUT_MS),
     ));
-    scan(Ipv4Addr::BROADCAST, &DISCOVERY_PORTS, timeout)
+    let targets = discovery_targets();
+    scan(&targets, &DISCOVERY_PORTS, timeout)
         .map(|vaults| {
             vaults
                 .into_iter()
@@ -285,7 +324,7 @@ mod tests {
         let mut discovered = None;
         for _ in 0..25 {
             let hits = scan(
-                Ipv4Addr::LOCALHOST,
+                &[Ipv4Addr::LOCALHOST],
                 &[discovery_port],
                 Duration::from_millis(150),
             )
@@ -325,7 +364,7 @@ mod tests {
         let mut found = Vec::new();
         for _ in 0..25 {
             found = scan(
-                Ipv4Addr::LOCALHOST,
+                &[Ipv4Addr::LOCALHOST],
                 &[primary, backup],
                 Duration::from_millis(150),
             )
@@ -358,7 +397,7 @@ mod tests {
         let mut found = Vec::new();
         for _ in 0..25 {
             found = scan(
-                Ipv4Addr::LOCALHOST,
+                &[Ipv4Addr::LOCALHOST],
                 &[primary, backup],
                 Duration::from_millis(150),
             )
@@ -384,6 +423,56 @@ mod tests {
         shutdown.store(true, Ordering::Release);
         first.join().unwrap();
         second.join().unwrap();
+    }
+
+    #[test]
+    fn scan_fans_out_to_every_target_and_survives_dead_ones() {
+        // A responder reachable on loopback must still be found when the same
+        // scan also probes an address that goes nowhere: real scans mix
+        // reachable subnet broadcasts with unroutable interfaces, and one dead
+        // target must never poison the others.
+        let discovery_port = free_udp_port();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let join = spawn_responder_on(discovery_port, 48_311, false, "fan-out", shutdown.clone())
+            .expect("responder must bind");
+
+        let mut found = Vec::new();
+        for _ in 0..25 {
+            found = scan(
+                // 240.0.0.1 is reserved and unreachable in test environments.
+                &[Ipv4Addr::LOCALHOST, Ipv4Addr::new(240, 0, 0, 1)],
+                &[discovery_port],
+                Duration::from_millis(150),
+            )
+            .expect("scan must not fail");
+            if !found.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].instance_id, "fan-out");
+
+        shutdown.store(true, Ordering::Release);
+        join.join().unwrap();
+    }
+
+    #[test]
+    fn discovery_targets_start_and_end_with_the_reliable_defaults() {
+        let targets = discovery_targets();
+        assert_eq!(
+            targets.first(),
+            Some(&Ipv4Addr::LOCALHOST),
+            "same-machine servers must stay discoverable"
+        );
+        assert_eq!(
+            targets.last(),
+            Some(&Ipv4Addr::BROADCAST),
+            "limited broadcast stays the last-resort probe"
+        );
+        let mut sorted = targets.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(targets.len(), sorted.len(), "targets must be unique");
     }
 
     fn free_udp_port() -> u16 {

@@ -1,0 +1,6 @@
+allowBuilds:
+  cbor-extract: false
+  electron: true
+  electron-winstaller: false
+  esbuild: true
+  msw: false

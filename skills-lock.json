@@ -7,6 +7,12 @@
       "skillPath": "skills/install-anti-slop/SKILL.md",
       "computedHash": "b903a7ac2c823d473a4b0046834fccbab0bc75ee4fda8be4f81efa895d475b01"
     },
+    "rust-best-practices": {
+      "source": "apollographql/skills",
+      "sourceType": "github",
+      "skillPath": "skills/rust-best-practices/SKILL.md",
+      "computedHash": "0ac6606adb27e64a31bdc8c1ed34e446ae0c14bff1c7648867c46e106adc048f"
+    },
     "shadcn": {
       "source": "shadcn/ui",
       "sourceType": "github",

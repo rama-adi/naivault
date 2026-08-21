@@ -6,6 +6,8 @@ export const naivaultErrorMessages = {
   wrong_password: 'That password is incorrect. Check it and try again.',
   missing_file: 'The vault file no longer exists at that location.',
   invalid_vault: 'That is not a valid NaiVault vault. Check the file path or server address.',
+  unreachable_host:
+    'No vault server answered at that address. Check the IP and port, make sure the host vault is open to LAN, and confirm both devices are on the same network.',
   invalid_import: 'This image cannot be imported. Use a PNG file with NovelAI metadata.',
   missing_metadata: 'This PNG has no NovelAI metadata to import.',
   access_denied:

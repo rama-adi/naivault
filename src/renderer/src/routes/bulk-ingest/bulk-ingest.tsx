@@ -231,6 +231,7 @@ export function BulkIngestPage(): React.JSX.Element {
             )
           }
         } catch (error) {
+          // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
           // Name the failing file so users can fix or drop just that row.
           throw new Error(`${row.relativePath}: ${errorMessage(error as CaughtError)}`)
         }

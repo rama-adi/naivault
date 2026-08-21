@@ -334,9 +334,14 @@ export class RemoteVaultBackend implements VaultBackend {
     try {
       response = await fetch(new URL(path, `${this.endpoint}/`), { ...init, headers })
     } catch (error) {
-      // fetch rejections are always Error instances; the fallback keeps the
-      // shared NaiVaultErrorCause contract total.
-      throw createNaiVaultError('native_failure', error instanceof Error ? error : String(error))
+      // A rejected fetch means the address never answered at all (refused,
+      // unreachable, timeout) — a different problem from the server saying
+      // no, so it gets its own code with instructions instead of the generic
+      // engine-failure message. The errno lands in `cause` for diagnostics.
+      // SAFETY: fetch always rejects with an Error instance (WHATWG fetch);
+      // anything else is stringified so diagnostics stay lossless.
+      const rejection = error instanceof Error ? error : new Error(String(error))
+      throw createNaiVaultError('unreachable_host', unreachableCause(this.endpoint, rejection))
     }
     if (response.ok) return response
     if (response.status === 401) throw createNaiVaultError('wrong_password')
@@ -360,6 +365,16 @@ export function normalizeRemoteEndpoint(host: string): string {
   url.search = ''
   url.hash = ''
   return url.toString().replace(/\/$/, '')
+}
+
+/**
+ * Diagnostic context for a fetch that never got an HTTP answer: the endpoint
+ * plus the OS errno when available, e.g. `http://192.168.1.10:47474: ECONNREFUSED`.
+ */
+function unreachableCause(endpoint: string, error: Error): string {
+  // Node's undici wraps the errno as `cause.code` on socket-level failures.
+  const errno = error.cause instanceof Object && 'code' in error.cause ? String(error.cause.code) : undefined
+  return [endpoint, errno].filter(Boolean).join(': ')
 }
 
 function mapCategory(row: RemoteCategory): Category {

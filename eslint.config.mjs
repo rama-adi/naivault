@@ -13,6 +13,7 @@ export default defineConfig(
       '**/out',
       '**/.goalbuddy-board/**',
       '.agents/skills/**/assets/**',
+      '.agents/**',
       'tools/oxlint/anti-slop/**'
     ]
   },

@@ -4,3 +4,11 @@ allowBuilds:
   electron-winstaller: false
   esbuild: true
   msw: false
+
+# Supply-chain hardening (see react-doctor require-pnpm-hardening).
+# 48h window: long enough to let bad publishes surface, short enough to admit
+# the pinned oxlint/@oxlint/plugins 1.79.0 toolchain this repo's plugin requires.
+# `trustPolicy: no-downgrade` was evaluated and rejected: it fails the existing
+# lockfile on provenance-era transitive deps (semver 5/6, undici-types), which
+# would break every fresh install for no real-world gain here.
+minimumReleaseAge: 2880

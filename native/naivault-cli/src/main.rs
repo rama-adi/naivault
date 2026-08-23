@@ -1,0 +1,103 @@
+//! `naivault-headless` — serve a `.naivl` vault over the embedded HTTP
+//! protocol without the desktop app.
+//!
+//! The binary opens the vault with the same Rust store the Electron app uses,
+//! starts the LAN/loopback server, and then renders a live dashboard (or plain
+//! logs with `--no-tui`) until interrupted. Unlocking stays client-side:
+//! remote clients authenticate against this server, and a password is only
+//! needed here when the vault file itself is password protected.
+
+mod args;
+mod logging;
+mod prompt;
+mod tui;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use naivault_core as core;
+
+fn main() {
+    let options = match args::parse() {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(error) = run(options) {
+        eprintln!("error: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run(options: args::Options) -> Result<(), String> {
+    let vault_path = expand_home(&options.vault_path);
+    if !vault_path.exists() {
+        return Err(format!(
+            "no vault file at {}",
+            vault_path.display()
+        ));
+    }
+
+    let store = open_vault(&vault_path, options.password.as_deref())?;
+    let shared = Arc::new(Mutex::new(Some(store)));
+
+    let (event_sender, event_receiver) = core::server::ServerEventSender::new();
+    let config = core::server::ServerConfig {
+        port: options.port,
+        password: options.server_password.clone(),
+        default_access: Some(options.acl.as_str().to_string()),
+        item_rules: Vec::new(),
+        lan_enabled: !options.loopback,
+        events: Some(event_sender),
+    };
+    let server = core::server::start(shared.clone(), config)
+        .map_err(|error| format!("cannot start server: {error}"))?;
+    let info = core::server::ServerInfo::from(&server);
+
+    // The store must stay open for the process lifetime; keep the handle
+    // alive so dropping never closes the vault out from under live requests.
+    std::mem::forget(shared);
+
+    if options.no_tui || !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        logging::serve(&info, &options, event_receiver)
+    } else {
+        tui::serve(&info, &options, event_receiver)
+    }
+
+    // Dropping the handle joins every server thread and frees the ports.
+    drop(server);
+    println!("Vault closed; ports released.");
+    Ok(())
+}
+
+/// Open the vault without a password first so open-mode vaults need nothing;
+/// only when the file itself demands one does the caller see an error.
+fn open_vault(vault_path: &Path, password: Option<&str>) -> Result<core::VaultStore, String> {
+    let connect = |password: Option<&str>| -> Result<core::VaultStore, core::StoreError> {
+        let conn = rusqlite::Connection::open(vault_path)?;
+        core::configure_connection(&conn)?;
+        core::VaultStore::unlock(conn, password)
+    };
+
+    match connect(password) {
+        Ok(store) => Ok(store),
+        Err(core::StoreError::MissingPassword) => Err(
+            "this vault is password protected; pass --password (or run interactively) to unlock it on this machine"
+                .to_string(),
+        ),
+        Err(core::StoreError::UnexpectedPassword | core::StoreError::PasswordNotExpected) => Err(
+            "this vault has no password; drop --password and retry".to_string(),
+        ),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn expand_home(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    PathBuf::from(path)
+}

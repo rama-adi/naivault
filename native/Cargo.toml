@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["naivault-core", "naivault-node"]
+members = ["naivault-core", "naivault-node", "naivault-cli"]
 
 [workspace.package]
 version = "0.1.0"

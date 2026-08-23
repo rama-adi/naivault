@@ -1,0 +1,215 @@
+//! Ratatui dashboard for the headless server: connection details, a live
+//! request feed, and running counters. `q` quits cleanly and releases ports.
+
+use std::io::{Stdout, stdout};
+use std::time::Duration;
+
+use crossterm::event::{Event, KeyCode, KeyEventKind};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use ratatui::{
+    Frame, Terminal,
+    backend::CrosstermBackend,
+    layout::{Constraint, Direction, Layout},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, List, ListItem, Paragraph},
+};
+
+use naivault_core as core;
+
+use crate::args::Options;
+
+const FEED_CAPACITY: usize = 200;
+const TICK_MS: u64 = 100;
+
+struct FeedState {
+    lines: Vec<String>,
+    requests: u64,
+    auths: u64,
+    bytes: u64,
+}
+
+impl FeedState {
+    fn new() -> Self {
+        Self {
+            lines: Vec::with_capacity(FEED_CAPACITY),
+            requests: 0,
+            auths: 0,
+            bytes: 0,
+        }
+    }
+
+    fn push(&mut self, line: String) {
+        if self.lines.len() >= FEED_CAPACITY {
+            self.lines.remove(0);
+        }
+        self.lines.push(line);
+    }
+
+    fn observe(&mut self, event: &core::server::ServerEvent) {
+        match event {
+            core::server::ServerEvent::Authenticated { client } => {
+                self.auths += 1;
+                self.push(format!("auth   client={client}"));
+            }
+            core::server::ServerEvent::Request {
+                method,
+                path,
+                status,
+                bytes,
+                client,
+            } => {
+                self.requests += 1;
+                self.bytes += bytes;
+                self.push(format!(
+                    "http   {method:>4} {path} -> {status} ({bytes} B) client={client}"
+                ));
+            }
+        }
+    }
+}
+
+pub fn serve(
+    info: &core::server::ServerInfo,
+    options: &Options,
+    events: core::server::ServerEventReceiver,
+) {
+    let mut terminal = match setup_terminal() {
+        Ok(terminal) => terminal,
+        // A terminal that cannot enter raw mode (redirected output races,
+        // restricted TTYs) still deserves a working server.
+        Err(_) => return crate::logging::serve(info, options, events),
+    };
+
+    let mut feed = FeedState::new();
+    let header = header_lines(info, options);
+
+    loop {
+        // Drain everything that arrived during the last tick, then redraw.
+        let mut received = false;
+        while let Some(event) = events.recv_timeout(Duration::from_millis(0)) {
+            feed.observe(&event);
+            received = true;
+        }
+        if crossterm::event::poll(Duration::from_millis(TICK_MS)).unwrap_or(false)
+            && let Ok(Event::Key(key)) = crossterm::event::read()
+                && key.kind == KeyEventKind::Press && matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
+                {
+                    break;
+                }
+        if received || feed.lines.is_empty() {
+            let _ = terminal.draw(|frame| draw(frame, &header, &feed));
+        }
+    }
+
+    restore_terminal(&mut terminal).ok();
+}
+
+fn setup_terminal() -> std::io::Result<Terminal<CrosstermBackend<Stdout>>> {
+    enable_raw_mode()?;
+    let mut stdout = stdout();
+    crossterm::execute!(stdout, EnterAlternateScreen)?;
+    Terminal::new(CrosstermBackend::new(stdout))
+}
+
+fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> std::io::Result<()> {
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    Ok(())
+}
+
+fn header_lines(info: &core::server::ServerInfo, options: &Options) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        detail("vault", &options.vault_path),
+        detail("access", options.acl.as_str()),
+    ];
+    if let Some(port) = info.port {
+        lines.push(detail("port", &port.to_string()));
+    }
+    if let Some(local) = &info.local_address {
+        lines.push(detail("local", local));
+    }
+    for address in &info.network_addresses {
+        lines.push(detail("network", address));
+    }
+    lines.push(Line::from(vec![
+        Span::styled("auth     ", label_style()),
+        Span::raw(
+            if info.auth_required {
+                "required — clients must send the vault password"
+            } else {
+                "not required"
+            }
+            .to_string(),
+        ),
+    ]));
+    lines
+}
+
+fn detail(key: &str, value: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{key:<8} "), label_style()),
+        Span::raw(value.to_string()),
+    ])
+}
+
+fn label_style() -> Style {
+    Style::default().fg(Color::Cyan)
+}
+
+fn draw(frame: &mut Frame, header: &[Line<'static>], feed: &FeedState) {
+    let [header_area, counters_area, feed_area, hint_area] = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(u16::try_from(header.len()).unwrap_or(6).saturating_add(2)),
+            Constraint::Length(3),
+            Constraint::Min(5),
+            Constraint::Length(1),
+        ])
+        .horizontal_margin(1)
+        .areas(frame.area());
+
+    frame.render_widget(
+        Paragraph::new(header.to_vec())
+            .block(Block::default().borders(Borders::ALL).title(" naivault-headless ")),
+        header_area,
+    );
+
+    let counters = Line::from(vec![
+        Span::styled(" requests ", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(feed.requests.to_string()),
+        Span::raw("   "),
+        Span::styled("auths ", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(feed.auths.to_string()),
+        Span::raw("   "),
+        Span::styled("bytes ", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(feed.bytes.to_string()),
+    ]);
+    frame.render_widget(
+        Paragraph::new(counters).block(Block::default().borders(Borders::ALL)),
+        counters_area,
+    );
+
+    let items: Vec<ListItem> = feed
+        .lines
+        .iter()
+        .map(|line| ListItem::new(Line::from(line.as_str())))
+        .collect();
+    frame.render_widget(
+        List::new(items)
+            .block(Block::default().borders(Borders::ALL).title(" activity ")),
+        feed_area,
+    );
+
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            "q: stop server",
+            Style::default().fg(Color::DarkGray),
+        ))
+        .alignment(ratatui::layout::Alignment::Right),
+        hint_area,
+    );
+}

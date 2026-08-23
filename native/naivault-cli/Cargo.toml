@@ -1,0 +1,31 @@
+[package]
+name = "naivault-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "naivault-headless"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+clap = { version = "4", features = ["derive"] }
+crossbeam-channel = "0.5"
+crossterm = "0.29"
+naivault-core.workspace = true
+ratatui = "0.29"
+rusqlite.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+perf = "warn"

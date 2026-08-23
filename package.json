@@ -13,6 +13,8 @@
     "typecheck:web": "tsc --noEmit -p tsconfig.web.json --composite false",
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
     "native:build": "napi build --manifest-path native/naivault-node/Cargo.toml --platform --release",
+    "native:test": "cargo test --manifest-path native/Cargo.toml",
+    "dist:native": "cargo build --release --manifest-path native/Cargo.toml -p naivault-cli && mkdir -p dist && cp native/target/release/naivault-headless dist/",
     "test:main-preload": "npm run native:build && vitest run tests/main tests/preload",
     "test:smoke": "vitest run tests/smoke",
     "test:performance": "vitest run tests/performance",

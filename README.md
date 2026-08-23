@@ -1,6 +1,9 @@
 # naivault
 
-An Electron application with React and TypeScript
+An Electron application with React and TypeScript. Ships as two products:
+
+- **Desktop app** — Electron + React UI over a Rust vault engine.
+- **Headless server** (`naivault-headless`) — serve a `.naivl` vault over LAN from a terminal, no Electron required.
 
 ## Recommended IDE Setup
 
@@ -32,3 +35,41 @@ $ pnpm build:mac
 # For Linux
 $ pnpm build:linux
 ```
+
+## Headless Server CLI
+
+`naivault-headless` opens a vault with the same Rust engine as the desktop app and serves it over the embedded HTTP protocol, with a live TUI dashboard (or plain logs with `--no-tui`). Remote clients connect with the desktop app's "Connect to remote vault" — unlocking stays client-side; this process only needs a password when the vault file itself is password protected.
+
+```bash
+# Build the CLI into dist/
+$ pnpm dist:native
+
+# Interactive: asks for vault path, client access level, and port
+$ ./dist/naivault-headless
+
+# Fully scripted
+$ ./dist/naivault-headless ~/vaults/main.naivl --acl read --port auto --no-tui
+```
+
+Options:
+
+| Flag | Meaning |
+| --- | --- |
+| `[PATH]` | Path to the `.naivl` vault file (asked for if omitted) |
+| `--acl <none\|read\|write>` | Default access granted to connected clients (default `read`, asked for if omitted) |
+| `--port <auto\|NUMBER>` | Fixed port or OS-picked free port (default `auto`, asked for if omitted) |
+| `--password <PW>` | Master password, only needed for password-protected vault files |
+| `--loopback` | Bind 127.0.0.1 only; disables LAN discovery |
+| `--no-tui` | Plain log output instead of the dashboard |
+
+In the TUI, press `q` to stop serving and release the ports. SIGTERM works the same way.
+
+## Rust Workspace
+
+The native code is a Cargo workspace under `native/`:
+
+- `naivault-core` — encrypted SQLite store, thumbnails, HTTP server, LAN discovery (no Node/Electron dependencies)
+- `naivault-node` — N-API wrapper consumed by Electron via `pnpm native:build`
+- `naivault-cli` — the `naivault-headless` binary
+
+Run Rust tests with `pnpm native:test`.

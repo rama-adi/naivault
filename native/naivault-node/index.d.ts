@@ -82,15 +82,9 @@ export interface NativeMigrationBatch {
 
 export interface NativeServerAccessRule {
   imageId: string
-  /** `none` or `read`. */
   access: string
 }
 
-/**
- * The host passes the active vault password so every client must independently
- * authenticate before receiving a short-lived bearer token. The server keeps
- * only a hash for its lifetime.
- */
 export interface NativeServerConfig {
   /** `0` (or omitted) asks the OS for an available port. */
   port?: number
@@ -185,7 +179,8 @@ export interface NativeVaultScanResult {
  * `timeoutMs` (default 2000) for replies. Only servers started with
  * `lanEnabled: true` answer; each result carries every reachable base URL,
  * plus whether the server requires `/v1/auth` before serving data. Probes go
- * to every discovery port, so a vault whose primary port is occupied stays
- * findable.
+ * to every discovery port on every local subnet broadcast address, so a vault
+ * whose primary port is occupied stays findable and multi-subnet hosts stay
+ * reachable.
  */
 export declare function scanLanVaults(timeoutMs?: number | undefined | null): Array<NativeVaultScanResult>

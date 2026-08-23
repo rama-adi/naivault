@@ -1,11 +1,15 @@
-//! Small, dependency-light HTTP server for the unlocked native vault.
+//! Small, dependency-light HTTP server for the unlocked vault store.
 //!
 //! It deliberately owns no SQLite connection: every request borrows the same
-//! `VaultStore` mutex used by N-API.  This keeps the vault key and SQLite
-//! lifecycle in one place and makes `NativeVaultStore::close` authoritative.
+//! `VaultStore` mutex as the embedder. This keeps the vault key and SQLite
+//! lifecycle in one place and makes closing the store authoritative.
 
-use super::*;
+use crate::discovery::spawn_responder;
+use crate::error::StoreError;
+use crate::metadata::ImageInput;
+use crate::store::{CategoryRecord, VaultStore};
 use base64::Engine;
+use crossbeam_channel as channel;
 use rand::RngCore;
 use serde::Deserialize;
 use serde_json::json;
@@ -19,7 +23,92 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 
-pub(crate) const PROTOCOL_VERSION: u8 = 1;
+#[derive(Debug, Clone, Default)]
+pub struct ServerConfig {
+    /// `None` (or `Some(0)`) asks the OS for an available port.
+    pub port: Option<u16>,
+    /// When set, clients must POST this password to `/v1/auth` before any
+    /// data route answers.
+    pub password: Option<String>,
+    /// Default access for items without a specific rule: `none`, `read`, or
+    /// `write`. Defaults to read.
+    pub default_access: Option<String>,
+    pub item_rules: Vec<ServerAccessRule>,
+    /// Bind only to loopback unless the host explicitly opens the vault to
+    /// the LAN; also controls discovery responders.
+    pub lan_enabled: bool,
+    /// When set, auths and served requests are reported here for dashboards.
+    pub events: Option<ServerEventSender>,
+}
+
+/// Host-side handle for observing live server activity. The TUI clones this;
+/// the server side only ever does non-blocking sends.
+#[derive(Clone)]
+pub struct ServerEventSender {
+    sender: channel::Sender<ServerEvent>,
+}
+
+impl std::fmt::Debug for ServerEventSender {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ServerEventSender")
+    }
+}
+
+impl ServerEventSender {
+    pub fn new() -> (Self, ServerEventReceiver) {
+        // A small bound keeps memory flat if a consumer stalls; overflowed
+        // events are dropped rather than slowing down request handling.
+        let (sender, receiver) = channel::bounded(256);
+        (Self { sender }, ServerEventReceiver::new(receiver))
+    }
+
+    pub(crate) fn send(&self, event: ServerEvent) {
+        let _ = self.sender.try_send(event);
+    }
+}
+
+/// Receives live server events (auths and served requests). If the consumer
+/// stalls, the sender drops events rather than blocking request handling.
+pub struct ServerEventReceiver {
+    receiver: channel::Receiver<ServerEvent>,
+}
+
+impl ServerEventReceiver {
+    pub(crate) fn new(receiver: channel::Receiver<ServerEvent>) -> Self {
+        Self { receiver }
+    }
+
+    /// Next event, or `None` once every sender is gone (server shut down).
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<ServerEvent> {
+        self.receiver.recv_timeout(timeout).ok()
+    }
+}
+
+fn emit(state: &ServerState, event: ServerEvent) {
+    if let Some(events) = &state.events {
+        events.send(event);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerAccessRule {
+    pub image_id: String,
+    pub access: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerInfo {
+    pub running: bool,
+    pub port: Option<u16>,
+    pub local_address: Option<String>,
+    pub network_addresses: Vec<String>,
+    pub lan_enabled: bool,
+    pub auth_required: bool,
+}
+
+/// Wire protocol version shared with the UDP discovery payloads.
+pub const PROTOCOL_VERSION: u8 = 1;
+
 const MAX_REQUEST_BYTES: usize = 128 * 1024 * 1024;
 
 type Response = (u16, &'static str, Vec<u8>);
@@ -51,11 +140,11 @@ impl Default for AccessPolicy {
 }
 
 impl AccessPolicy {
-    fn from_config(config: &NativeServerConfig) -> std::result::Result<Self, StoreError> {
+    fn from_config(config: &ServerConfig) -> std::result::Result<Self, StoreError> {
         let default_permission =
             parse_permission(config.default_access.as_deref().unwrap_or("read"))?;
         let mut item_permissions = HashMap::new();
-        for rule in config.item_rules.as_deref().unwrap_or_default() {
+        for rule in &config.item_rules {
             if rule.image_id.is_empty() {
                 return Err(StoreError::InvalidMetadata(
                     "empty server access rule image id",
@@ -102,12 +191,12 @@ fn parse_permission(value: &str) -> std::result::Result<RemotePermission, StoreE
     }
 }
 
-pub(crate) struct ServerHandle {
+pub struct ServerHandle {
     shutdown: Arc<AtomicBool>,
     /// The HTTP accept loop, plus the discovery responder when the server is
     /// LAN-visible. All threads observe the same shutdown flag.
     joins: Vec<JoinHandle<()>>,
-    pub(crate) info: NativeServerInfo,
+    pub(crate) info: ServerInfo,
 }
 
 impl ServerHandle {
@@ -115,7 +204,7 @@ impl ServerHandle {
     /// release lives in [`Drop`], so this consuming method exists purely as
     /// an explicit call-site marker: passing the handle here always frees
     /// the ports before returning.
-    pub(crate) fn stop(self) {}
+    pub fn stop(self) {}
 }
 
 impl Drop for ServerHandle {
@@ -132,7 +221,7 @@ impl Drop for ServerHandle {
     }
 }
 
-impl From<&ServerHandle> for NativeServerInfo {
+impl From<&ServerHandle> for ServerInfo {
     fn from(handle: &ServerHandle) -> Self {
         Self {
             running: true,
@@ -145,21 +234,39 @@ impl From<&ServerHandle> for NativeServerInfo {
     }
 }
 
+/// Events a running server emits for hosts that want live status (the CLI
+/// dashboard). Nothing subscribes by default; the channel simply fills to its
+/// bound and drops events, so the request hot path never blocks.
+#[derive(Debug, Clone)]
+pub enum ServerEvent {
+    /// A client exchanged its password (or claimed the open-vault handshake)
+    /// and received a bearer token. `client` labels the socket, e.g.
+    /// `127.0.0.1:50123`.
+    Authenticated { client: String },
+    /// One served request: method, path, HTTP status, response bytes.
+    Request {
+        method: String,
+        path: String,
+        status: u16,
+        bytes: u64,
+        client: String,
+    },
+}
+
 struct ServerState {
     store: Arc<Mutex<Option<VaultStore>>>,
     password_hash: Option<[u8; 32]>,
     bearer_token: String,
     policy: AccessPolicy,
+    /// `None` when the host did not ask for events; sending then is a no-op.
+    events: Option<ServerEventSender>,
 }
 
-pub(crate) fn start(
+pub fn start(
     store: Arc<Mutex<Option<VaultStore>>>,
-    config: NativeServerConfig,
-) -> std::result::Result<ServerHandle, StoreError> {
-    let requested_port = config.port.unwrap_or(0);
-    let port = u16::try_from(requested_port)
-        .map_err(|_| StoreError::InvalidMetadata("server port out of range"))?;
-    let lan_enabled = config.lan_enabled.unwrap_or(false);
+    config: ServerConfig,
+) -> std::result::Result<ServerHandle, StoreError> {    let port = config.port.unwrap_or(0);
+    let lan_enabled = config.lan_enabled;
     let bind_address = if lan_enabled {
         Ipv4Addr::UNSPECIFIED
     } else {
@@ -188,6 +295,7 @@ pub(crate) fn start(
         password_hash,
         bearer_token,
         policy,
+        events: config.events,
     });
     let shutdown = Arc::new(AtomicBool::new(false));
     let loop_shutdown = shutdown.clone();
@@ -202,7 +310,7 @@ pub(crate) fn start(
     // stays discoverable on a backup port. Loopback servers never respond to
     // LAN probes, so they spawn no responder.
     if lan_enabled {
-        joins.extend(super::discovery::spawn_responder(
+        joins.extend(spawn_responder(
             bound_port,
             auth_required,
             shutdown.clone(),
@@ -221,9 +329,9 @@ pub(crate) fn start(
     Ok(ServerHandle {
         shutdown,
         joins,
-        info: NativeServerInfo {
+        info: ServerInfo {
             running: true,
-            port: Some(bound_port as u32),
+            port: Some(bound_port),
             local_address: Some(local_address),
             network_addresses,
             lan_enabled,
@@ -255,15 +363,41 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    let client = stream
+        .peer_addr()
+        .map(|address| address.to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
     let request = match read_request(&mut stream) {
         Ok(request) => request,
         Err(_) => {
-            let _ = write_response(&mut stream, 400, "text/plain", b"Bad Request");
+            let response = (400, "text/plain", b"Bad Request".to_vec());
+            emit(
+                &state,
+                ServerEvent::Request {
+                    method: String::new(),
+                    path: String::new(),
+                    status: 400,
+                    bytes: 0,
+                    client,
+                },
+            );
+            let _ = write_response(&mut stream, response.0, response.1, &response.2);
             return;
         }
     };
-    let response = route(request, &state);
-    let _ = write_response(&mut stream, response.0, response.1, &response.2);
+    let response = route(request, &state, &client);
+    let ((status, content_type, body), (method, path)) = (&response.0, &response.1);
+    emit(
+        &state,
+        ServerEvent::Request {
+            method: method.clone(),
+            path: path.clone(),
+            status: *status,
+            bytes: body.len() as u64,
+            client,
+        },
+    );
+    let _ = write_response(&mut stream, *status, content_type, body);
 }
 
 struct Request {
@@ -358,19 +492,27 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Request> {
     })
 }
 
-fn route(request: Request, state: &ServerState) -> Response {
+fn route(
+    request: Request,
+    state: &ServerState,
+    client: &str,
+) -> (Response, (String, String)) {
+    let describe = || (request.method.clone(), request.path.clone());
     if request.method == "GET" && request.path == "/v1/info" {
-        return json_response(json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "authRequired": state.password_hash.is_some(),
-            "mode": if state.policy.permits_item("__vault_write__", RemotePermission::Write) { "write" } else { "read-only" }
-        }));
+        return (
+            json_response(json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "authRequired": state.password_hash.is_some(),
+                "mode": if state.policy.permits_item("__vault_write__", RemotePermission::Write) { "write" } else { "read-only" }
+            })),
+            describe(),
+        );
     }
     if request.method == "POST" && request.path == "/v1/auth" {
-        return authenticate(&request.body, state);
+        return (authenticate(&request.body, state, client), describe());
     }
     if !is_authorized(&request, state) {
-        return json_error(401, "unauthorized");
+        return (json_error(401, "unauthorized"), describe());
     }
 
     let result = match (request.method.as_str(), request.path.as_str()) {
@@ -505,14 +647,15 @@ fn route(request: Request, state: &ServerState) -> Response {
         }
         _ => Ok(json_error(404, "not_found")),
     };
-    match result {
+    let response = match result {
         Ok(response) => response,
         // Client faults get distinct statuses so remote backends can show
         // actionable messages instead of a generic server error.
         Err(StoreError::WriteDenied) => json_error(403, "forbidden"),
         Err(StoreError::InvalidMetadata(_)) => json_error(400, "bad_request"),
         Err(_) => json_error(500, "server_error"),
-    }
+    };
+    (response, describe())
 }
 
 /// Gates mutation routes behind the vault-level write permission, which only
@@ -566,7 +709,7 @@ fn with_store<T>(
     action(store)
 }
 
-fn authenticate(body: &[u8], state: &ServerState) -> Response {
+fn authenticate(body: &[u8], state: &ServerState, client: &str) -> Response {
     #[derive(Deserialize)]
     struct AuthRequest {
         password: Option<String>,
@@ -582,6 +725,7 @@ fn authenticate(body: &[u8], state: &ServerState) -> Response {
         _ => false,
     };
     if allowed {
+        emit(state, ServerEvent::Authenticated { client: client.to_string() });
         json_response(json!({ "token": state.bearer_token }))
     } else {
         json_error(401, "unauthorized")
@@ -728,6 +872,9 @@ fn local_ipv4_addresses() -> Vec<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::discovery;
+    use crate::store::LockMode;
+    use rusqlite::Connection;
     use tempfile::tempdir;
 
     #[test]
@@ -739,12 +886,9 @@ mod tests {
 
     #[test]
     fn write_default_is_unrestricted_for_read_metadata() {
-        let policy = AccessPolicy::from_config(&NativeServerConfig {
-            port: None,
-            password: None,
+        let policy = AccessPolicy::from_config(&ServerConfig {
             default_access: Some("write".to_string()),
-            item_rules: None,
-            lan_enabled: None,
+            ..ServerConfig::default()
         })
         .unwrap();
         assert!(policy.is_unrestricted());
@@ -758,12 +902,9 @@ mod tests {
         let shared = Arc::new(Mutex::new(Some(store)));
         let server = start(
             shared,
-            NativeServerConfig {
-                port: Some(0),
+            ServerConfig {
                 password: Some("gate".to_string()),
-                default_access: None,
-                item_rules: None,
-                lan_enabled: None,
+                ..ServerConfig::default()
             },
         )
         .unwrap();
@@ -780,7 +921,7 @@ mod tests {
         // Check the primary discovery port while nothing of ours owns it, so
         // the post-conditions below only apply when this machine let us take
         // it in the first place.
-        let discovery_port = super::discovery::DISCOVERY_PORTS[0];
+        let discovery_port = discovery::DISCOVERY_PORTS[0];
         let discovery_was_free = udp_bindable(discovery_port);
 
         let dir = tempdir().unwrap();
@@ -788,17 +929,14 @@ mod tests {
         let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
         let server = start(
             Arc::new(Mutex::new(Some(store))),
-            NativeServerConfig {
-                port: Some(0),
-                password: None,
-                default_access: None,
-                item_rules: None,
+            ServerConfig {
                 // LAN on so discovery responders hold real UDP ports too.
-                lan_enabled: Some(true),
+                lan_enabled: true,
+                ..ServerConfig::default()
             },
         )
         .unwrap();
-        let http_port = u16::try_from(server.info.port.unwrap()).unwrap();
+        let http_port = server.info.port.unwrap();
 
         // While the server lives, its ports cannot be rebound. Probe with
         // the same wildcard address the server used: macOS lets a specific
@@ -842,9 +980,16 @@ mod tests {
             password_hash: Some(Sha256::digest(b"gate").into()),
             bearer_token: "token".to_string(),
             policy: AccessPolicy::default(),
+            events: None,
         };
-        assert_eq!(authenticate(br#"{"password":"wrong"}"#, &state).0, 401);
-        assert_eq!(authenticate(br#"{"password":"gate"}"#, &state).0, 200);
+        assert_eq!(
+            authenticate(br#"{"password":"wrong"}"#, &state, "127.0.0.1:9").0,
+            401
+        );
+        assert_eq!(
+            authenticate(br#"{"password":"gate"}"#, &state, "127.0.0.1:9").0,
+            200
+        );
     }
 
     #[test]
@@ -854,12 +999,9 @@ mod tests {
         let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
         let server = start(
             Arc::new(Mutex::new(Some(store))),
-            NativeServerConfig {
-                port: Some(0),
+            ServerConfig {
                 password: Some("gate".to_string()),
-                default_access: None,
-                item_rules: None,
-                lan_enabled: None,
+                ..ServerConfig::default()
             },
         )
         .unwrap();
@@ -906,12 +1048,9 @@ mod tests {
             .unwrap();
         let server = start(
             Arc::new(Mutex::new(Some(store))),
-            NativeServerConfig {
-                port: Some(0),
-                password: None,
+            ServerConfig {
                 default_access: Some("none".to_string()),
-                item_rules: None,
-                lan_enabled: None,
+                ..ServerConfig::default()
             },
         )
         .unwrap();
@@ -967,12 +1106,9 @@ mod tests {
         let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
         let server = start(
             Arc::new(Mutex::new(Some(store))),
-            NativeServerConfig {
-                port: Some(0),
-                password: None,
+            ServerConfig {
                 default_access: Some("write".to_string()),
-                item_rules: None,
-                lan_enabled: None,
+                ..ServerConfig::default()
             },
         )
         .unwrap();
@@ -1021,13 +1157,7 @@ mod tests {
         let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
         let server = start(
             Arc::new(Mutex::new(Some(store))),
-            NativeServerConfig {
-                port: Some(0),
-                password: None,
-                default_access: None, // defaults to read
-                item_rules: None,
-                lan_enabled: None,
-            },
+            ServerConfig::default(), // defaults to read
         )
         .unwrap();
         let port = server.info.port.unwrap();
@@ -1055,8 +1185,8 @@ mod tests {
         server.stop();
     }
 
-    fn request(port: u32, request: &str) -> (u16, Vec<u8>) {
-        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port as u16)).unwrap();
+    fn request(port: u16, request: &str) -> (u16, Vec<u8>) {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
         stream.write_all(request.as_bytes()).unwrap();
         stream.shutdown(std::net::Shutdown::Write).unwrap();
         let mut response = Vec::new();

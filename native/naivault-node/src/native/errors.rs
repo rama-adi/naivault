@@ -1,9 +1,9 @@
 use super::*;
 
-pub(crate) fn parse_lock_mode(value: &str) -> Result<LockMode> {
+pub(crate) fn parse_lock_mode(value: &str) -> Result<core::LockMode> {
     match value {
-        "open" => Ok(LockMode::Open),
-        "password" => Ok(LockMode::MasterPassword),
+        "open" => Ok(core::LockMode::Open),
+        "password" => Ok(core::LockMode::MasterPassword),
         _ => Err(code_error("invalid_vault", "unsupported lock mode")),
     }
 }
@@ -15,28 +15,30 @@ pub(crate) fn map_db_open_error(error: rusqlite::Error) -> Error {
     )
 }
 
-pub(crate) fn map_store_error(error: StoreError) -> Error {
+pub(crate) fn map_store_error(error: core::StoreError) -> Error {
     match error {
-        StoreError::MissingPassword => {
+        core::StoreError::MissingPassword => {
             code_error("missing_password", "this vault needs its master password")
         }
-        StoreError::UnexpectedPassword | StoreError::PasswordNotExpected => code_error(
-            "unexpected_password",
-            "this vault opens without a password; leave the password field empty",
-        ),
-        StoreError::Crypto => code_error(
+        core::StoreError::UnexpectedPassword | core::StoreError::PasswordNotExpected => {
+            code_error(
+                "unexpected_password",
+                "this vault opens without a password; leave the password field empty",
+            )
+        }
+        core::StoreError::Crypto => code_error(
             "wrong_password",
             "that password did not unlock this vault. Check it and try again",
         ),
-        StoreError::InvalidMetadata(message) => code_error("invalid_vault", message),
-        StoreError::Internal(message) => code_error("native_failure", message),
-        StoreError::WriteDenied => code_error(
+        core::StoreError::InvalidMetadata(message) => code_error("invalid_vault", message),
+        core::StoreError::Internal(message) => code_error("native_failure", message),
+        core::StoreError::WriteDenied => code_error(
             "access_denied",
             "the host is blocking remote changes. On the host, set LAN default access to read/write, then retry",
         ),
-        StoreError::Server(message) => code_error("native_failure", message),
-        StoreError::Db(error) => code_error("native_failure", error.to_string()),
-        StoreError::Serde(error) => code_error("native_failure", error.to_string()),
+        core::StoreError::Server(message) => code_error("native_failure", message),
+        core::StoreError::Db(error) => code_error("native_failure", error.to_string()),
+        core::StoreError::Serde(error) => code_error("native_failure", error.to_string()),
     }
 }
 

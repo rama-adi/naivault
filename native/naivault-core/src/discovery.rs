@@ -12,8 +12,7 @@
 //! with client isolation ("AP isolation") drop broadcast packets, so manual
 //! entry stays available as a fallback.
 
-use super::server::PROTOCOL_VERSION;
-use super::*;
+use crate::server::PROTOCOL_VERSION;
 use base64::Engine;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -25,6 +24,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::error::StoreError;
+
 /// Fixed UDP ports both sides must agree on, chosen below the usual ephemeral
 /// range so ordinary outgoing connections cannot collide with the binder.
 /// The first entry is the primary; the rest are backups for hosts where
@@ -35,7 +36,6 @@ const PROBE: &[u8] = b"NAIVAULT-DISCOVER-V1";
 const MAX_PACKET_BYTES: usize = 512;
 const PROBE_INTERVAL: Duration = Duration::from_millis(250);
 const RECV_TICK: Duration = Duration::from_millis(100);
-const SCAN_DEFAULT_TIMEOUT_MS: u32 = 2_000;
 const SCAN_MIN_TIMEOUT_MS: u32 = 250;
 const SCAN_MAX_TIMEOUT_MS: u32 = 15_000;
 
@@ -49,7 +49,7 @@ struct DiscoveryPayload {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DiscoveredVault {
+pub struct DiscoveredVault {
     pub instance_id: String,
     pub http_port: u16,
     pub auth_required: bool,
@@ -237,40 +237,26 @@ fn record_response(
 }
 
 /// Broadcast-probes the LAN for running vault servers and waits up to
-/// `timeoutMs` (default 2000) for replies. Only servers started with
-/// `lanEnabled: true` answer; each result carries every reachable base URL,
-/// plus whether the server requires `/v1/auth` before serving data. Probes go
-/// to every discovery port on every local subnet broadcast address, so a vault
-/// whose primary port is occupied stays findable and multi-subnet hosts stay
+/// `timeout` for replies. Only servers started with `lan_enabled: true`
+/// answer; each result carries every reachable base URL, plus whether the
+/// server requires `/v1/auth` before serving data. Probes go to every
+/// discovery port on every local subnet broadcast address, so a vault whose
+/// primary port is occupied stays findable and multi-subnet hosts stay
 /// reachable.
-#[napi]
-pub fn scan_lan_vaults(timeout_ms: Option<u32>) -> Result<Vec<NativeVaultScanResult>> {
-    let timeout = Duration::from_millis(u64::from(
-        timeout_ms
-            .unwrap_or(SCAN_DEFAULT_TIMEOUT_MS)
-            .clamp(SCAN_MIN_TIMEOUT_MS, SCAN_MAX_TIMEOUT_MS),
-    ));
-    let targets = discovery_targets();
-    scan(&targets, &DISCOVERY_PORTS, timeout)
-        .map(|vaults| {
-            vaults
-                .into_iter()
-                .map(NativeVaultScanResult::from)
-                .collect()
-        })
-        .map_err(map_store_error)
+/// Clamps a caller-supplied timeout into the protocol's sane range.
+pub fn scan_timeout(timeout: Duration) -> Duration {
+    if timeout < Duration::from_millis(u64::from(SCAN_MIN_TIMEOUT_MS)) {
+        return Duration::from_millis(u64::from(SCAN_MIN_TIMEOUT_MS));
+    }
+    if timeout > Duration::from_millis(u64::from(SCAN_MAX_TIMEOUT_MS)) {
+        return Duration::from_millis(u64::from(SCAN_MAX_TIMEOUT_MS));
+    }
+    timeout
 }
 
-impl From<DiscoveredVault> for NativeVaultScanResult {
-    fn from(vault: DiscoveredVault) -> Self {
-        Self {
-            addresses: vault.addresses,
-            port: u32::from(vault.http_port),
-            instance_id: vault.instance_id,
-            auth_required: vault.auth_required,
-            protocol_version: u32::from(PROTOCOL_VERSION),
-        }
-    }
+pub fn scan_lan_vaults(timeout: Duration) -> Result<Vec<DiscoveredVault>, StoreError> {
+    let targets = discovery_targets();
+    scan(&targets, &DISCOVERY_PORTS, scan_timeout(timeout))
 }
 
 #[cfg(test)]

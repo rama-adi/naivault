@@ -1,4 +1,10 @@
-use super::*;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{GenericImageView, ImageEncoder};
+use napi::bindgen_prelude::Buffer;
+use napi::{Result};
+use napi_derive::napi;
+
+use super::code_error;
 
 #[napi]
 pub fn generate_thumbnail_payload(
@@ -40,7 +46,7 @@ fn resize_to_fit(image: image::DynamicImage, max_edge: u32) -> image::DynamicIma
     let ratio = max_edge as f32 / width.max(height) as f32;
     let target_width = ((width as f32 * ratio).round() as u32).max(1);
     let target_height = ((height as f32 * ratio).round() as u32).max(1);
-    image.resize_exact(target_width, target_height, imageops::FilterType::Lanczos3)
+    image.resize_exact(target_width, target_height, image::imageops::FilterType::Lanczos3)
 }
 
 fn encode_png(image: image::DynamicImage, compression: CompressionType) -> Result<Vec<u8>> {

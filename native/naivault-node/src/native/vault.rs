@@ -1,9 +1,29 @@
-use super::*;
+//! N-API object wrapping a core [`VaultStore`] behind the same JS contract as
+//! before: one open session, explicit close, and an optional embedded server.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use napi::bindgen_prelude::Buffer;
+use napi::Result;
+use napi_derive::napi;
+use rusqlite::Connection;
+
+use naivault_core as core;
+
+use super::{
+    NativeCaption, NativeCategory, NativeCompressionBatch, NativeCompressionConfig,
+    NativeFullImage, NativeMigrationBatch, NativeServerConfig, NativeServerInfo,
+    NativeTagRebuildBatch, NativeTagSummary, NativeThumbnailFilter, NativeThumbnailPage,
+    NativeThumbnailSummaryPage, code_error, js_server_config, map_db_open_error,
+    map_store_error, native_category, native_thumbnail_page, native_thumbnail_summary_page,
+    parse_lock_mode, parse_thumbnail_filter,
+};
 
 #[napi]
 pub struct NativeVaultStore {
-    inner: Arc<Mutex<Option<VaultStore>>>,
-    server: Mutex<Option<server::ServerHandle>>,
+    inner: Arc<Mutex<Option<core::VaultStore>>>,
+    server: Mutex<Option<core::server::ServerHandle>>,
 }
 
 #[napi]
@@ -16,8 +36,8 @@ impl NativeVaultStore {
     ) -> Result<Self> {
         let mode = parse_lock_mode(&lock_mode)?;
         let conn = Connection::open(vault_path).map_err(map_db_open_error)?;
-        configure_connection(&conn).map_err(map_db_open_error)?;
-        let store = VaultStore::create(conn, mode, password.as_deref()).map_err(map_store_error)?;
+        core::configure_connection(&conn).map_err(map_db_open_error)?;
+        let store = core::VaultStore::create(conn, mode, password.as_deref()).map_err(map_store_error)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(Some(store))),
             server: Mutex::new(None),
@@ -30,8 +50,8 @@ impl NativeVaultStore {
             return Err(code_error("missing_file", "vault file does not exist"));
         }
         let conn = Connection::open(vault_path).map_err(map_db_open_error)?;
-        configure_connection(&conn).map_err(map_db_open_error)?;
-        let store = VaultStore::unlock(conn, password.as_deref()).map_err(map_store_error)?;
+        core::configure_connection(&conn).map_err(map_db_open_error)?;
+        let store = core::VaultStore::unlock(conn, password.as_deref()).map_err(map_store_error)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(Some(store))),
             server: Mutex::new(None),
@@ -56,7 +76,7 @@ impl NativeVaultStore {
             .lock()
             .map_err(|_| code_error("native_failure", "server mutex poisoned"))?;
         if let Some(existing) = server.as_ref() {
-            return Ok(NativeServerInfo::from(existing));
+            return Ok(core::server::ServerInfo::from(existing).into());
         }
         // Fail before binding if this N-API object was already closed.
         if self
@@ -67,10 +87,11 @@ impl NativeVaultStore {
         {
             return Err(code_error("closed_session", "vault session is closed"));
         }
-        let handle = server::start(self.inner.clone(), config).map_err(map_store_error)?;
-        let info = NativeServerInfo::from(&handle);
+        let handle = core::server::start(self.inner.clone(), js_server_config(config)?)
+            .map_err(map_store_error)?;
+        let info = core::server::ServerInfo::from(&handle);
         *server = Some(handle);
-        Ok(info)
+        Ok(info.into())
     }
 
     #[napi(js_name = "stopServer")]
@@ -94,8 +115,8 @@ impl NativeVaultStore {
             .lock()
             .map_err(|_| code_error("native_failure", "server mutex poisoned"))?;
         Ok(match server.as_ref() {
-            Some(handle) => NativeServerInfo::from(handle),
-            None => NativeServerInfo {
+            Some(handle) => core::server::ServerInfo::from(handle),
+            None => core::server::ServerInfo {
                 running: false,
                 port: None,
                 local_address: None,
@@ -103,7 +124,8 @@ impl NativeVaultStore {
                 lan_enabled: false,
                 auth_required: false,
             },
-        })
+        }
+        .into())
     }
 
     #[napi]
@@ -237,8 +259,10 @@ impl NativeVaultStore {
         Ok(captions
             .into_iter()
             .map(|caption| NativeCaption {
-                id: caption.id,
+                // Page payloads never carry the parent image id; callers pair
+                // rows with the id of the item they requested them for.
                 image_id: String::new(),
+                id: caption.id,
                 text: caption.text,
                 caption_type: caption.caption_type,
             })
@@ -261,15 +285,7 @@ impl NativeVaultStore {
     #[napi]
     pub fn load_captions(&self) -> Result<Vec<NativeCaption>> {
         let captions = self.with_store(|store| store.load_captions())?;
-        Ok(captions
-            .into_iter()
-            .map(|caption| NativeCaption {
-                id: caption.id,
-                image_id: caption.image_id,
-                text: caption.text,
-                caption_type: caption.caption_type,
-            })
-            .collect())
+        Ok(captions.into_iter().map(Into::into).collect())
     }
 
     #[napi]
@@ -319,7 +335,7 @@ impl NativeVaultStore {
         created_at: Option<i64>,
     ) -> Result<String> {
         self.with_store(|store| {
-            store.insert_image(ImageInput {
+            store.insert_image(core::ImageInput {
                 id: image_id.as_deref(),
                 metadata_comment_json: &metadata_comment_json,
                 image_type: &image_type,
@@ -357,92 +373,10 @@ impl NativeVaultStore {
     }
 }
 
-fn native_thumbnail_page(page: ThumbnailPage) -> NativeThumbnailPage {
-    NativeThumbnailPage {
-        items: page.items.into_iter().map(native_thumbnail).collect(),
-        total: page.total as u32,
-        next_offset: page.next_offset.map(|value| value as u32),
-    }
-}
-
-// Page payloads never carry the parent image id; clients pair caption rows
-// with the id of the page item that contains them.
-fn native_page_caption(caption: CaptionRecord) -> NativeCaption {
-    NativeCaption {
-        id: caption.id,
-        image_id: String::new(),
-        text: caption.text,
-        caption_type: caption.caption_type,
-    }
-}
-
-fn native_thumbnail(item: ThumbnailRecord) -> NativeThumbnail {
-    NativeThumbnail {
-        id: item.id,
-        thumbnail: Buffer::from(item.thumbnail),
-        created_at: item.created_at,
-        captions: item.captions.into_iter().map(native_page_caption).collect(),
-        categories: item.categories.into_iter().map(native_category).collect(),
-    }
-}
-
-fn native_thumbnail_summary_page(page: ThumbnailSummaryPage) -> NativeThumbnailSummaryPage {
-    let mut items = Vec::with_capacity(page.items.len());
-    for item in page.items {
-        items.push(NativeThumbnailSummary {
-            id: item.id,
-            created_at: item.created_at,
-            primary_caption: item.primary_caption,
-            search_text: item.search_text,
-            categories: item.categories.into_iter().map(native_category).collect(),
-        });
-    }
-    NativeThumbnailSummaryPage {
-        items,
-        total: page.total as u32,
-        next_offset: page.next_offset.map(|value| value as u32),
-    }
-}
-
-fn parse_thumbnail_filter(filter: NativeThumbnailFilter) -> Result<ThumbnailSummaryFilter> {
-    let sort = match filter.sort.as_deref().unwrap_or("newest") {
-        "newest" => ThumbnailSummarySort::Newest,
-        "oldest" => ThumbnailSummarySort::Oldest,
-        _ => {
-            return Err(code_error(
-                "invalid_vault",
-                "native filtered summary supports only newest or oldest sort",
-            ));
-        }
-    };
-    let category_mode = match filter.category_mode.as_deref().unwrap_or("any") {
-        "any" => ThumbnailSummaryCategoryMode::Any,
-        "categorized" => ThumbnailSummaryCategoryMode::Categorized,
-        "uncategorized" => ThumbnailSummaryCategoryMode::Uncategorized,
-        "selected_any" => ThumbnailSummaryCategoryMode::SelectedAny,
-        "selected_all" => ThumbnailSummaryCategoryMode::SelectedAll,
-        _ => return Err(code_error("invalid_vault", "unknown category filter mode")),
-    };
-    if filter.caption_type.is_some() != filter.caption_text.is_some() {
-        return Err(code_error(
-            "invalid_vault",
-            "caption type and text must be provided together",
-        ));
-    }
-    Ok(ThumbnailSummaryFilter {
-        min_created_at: filter.min_created_at,
-        sort,
-        category_mode,
-        category_ids: filter.category_ids.unwrap_or_default(),
-        caption_type: filter.caption_type,
-        caption_text: filter.caption_text.map(|text| text.trim().to_lowercase()),
-    })
-}
-
 impl NativeVaultStore {
     fn with_store<T>(
         &self,
-        action: impl FnOnce(&VaultStore) -> std::result::Result<T, StoreError>,
+        action: impl FnOnce(&core::VaultStore) -> std::result::Result<T, core::StoreError>,
     ) -> Result<T> {
         let guard = self
             .inner

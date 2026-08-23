@@ -1,4 +1,5 @@
 use super::*;
+use napi::bindgen_prelude::Buffer;
 use tempfile::tempdir;
 
 fn metadata() -> String {

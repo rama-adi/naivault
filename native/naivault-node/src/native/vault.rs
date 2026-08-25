@@ -13,11 +13,11 @@ use naivault_core as core;
 
 use super::{
     NativeCaption, NativeCategory, NativeCompressionBatch, NativeCompressionConfig,
-    NativeFullImage, NativeMigrationBatch, NativeServerConfig, NativeServerInfo,
-    NativeTagRebuildBatch, NativeTagSummary, NativeThumbnailFilter, NativeThumbnailPage,
-    NativeThumbnailSummaryPage, code_error, js_server_config, map_db_open_error,
-    map_store_error, native_category, native_thumbnail_page, native_thumbnail_summary_page,
-    parse_lock_mode, parse_thumbnail_filter,
+    NativeFullImage, NativeMigrationBatch, NativeServerAccessRule, NativeServerConfig,
+    NativeServerInfo, NativeTagRebuildBatch, NativeTagSummary, NativeThumbnailFilter,
+    NativeThumbnailPage, NativeThumbnailSummaryPage, code_error, js_server_config,
+    map_db_open_error, map_store_error, native_category, native_thumbnail_page,
+    native_thumbnail_summary_page, parse_lock_mode, parse_thumbnail_filter,
 };
 
 #[napi]
@@ -106,6 +106,35 @@ impl NativeVaultStore {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Applies a new access policy to the running server in place: same port,
+    /// same discovery announcement, same bearer token — no restart.
+    #[napi(js_name = "updateServerAccess")]
+    pub fn update_server_access(
+        &self,
+        default_access: String,
+        item_rules: Option<Vec<NativeServerAccessRule>>,
+    ) -> Result<NativeServerInfo> {
+        let server = self
+            .server
+            .lock()
+            .map_err(|_| code_error("native_failure", "server mutex poisoned"))?;
+        let Some(handle) = server.as_ref() else {
+            return self.server_status();
+        };
+        let rules = item_rules
+            .unwrap_or_default()
+            .into_iter()
+            .map(|rule| core::server::ServerAccessRule {
+                image_id: rule.image_id,
+                access: rule.access,
+            })
+            .collect::<Vec<_>>();
+        handle
+            .update_access(&default_access, &rules)
+            .map_err(map_store_error)?;
+        Ok(core::server::ServerInfo::from(handle).into())
     }
 
     #[napi(js_name = "serverStatus")]

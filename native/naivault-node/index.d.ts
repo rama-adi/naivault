@@ -6,6 +6,11 @@ export declare class NativeVaultStore {
   close(): void
   startServer(config: NativeServerConfig): NativeServerInfo
   stopServer(): boolean
+  /**
+   * Applies a new access policy to the running server in place: same port,
+   * same discovery announcement, same bearer token — no restart.
+   */
+  updateServerAccess(defaultAccess: string, itemRules?: Array<NativeServerAccessRule> | undefined | null): NativeServerInfo
   serverStatus(): NativeServerInfo
   schemaVersion(): number
   needsSchemaMigration(): boolean
@@ -97,7 +102,10 @@ export interface NativeServerConfig {
   itemRules?: Array<NativeServerAccessRule>
   /** Bind only to loopback unless the host explicitly opens the vault to LAN. */
   lanEnabled?: boolean
-  /** Vault file name (e.g. `archive.naivl`) shown to LAN scanners that discover this server. */
+  /**
+   * Vault file name (e.g. `archive.naivl`) shown to LAN scanners that
+   * discover this server. Cosmetic only.
+   */
   vaultFileName?: string
 }
 
@@ -108,7 +116,10 @@ export interface NativeServerInfo {
   networkAddresses: Array<string>
   lanEnabled: boolean
   authRequired: boolean
-  /** The exact name LAN devices see when scanning, set while LAN discovery is on. */
+  /**
+   * The exact name LAN devices see when scanning, set while the server is
+   * running with LAN discovery enabled.
+   */
   discoverableAs?: string
 }
 
@@ -183,10 +194,12 @@ export interface NativeVaultScanResult {
 }
 
 /**
- * Browses mDNS for `_naivault._tcp` announcements and waits up to
- * `timeoutMs` (default 2000) for results. Only servers started with
- * `lanEnabled: true` advertise themselves; each result carries every reachable
- * base URL, the advertised computer and vault file names, plus whether the
- * server requires `/v1/auth` before serving data.
+ * Broadcast-probes the LAN for running vault servers and waits up to
+ * `timeoutMs` (default 2000) for replies. Only servers started with
+ * `lanEnabled: true` answer; each result carries every reachable base URL,
+ * plus whether the server requires `/v1/auth` before serving data. Probes go
+ * to every discovery port on every local subnet broadcast address, so a vault
+ * whose primary port is occupied stays findable and multi-subnet hosts stay
+ * reachable.
  */
 export declare function scanLanVaults(timeoutMs?: number | undefined | null): Array<NativeVaultScanResult>

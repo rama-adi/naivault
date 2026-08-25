@@ -1055,12 +1055,17 @@ export class NativeVaultBackend implements VaultBackend {
   }
 
   async updateVaultServerAccess(request: UpdateVaultServerAccessRequest): Promise<VaultServerInfo> {
-    const previous = await this.getVaultServer()
     this.serverAccess = { defaultAccess: request.defaultAccess, itemRules: request.itemRules }
-    if (previous.state !== 'running') return stoppedServerInfo(this.serverAccess)
-    await this.worker().call('stopServer')
-    const info = await this.startNativeServer(previous.lanEnabled, previous.port)
-    await this.connectLocalReader(info)
+    if (!this.nativeOpen) return stoppedServerInfo(this.serverAccess)
+    const previous = await this.worker().call('serverStatus')
+    if (!previous.running) return stoppedServerInfo(this.serverAccess)
+    // Apply the policy to the live server: same port, same announcement, same
+    // bearer token — connected clients keep working without a reconnect.
+    const info = await this.worker().call(
+      'updateServerAccess',
+      request.defaultAccess,
+      request.itemRules
+    )
     return mapServerInfo(info, this.serverAccess)
   }
 

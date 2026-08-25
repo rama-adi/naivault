@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
@@ -199,6 +199,9 @@ fn parse_permission(value: &str) -> std::result::Result<RemotePermission, StoreE
 
 pub struct ServerHandle {
     shutdown: Arc<AtomicBool>,
+    /// Shared server state; `update_access` writes the policy through it
+    /// while request threads read it per request.
+    state: Arc<ServerState>,
     /// The HTTP accept loop, plus the discovery responder when the server is
     /// LAN-visible. All threads observe the same shutdown flag.
     joins: Vec<JoinHandle<()>>,
@@ -211,6 +214,22 @@ impl ServerHandle {
     /// an explicit call-site marker: passing the handle here always frees
     /// the ports before returning.
     pub fn stop(self) {}
+
+    /// Replaces the access policy without restarting: the port, discovery
+    /// announcement, and bearer token stay exactly as clients know them.
+    pub fn update_access(
+        &self,
+        default_access: &str,
+        item_rules: &[ServerAccessRule],
+    ) -> std::result::Result<(), StoreError> {
+        let policy = AccessPolicy::from_config(&ServerConfig {
+            default_access: Some(default_access.to_string()),
+            item_rules: item_rules.to_vec(),
+            ..ServerConfig::default()
+        })?;
+        self.state.set_policy(policy);
+        Ok(())
+    }
 }
 
 impl Drop for ServerHandle {
@@ -264,9 +283,26 @@ struct ServerState {
     store: Arc<Mutex<Option<VaultStore>>>,
     password_hash: Option<[u8; 32]>,
     bearer_token: String,
-    policy: AccessPolicy,
+    /// Guarded by a lock so hosts can tighten or relax access while the
+    /// server keeps serving on the same port with the same bearer token.
+    policy: RwLock<AccessPolicy>,
     /// `None` when the host did not ask for events; sending then is a no-op.
     events: Option<ServerEventSender>,
+}
+
+impl ServerState {
+    fn policy(&self) -> RwLockReadGuard<'_, AccessPolicy> {
+        self.policy
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn set_policy(&self, policy: AccessPolicy) {
+        *self
+            .policy
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = policy;
+    }
 }
 
 pub fn start(
@@ -301,14 +337,15 @@ pub fn start(
         store,
         password_hash,
         bearer_token,
-        policy,
+        policy: RwLock::new(policy),
         events: config.events,
     });
     let shutdown = Arc::new(AtomicBool::new(false));
     let loop_shutdown = shutdown.clone();
+    let serve_state = state.clone();
     let join = thread::Builder::new()
         .name("naivault-http-server".to_string())
-        .spawn(move || serve(listener, state, loop_shutdown))
+        .spawn(move || serve(listener, serve_state, loop_shutdown))
         .map_err(StoreError::server)?;
     let mut joins = vec![join];
 
@@ -338,6 +375,7 @@ pub fn start(
     };
     Ok(ServerHandle {
         shutdown,
+        state,
         joins,
         info: ServerInfo {
             running: true,
@@ -510,11 +548,16 @@ fn route(
 ) -> (Response, (String, String)) {
     let describe = || (request.method.clone(), request.path.clone());
     if request.method == "GET" && request.path == "/v1/info" {
+        let mode = if state.policy().permits_item("__vault_write__", RemotePermission::Write) {
+            "write"
+        } else {
+            "read-only"
+        };
         return (
             json_response(json!({
                 "protocolVersion": PROTOCOL_VERSION,
                 "authRequired": state.password_hash.is_some(),
-                "mode": if state.policy.permits_item("__vault_write__", RemotePermission::Write) { "write" } else { "read-only" }
+                "mode": mode
             })),
             describe(),
         );
@@ -591,9 +634,10 @@ fn route(
         ("GET", "/v1/summaries") => with_store(state, |store| {
             let (limit, offset, category) = page_params(&request.query)?;
             let mut page = store.load_thumbnail_summary(limit, offset, category.as_deref())?;
-            if !state.policy.is_unrestricted() {
+            let policy = state.policy();
+            if !policy.is_unrestricted() {
                 page.items
-                    .retain(|item| state.policy.permits_item(&item.id, RemotePermission::Read));
+                    .retain(|item| policy.permits_item(&item.id, RemotePermission::Read));
                 // We deliberately avoid reporting hidden rows. A later SQL ACL
                 // table will make the filtered total/page cursor exact.
                 page.total = page.items.len();
@@ -616,9 +660,10 @@ fn route(
                 }
                 (None, None) => store.load_thumbnails(limit, offset)?,
             };
-            if !state.policy.is_unrestricted() {
+            let policy = state.policy();
+            if !policy.is_unrestricted() {
                 page.items
-                    .retain(|item| state.policy.permits_item(&item.id, RemotePermission::Read));
+                    .retain(|item| policy.permits_item(&item.id, RemotePermission::Read));
                 page.total = page.items.len();
                 page.next_offset = None;
             }
@@ -628,7 +673,7 @@ fn route(
             // Category rows currently expose aggregate counts without their
             // member IDs. Until ACL predicates move into SQL, suppress this
             // aggregate under a restrictive item policy rather than leak it.
-            if state.policy.is_unrestricted() {
+            if state.policy().is_unrestricted() {
                 Ok(json_response(store.load_categories()?))
             } else {
                 Ok(json_response(Vec::<CategoryRecord>::new()))
@@ -636,9 +681,10 @@ fn route(
         }),
         ("GET", "/v1/tags") => with_store(state, |store| {
             let mut tags = store.load_tag_summaries()?;
+            let policy = state.policy();
             for tag in &mut tags {
                 tag.image_ids
-                    .retain(|image_id| state.policy.permits_item(image_id, RemotePermission::Read));
+                    .retain(|image_id| policy.permits_item(image_id, RemotePermission::Read));
                 tag.image_count = tag.image_ids.len() as u32;
             }
             tags.retain(|tag| !tag.image_ids.is_empty());
@@ -646,11 +692,8 @@ fn route(
         }),
         ("GET", "/v1/captions") => with_store(state, |store| {
             let mut captions = store.load_captions()?;
-            captions.retain(|caption| {
-                state
-                    .policy
-                    .permits_item(&caption.image_id, RemotePermission::Read)
-            });
+            let policy = state.policy();
+            captions.retain(|caption| policy.permits_item(&caption.image_id, RemotePermission::Read));
             Ok(json_response(captions))
         }),
         _ if request.method == "GET" && request.path.starts_with("/v1/images/") => {
@@ -676,7 +719,7 @@ fn write_route<T>(
     action: impl FnOnce(&VaultStore) -> std::result::Result<T, StoreError>,
 ) -> std::result::Result<T, StoreError> {
     if !state
-        .policy
+        .policy()
         .permits_item("__vault_write__", RemotePermission::Write)
     {
         return Err(StoreError::WriteDenied);
@@ -689,7 +732,7 @@ fn image_route(path: &str, state: &ServerState) -> std::result::Result<Response,
     let (id, action) = suffix
         .rsplit_once('/')
         .ok_or(StoreError::InvalidMetadata("image route"))?;
-    if id.is_empty() || !state.policy.permits_item(id, RemotePermission::Read) {
+    if id.is_empty() || !state.policy().permits_item(id, RemotePermission::Read) {
         return Ok(json_error(404, "not_found"));
     }
     match action {
@@ -965,7 +1008,7 @@ mod tests {
             store: Arc::new(Mutex::new(None)),
             password_hash: Some(Sha256::digest(b"gate").into()),
             bearer_token: "token".to_string(),
-            policy: AccessPolicy::default(),
+            policy: RwLock::new(AccessPolicy::default()),
             events: None,
         };
         assert_eq!(
@@ -1168,6 +1211,57 @@ mod tests {
         assert_eq!(response.0, 403);
         let body: serde_json::Value = serde_json::from_slice(&response.1).unwrap();
         assert_eq!(body["error"], "forbidden");
+        server.stop();
+    }
+
+    #[test]
+    fn update_access_tightens_a_running_server_without_restarting() {
+        let dir = tempdir().unwrap();
+        let connection = Connection::open(dir.path().join("server-hot-acl.naivl")).unwrap();
+        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
+        store
+            .insert_image(crate::metadata::ImageInput {
+                id: Some("pic"),
+                metadata_comment_json: r#"{"prompt":"x"}"#,
+                image_type: "image/png",
+                image_bytes: b"image",
+                thumbnail_bytes: b"thumb",
+                created_at: Some(1),
+            })
+            .unwrap();
+        let server = start(
+            Arc::new(Mutex::new(Some(store))),
+            ServerConfig::default(), // default read access
+        )
+        .unwrap();
+        let port = server.info.port.unwrap();
+        let auth = request(
+            port,
+            "POST /v1/auth HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert_eq!(auth.0, 200);
+        let token = serde_json::from_slice::<serde_json::Value>(&auth.1).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let authorized = |path: &str| {
+            request(
+                port,
+                &format!(
+                    "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+                ),
+            )
+        };
+        assert_eq!(authorized("/v1/images/pic/full").0, 200);
+
+        // Tighten to no access; the SAME bearer token must immediately lose
+        // reach to items — no restart, so the port stays put too.
+        server
+            .update_access("none", &[])
+            .expect("policy update must apply");
+        assert_eq!(authorized("/v1/images/pic/full").0, 404);
+        assert_eq!(authorized("/v1/categories").0, 200);
+
         server.stop();
     }
 

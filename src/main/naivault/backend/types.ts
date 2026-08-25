@@ -287,11 +287,16 @@ export interface NativeFullImage {
   createdAt: number
 }
 
+export interface NativeServerAccessRule {
+  imageId: string
+  access: 'none' | 'read' | 'write'
+}
+
 export interface NativeServerConfig {
   port?: number
   password?: string
   defaultAccess?: 'none' | 'read' | 'write'
-  itemRules?: Array<{ imageId: string; access: 'none' | 'read' | 'write' }>
+  itemRules?: NativeServerAccessRule[]
   lanEnabled?: boolean
   /** Vault file name (e.g. `archive.naivl`) shown to LAN scanners. */
   vaultFileName?: string

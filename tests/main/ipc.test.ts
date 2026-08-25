@@ -249,6 +249,7 @@ describe('NaiVault main IPC contract', () => {
       openedAt: '2026-08-20T00:00:00.000Z'
     }
     const backend = createBackend(session)
+    let lanOn = false
     const runningServer = {
       state: 'running' as const,
       port: 43123,
@@ -260,8 +261,17 @@ describe('NaiVault main IPC contract', () => {
       itemRules: [],
       protocolVersion: 1 as const
     }
-    backend.getVaultServer = vi.fn(async () => runningServer)
-    backend.startVaultServer = vi.fn(async () => runningServer)
+    backend.getVaultServer = vi.fn(async () =>
+      lanOn ? runningServer : { ...runningServer, state: 'stopped' as const, lanEnabled: false }
+    )
+    backend.startVaultServer = vi.fn(async () => {
+      lanOn = true
+      return runningServer
+    })
+    backend.stopVaultServer = vi.fn(async () => {
+      lanOn = false
+      return { ...runningServer, state: 'stopped' as const, lanEnabled: false }
+    })
     backend.validateHostedVaultPassword = vi.fn(async (password) => password === 'correct')
     const handlers = createIpcHarness(backend)
 
@@ -279,16 +289,26 @@ describe('NaiVault main IPC contract', () => {
       ok: true,
       value: null
     })
-    await expect(invoke(handlers, naivaultIpcChannels.getVaultServer)).resolves.toEqual({
+    // Locking must cut other devices off: the LAN server is closed.
+    expect(backend.stopVaultServer).toHaveBeenCalled()
+    await expect(invoke(handlers, naivaultIpcChannels.getVaultServer)).resolves.toMatchObject({
       ok: true,
-      value: runningServer
+      value: { state: 'stopped', lanEnabled: false }
     })
     await expect(
       invoke(handlers, naivaultIpcChannels.unlockVaultServer, { password: 'wrong' })
     ).resolves.toMatchObject({ ok: false, error: { code: 'wrong_password' } })
+    // A wrong password must not re-open the LAN.
+    expect(lanOn).toBe(false)
     await expect(
       invoke(handlers, naivaultIpcChannels.unlockVaultServer, { password: 'correct' })
     ).resolves.toEqual({ ok: true, value: session })
+    // Unlocking restores the LAN server that was serving before the lock.
+    expect(backend.startVaultServer).toHaveBeenCalled()
+    await expect(invoke(handlers, naivaultIpcChannels.getVaultServer)).resolves.toEqual({
+      ok: true,
+      value: runningServer
+    })
   })
 
   it('scans the local network for vault servers without an active session', async () => {

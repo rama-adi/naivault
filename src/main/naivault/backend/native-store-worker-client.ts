@@ -10,7 +10,8 @@ import type {
   NativeThumbnailSummaryPage,
   NativeVaultScanResult,
   NativeServerConfig,
-  NativeServerInfo
+  NativeServerInfo,
+  NativeServerAccessRule
 } from './types'
 
 export interface NativeStoreSessionInfo {
@@ -84,6 +85,7 @@ export interface NativeStoreWorkerOperations {
   startServer: [NativeServerConfig, NativeServerInfo]
   stopServer: [boolean]
   serverStatus: [NativeServerInfo]
+  updateServerAccess: [string, NativeServerAccessRule[] | undefined, NativeServerInfo]
   scanLanVaults: [number | undefined, NativeVaultScanResult[]]
 }
 
@@ -314,6 +316,9 @@ function nativeStoreWorkerSource(): string {
       startServer(config) { return requireStore().startServer(config) },
       stopServer() { return requireStore().stopServer() },
       serverStatus() { return requireStore().serverStatus() },
+      updateServerAccess(defaultAccess, itemRules) {
+        return requireStore().updateServerAccess(defaultAccess, itemRules)
+      },
       scanLanVaults(timeoutMs) { return native.scanLanVaults(timeoutMs) }
     }
 

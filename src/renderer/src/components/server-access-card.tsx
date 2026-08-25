@@ -186,7 +186,7 @@ export function ServerAccessCard({
                   Lock this app
                 </Button>
                 <FieldDescription>
-                  Locks only this app/client. The server and other clients keep running.
+                  Locks this app and closes vault access for other devices until you unlock.
                 </FieldDescription>
               </div>
             </FieldGroup>

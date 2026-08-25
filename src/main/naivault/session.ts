@@ -56,6 +56,8 @@ import { previewImportFile, readImportImageForInsert } from './import-support'
 export class NaiVaultSessionService {
   private activeSession: VaultSession | null = null
   private uiLocked = false
+  /** LAN mode to restore when a locked hosted vault is unlocked again. */
+  private hostedLanBeforeLock = false
   private backend: VaultBackend
 
   constructor(private readonly localBackend: VaultBackend) {
@@ -165,6 +167,11 @@ export class NaiVaultSessionService {
     this.requireActiveSession(request.sessionId)
     const server = await this.getVaultServer()
     if (server.state !== 'running') throw createNaiVaultError('closed_session')
+    // Locking must cut other devices off: drop the LAN listener (and with it
+    // the discovery announcement) while keeping the loopback reader this app
+    // itself uses. Unlocking restores the previous LAN mode.
+    this.hostedLanBeforeLock = server.lanEnabled
+    if (this.backend.stopVaultServer) await this.backend.stopVaultServer()
     this.uiLocked = true
   }
 
@@ -174,7 +181,17 @@ export class NaiVaultSessionService {
       ? await this.backend.validateHostedVaultPassword(request.password)
       : false
     if (!valid) throw createNaiVaultError('wrong_password')
+    const restoreLan = this.hostedLanBeforeLock
+    this.hostedLanBeforeLock = false
     this.uiLocked = false
+    if (restoreLan && this.backend.startVaultServer) {
+      try {
+        await this.backend.startVaultServer({ sessionId: this.activeSession.id })
+      } catch {
+        // The vault stays unlocked locally even if re-sharing fails; LAN
+        // access can be re-enabled from settings.
+      }
+    }
     return this.activeSession
   }
 

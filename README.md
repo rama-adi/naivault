@@ -64,6 +64,11 @@ Options:
 
 In the TUI, press `q` to stop serving and release the ports. SIGTERM works the same way.
 
+LAN-visible servers announce themselves over mDNS (Bonjour); the dashboard shows
+the exact name under `discover`, e.g. `Ramas-MacBook - main.naivl [a1b2c3]`. The
+desktop app's scan list shows the same announcement as
+`computer (ip)` / `file.naivl (password protected)`.
+
 ## Rust Workspace
 
 The native code is a Cargo workspace under `native/`:

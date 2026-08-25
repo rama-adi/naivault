@@ -144,6 +144,17 @@ export function ServerAccessCard({
                 </FieldContent>
               </Field>
               <Field orientation="horizontal">
+                <FieldLabel>Discoverable as</FieldLabel>
+                <FieldContent>
+                  <p className="select-text font-mono text-xs">
+                    {server.discoverableAs ?? 'Unavailable'}
+                  </p>
+                  <FieldDescription>
+                    The name other devices see when they scan the local network for vaults.
+                  </FieldDescription>
+                </FieldContent>
+              </Field>
+              <Field orientation="horizontal">
                 <FieldLabel>Default access</FieldLabel>
                 <FieldContent>
                   <Select

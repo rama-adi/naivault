@@ -50,6 +50,9 @@ fn run(options: args::Options) -> Result<(), String> {
         default_access: Some(options.acl.as_str().to_string()),
         item_rules: Vec::new(),
         lan_enabled: !options.loopback,
+        vault_file_name: vault_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned()),
         events: Some(event_sender),
     };
     let server = core::server::start(shared.clone(), config)

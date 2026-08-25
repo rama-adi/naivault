@@ -305,6 +305,8 @@ describe('NaiVault main IPC contract', () => {
         port: 43123,
         instanceId: 'instance-1',
         authRequired: true,
+        computerName: 'Ramas-MacBook',
+        fileName: 'scan.naivl',
         protocolVersion: 1
       }
     ]

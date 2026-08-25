@@ -49,6 +49,9 @@ fn print_summary(info: &core::server::ServerInfo, options: &Options) {
     for address in &info.network_addresses {
         println!("  network: {address}");
     }
+    if let Some(discoverable) = &info.discoverable_as {
+        println!("  discover: {discoverable}");
+    }
     println!(
         "  auth:    {}",
         if info.auth_required {

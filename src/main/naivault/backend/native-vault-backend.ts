@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
+import { basename } from 'node:path'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { Worker } from 'node:worker_threads'
 import { createNaiVaultError, type NaiVaultErrorCode } from '../../../shared/errors'
@@ -1153,7 +1154,8 @@ export class NativeVaultBackend implements VaultBackend {
       password: this.lockMode === 'password' ? this.password : undefined,
       defaultAccess: this.serverAccess.defaultAccess,
       itemRules: this.serverAccess.itemRules,
-      lanEnabled
+      lanEnabled,
+      vaultFileName: this.vaultPath ? basename(this.vaultPath) : undefined
     })
   }
 
@@ -1222,6 +1224,7 @@ function mapServerInfo(
     networkAddresses: info.networkAddresses,
     lanEnabled: info.lanEnabled,
     requiresPassword: info.authRequired,
+    discoverableAs: info.discoverableAs,
     defaultAccess: access.defaultAccess,
     itemRules: access.itemRules,
     protocolVersion: 1

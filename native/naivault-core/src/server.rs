@@ -4,7 +4,7 @@
 //! `VaultStore` mutex as the embedder. This keeps the vault key and SQLite
 //! lifecycle in one place and makes closing the store authoritative.
 
-use crate::discovery::spawn_responder;
+use crate::discovery::announce;
 use crate::error::StoreError;
 use crate::metadata::ImageInput;
 use crate::store::{CategoryRecord, VaultStore};
@@ -37,6 +37,9 @@ pub struct ServerConfig {
     /// Bind only to loopback unless the host explicitly opens the vault to
     /// the LAN; also controls discovery responders.
     pub lan_enabled: bool,
+    /// Vault file name (e.g. `archive.naivl`) advertised via discovery so
+    /// remote scanners can label the entry. Purely cosmetic metadata.
+    pub vault_file_name: Option<String>,
     /// When set, auths and served requests are reported here for dashboards.
     pub events: Option<ServerEventSender>,
 }
@@ -104,6 +107,9 @@ pub struct ServerInfo {
     pub network_addresses: Vec<String>,
     pub lan_enabled: bool,
     pub auth_required: bool,
+    /// The exact mDNS instance name LAN devices see when scanning, set only
+    /// while the server is running with LAN discovery enabled.
+    pub discoverable_as: Option<String>,
 }
 
 /// Wire protocol version shared with the UDP discovery payloads.
@@ -230,6 +236,7 @@ impl From<&ServerHandle> for ServerInfo {
             network_addresses: handle.info.network_addresses.clone(),
             lan_enabled: handle.info.lan_enabled,
             auth_required: handle.info.auth_required,
+            discoverable_as: handle.info.discoverable_as.clone(),
         }
     }
 }
@@ -305,16 +312,19 @@ pub fn start(
         .map_err(StoreError::server)?;
     let mut joins = vec![join];
 
-    // LAN discovery is best effort: each free discovery port gets a responder,
-    // so a vault whose primary port is taken (by another vault on this host)
-    // stays discoverable on a backup port. Loopback servers never respond to
-    // LAN probes, so they spawn no responder.
+    // LAN discovery is best effort: if the mDNS daemon or the network refuse
+    // us, the server keeps running but stays undiscoverable. Loopback servers
+    // never announce themselves, so they spawn no responder.
+    let mut discoverable_as = None;
     if lan_enabled {
-        joins.extend(spawn_responder(
+        let announcement = announce(
             bound_port,
             auth_required,
+            config.vault_file_name.as_deref(),
             shutdown.clone(),
-        ));
+        );
+        joins.extend(announcement.joins);
+        discoverable_as = Some(announcement.advertised_as);
     }
 
     let local_address = format!("http://127.0.0.1:{bound_port}");
@@ -336,6 +346,7 @@ pub fn start(
             network_addresses,
             lan_enabled,
             auth_required,
+            discoverable_as,
         },
     })
 }
@@ -872,7 +883,6 @@ fn local_ipv4_addresses() -> Vec<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::discovery;
     use crate::store::LockMode;
     use rusqlite::Connection;
     use tempfile::tempdir;
@@ -918,19 +928,13 @@ mod tests {
 
     #[test]
     fn dropping_the_server_releases_every_port_immediately() {
-        // Check the primary discovery port while nothing of ours owns it, so
-        // the post-conditions below only apply when this machine let us take
-        // it in the first place.
-        let discovery_port = discovery::DISCOVERY_PORTS[0];
-        let discovery_was_free = udp_bindable(discovery_port);
-
         let dir = tempdir().unwrap();
         let connection = Connection::open(dir.path().join("server-ports.naivl")).unwrap();
         let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
         let server = start(
             Arc::new(Mutex::new(Some(store))),
             ServerConfig {
-                // LAN on so discovery responders hold real UDP ports too.
+                // LAN on so the discovery responder thread holds real sockets too.
                 lan_enabled: true,
                 ..ServerConfig::default()
             },
@@ -946,12 +950,6 @@ mod tests {
             TcpListener::bind((Ipv4Addr::UNSPECIFIED, http_port)).is_err(),
             "the running server must own its HTTP port"
         );
-        if discovery_was_free {
-            assert!(
-                !udp_bindable(discovery_port),
-                "our responder must own the primary discovery port"
-            );
-        }
 
         // Drop WITHOUT calling stop(): exactly the leak path this test pins.
         drop(server);
@@ -959,18 +957,6 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, http_port))
             .expect("HTTP port must be rebindable right after drop");
         drop(listener);
-        if discovery_was_free {
-            assert!(
-                udp_bindable(discovery_port),
-                "discovery responder socket must be closed once the handle is dropped"
-            );
-        }
-    }
-
-    /// Binds and immediately releases a UDP port; tells whether THIS process
-    /// could own it at this moment.
-    fn udp_bindable(port: u16) -> bool {
-        UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok()
     }
 
     #[test]

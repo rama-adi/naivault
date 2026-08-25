@@ -123,6 +123,7 @@ impl NativeVaultStore {
                 network_addresses: Vec::new(),
                 lan_enabled: false,
                 auth_required: false,
+                discoverable_as: None,
             },
         }
         .into())

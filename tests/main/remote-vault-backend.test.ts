@@ -40,7 +40,9 @@ describe('RemoteVaultBackend transport failures', () => {
   it('keeps the errno as diagnostic cause', async () => {
     const backend = new RemoteVaultBackend(`http://127.0.0.1:${closedPort}`)
 
-    const error = await backend.connect().catch((caught: { code: string; cause?: string }) => caught)
+    const error = await backend
+      .connect()
+      .catch((caught: { code: string; cause?: string }) => caught)
     expect(error.code).toBe('unreachable_host')
     // The endpoint is always included so logs identify which address failed.
     expect(error.cause).toContain(`127.0.0.1:${closedPort}`)

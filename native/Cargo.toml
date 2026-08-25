@@ -18,7 +18,6 @@ base64 = "0.22"
 subtle = "2"
 uuid = { version = "1", features = ["v4"] }
 zstd = { version = "0.13", features = ["zstdmt"] }
-if-addrs = "0.13"
 naivault-core = { path = "naivault-core" }
 
 [profile.release]

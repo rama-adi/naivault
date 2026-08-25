@@ -61,6 +61,7 @@ pub(crate) fn js_server_config(config: NativeServerConfig) -> Result<core::serve
             })
             .collect(),
         lan_enabled: config.lan_enabled.unwrap_or(false),
+        vault_file_name: config.vault_file_name,
         events: None,
     })
 }

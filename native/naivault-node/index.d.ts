@@ -97,6 +97,8 @@ export interface NativeServerConfig {
   itemRules?: Array<NativeServerAccessRule>
   /** Bind only to loopback unless the host explicitly opens the vault to LAN. */
   lanEnabled?: boolean
+  /** Vault file name (e.g. `archive.naivl`) shown to LAN scanners that discover this server. */
+  vaultFileName?: string
 }
 
 export interface NativeServerInfo {
@@ -106,6 +108,8 @@ export interface NativeServerInfo {
   networkAddresses: Array<string>
   lanEnabled: boolean
   authRequired: boolean
+  /** The exact name LAN devices see when scanning, set while LAN discovery is on. */
+  discoverableAs?: string
 }
 
 export interface NativeTagRebuildBatch {
@@ -171,16 +175,18 @@ export interface NativeVaultScanResult {
   /** Stable for one server run; dedupe scan results with it. */
   instanceId: string
   authRequired: boolean
+  /** Advertised computer name, e.g. `Ramas-MacBook`. */
+  computerName: string
+  /** Advertised vault file name, e.g. `archive.naivl`. */
+  fileName?: string
   protocolVersion: number
 }
 
 /**
- * Broadcast-probes the LAN for running vault servers and waits up to
- * `timeoutMs` (default 2000) for replies. Only servers started with
- * `lanEnabled: true` answer; each result carries every reachable base URL,
- * plus whether the server requires `/v1/auth` before serving data. Probes go
- * to every discovery port on every local subnet broadcast address, so a vault
- * whose primary port is occupied stays findable and multi-subnet hosts stay
- * reachable.
+ * Browses mDNS for `_naivault._tcp` announcements and waits up to
+ * `timeoutMs` (default 2000) for results. Only servers started with
+ * `lanEnabled: true` advertise themselves; each result carries every reachable
+ * base URL, the advertised computer and vault file names, plus whether the
+ * server requires `/v1/auth` before serving data.
  */
 export declare function scanLanVaults(timeoutMs?: number | undefined | null): Array<NativeVaultScanResult>

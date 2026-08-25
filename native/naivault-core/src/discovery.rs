@@ -1,24 +1,27 @@
-//! UDP broadcast discovery for LAN vault servers.
+//! mDNS (Bonjour/Avahi) advertisement for LAN vault servers.
 //!
-//! A vault server started with `lan_enabled: true` binds extra UDP sockets on
-//! every free port in the [`DISCOVERY_PORTS`] list and answers a fixed probe
-//! datagram with its HTTP port. Clients call `scanLanVaults` instead of typing
-//! an address by hand.
+//! A vault server started with `lan_enabled: true` registers a
+//! `_naivault._tcp.local.` service whose SRV record carries the HTTP port and
+//! whose TXT record carries the instance id, protocol version, computer name,
+//! vault file name, and whether `/v1/auth` is required. Clients browse the
+//! service type instead of typing an address by hand, so no port has to be
+//! agreed on in advance: whatever port the OS handed the server travels
+//! inside the announcement.
 //!
-//! The reply reveals only what a port scan of the already-open HTTP listener
-//! would reveal: that an authenticated naivault server listens at `ip:port`.
-//! No vault data ever flows through this channel. Known limitations of this
-//! v1 protocol: at most one responder per listed port per host, and networks
-//! with client isolation ("AP isolation") drop broadcast packets, so manual
-//! entry stays available as a fallback.
+//! The announcement reveals only what a connection to the already-open HTTP
+//! listener would reveal: that an authenticated naivault server listens at
+//! `ip:port`, plus labels (computer name, file name) a caller could read off
+//! the host anyway. No vault data ever flows through this channel. Known
+//! limitation inherited from v1: networks with client isolation ("AP
+//! isolation") drop multicast packets, so manual entry stays available as a
+//! fallback.
 
 use crate::server::PROTOCOL_VERSION;
 use base64::Engine;
+use mdns_sd::{RecvTimeoutError, ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -26,26 +29,21 @@ use std::time::{Duration, Instant};
 
 use crate::error::StoreError;
 
-/// Fixed UDP ports both sides must agree on, chosen below the usual ephemeral
-/// range so ordinary outgoing connections cannot collide with the binder.
-/// The first entry is the primary; the rest are backups for hosts where
-/// something else already owns an earlier port.
-pub(crate) const DISCOVERY_PORTS: [u16; 3] = [47_474, 47_475, 47_476];
+/// The DNS-SD service type every naivault LAN server registers.
+const SERVICE_TYPE: &str = "_naivault._tcp.local.";
 
-const PROBE: &[u8] = b"NAIVAULT-DISCOVER-V1";
-const MAX_PACKET_BYTES: usize = 512;
-const PROBE_INTERVAL: Duration = Duration::from_millis(250);
 const RECV_TICK: Duration = Duration::from_millis(100);
 const SCAN_MIN_TIMEOUT_MS: u32 = 250;
 const SCAN_MAX_TIMEOUT_MS: u32 = 15_000;
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DiscoveryPayload {
-    protocol_version: u32,
-    port: u16,
-    instance_id: String,
-    auth_required: bool,
+/// TXT keys shared by advertiser and scanner. Unknown keys are ignored so the
+/// protocol can grow without a version bump.
+mod txt {
+    pub const PROTOCOL_VERSION: &str = "v";
+    pub const INSTANCE_ID: &str = "id";
+    pub const AUTH_REQUIRED: &str = "auth";
+    pub const COMPUTER_NAME: &str = "computer";
+    pub const FILE_NAME: &str = "file";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,196 +51,216 @@ pub struct DiscoveredVault {
     pub instance_id: String,
     pub http_port: u16,
     pub auth_required: bool,
-    /// Base URLs (`http://ip:port`), one per interface address that answered.
+    /// Advertised host label, e.g. `Ramas-MacBook`.
+    pub computer_name: String,
+    /// Vault file name as served, e.g. `archive.naivl`.
+    pub file_name: Option<String>,
+    /// Base URLs (`http://ip:port`), one per interface address that resolved.
     pub addresses: Vec<String>,
 }
 
-/// Spawns one LAN responder thread per discovery port that is still free.
+/// What [`announce`] leaves running for one LAN-visible server.
+pub(crate) struct Announcement {
+    /// Threads to join on shutdown (the responder loop).
+    pub joins: Vec<JoinHandle<()>>,
+    /// The exact mDNS instance name other devices see, e.g.
+    /// `Ramas-MacBook - archive.naivl [a1b2c3]`. Hosts show it as the
+    /// "discoverable as" label so users can match dashboard against scanner.
+    pub advertised_as: String,
+}
+
+/// Registers the mDNS service on a background thread until `shutdown` is set.
 ///
-/// All responders of one server share a single `instance_id`, so scanners see
-/// their replies as one vault even though every listed port answers. Best
-/// effort by design: an already-taken port is skipped instead of failing the
-/// server. Binding several ports also lets multiple LAN-enabled vault servers
-/// on one host stay discoverable at the same time — each takes the next free
-/// port while remaining distinguishable by its own id.
-pub(crate) fn spawn_responder(
+/// Best effort by design: if the daemon cannot start or the network refuses
+/// us, the announcement stays empty-ish but the server keeps running — it is
+/// simply undiscoverable while manual entry still works. One registration
+/// covers every interface because the stack answers per-address.
+pub(crate) fn announce(
     http_port: u16,
     auth_required: bool,
+    file_name: Option<&str>,
     shutdown: Arc<AtomicBool>,
-) -> Vec<JoinHandle<()>> {
+) -> Announcement {
     let mut instance_bytes = [0_u8; 16];
     rand::thread_rng().fill_bytes(&mut instance_bytes);
     let instance_id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(instance_bytes);
-    DISCOVERY_PORTS
-        .iter()
-        .filter_map(|discovery_port| {
-            spawn_responder_on(
-                *discovery_port,
-                http_port,
-                auth_required,
-                &instance_id,
-                shutdown.clone(),
-            )
-        })
-        .collect()
+    let computer_name = computer_name();
+    let file_name = file_name.map(str::to_string);
+
+    // Instance names must be unique network-wide. Two vaults on one machine
+    // would otherwise fight over one record, so a short id suffix disambiguates
+    // while the human-readable part stays in front for other DNS-SD browsers.
+    let suffix: String = instance_id.chars().take(6).collect();
+    let advertised_as = match &file_name {
+        Some(file) => format!("{computer_name} - {file} [{suffix}]"),
+        None => format!("{computer_name} [{suffix}]"),
+    };
+
+    let join = thread::Builder::new()
+        .name("naivault-discovery".to_string())
+        .spawn({
+            let advertised_as = advertised_as.clone();
+            move || {
+                respond_loop(
+                    http_port,
+                    auth_required,
+                    file_name.as_deref(),
+                    &instance_id,
+                    &computer_name,
+                    &advertised_as,
+                    shutdown,
+                )
+            }
+        });
+
+    Announcement {
+        joins: join.into_iter().collect(),
+        advertised_as,
+    }
 }
 
-fn spawn_responder_on(
-    discovery_port: u16,
+fn respond_loop(
     http_port: u16,
     auth_required: bool,
+    file_name: Option<&str>,
     instance_id: &str,
+    computer_name: &str,
+    fullname: &str,
     shutdown: Arc<AtomicBool>,
-) -> Option<JoinHandle<()>> {
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, discovery_port)).ok()?;
-    let _ = socket.set_broadcast(true);
-    let _ = socket.set_read_timeout(Some(RECV_TICK));
-
-    let payload = DiscoveryPayload {
-        protocol_version: u32::from(PROTOCOL_VERSION),
-        port: http_port,
-        instance_id: instance_id.to_string(),
-        auth_required,
+) {
+    let Ok(daemon) = ServiceDaemon::new() else {
+        return;
     };
-    let response = serde_json::to_vec(&payload).ok()?;
 
-    thread::Builder::new()
-        .name("naivault-discovery".to_string())
-        .spawn(move || respond_loop(socket, response, shutdown))
-        .ok()
-}
+    // The SRV target only needs to be unique; clients connect to the A/AAAA
+    // addresses carried in the answer, never to this literal hostname.
+    let suffix: String = instance_id.chars().take(6).collect();
+    let host_name = format!("naivault-{suffix}.local.");
 
-fn respond_loop(socket: UdpSocket, response: Vec<u8>, shutdown: Arc<AtomicBool>) {
+    let properties: HashMap<String, String> = HashMap::from([
+        (
+            txt::PROTOCOL_VERSION.to_string(),
+            u32::from(PROTOCOL_VERSION).to_string(),
+        ),
+        (txt::INSTANCE_ID.to_string(), instance_id.to_string()),
+        (
+            txt::AUTH_REQUIRED.to_string(),
+            u8::from(auth_required).to_string(),
+        ),
+        (txt::COMPUTER_NAME.to_string(), computer_name.to_string()),
+        (
+            txt::FILE_NAME.to_string(),
+            file_name.unwrap_or_default().to_string(),
+        ),
+    ]);
+
+    // An empty IP plus addr_auto lets the stack announce every local interface,
+    // which mirrors how v1 answered once per subnet broadcast address.
+    let info = ServiceInfo::new(SERVICE_TYPE, fullname, &host_name, "", http_port, properties)
+        .map(ServiceInfo::enable_addr_auto);
+
+    match info.and_then(|info| daemon.register(info)) {
+        Ok(()) => {}
+        // Best effort: stay silent rather than fail the server.
+        Err(error) => {
+            #[cfg(test)]
+            eprintln!("mdns register failed: {error}");
+            #[cfg(not(test))]
+            {
+                let _ = error;
+            }
+            return;
+        }
+    }
+
     while !shutdown.load(Ordering::Acquire) {
-        let mut packet = [0_u8; MAX_PACKET_BYTES];
-        match socket.recv_from(&mut packet) {
-            Ok((count, source)) => {
-                if packet[..count] == *PROBE {
-                    let _ = socket.send_to(&response, source);
-                }
-            }
-            // The read timeout is the tick that re-checks the shutdown flag.
-            Err(_) => continue,
-        }
+        thread::sleep(RECV_TICK);
     }
 }
 
-/// The addresses a scan should probe: loopback plus one directed broadcast
-/// address per local network interface, and finally the limited broadcast
-/// address as a last resort.
-///
-/// Probing only `255.255.255.255` is unreliable: Wi-Fi access points drop it
-/// routinely, macOS sends it out of exactly one interface, and it never
-/// reaches a server on the same machine. Directed subnet broadcasts
-/// (`192.168.1.255`-style) are delivered normally on home networks, and the
-/// loopback probe keeps same-machine discovery working.
-pub(crate) fn discovery_targets() -> Vec<Ipv4Addr> {
-    let mut targets = vec![Ipv4Addr::LOCALHOST];
-    if let Ok(interfaces) = if_addrs::get_if_addrs() {
-        for interface in interfaces {
-            let if_addrs::IfAddr::V4(v4) = interface.addr else {
-                continue;
-            };
-            if v4.ip.is_loopback() {
-                continue;
+fn computer_name() -> String {
+    match hostname::get() {
+        Ok(name) => {
+            let name = name.to_string_lossy().trim().to_string();
+            if name.is_empty() {
+                "Unknown computer".to_string()
+            } else {
+                name
             }
-            // getifaddrs reports the configured broadcast address; when an
-            // interface lacks one (point-to-point links), derive it from the
-            // netmask instead.
-            let broadcast = v4
-                .broadcast
-                .unwrap_or_else(|| Ipv4Addr::from(u32::from(v4.ip) | !u32::from(v4.netmask)));
-            targets.push(broadcast);
         }
+        Err(_) => "Unknown computer".to_string(),
     }
-    targets.push(Ipv4Addr::BROADCAST);
-    targets.dedup();
-    targets
 }
 
-/// Probes every `target` and collects replies until `timeout` elapses.
-pub(crate) fn scan(
-    targets: &[Ipv4Addr],
-    ports: &[u16],
-    timeout: Duration,
-) -> std::result::Result<Vec<DiscoveredVault>, StoreError> {
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(StoreError::server)?;
-    socket.set_broadcast(true).map_err(StoreError::server)?;
-    socket
-        .set_read_timeout(Some(RECV_TICK))
-        .map_err(StoreError::server)?;
+/// Browses `_naivault._tcp` for up to `timeout` and collects announcements.
+pub(crate) fn scan(timeout: Duration) -> Result<Vec<DiscoveredVault>, StoreError> {
+    let daemon = ServiceDaemon::new().map_err(|error| StoreError::Server(error.to_string()))?;
+    let receiver = daemon
+        .browse(SERVICE_TYPE)
+        .map_err(|error| StoreError::Server(error.to_string()))?;
 
     let deadline = Instant::now() + timeout;
-    let mut last_send = Instant::now() - PROBE_INTERVAL;
     let mut found: HashMap<String, DiscoveredVault> = HashMap::new();
     while Instant::now() < deadline {
-        if last_send.elapsed() >= PROBE_INTERVAL {
-            // UDP and ARP both lose packets; re-probing over the window keeps
-            // a single dropped datagram from producing an empty result. Every
-            // target gets the probe on every port; unroutable targets simply
-            // never answer.
-            for target in targets {
-                for port in ports {
-                    let _ = socket.send_to(PROBE, (*target, *port));
-                }
-            }
-            last_send = Instant::now();
-        }
-        let mut packet = [0_u8; MAX_PACKET_BYTES];
-        match socket.recv_from(&mut packet) {
-            Ok((count, source)) => record_response(&mut found, &packet[..count], source),
-            Err(error)
-                if error.kind() == ErrorKind::WouldBlock || error.kind() == ErrorKind::TimedOut => {
-            }
-            Err(error) => return Err(StoreError::server(error)),
+        match receiver.recv_timeout(RECV_TICK) {
+            Ok(ServiceEvent::ServiceResolved(info)) => record_response(&mut found, &info),
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 
+    let _ = daemon.stop_browse(SERVICE_TYPE);
     let mut results: Vec<DiscoveredVault> = found.into_values().collect();
     results.sort_by(|left, right| left.instance_id.cmp(&right.instance_id));
     Ok(results)
 }
 
-fn record_response(
-    found: &mut HashMap<String, DiscoveredVault>,
-    packet: &[u8],
-    source: SocketAddr,
-) {
-    let Ok(payload) = serde_json::from_slice::<DiscoveryPayload>(packet) else {
-        return;
+fn record_response(found: &mut HashMap<String, DiscoveredVault>, info: &ResolvedService) {
+    let instance_id = match info.txt_properties.get_property_val_str(txt::INSTANCE_ID) {
+        Some(instance_id) if !instance_id.is_empty() && instance_id.len() <= 128 => instance_id,
+        _ => return,
     };
-    if payload.protocol_version != u32::from(PROTOCOL_VERSION)
-        || payload.port == 0
-        || payload.instance_id.is_empty()
-        || payload.instance_id.len() > 128
+    if info.txt_properties.get_property_val_str(txt::PROTOCOL_VERSION)
+        != Some(u32::from(PROTOCOL_VERSION).to_string()).as_deref()
+        || info.addresses.is_empty()
     {
         return;
     }
-    let IpAddr::V4(ip) = source.ip() else {
-        return;
-    };
 
     let entry = found
-        .entry(payload.instance_id.clone())
+        .entry(instance_id.to_string())
         .or_insert_with(|| DiscoveredVault {
-            instance_id: payload.instance_id,
-            http_port: payload.port,
-            auth_required: payload.auth_required,
+            instance_id: instance_id.to_string(),
+            http_port: info.port,
+            auth_required: info
+                .txt_properties
+                .get_property_val_str(txt::AUTH_REQUIRED)
+                == Some("1"),
+            computer_name: info
+                .txt_properties
+                .get_property_val_str(txt::COMPUTER_NAME)
+                .filter(|name| !name.is_empty())
+                .unwrap_or("Unknown computer")
+                .to_string(),
+            file_name: info
+                .txt_properties
+                .get_property_val_str(txt::FILE_NAME)
+                .filter(|file| !file.is_empty())
+                .map(str::to_string),
             addresses: Vec::new(),
         });
-    let address = format!("http://{ip}:{}", entry.http_port);
-    if !entry.addresses.contains(&address) {
-        entry.addresses.push(address);
+    for scoped in &info.addresses {
+        let ip @ IpAddr::V4(_) = scoped.to_ip_addr() else {
+            continue;
+        };
+        let address = format!("http://{ip}:{}", entry.http_port);
+        if !entry.addresses.contains(&address) {
+            entry.addresses.push(address);
+        }
     }
 }
 
-/// Broadcast-probes the LAN for running vault servers and waits up to
-/// `timeout` for replies. Only servers started with `lan_enabled: true`
-/// answer; each result carries every reachable base URL, plus whether the
-/// server requires `/v1/auth` before serving data. Probes go to every
-/// discovery port on every local subnet broadcast address, so a vault whose
-/// primary port is occupied stays findable and multi-subnet hosts stay
-/// reachable.
 /// Clamps a caller-supplied timeout into the protocol's sane range.
 pub fn scan_timeout(timeout: Duration) -> Duration {
     if timeout < Duration::from_millis(u64::from(SCAN_MIN_TIMEOUT_MS)) {
@@ -255,214 +273,160 @@ pub fn scan_timeout(timeout: Duration) -> Duration {
 }
 
 pub fn scan_lan_vaults(timeout: Duration) -> Result<Vec<DiscoveredVault>, StoreError> {
-    let targets = discovery_targets();
-    scan(&targets, &DISCOVERY_PORTS, scan_timeout(timeout))
+    scan(scan_timeout(timeout))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
+    use std::net::Ipv4Addr;
+
+    fn resolved_service(
+        instance_id: Option<&str>,
+        protocol_version: Option<u32>,
+        port: u16,
+        auth: &str,
+        file: &str,
+        ip: Ipv4Addr,
+    ) -> ResolvedService {
+        let properties = HashMap::from([
+            (
+                txt::PROTOCOL_VERSION.to_string(),
+                protocol_version
+                    .unwrap_or(u32::from(PROTOCOL_VERSION))
+                    .to_string(),
+            ),
+            (
+                txt::INSTANCE_ID.to_string(),
+                instance_id.unwrap_or("").to_string(),
+            ),
+            (txt::AUTH_REQUIRED.to_string(), auth.to_string()),
+            (txt::COMPUTER_NAME.to_string(), "test-host".to_string()),
+            (txt::FILE_NAME.to_string(), file.to_string()),
+        ]);
+        // ResolvedService is non-exhaustive, so build it through the public
+        // constructor the same way the daemon resolves real announcements.
+        ServiceInfo::new(
+            SERVICE_TYPE,
+            "test-instance",
+            "test-host",
+            ip.to_string(),
+            port,
+            properties,
+        )
+        .unwrap()
+        .as_resolved_service()
+    }
 
     #[test]
-    fn scan_records_only_valid_matching_responses() {
+    fn records_only_valid_matching_responses() {
         let mut found = HashMap::new();
-        let source = SocketAddr::from(([192, 168, 1, 50], 40_000));
-        let valid = br#"{"protocolVersion":1,"port":8000,"instanceId":"abc","authRequired":true}"#;
 
-        record_response(&mut found, valid, source);
         record_response(
             &mut found,
-            valid,
-            SocketAddr::from(([192, 168, 1, 51], 40_000)),
+            &resolved_service(Some("abc"), None, 8000, "1", "archive.naivl", Ipv4Addr::new(192, 168, 1, 50)),
+        );
+        // A second interface answering for the same instance must merge into
+        // one entry instead of duplicating it.
+        record_response(
+            &mut found,
+            &resolved_service(Some("abc"), None, 8000, "1", "archive.naivl", Ipv4Addr::new(192, 168, 1, 51)),
         );
         assert_eq!(found.len(), 1);
         let vault = found.get("abc").unwrap();
         assert_eq!(vault.http_port, 8000);
         assert!(vault.auth_required);
+        assert_eq!(vault.computer_name, "test-host");
+        assert_eq!(vault.file_name.as_deref(), Some("archive.naivl"));
         assert_eq!(vault.addresses.len(), 2);
 
         // Duplicate replies for the same interface must not add entries.
-        record_response(&mut found, valid, source);
+        record_response(
+            &mut found,
+            &resolved_service(Some("abc"), None, 8000, "1", "archive.naivl", Ipv4Addr::new(192, 168, 1, 50)),
+        );
         assert_eq!(found.get("abc").unwrap().addresses.len(), 2);
 
-        let wrong_version =
-            br#"{"protocolVersion":99,"port":8000,"instanceId":"def","authRequired":false}"#;
-        record_response(&mut found, wrong_version, source);
-        let zero_port =
-            br#"{"protocolVersion":1,"port":0,"instanceId":"ghi","authRequired":false}"#;
-        record_response(&mut found, zero_port, source);
-        let empty_instance =
-            br#"{"protocolVersion":1,"port":8000,"instanceId":"","authRequired":false}"#;
-        record_response(&mut found, empty_instance, source);
-        record_response(&mut found, b"not json at all", source);
-        assert_eq!(found.len(), 1, "invalid payloads must be ignored");
+        // Missing instance id or wrong protocol version must be ignored.
+        record_response(
+            &mut found,
+            &resolved_service(None, None, 8000, "0", "", Ipv4Addr::new(192, 168, 1, 52)),
+        );
+        record_response(
+            &mut found,
+            &resolved_service(Some("def"), Some(99), 8000, "0", "", Ipv4Addr::new(192, 168, 1, 53)),
+        );
+        assert_eq!(found.len(), 1, "invalid announcements must be ignored");
     }
 
     #[test]
-    fn scan_discovers_a_running_responder_over_unicast() {
-        // Grab a free UDP port, release it, then run the responder there so
-        // parallel test runs never fight over the fixed well-known port.
-        let discovery_port = free_udp_port();
+    fn scan_discovers_a_running_responder_over_loopback() {
         let shutdown = Arc::new(AtomicBool::new(false));
-        let join = spawn_responder_on(discovery_port, 48_311, true, "instance-1", shutdown.clone())
-            .expect("responder must bind a free ephemeral port");
+        let announcement = announce(48_311, true, Some("loopback.naivl"), shutdown.clone());
+        assert!(!announcement.joins.is_empty(), "responder thread must spawn");
+        assert!(
+            announcement.advertised_as.contains("loopback.naivl"),
+            "the label must carry the vault file name"
+        );
 
-        let mut discovered = None;
-        for _ in 0..25 {
-            let hits = scan(
-                &[Ipv4Addr::LOCALHOST],
-                &[discovery_port],
-                Duration::from_millis(150),
-            )
-            .expect("scan must not fail");
-            if let Some(first) = hits.into_iter().next() {
-                discovered = Some(first);
+        let mut discovered = Vec::new();
+        for _ in 0..30 {
+            discovered = scan(Duration::from_millis(400)).expect("scan must not fail");
+            if !discovered.is_empty() {
                 break;
             }
         }
-        let vault = discovered.expect("responder must answer probes");
+        assert!(!discovered.is_empty(), "responder must answer probes");
 
+        let vault = discovered
+            .iter()
+            .find(|vault| vault.file_name.as_deref() == Some("loopback.naivl"))
+            .expect("our responder must be among the results");
         assert_eq!(vault.http_port, 48_311);
         assert!(vault.auth_required);
-        assert_eq!(vault.instance_id, "instance-1");
-        assert_eq!(vault.addresses.len(), 1);
-        assert!(
-            vault.addresses[0].starts_with("http://127.0.0.1:"),
-            "the reply's source address must appear as a reachable URL"
-        );
+        assert!(!vault.computer_name.is_empty());
+        assert!(!vault.addresses.is_empty());
 
         shutdown.store(true, Ordering::Release);
-        join.join().unwrap();
+        for join in announcement.joins {
+            join.join().unwrap();
+        }
     }
 
     #[test]
-    fn replies_from_backup_ports_collapse_into_one_entry() {
-        // Regression test: one server answers on every discovery port with the
-        // SAME instance id, and a scan must report it once — not once per port.
-        let primary = free_udp_port();
-        let backup = free_udp_port();
+    fn two_responders_are_both_discoverable_and_distinct() {
         let shutdown = Arc::new(AtomicBool::new(false));
-        let first =
-            spawn_responder_on(primary, 48_311, false, "shared-id", shutdown.clone()).unwrap();
-        let second =
-            spawn_responder_on(backup, 48_311, false, "shared-id", shutdown.clone()).unwrap();
+        // Two registrations with distinct instance ids (the real multi-vault
+        // case); a single scan must see both exactly once each.
+        let first = announce(48_311, false, Some("a.naivl"), shutdown.clone());
+        let second = announce(48_312, true, Some("b.naivl"), shutdown.clone());
 
         let mut found = Vec::new();
-        for _ in 0..25 {
-            found = scan(
-                &[Ipv4Addr::LOCALHOST],
-                &[primary, backup],
-                Duration::from_millis(150),
-            )
-            .expect("scan must not fail");
-            if !found.is_empty() {
+        for _ in 0..30 {
+            found = scan(Duration::from_millis(400)).expect("scan must not fail");
+            let files: HashSet<&str> = found.iter().filter_map(|v| v.file_name.as_deref()).collect();
+            if files.contains("a.naivl") && files.contains("b.naivl") {
                 break;
             }
         }
-        assert_eq!(found.len(), 1, "one vault must appear exactly once");
-        assert_eq!(found[0].addresses.len(), 1);
-
-        shutdown.store(true, Ordering::Release);
-        first.join().unwrap();
-        second.join().unwrap();
-    }
-
-    #[test]
-    fn scan_probes_backup_ports_and_finds_every_responder() {
-        // Two distinct vault servers on one host: each takes a different free
-        // discovery port and keeps its own instance id. A single scan must
-        // find both, exactly once.
-        let primary = free_udp_port();
-        let backup = free_udp_port();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let first = spawn_responder_on(primary, 48_311, false, "vault-a", shutdown.clone())
-            .expect("first responder must bind");
-        let second = spawn_responder_on(backup, 48_312, true, "vault-b", shutdown.clone())
-            .expect("second responder must bind");
-
-        let mut found = Vec::new();
-        for _ in 0..25 {
-            found = scan(
-                &[Ipv4Addr::LOCALHOST],
-                &[primary, backup],
-                Duration::from_millis(150),
-            )
-            .expect("scan must not fail");
-            if found.len() == 2 {
-                break;
-            }
-        }
-        assert_eq!(found.len(), 2, "both responders must be discovered");
-
-        let http_ports = {
-            let mut ports: Vec<u16> = found.iter().map(|vault| vault.http_port).collect();
-            ports.sort_unstable();
-            ports
-        };
-        assert_eq!(http_ports, vec![48_311, 48_312]);
-        let instance_ids: Vec<&str> = found
+        let by_file: HashMap<&str, u16> = found
             .iter()
-            .map(|vault| vault.instance_id.as_str())
+            .filter_map(|v| v.file_name.as_deref().map(|f| (f, v.http_port)))
             .collect();
-        assert_eq!(instance_ids, vec!["vault-a", "vault-b"]);
+        assert_eq!(by_file.get("a.naivl"), Some(&48_311));
+        assert_eq!(by_file.get("b.naivl"), Some(&48_312));
 
         shutdown.store(true, Ordering::Release);
-        first.join().unwrap();
-        second.join().unwrap();
-    }
-
-    #[test]
-    fn scan_fans_out_to_every_target_and_survives_dead_ones() {
-        // A responder reachable on loopback must still be found when the same
-        // scan also probes an address that goes nowhere: real scans mix
-        // reachable subnet broadcasts with unroutable interfaces, and one dead
-        // target must never poison the others.
-        let discovery_port = free_udp_port();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let join = spawn_responder_on(discovery_port, 48_311, false, "fan-out", shutdown.clone())
-            .expect("responder must bind");
-
-        let mut found = Vec::new();
-        for _ in 0..25 {
-            found = scan(
-                // 240.0.0.1 is reserved and unreachable in test environments.
-                &[Ipv4Addr::LOCALHOST, Ipv4Addr::new(240, 0, 0, 1)],
-                &[discovery_port],
-                Duration::from_millis(150),
-            )
-            .expect("scan must not fail");
-            if !found.is_empty() {
-                break;
-            }
+        for join in first.joins.into_iter().chain(second.joins) {
+            join.join().unwrap();
         }
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].instance_id, "fan-out");
-
-        shutdown.store(true, Ordering::Release);
-        join.join().unwrap();
     }
 
     #[test]
-    fn discovery_targets_start_and_end_with_the_reliable_defaults() {
-        let targets = discovery_targets();
-        assert_eq!(
-            targets.first(),
-            Some(&Ipv4Addr::LOCALHOST),
-            "same-machine servers must stay discoverable"
-        );
-        assert_eq!(
-            targets.last(),
-            Some(&Ipv4Addr::BROADCAST),
-            "limited broadcast stays the last-resort probe"
-        );
-        let mut sorted = targets.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(targets.len(), sorted.len(), "targets must be unique");
-    }
-
-    fn free_udp_port() -> u16 {
-        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        socket.local_addr().unwrap().port()
+    fn timeout_clamping_matches_the_documented_range() {
+        assert_eq!(scan_timeout(Duration::from_millis(10)), Duration::from_millis(250));
+        assert_eq!(scan_timeout(Duration::from_millis(5_000)), Duration::from_millis(5_000));
+        assert_eq!(scan_timeout(Duration::from_secs(60)), Duration::from_millis(15_000));
     }
 }

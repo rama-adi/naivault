@@ -178,7 +178,7 @@ export class NaiVaultSessionService {
     return this.activeSession
   }
 
-  /** LAN discovery needs no active session; it only listens for UDP replies. */
+  /** LAN discovery needs no active session; it only listens for mDNS announcements. */
   async scanRemoteVaults(request?: ScanRemoteVaultsRequest): Promise<DiscoveredRemoteVault[]> {
     if (!this.backend.scanRemoteVaults) throw createNaiVaultError('not_implemented')
     return this.backend.scanRemoteVaults(request ?? {})

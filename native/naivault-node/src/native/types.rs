@@ -174,6 +174,9 @@ pub struct NativeServerConfig {
     pub item_rules: Option<Vec<NativeServerAccessRule>>,
     /// Bind only to loopback unless the host explicitly opens the vault to LAN.
     pub lan_enabled: Option<bool>,
+    /// Vault file name (e.g. `archive.naivl`) shown to LAN scanners that
+    /// discover this server. Cosmetic only.
+    pub vault_file_name: Option<String>,
 }
 
 #[napi(object)]
@@ -190,6 +193,9 @@ pub struct NativeServerInfo {
     pub network_addresses: Vec<String>,
     pub lan_enabled: bool,
     pub auth_required: bool,
+    /// The exact name LAN devices see when scanning, set while the server is
+    /// running with LAN discovery enabled.
+    pub discoverable_as: Option<String>,
 }
 
 impl From<core::server::ServerInfo> for NativeServerInfo {
@@ -201,6 +207,7 @@ impl From<core::server::ServerInfo> for NativeServerInfo {
             network_addresses: info.network_addresses,
             lan_enabled: info.lan_enabled,
             auth_required: info.auth_required,
+            discoverable_as: info.discoverable_as,
         }
     }
 }
@@ -216,6 +223,10 @@ pub struct NativeVaultScanResult {
     /// Stable for one server run; dedupe scan results with it.
     pub instance_id: String,
     pub auth_required: bool,
+    /// Advertised computer name, e.g. `Ramas-MacBook`.
+    pub computer_name: String,
+    /// Advertised vault file name, e.g. `archive.naivl`.
+    pub file_name: Option<String>,
     pub protocol_version: u32,
 }
 
@@ -226,6 +237,8 @@ impl From<core::discovery::DiscoveredVault> for NativeVaultScanResult {
             port: u32::from(vault.http_port),
             instance_id: vault.instance_id,
             auth_required: vault.auth_required,
+            computer_name: vault.computer_name,
+            file_name: vault.file_name,
             protocol_version: u32::from(core::PROTOCOL_VERSION),
         }
     }

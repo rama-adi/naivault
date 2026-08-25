@@ -15,6 +15,8 @@ export interface VaultServerInfo {
   /** Whether the embedded server is reachable from other devices on the LAN. */
   lanEnabled: boolean
   requiresPassword: boolean
+  /** The exact name other devices see when they scan the local network. */
+  discoverableAs?: string
   defaultAccess: RemoteAccess
   itemRules: ItemAccessRule[]
   protocolVersion: 1
@@ -52,9 +54,9 @@ export interface ScanRemoteVaultsRequest {
 }
 
 /**
- * One LAN vault found by scanning. A server answers once per network
- * interface, so several addresses can belong to the same vault; try them in
- * order until one connects.
+ * One LAN vault found by scanning (mDNS `_naivault._tcp` announcements).
+ * A server resolves once per network interface, so several addresses can
+ * belong to the same vault; try them in order until one connects.
  */
 export interface DiscoveredRemoteVault {
   addresses: string[]
@@ -62,6 +64,10 @@ export interface DiscoveredRemoteVault {
   /** Stable for one server run; use it to dedupe repeated scans. */
   instanceId: string
   authRequired: boolean
+  /** Advertised computer name, e.g. `Ramas-MacBook`. */
+  computerName: string
+  /** Advertised vault file name, e.g. `archive.naivl`. */
+  fileName?: string
   protocolVersion: number
 }
 

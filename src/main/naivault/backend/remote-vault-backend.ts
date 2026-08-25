@@ -373,7 +373,8 @@ export function normalizeRemoteEndpoint(host: string): string {
  */
 function unreachableCause(endpoint: string, error: Error): string {
   // Node's undici wraps the errno as `cause.code` on socket-level failures.
-  const errno = error.cause instanceof Object && 'code' in error.cause ? String(error.cause.code) : undefined
+  const errno =
+    error.cause instanceof Object && 'code' in error.cause ? String(error.cause.code) : undefined
   return [endpoint, errno].filter(Boolean).join(': ')
 }
 

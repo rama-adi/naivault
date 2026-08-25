@@ -135,6 +135,9 @@ fn header_lines(info: &core::server::ServerInfo, options: &Options) -> Vec<Line<
     for address in &info.network_addresses {
         lines.push(detail("network", address));
     }
+    if let Some(discoverable) = &info.discoverable_as {
+        lines.push(detail("discover", discoverable));
+    }
     lines.push(Line::from(vec![
         Span::styled("auth     ", label_style()),
         Span::raw(

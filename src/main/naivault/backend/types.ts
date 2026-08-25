@@ -293,6 +293,8 @@ export interface NativeServerConfig {
   defaultAccess?: 'none' | 'read' | 'write'
   itemRules?: Array<{ imageId: string; access: 'none' | 'read' | 'write' }>
   lanEnabled?: boolean
+  /** Vault file name (e.g. `archive.naivl`) shown to LAN scanners. */
+  vaultFileName?: string
 }
 
 export interface NativeServerInfo {
@@ -302,6 +304,8 @@ export interface NativeServerInfo {
   networkAddresses: string[]
   lanEnabled: boolean
   authRequired: boolean
+  /** The exact name LAN devices see when scanning, set while LAN discovery is on. */
+  discoverableAs?: string
 }
 
 export interface NativeVaultScanResult {
@@ -309,5 +313,7 @@ export interface NativeVaultScanResult {
   port: number
   instanceId: string
   authRequired: boolean
+  computerName: string
+  fileName?: string
   protocolVersion: number
 }

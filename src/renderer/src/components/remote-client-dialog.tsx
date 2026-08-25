@@ -159,25 +159,33 @@ export function RemoteClientDialog({
                     role="listbox"
                     aria-label="Discovered vault servers"
                   >
-                    {scanResults.map((vault) =>
-                      vault.addresses.map((address) => (
+                    {scanResults.map((vault) => {
+                      const address = vault.addresses[0]
+                      const ip = address.replace(/^https?:\/\//, '').replace(/:\d+$/, '')
+                      return (
                         <button
-                          key={`${vault.instanceId}-${address}`}
+                          key={vault.instanceId}
                           type="button"
                           role="option"
-                          aria-selected={host === address}
+                          aria-selected={vault.addresses.includes(host)}
                           onClick={() => pickAddress(address)}
+                          title={vault.addresses.join('\n')}
                           className="flex items-center gap-2 rounded-md border border-ring px-3 py-2 text-left text-sm hover:bg-accent disabled:opacity-50"
                           disabled={busy}
                         >
                           <ServerIcon className="size-4 shrink-0 text-muted-foreground" />
-                          <span className="font-mono">{address}</span>
-                          {vault.authRequired && (
-                            <span className="ml-auto text-xs text-muted-foreground">password</span>
-                          )}
+                          <span className="flex min-w-0 flex-col">
+                            <span className="truncate">
+                              {vault.computerName} ({ip})
+                            </span>
+                            <span className="truncate text-xs text-muted-foreground">
+                              {vault.fileName ?? 'Vault'}
+                              {vault.authRequired ? ' (password protected)' : ''}
+                            </span>
+                          </span>
                         </button>
-                      ))
-                    )}
+                      )
+                    })}
                     <FieldDescription>
                       Pick a server to fill its address, then connect below.
                     </FieldDescription>

@@ -720,3 +720,24 @@ function createdWithinCutoff(createdWithin: GalleryFilters['createdWithin']): nu
 function primaryCaption(item: Thumbnail): string | null {
   return item.primaryCaption ?? item.captions[0]?.text ?? null
 }
+
+/**
+ * Realtime cache invalidation: the main process long-polls the vault's change
+ * feed and pushes `vaultChanged` when anything mutates — whether the write
+ * came from this app or from a connected client over the network. Refreshes
+ * are debounced so a bulk import lands as one refetch, not one per image.
+ */
+function installVaultChangeListener(): void {
+  if (typeof window === 'undefined' || !window.naivault?.onVaultChanged) return
+  let pending: ReturnType<typeof setTimeout> | null = null
+  window.naivault.onVaultChanged(({ sessionId }) => {
+    if (pending) clearTimeout(pending)
+    pending = setTimeout(() => {
+      pending = null
+      invalidateTagsCache()
+      void refreshGalleryCache(sessionId)
+    }, 250)
+  })
+}
+
+installVaultChangeListener()

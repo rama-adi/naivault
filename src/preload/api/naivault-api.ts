@@ -63,6 +63,7 @@ import {
 } from '../../shared'
 import { createIpcCaller, type Invoke } from './ipc-client'
 import { subscribeToCompressionProgress } from './compression-events'
+import { subscribeToVaultChanges } from './change-events'
 import { subscribeToMigrationProgress, type IpcEventSource } from './migration-events'
 import { subscribeToTagRebuildProgress } from './tag-rebuild-events'
 
@@ -100,6 +101,7 @@ export function createNaiVaultPreloadApi(
     compressVault: (request: CompressVaultRequest) =>
       call<CompressVaultResponse>(naivaultIpcChannels.compressVault, request),
     onCompressionProgress: (listener) => subscribeToCompressionProgress(listener, eventSource),
+    onVaultChanged: (listener) => subscribeToVaultChanges(listener, eventSource),
     migrateVaultSchema: (request: MigrateVaultSchemaRequest) =>
       call<MigrateVaultSchemaResponse>(naivaultIpcChannels.migrateVaultSchema, request),
     onMigrationProgress: (listener) => subscribeToMigrationProgress(listener, eventSource),

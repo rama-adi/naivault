@@ -1,4 +1,5 @@
 import type { NaiVaultResult } from '../errors'
+import type { VaultChangedEvent } from './ipc'
 import type {
   AssignCategoryRequest,
   AssignCategoryResponse,
@@ -95,6 +96,7 @@ export interface NaiVaultApi {
   getVaultCompression(request: GetVaultCompressionRequest): Promise<VaultCompressionConfig>
   compressVault(request: CompressVaultRequest): Promise<CompressVaultResponse>
   onCompressionProgress(listener: (event: CompressionProgressEvent) => void): () => void
+  onVaultChanged(listener: (event: VaultChangedEvent) => void): () => void
   migrateVaultSchema(request: MigrateVaultSchemaRequest): Promise<MigrateVaultSchemaResponse>
   onMigrationProgress(listener: (event: MigrationProgressEvent) => void): () => void
   rebuildTags(request: RebuildTagsRequest): Promise<RebuildTagsResponse>

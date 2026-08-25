@@ -364,7 +364,7 @@ impl NativeVaultStore {
         thumbnail: Buffer,
         created_at: Option<i64>,
     ) -> Result<String> {
-        self.with_store(|store| {
+        let id = self.with_store(|store| {
             store.insert_image(core::ImageInput {
                 id: image_id.as_deref(),
                 metadata_comment_json: &metadata_comment_json,
@@ -373,7 +373,9 @@ impl NativeVaultStore {
                 thumbnail_bytes: thumbnail.as_ref(),
                 created_at,
             })
-        })
+        })?;
+        self.notify_server_mutation();
+        Ok(id)
     }
 
     #[napi]
@@ -383,23 +385,46 @@ impl NativeVaultStore {
 
     #[napi]
     pub fn delete_image(&self, image_id: String) -> Result<bool> {
-        self.with_store(|store| store.delete_image(&image_id))
+        let deleted = self.with_store(|store| store.delete_image(&image_id))?;
+        self.notify_server_mutation();
+        Ok(deleted)
     }
 
     #[napi]
     pub fn add_category(&self, title: String) -> Result<String> {
-        self.with_store(|store| store.add_category(&title))
+        let id = self.with_store(|store| store.add_category(&title))?;
+        self.notify_server_mutation();
+        Ok(id)
     }
 
     #[napi]
     pub fn delete_category(&self, category_id: String) -> Result<bool> {
-        self.with_store(|store| store.delete_category(&category_id))
+        let deleted = self.with_store(|store| store.delete_category(&category_id))?;
+        self.notify_server_mutation();
+        Ok(deleted)
     }
 
     #[napi]
     pub fn assign_category(&self, image_id: String, category_id: String) -> Result<bool> {
         self.with_store(|store| store.assign_image_to_category(&image_id, &category_id))?;
+        self.notify_server_mutation();
         Ok(true)
+    }
+
+    /// Wakes every `/v1/changes` long-poll watcher. Host-local writes bypass
+    /// the HTTP server (they share the store directly), so the embedder must
+    /// report them or remote clients would never learn about host activity.
+    /// A no-op while no server is running.
+    #[napi(js_name = "notifyServerMutation")]
+    pub fn notify_server_mutation(&self) -> bool {
+        let server = self.server.lock().ok();
+        match server.as_deref().and_then(|handle| handle.as_ref()) {
+            Some(handle) => {
+                handle.notify_change();
+                true
+            }
+            None => false,
+        }
     }
 }
 

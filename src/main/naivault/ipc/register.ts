@@ -317,6 +317,12 @@ export function registerNaiVaultIpcHandlers(
         [request]
       )
   )
+  ipcMain.handle(naivaultIpcChannels.watchVaultChanges, (event) => {
+    service.watchVaultChanges(event.sender)
+  })
+  ipcMain.handle(naivaultIpcChannels.unwatchVaultChanges, (event) => {
+    service.unwatchVaultChanges(event.sender)
+  })
 
   return service
 }

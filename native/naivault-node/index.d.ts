@@ -38,6 +38,13 @@ export declare class NativeVaultStore {
   addCategory(title: string): string
   deleteCategory(categoryId: string): boolean
   assignCategory(imageId: string, categoryId: string): boolean
+  /**
+   * Wakes every `/v1/changes` long-poll watcher. Host-local writes bypass
+   * the HTTP server (they share the store directly), so the embedder must
+   * report them or remote clients would never learn about host activity.
+   * A no-op while no server is running.
+   */
+  notifyServerMutation(): boolean
 }
 
 export declare function generateThumbnailPayload(image: Buffer, width: number, height: number, maxEdge: number, maxBytes: number): Buffer

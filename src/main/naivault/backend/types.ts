@@ -77,6 +77,12 @@ export interface VaultBackend {
   updateVaultServerAccess?(request: UpdateVaultServerAccessRequest): Promise<VaultServerInfo>
   scanRemoteVaults?(request: ScanRemoteVaultsRequest): Promise<DiscoveredRemoteVault[]>
   validateHostedVaultPassword?(password?: string): Promise<boolean>
+  /**
+   * Long-polls the active session's vault for mutations. Optional because it
+   * only exists for backends backed by a live HTTP server (local hosted and
+   * remote sessions); callers must tolerate its absence.
+   */
+  waitForChanges?(since?: number, timeoutMs?: number): Promise<{ changed: boolean; cursor: number }>
 }
 
 export interface NativeVaultStore {

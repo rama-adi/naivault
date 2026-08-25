@@ -313,6 +313,21 @@ export class RemoteVaultBackend implements VaultBackend {
     })
   }
 
+  /**
+   * Long-polls the vault's change feed. Without `since` this answers
+   * immediately with the current cursor (a baseline); with `since` it blocks
+   * server-side until anything mutates or `timeoutMs` elapses, so callers can
+   * loop on it to hear about changes the moment they happen.
+   */
+  async waitForChanges(
+    since?: number,
+    timeoutMs = 25_000
+  ): Promise<{ changed: boolean; cursor: number }> {
+    const params = new URLSearchParams({ timeoutMs: String(timeoutMs) })
+    if (since !== undefined) params.set('since', String(since))
+    return this.requestJson(`/v1/changes?${params}`, true)
+  }
+
   private async requestCbor<T>(path: string): Promise<T> {
     const response = await this.request(path)
     // SAFETY: callers pass the documented CBOR contract for each endpoint;

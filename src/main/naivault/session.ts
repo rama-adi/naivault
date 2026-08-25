@@ -1,4 +1,7 @@
 import { createNaiVaultError } from '../../shared/errors'
+import type { WebContents } from 'electron'
+import { naivaultIpcChannels } from '../../shared/types'
+import type { VaultChangedEvent } from '../../shared/types'
 import type {
   Caption,
   Category,
@@ -59,9 +62,70 @@ export class NaiVaultSessionService {
   /** LAN mode to restore when a locked hosted vault is unlocked again. */
   private hostedLanBeforeLock = false
   private backend: VaultBackend
+  /** Renderers that asked to hear about vault mutations. */
+  private changeTargets = new Set<WebContents>()
+  private changePump: { sessionId: string; stopped: boolean } | null = null
 
   constructor(private readonly localBackend: VaultBackend) {
     this.backend = localBackend
+  }
+
+  /**
+   * Registers a renderer for `vaultChanged` pushes. The pump only runs while
+   * at least one target is subscribed, so idle apps hold no connections.
+   */
+  watchVaultChanges(target: WebContents): void {
+    this.changeTargets.add(target)
+    target.once('destroyed', () => {
+      this.changeTargets.delete(target)
+    })
+    this.ensureChangePump()
+  }
+
+  unwatchVaultChanges(target: WebContents): void {
+    this.changeTargets.delete(target)
+  }
+
+  private broadcastChange(sessionId: string): void {
+    const event: VaultChangedEvent = { sessionId }
+    for (const target of this.changeTargets) {
+      if (target.isDestroyed()) continue
+      target.send(naivaultIpcChannels.vaultChanged, event)
+    }
+  }
+
+  /**
+   * Keeps one long-poll loop alive against the active session's vault. Both
+   * directions flow through it: remote-client writes bump the hosted server's
+   * cursor (seen via the loopback reader), and host-local writes are reported
+   * to that same server by the native layer. Remote sessions poll their host
+   * directly.
+   */
+  private ensureChangePump(): void {
+    if (this.changePump || !this.activeSession) return
+    if (!this.changeTargets.size) return
+    const session = this.activeSession
+    const backend = this.backend
+    if (!backend.waitForChanges) return
+    const pump = { sessionId: session.id, stopped: false }
+    this.changePump = pump
+    void (async () => {
+      let cursor: number | undefined
+      while (!pump.stopped && this.activeSession?.id === session.id && this.backend === backend) {
+        try {
+          // First iteration establishes the baseline cursor without firing;
+          // later iterations block server-side until something mutates.
+          const update = await backend.waitForChanges?.(cursor)
+          if (!update || pump.stopped) break
+          cursor = update.cursor
+          if (update.changed && !pump.stopped) this.broadcastChange(session.id)
+        } catch {
+          // Server closed or session switched; stop quietly.
+          break
+        }
+      }
+      if (this.changePump === pump) this.changePump = null
+    })()
   }
 
   async createVault(request: CreateVaultRequest): Promise<VaultSession> {
@@ -69,6 +133,7 @@ export class NaiVaultSessionService {
     const session = await this.backend.createVault(request)
     this.activeSession = session
     this.uiLocked = false
+    this.ensureChangePump()
     return session
   }
 
@@ -77,6 +142,7 @@ export class NaiVaultSessionService {
     const session = await this.backend.openVault(request)
     this.activeSession = session
     this.uiLocked = false
+    this.ensureChangePump()
     return session
   }
 
@@ -137,6 +203,7 @@ export class NaiVaultSessionService {
     this.backend = remote
     this.activeSession = session
     this.uiLocked = false
+    this.ensureChangePump()
     return session
   }
 
@@ -148,7 +215,9 @@ export class NaiVaultSessionService {
   async startVaultServer(request: StartVaultServerRequest): Promise<VaultServerInfo> {
     this.requireActiveSession(request.sessionId)
     if (!this.backend.startVaultServer) throw createNaiVaultError('not_implemented')
-    return this.backend.startVaultServer(request)
+    const info = await this.backend.startVaultServer(request)
+    this.ensureChangePump()
+    return info
   }
 
   async stopVaultServer(request: StopVaultServerRequest): Promise<VaultServerInfo> {
@@ -184,6 +253,8 @@ export class NaiVaultSessionService {
     const restoreLan = this.hostedLanBeforeLock
     this.hostedLanBeforeLock = false
     this.uiLocked = false
+    // The loopback server survives locks; restart the pump in case it died.
+    this.ensureChangePump()
     if (restoreLan && this.backend.startVaultServer) {
       try {
         await this.backend.startVaultServer({ sessionId: this.activeSession.id })

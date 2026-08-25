@@ -881,6 +881,14 @@ export class NativeVaultBackend implements VaultBackend {
     }
   }
 
+  /** Long-polls the hosted server's change feed via the loopback reader. */
+  async waitForChanges(
+    since?: number,
+    timeoutMs?: number
+  ): Promise<{ changed: boolean; cursor: number }> {
+    return this.localReader().waitForChanges(since, timeoutMs)
+  }
+
   async loadCaptions(): Promise<Caption[]> {
     try {
       await this.waitForMaintenance()

@@ -158,7 +158,9 @@ describe('NaiVault main IPC contract', () => {
       (channel) =>
         channel !== naivaultIpcChannels.migrateVaultSchemaProgress &&
         channel !== naivaultIpcChannels.compressVaultProgress &&
-        channel !== naivaultIpcChannels.rebuildTagsProgress
+        channel !== naivaultIpcChannels.rebuildTagsProgress &&
+        // Change notifications are pushed from the session service, not invoked.
+        channel !== naivaultIpcChannels.vaultChanged
     )
 
     expect([...handlers.keys()].sort()).toEqual(handledChannels.sort())
@@ -372,6 +374,39 @@ describe('NaiVault main IPC contract', () => {
         progress: 100
       })
     )
+  })
+
+  it('pushes vaultChanged to subscribed renderers when the vault mutates', async () => {
+    const session: VaultSession = {
+      id: 'session-1',
+      vaultPath: '/tmp/demo.naivl',
+      lockMode: 'open',
+      openedAt: '2026-05-16T00:00:00.000Z'
+    }
+    const backend = createBackend(session)
+    let polls = 0
+    backend.waitForChanges = vi.fn(async (since?: number) => {
+      // First poll (no `since`) establishes the baseline without firing.
+      if (since === undefined) return { changed: false, cursor: 1 }
+      polls += 1
+      if (polls === 1) return { changed: true, cursor: 2 }
+      // Park the loop instead of spinning through more polls.
+      return new Promise<{ changed: boolean; cursor: number }>(() => {})
+    })
+    const handlers = createIpcHarness(backend)
+    const sender = { send: vi.fn(), once: vi.fn(), isDestroyed: vi.fn(() => false) }
+
+    await invoke(handlers, naivaultIpcChannels.openVault, { vaultPath: session.vaultPath })
+    const watchHandler = handlers.get(naivaultIpcChannels.watchVaultChanges)
+    if (!watchHandler) throw new Error('Missing change watch handler')
+    await watchHandler(ipcEvent(sender as never))
+
+    await vi.waitFor(() =>
+      expect(sender.send).toHaveBeenCalledWith(naivaultIpcChannels.vaultChanged, {
+        sessionId: session.id
+      })
+    )
+    expect(backend.waitForChanges).toHaveBeenCalledWith(undefined)
   })
 
   it('runs tag rebuilding through the session service and forwards worker progress', async () => {

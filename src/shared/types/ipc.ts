@@ -40,5 +40,13 @@ export const naivaultIpcChannels = {
   openBulkIngestFolder: 'naivault:bulk:open-folder',
   scanBulkIngestFolder: 'naivault:bulk:scan-folder',
   cleanupBulkIngestFolder: 'naivault:bulk:cleanup-folder',
-  dropFilesToBulkIngestFolder: 'naivault:bulk:drop-files'
+  dropFilesToBulkIngestFolder: 'naivault:bulk:drop-files',
+  watchVaultChanges: 'naivault:vault:changed:watch',
+  unwatchVaultChanges: 'naivault:vault:changed:unwatch',
+  vaultChanged: 'naivault:vault:changed'
 } as const
+
+/** Pushed to subscribed renderers whenever the active vault mutates. */
+export interface VaultChangedEvent {
+  sessionId: string
+}

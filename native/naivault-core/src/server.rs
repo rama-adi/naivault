@@ -18,9 +18,9 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
 #[derive(Debug, Clone, Default)]
@@ -90,6 +90,67 @@ impl ServerEventReceiver {
 fn emit(state: &ServerState, event: ServerEvent) {
     if let Some(events) = &state.events {
         events.send(event);
+    }
+}
+
+/// Monotonic mutation counter shared by every long-poll watcher on
+/// `/v1/changes`. Reads never move the cursor; only successful mutations do,
+/// so clients can treat any cursor advance as "refetch your caches".
+///
+/// A condvar beats a channel fan-out here: watchers park on one shared
+/// generation instead of each owning a queue that would need pruning when
+/// clients vanish mid-request.
+#[derive(Default)]
+struct ChangeFeed {
+    cursor: Mutex<u64>,
+    signal: Condvar,
+}
+
+impl ChangeFeed {
+    fn current(&self) -> u64 {
+        *self
+            .cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Bumps the cursor and wakes every parked watcher.
+    fn publish(&self) -> u64 {
+        let mut cursor = self
+            .cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *cursor += 1;
+        self.signal.notify_all();
+        *cursor
+    }
+
+    /// Waits until the cursor moves past `since`. `None` means the timeout
+    /// elapsed with no change; the caller answers with an unchanged reply so
+    /// the client can simply poll again.
+    fn wait_after(&self, since: u64, timeout: Duration) -> Option<u64> {
+        let mut cursor = self
+            .cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *cursor > since {
+            return Some(*cursor);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (guard, _) = self
+                .signal
+                .wait_timeout(cursor, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cursor = guard;
+            if *cursor > since {
+                return Some(*cursor);
+            }
+        }
     }
 }
 
@@ -230,6 +291,13 @@ impl ServerHandle {
         self.state.set_policy(policy);
         Ok(())
     }
+
+    /// Reports an embedder-side mutation. Host apps write through the shared
+    /// store directly, bypassing HTTP, so without this nudge the server could
+    /// not tell long-poll watchers that anything happened.
+    pub fn notify_change(&self) {
+        self.state.changes.publish();
+    }
 }
 
 impl Drop for ServerHandle {
@@ -286,6 +354,8 @@ struct ServerState {
     /// Guarded by a lock so hosts can tighten or relax access while the
     /// server keeps serving on the same port with the same bearer token.
     policy: RwLock<AccessPolicy>,
+    /// Mutation cursor long-polled by `/v1/changes`.
+    changes: ChangeFeed,
     /// `None` when the host did not ask for events; sending then is a no-op.
     events: Option<ServerEventSender>,
 }
@@ -338,6 +408,7 @@ pub fn start(
         password_hash,
         bearer_token,
         policy: RwLock::new(policy),
+        changes: ChangeFeed::default(),
         events: config.events,
     });
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -696,6 +767,7 @@ fn route(
             captions.retain(|caption| policy.permits_item(&caption.image_id, RemotePermission::Read));
             Ok(json_response(captions))
         }),
+        ("GET", "/v1/changes") => changes_route(state, &request.query),
         _ if request.method == "GET" && request.path.starts_with("/v1/images/") => {
             image_route(&request.path, state)
         }
@@ -724,7 +796,42 @@ fn write_route<T>(
     {
         return Err(StoreError::WriteDenied);
     }
-    with_store(state, action)
+    // Only committed mutations move the change cursor; failed requests must
+    // not wake every watcher into a pointless refetch.
+    let result = with_store(state, action);
+    if result.is_ok() {
+        state.changes.publish();
+    }
+    result
+}
+
+/// Long-poll endpoint backing realtime cache refreshes. A request without
+/// `since` answers immediately with the current cursor so clients can
+/// establish a baseline; with `since` it blocks until anything mutates or
+/// `timeoutMs` elapses, whichever comes first.
+fn changes_route(
+    state: &ServerState,
+    query: &HashMap<String, String>,
+) -> std::result::Result<Response, StoreError> {
+    const MAX_POLL_MS: u64 = 60_000;
+    let since = query.get("since").and_then(|raw| raw.parse::<u64>().ok());
+    let timeout_ms = query
+        .get("timeoutMs")
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .unwrap_or(25_000)
+        .min(MAX_POLL_MS);
+    let changed = match since {
+        // No baseline yet: answer immediately so the client can start polling.
+        None => false,
+        Some(since) => state
+            .changes
+            .wait_after(since, Duration::from_millis(timeout_ms))
+            .is_some(),
+    };
+    Ok(json_response(json!({
+        "changed": changed,
+        "cursor": state.changes.current()
+    })))
 }
 
 fn image_route(path: &str, state: &ServerState) -> std::result::Result<Response, StoreError> {
@@ -1009,6 +1116,7 @@ mod tests {
             password_hash: Some(Sha256::digest(b"gate").into()),
             bearer_token: "token".to_string(),
             policy: RwLock::new(AccessPolicy::default()),
+            changes: ChangeFeed::default(),
             events: None,
         };
         assert_eq!(
@@ -1261,6 +1369,122 @@ mod tests {
             .expect("policy update must apply");
         assert_eq!(authorized("/v1/images/pic/full").0, 404);
         assert_eq!(authorized("/v1/categories").0, 200);
+
+        server.stop();
+    }
+
+    #[test]
+    fn changes_route_pushes_mutations_to_long_poll_watchers() {
+        let dir = tempdir().unwrap();
+        let connection = Connection::open(dir.path().join("server-changes.naivl")).unwrap();
+        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
+        let server = start(
+            Arc::new(Mutex::new(Some(store))),
+            ServerConfig {
+                default_access: Some("write".into()),
+                ..ServerConfig::default()
+            },
+        )
+        .unwrap();
+        let port = server.info.port.unwrap();
+        let auth = request(
+            port,
+            "POST /v1/auth HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert_eq!(auth.0, 200);
+        let token = serde_json::from_slice::<serde_json::Value>(&auth.1).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Baseline: no `since` answers immediately with the current cursor.
+        let authorized = |path: &str| {
+            request(
+                port,
+                &format!(
+                    "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+                ),
+            )
+        };
+        let baseline = authorized("/v1/changes");
+        assert_eq!(baseline.0, 200);
+        let baseline_cursor = serde_json::from_slice::<serde_json::Value>(&baseline.1).unwrap()
+            ["cursor"]
+            .as_u64()
+            .unwrap();
+
+        // An embedder-side mutation (host app writes bypass HTTP) wakes the
+        // parked poll long before its timeout.
+        let watcher_port = port;
+        let watcher_token = token.clone();
+        let since = baseline_cursor;
+        let watcher = thread::spawn(move || {
+            let started = Instant::now();
+            let response = request(
+                watcher_port,
+                &format!(
+                    "GET /v1/changes?since={since}&timeoutMs=10000 HTTP/1.1\r\nHost: localhost\r\n\
+                     Authorization: Bearer {watcher_token}\r\n\r\n"
+                ),
+            );
+            (started.elapsed(), response)
+        });
+        thread::sleep(Duration::from_millis(150));
+        server.notify_change();
+        let (elapsed, response) = watcher.join().unwrap();
+        assert!(elapsed < Duration::from_secs(5), "poll woke late: {elapsed:?}");
+        assert_eq!(response.0, 200);
+        let body = serde_json::from_slice::<serde_json::Value>(&response.1).unwrap();
+        assert_eq!(body["changed"], json!(true));
+        assert!(body["cursor"].as_u64().unwrap() > baseline_cursor);
+
+        // A failed HTTP mutation must not move the cursor.
+        let current = authorized("/v1/changes");
+        let current_cursor = serde_json::from_slice::<serde_json::Value>(&current.1).unwrap()
+            ["cursor"]
+            .as_u64()
+            .unwrap();
+        let bad_payload = json!({
+            "metadataCommentJson": "{}",
+            "imageType": "image/png",
+            "imageBase64": "!!!",
+            "thumbnailBase64": "dGh1bWI="
+        })
+        .to_string();
+        let bad_insert = request(
+            port,
+            &format!(
+                "POST /v1/images HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_payload}",
+                bad_payload.len()
+            ),
+        );
+        assert_eq!(bad_insert.0, 400);
+        let unchanged = authorized(&format!(
+            "/v1/changes?since={current_cursor}&timeoutMs=200"
+        ));
+        let body = serde_json::from_slice::<serde_json::Value>(&unchanged.1).unwrap();
+        assert_eq!(body["changed"], json!(false));
+
+        let payload = json!({
+            "metadataCommentJson": "{}",
+            "imageType": "image/png",
+            "imageBase64": "aW1hZ2U=",
+            "thumbnailBase64": "dGh1bWI="
+        })
+        .to_string();
+        let insert = request(
+            port,
+            &format!(
+                "POST /v1/images HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            ),
+        );
+        assert_eq!(insert.0, 200);
+        let after_insert = authorized("/v1/changes?since=0&timeoutMs=200");
+        let body = serde_json::from_slice::<serde_json::Value>(&after_insert.1).unwrap();
+        assert_eq!(body["changed"], json!(true));
 
         server.stop();
     }

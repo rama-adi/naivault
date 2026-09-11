@@ -34,7 +34,9 @@ the final on-disk size reflects reclaimed SQLite pages. Each memory-budgeted bat
 worker-sized chunks; decrypt, compression, and re-encryption run on a reusable Rust pool. The compression budget is capped at
 eight active threads, drops to four or two row workers for larger payloads, and lets zstd-max use
 native zstd workers when a short batch leaves CPU capacity idle. SQLite selection and transaction
-writes remain serialized. Each completed chunk commits independently, and CPU work happens outside
+writes remain serialized. SQLite temporary storage is disk-backed so final compaction can spill its
+vault-sized working copy to disk instead of retaining it in RAM. This also applies when the selected
+codec is unchanged and only compaction runs. Each completed chunk commits independently, and CPU work happens outside
 the write transaction. A failure preserves earlier committed chunks. Reopen the vault and run the
 same compression mode again to skip completed rows and continue; a corrupt payload still needs
 repair before its row can be converted. If only one payload in a row needs conversion, the other

@@ -60,7 +60,6 @@ pub struct Options {
     pub vault_path: String,
     pub acl: Acl,
     pub port: Option<u16>,
-    pub server_password: Option<String>,
     pub password: Option<String>,
     pub loopback: bool,
     pub no_tui: bool,
@@ -94,9 +93,6 @@ pub fn parse() -> Result<Options, String> {
         vault_path,
         acl,
         port,
-        // The server auth password mirrors desktop behavior: clients must
-        // present the vault master password when one protects the file.
-        server_password: cli.password.clone(),
         password: cli.password,
         loopback: cli.loopback,
         no_tui: cli.no_tui,

@@ -38,13 +38,13 @@ export const THUMBNAIL_MAX_EDGE = 384
 export const THUMBNAIL_MAX_BYTES = 512 * 1024
 
 interface NativeImageSupportModule {
-  generateThumbnailPayload(
+  generateThumbnailPayloadAsync(
     image: Uint8Array,
     width: number,
     height: number,
     maxEdge: number,
     maxBytes: number
-  ): Uint8Array
+  ): Promise<Uint8Array>
 }
 
 export const supportedBulkExtensions = new Set([
@@ -95,16 +95,22 @@ export async function scanBulkIngestFolder(request: {
 }): Promise<BulkIngestScanResponse> {
   const uploadPath = await resolveUploadPath(request.folderPath)
   const filePaths = await collectSupportedFiles(uploadPath)
-  const rows = await Promise.all(
-    filePaths.map(async (filePath): Promise<BulkIngestScanRow> => {
+  const rows: BulkIngestScanRow[] = []
+  let nextFile = 0
+  // Bound concurrent reads and native decodes: folders can contain thousands
+  // of images, and queuing them all retains every input buffer at once.
+  const previewNextFile = async (): Promise<void> => {
+    while (nextFile < filePaths.length) {
+      const filePath = filePaths[nextFile++]
       const preview = await previewImportFile(filePath)
-      return {
+      rows.push({
         ...preview,
         relativePath: relative(uploadPath, filePath),
         supported: supportedBulkExtensions.has(extname(filePath).toLowerCase())
-      }
-    })
-  )
+      })
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, filePaths.length) }, previewNextFile))
 
   return {
     folderPath: request.folderPath,
@@ -261,7 +267,7 @@ export interface ParsedPng {
 }
 
 export function parsePng(buffer: Uint8Array): ParsedPng {
-  const bytes = Buffer.from(buffer)
+  const bytes = Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength)
   if (bytes.length < 24 || !bytes.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)) {
     throw createNaiVaultError('invalid_import', 'File is not a PNG image.')
   }
@@ -368,7 +374,7 @@ export async function generateThumbnailPayload(
   if (dimensions.width <= 0 || dimensions.height <= 0) throw createNaiVaultError('invalid_import')
 
   return toUint8Array(
-    loadNativeModule<NativeImageSupportModule>().generateThumbnailPayload(
+    await loadNativeModule<NativeImageSupportModule>().generateThumbnailPayloadAsync(
       image,
       dimensions.width,
       dimensions.height,

@@ -866,6 +866,45 @@ fn deleting_category_only_removes_links_not_images() {
 }
 
 #[test]
+fn deleting_image_cleans_links_from_legacy_tables_without_foreign_keys() {
+    let store =
+        VaultStore::create(Connection::open_in_memory().unwrap(), LockMode::Open, None).unwrap();
+    store
+        .insert_image(ImageInput {
+            id: Some("legacy-delete"),
+            metadata_comment_json: &sample_metadata(),
+            image_type: "png",
+            image_bytes: b"image",
+            thumbnail_bytes: b"thumb",
+            created_at: None,
+        })
+        .unwrap();
+    store.conn.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         DROP TABLE category_images;
+         DROP TABLE image_captions;
+         DROP TABLE v2_image_captions;
+         CREATE TABLE category_images (image_id TEXT NOT NULL, category_id TEXT NOT NULL);
+         CREATE TABLE image_captions (image_id TEXT NOT NULL, caption_id TEXT NOT NULL, chara_idx INTEGER NULL);
+         CREATE TABLE v2_image_captions (image_id TEXT NOT NULL, caption_id TEXT NOT NULL, chara_idx INTEGER NULL);
+         INSERT INTO category_images VALUES ('legacy-delete', 'missing-category');
+         INSERT INTO image_captions VALUES ('legacy-delete', 'missing-caption', NULL);
+         INSERT INTO v2_image_captions VALUES ('legacy-delete', 'missing-caption', NULL);",
+    ).unwrap();
+
+    assert!(store.delete_image("legacy-delete").unwrap());
+    for table in ["category_images", "image_captions", "v2_image_captions"] {
+        let links: i64 = store
+            .conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(links, 0, "{table}");
+    }
+}
+
+#[test]
 fn loads_thumbnails_filtered_by_category_id() {
     let conn = Connection::open_in_memory().expect("in-memory db");
     let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
@@ -1244,4 +1283,111 @@ fn schema_indexes_caption_links_by_caption_id_for_filtered_lookup() {
             .expect("read index names");
         assert!(indexes.iter().any(|index| index == expected_index));
     }
+}
+
+#[test]
+fn compression_keeps_completed_chunks_after_failure_and_resumes_after_reopen() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("resume.db");
+    let store = VaultStore::create(Connection::open(&path).unwrap(), LockMode::Open, None).unwrap();
+    // The worker pool is capped at eight, so the bad ninth row is in a later chunk.
+    insert_queue_test_images(&store, &[1024; 9]);
+    let original: Vec<u8> = store
+        .conn
+        .query_row(
+            "SELECT image FROM images WHERE id = 'queued-8'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    store
+        .conn
+        .execute("UPDATE images SET image = X'00' WHERE id = 'queued-8'", [])
+        .unwrap();
+    assert!(
+        store
+            .compress_vault_batch("zstd", Some(10000), 9, TEST_QUEUE_BUDGET)
+            .is_err()
+    );
+    let completed = image_codecs_in_rowid_order(&store)
+        .iter()
+        .filter(|&&codec| codec == 1)
+        .count();
+    assert!(completed > 0 && completed < 9);
+    let checkpoint: Vec<u8> = store
+        .conn
+        .query_row(
+            "SELECT image FROM images WHERE id = 'queued-0'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(store);
+    let store = VaultStore::unlock(Connection::open(&path).unwrap(), None).unwrap();
+    assert_eq!(store.compression_config().unwrap().algorithm, "zstd");
+    store
+        .conn
+        .execute(
+            "UPDATE images SET image = ?1 WHERE id = 'queued-8'",
+            params![original],
+        )
+        .unwrap();
+    let resumed = store
+        .compress_vault_batch("zstd", None, 9, TEST_QUEUE_BUDGET)
+        .unwrap();
+    assert_eq!(resumed.queued_items, (9 - completed) as u32);
+    assert!(resumed.finalized);
+    let after: Vec<u8> = store
+        .conn
+        .query_row(
+            "SELECT image FROM images WHERE id = 'queued-0'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(after, checkpoint);
+    assert_eq!(
+        store.load_full_image_bytes("queued-8").unwrap().1,
+        vec![9; 1024]
+    );
+}
+
+#[test]
+fn compression_preserves_already_converted_payload_in_mixed_codec_row() {
+    let store =
+        VaultStore::create(Connection::open_in_memory().unwrap(), LockMode::Open, None).unwrap();
+    insert_queue_test_images(&store, &[1024]);
+    store
+        .compress_vault_batch("zstd", None, 1, TEST_QUEUE_BUDGET)
+        .unwrap();
+    let original: Vec<u8> = store
+        .conn
+        .query_row(
+            "SELECT image FROM images WHERE id = 'queued-0'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let raw_thumbnail = store.encrypt_bytes(&[0x80; 128]).unwrap();
+    store.conn.execute(
+        "UPDATE images SET thumbnail = ?1, thumbnail_codec = 0, image_original_size = NULL WHERE id = 'queued-0'",
+        params![raw_thumbnail],
+    ).unwrap();
+    store
+        .compress_vault_batch("zstd", None, 1, TEST_QUEUE_BUDGET)
+        .unwrap();
+    let (after, size): (Vec<u8>, i64) = store
+        .conn
+        .query_row(
+            "SELECT image, image_original_size FROM images WHERE id = 'queued-0'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(after, original);
+    assert_eq!(size, 1024);
+    assert_eq!(
+        store.load_full_image_bytes("queued-0").unwrap().1,
+        vec![1; 1024]
+    );
 }

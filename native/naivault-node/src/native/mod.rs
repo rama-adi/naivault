@@ -13,9 +13,9 @@ mod types;
 mod vault;
 
 pub(crate) use errors::*;
-pub(crate) use types::native_category;
+pub(crate) use types::{native_category, page_caption};
 
-pub use thumbnail::generate_thumbnail_payload;
+pub use thumbnail::{generate_thumbnail_payload, generate_thumbnail_payload_async};
 pub use types::*;
 pub use vault::NativeVaultStore;
 
@@ -28,11 +28,7 @@ pub use vault::NativeVaultStore;
 /// reachable.
 #[napi]
 pub fn scan_lan_vaults(timeout_ms: Option<u32>) -> Result<Vec<NativeVaultScanResult>> {
-    let timeout = std::time::Duration::from_millis(u64::from(
-        timeout_ms
-            .unwrap_or(2_000)
-            .clamp(250, 15_000),
-    ));
+    let timeout = std::time::Duration::from_millis(u64::from(timeout_ms.unwrap_or(2_000)));
     core::discovery::scan_lan_vaults(timeout)
         .map(|vaults| vaults.into_iter().map(Into::into).collect())
         .map_err(map_store_error)

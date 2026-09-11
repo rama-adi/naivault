@@ -64,6 +64,26 @@ interface RemotePage<T> {
   next_offset?: number
 }
 
+interface UnsupportedRemotePage {
+  unsupported: true
+}
+
+interface RemoteResponse {
+  headers: Headers
+  body: Uint8Array
+  status: number
+}
+
+interface RemoteVaultTransportOptions {
+  /** Deadline for ordinary requests. Long polls get their requested timeout plus this margin. */
+  requestTimeoutMs?: number
+  /** Total attempts for idempotent reads, including the first request. */
+  readAttempts?: number
+  retryDelayMs?: number
+}
+
+const RETRYABLE_STATUSES = new Set([408, 425, 429, 502, 503, 504])
+
 /** Body sent to `POST /v1/images`. */
 interface RemoteInsertImagePayload {
   imageId?: string
@@ -81,17 +101,29 @@ interface RemoteAddCategoryPayload {
 
 export class RemoteVaultBackend implements VaultBackend {
   private token: string | null = null
-  private session: VaultSession | null = null
+  private supportsFilteredSummaries = false
+  private connectionGeneration = 0
+  private readonly activeRequests = new Set<AbortController>()
 
-  constructor(private readonly endpoint: string) {}
+  constructor(
+    private readonly endpoint: string,
+    private readonly transport: RemoteVaultTransportOptions = {}
+  ) {}
 
   async connect(password?: string): Promise<VaultSession> {
+    this.abortActiveRequests()
+    const generation = ++this.connectionGeneration
+    this.token = null
+    this.supportsFilteredSummaries = false
     const info = await this.requestJson<{
       protocolVersion: number
       authRequired: boolean
       mode?: string
+      filteredSummaries?: boolean
     }>('/v1/info', false)
+    if (generation !== this.connectionGeneration) throw createNaiVaultError('closed_session')
     if (info.protocolVersion !== 1) throw createNaiVaultError('invalid_vault', 'Protocol mismatch')
+    this.supportsFilteredSummaries = info.filteredSummaries === true
     const authBody = JSON.stringify({ password })
     const auth = await this.requestJson<{ token: string }>('/v1/auth', false, {
       method: 'POST',
@@ -103,8 +135,9 @@ export class RemoteVaultBackend implements VaultBackend {
       },
       body: authBody
     })
+    if (generation !== this.connectionGeneration) throw createNaiVaultError('closed_session')
     this.token = auth.token
-    this.session = {
+    return {
       id: randomUUID(),
       vaultPath: this.endpoint,
       lockMode: info.authRequired ? 'password' : 'open',
@@ -113,7 +146,6 @@ export class RemoteVaultBackend implements VaultBackend {
       remoteHost: this.endpoint,
       remoteAccess: info.mode === 'write' ? 'write' : 'read'
     }
-    return this.session
   }
 
   async createVault(): Promise<VaultSession> {
@@ -125,8 +157,10 @@ export class RemoteVaultBackend implements VaultBackend {
   }
 
   async closeVault(): Promise<void> {
+    this.connectionGeneration += 1
     this.token = null
-    this.session = null
+    this.supportsFilteredSummaries = false
+    this.abortActiveRequests()
   }
 
   async loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage> {
@@ -151,6 +185,9 @@ export class RemoteVaultBackend implements VaultBackend {
   }
 
   private async loadFilteredThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage> {
+    if (this.supportsFilteredSummaries && canFilterOnServer(request.filters ?? {})) {
+      return this.loadServerFilteredThumbnailPage(request)
+    }
     const summaries = await this.loadAllSummaries(request.categoryId)
     const filtered: ThumbnailPage['items'] = []
     for (const summary of summaries) {
@@ -163,16 +200,7 @@ export class RemoteVaultBackend implements VaultBackend {
     const offset = request.offset ?? 0
     const selected = filtered.slice(offset, offset + request.limit)
     const includeBytes = request.includeThumbnailBytes !== false
-    let items = selected
-    if (includeBytes && selected.length > 0) {
-      const params = new URLSearchParams({
-        limit: String(selected.length),
-        ids: selected.map((item) => item.imageId).join(',')
-      })
-      const page = await this.requestCbor<RemotePage<RemoteThumbnail>>(`/v1/thumbnails?${params}`)
-      const byId = new Map(page.items.map((item) => [item.id, mapThumbnail(item, true)]))
-      items = selected.map((item) => byId.get(item.imageId) ?? item)
-    }
+    const items = await this.hydrateSummaries(selected, includeBytes)
     const nextOffset = offset + items.length
     return {
       items,
@@ -181,6 +209,53 @@ export class RemoteVaultBackend implements VaultBackend {
       total: filtered.length,
       nextOffset: nextOffset < filtered.length ? nextOffset : undefined
     }
+  }
+
+  private async loadServerFilteredThumbnailPage(
+    request: ThumbnailPageRequest
+  ): Promise<ThumbnailPage> {
+    const filters = request.filters ?? {}
+    const offset = request.offset ?? 0
+    const params = new URLSearchParams({
+      limit: String(request.limit),
+      offset: String(offset),
+      sort: filters.sort ?? 'newest',
+      categoryMode: filters.categoryMode ?? 'any'
+    })
+    if (request.categoryId) params.set('categoryId', request.categoryId)
+    if (filters.categoryIds?.length) params.set('categoryIds', filters.categoryIds.join(','))
+    const cutoff = createdWithinCutoff(filters.createdWithin)
+    if (cutoff) params.set('minCreatedAt', String(Math.ceil(cutoff / 1000)))
+    const page = await this.requestCbor<RemotePage<RemoteSummary> | UnsupportedRemotePage>(
+      `/v1/filtered-summaries?${params}`
+    )
+    if ('unsupported' in page) {
+      this.supportsFilteredSummaries = false
+      return this.loadFilteredThumbnailPage(request)
+    }
+    const selected = page.items.map((item) => mapThumbnail(item, false))
+    const items = await this.hydrateSummaries(selected, request.includeThumbnailBytes !== false)
+    return {
+      items,
+      limit: request.limit,
+      offset,
+      total: page.total,
+      nextOffset: page.next_offset ?? undefined
+    }
+  }
+
+  private async hydrateSummaries(
+    selected: ThumbnailPage['items'],
+    includeBytes: boolean
+  ): Promise<ThumbnailPage['items']> {
+    if (!includeBytes || selected.length === 0) return selected
+    const params = new URLSearchParams({
+      limit: String(selected.length),
+      ids: selected.map((item) => item.imageId).join(',')
+    })
+    const page = await this.requestCbor<RemotePage<RemoteThumbnail>>(`/v1/thumbnails?${params}`)
+    const byId = new Map(page.items.map((item) => [item.id, mapThumbnail(item, true)]))
+    return selected.map((item) => byId.get(item.imageId) ?? item)
   }
 
   private async loadAllSummaries(categoryId?: string): Promise<RemoteSummary[]> {
@@ -223,7 +298,7 @@ export class RemoteVaultBackend implements VaultBackend {
   async loadFullImage(request: FullImageRequest): Promise<FullImage> {
     const response = await this.request(`/v1/images/${encodeURIComponent(request.imageId)}/full`)
     const mimeType = response.headers.get('content-type') ?? 'application/octet-stream'
-    const data = new Uint8Array(await response.arrayBuffer())
+    const data = response.body
     if (!request.includeMetadata || mimeType !== 'image/png') {
       return { imageId: request.imageId, mimeType, data }
     }
@@ -295,7 +370,7 @@ export class RemoteVaultBackend implements VaultBackend {
     // SAFETY: callers pass the documented response contract for each endpoint
     // (RemotePage, RemoteCaption, Record<string, JsonValue>, ...); the server
     // replies with JSON bodies by protocol.
-    return (await response.json()) as T
+    return JSON.parse(new TextDecoder().decode(response.body)) as T
   }
 
   private async writeJson<T>(
@@ -332,42 +407,140 @@ export class RemoteVaultBackend implements VaultBackend {
     const response = await this.request(path)
     // SAFETY: callers pass the documented CBOR contract for each endpoint;
     // cbor-x decode yields the plain data model those contracts describe.
-    return decode(new Uint8Array(await response.arrayBuffer())) as T
+    return decode(response.body) as T
   }
 
   private async request(
     path: string,
     authenticated = true,
     init: RequestInit = {}
-  ): Promise<Response> {
+  ): Promise<RemoteResponse> {
     const headers = new Headers(init.headers)
     if (authenticated) {
       if (!this.token) throw createNaiVaultError('closed_session')
       headers.set('authorization', `Bearer ${this.token}`)
     }
-    let response: Response
-    try {
-      response = await fetch(new URL(path, `${this.endpoint}/`), { ...init, headers })
-    } catch (error) {
-      // A rejected fetch means the address never answered at all (refused,
-      // unreachable, timeout) — a different problem from the server saying
-      // no, so it gets its own code with instructions instead of the generic
-      // engine-failure message. The errno lands in `cause` for diagnostics.
-      // SAFETY: fetch always rejects with an Error instance (WHATWG fetch);
-      // anything else is stringified so diagnostics stay lossless.
-      const rejection = error instanceof Error ? error : new Error(String(error))
-      throw createNaiVaultError('unreachable_host', unreachableCause(this.endpoint, rejection))
+    const method = (init.method ?? 'GET').toUpperCase()
+    const attempts =
+      method === 'GET' || method === 'HEAD' ? readAttempts(this.transport.readAttempts) : 1
+    const url = new URL(path, `${this.endpoint}/`)
+    const timeoutMs = requestTimeout(path, this.transport.requestTimeoutMs ?? 15_000)
+    const generation = this.connectionGeneration
+    let lastRejection: Error | undefined
+
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      if (generation !== this.connectionGeneration) throw createNaiVaultError('closed_session')
+      let response: RemoteResponse
+      try {
+        response = await this.fetchWithTimeout(url, { ...init, headers }, timeoutMs)
+      } catch (error) {
+        // A rejected fetch means the address never answered at all (refused,
+        // unreachable, timeout) — a different problem from the server saying
+        // no. Safe reads are retried because they cannot duplicate mutations.
+        lastRejection = error instanceof Error ? error : new Error(String(error))
+        if (lastRejection instanceof RequestCancelledError) {
+          throw createNaiVaultError('closed_session')
+        }
+        if (attempt < attempts) {
+          await retryDelay(this.transport.retryDelayMs ?? 150, attempt)
+          continue
+        }
+        throw createNaiVaultError(
+          'unreachable_host',
+          unreachableCause(this.endpoint, lastRejection)
+        )
+      }
+
+      if (generation !== this.connectionGeneration) throw createNaiVaultError('closed_session')
+      if (response.status >= 200 && response.status < 300) return response
+      if (RETRYABLE_STATUSES.has(response.status) && attempt < attempts) {
+        await retryDelay(this.transport.retryDelayMs ?? 150, attempt, response.headers)
+        continue
+      }
+      if (response.status === 401) throw createNaiVaultError('wrong_password')
+      if (response.status === 403) throw createNaiVaultError('access_denied')
+      if (response.status === 404) throw createNaiVaultError('invalid_vault')
+      throw createNaiVaultError('native_failure', `Remote server returned ${response.status}`)
     }
-    if (response.ok) return response
-    if (response.status === 401) throw createNaiVaultError('wrong_password')
-    if (response.status === 403) {
-      // The host's access policy rejects this action; the message tells the
-      // user exactly which switch to change on the host machine.
-      throw createNaiVaultError('access_denied')
-    }
-    if (response.status === 404) throw createNaiVaultError('invalid_vault')
-    throw createNaiVaultError('native_failure', `Remote server returned ${response.status}`)
+
+    // The loop always returns or throws; this keeps TypeScript's control-flow
+    // analysis honest if its bounds are changed later.
+    throw createNaiVaultError(
+      'unreachable_host',
+      unreachableCause(this.endpoint, lastRejection ?? new Error('Request failed'))
+    )
   }
+
+  private async fetchWithTimeout(
+    url: URL,
+    init: RequestInit,
+    timeoutMs: number
+  ): Promise<RemoteResponse> {
+    const controller = new AbortController()
+    const onAbort = (): void => controller.abort(new RequestCancelledError())
+    init.signal?.addEventListener('abort', onAbort, { once: true })
+    if (init.signal?.aborted) onAbort()
+    this.activeRequests.add(controller)
+    const timer = setTimeout(() => controller.abort(new RequestTimeoutError(timeoutMs)), timeoutMs)
+    try {
+      const response = await fetch(url, { ...init, signal: controller.signal })
+      // Keep the deadline active until the body finishes, rather than only
+      // until headers arrive. Keep the original ArrayBuffer as a Uint8Array
+      // view so large images are not copied into a second Response object.
+      const body = await response.arrayBuffer()
+      return {
+        body: new Uint8Array(body),
+        status: response.status,
+        headers: response.headers
+      }
+    } catch (error) {
+      if (controller.signal.aborted && controller.signal.reason instanceof Error) {
+        throw controller.signal.reason
+      }
+      throw error
+    } finally {
+      clearTimeout(timer)
+      this.activeRequests.delete(controller)
+      init.signal?.removeEventListener('abort', onAbort)
+    }
+  }
+
+  private abortActiveRequests(): void {
+    for (const controller of this.activeRequests) controller.abort(new RequestCancelledError())
+    this.activeRequests.clear()
+  }
+}
+
+class RequestCancelledError extends Error {}
+
+class RequestTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`Request timed out after ${timeoutMs}ms`)
+  }
+}
+
+function requestTimeout(path: string, defaultTimeoutMs: number): number {
+  const url = new URL(path, 'http://remote.invalid')
+  if (url.pathname !== '/v1/changes') return defaultTimeoutMs
+  const longPollMs = Number(url.searchParams.get('timeoutMs'))
+  return Number.isFinite(longPollMs) && longPollMs >= 0
+    ? Math.max(defaultTimeoutMs, longPollMs + 5_000)
+    : defaultTimeoutMs
+}
+
+function readAttempts(configured: number | undefined): number {
+  if (configured === undefined || !Number.isFinite(configured)) return 3
+  return Math.min(5, Math.max(1, Math.floor(configured)))
+}
+
+async function retryDelay(baseMs: number, attempt: number, headers?: Headers): Promise<void> {
+  const retryAfter = headers?.get('retry-after')
+  const retryAfterMs =
+    retryAfter === null || retryAfter === undefined ? NaN : Number(retryAfter) * 1_000
+  const delayMs = Number.isFinite(retryAfterMs)
+    ? Math.min(Math.max(0, retryAfterMs), 5_000)
+    : Math.max(0, baseMs) * 2 ** (attempt - 1)
+  if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs))
 }
 
 export function normalizeRemoteEndpoint(host: string): string {
@@ -390,7 +563,8 @@ function unreachableCause(endpoint: string, error: Error): string {
   // Node's undici wraps the errno as `cause.code` on socket-level failures.
   const errno =
     error.cause instanceof Object && 'code' in error.cause ? String(error.cause.code) : undefined
-  return [endpoint, errno].filter(Boolean).join(': ')
+  const detail = errno ?? (error instanceof RequestTimeoutError ? error.message : undefined)
+  return [endpoint, detail].filter(Boolean).join(': ')
 }
 
 function mapCategory(row: RemoteCategory): Category {
@@ -451,6 +625,16 @@ function thumbnailMatchesFilters(
   )
     return false
   return true
+}
+
+function canFilterOnServer(filters: Partial<GalleryFilters>): boolean {
+  const sort = filters.sort ?? 'newest'
+  return (
+    (sort === 'newest' || sort === 'oldest') &&
+    !filters.search?.trim() &&
+    !filters.captionText?.trim() &&
+    !filters.captionType?.trim()
+  )
 }
 
 function compareThumbnails(

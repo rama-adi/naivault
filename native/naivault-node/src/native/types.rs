@@ -253,7 +253,7 @@ pub struct NativeFullImage {
 
 // Page payloads never carry the parent image id; clients pair caption rows
 // with the id of the page item that contains them.
-fn page_caption(caption: core::CaptionRecord) -> NativeCaption {
+pub(crate) fn page_caption(caption: core::CaptionRecord) -> NativeCaption {
     NativeCaption {
         id: caption.id,
         image_id: String::new(),

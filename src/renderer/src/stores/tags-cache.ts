@@ -1,25 +1,24 @@
 import { create } from 'zustand'
-import type { TagSummary } from '../../../shared'
+import type { TagSummary } from '../../../shared/types/gallery'
 
 export interface TagsCacheState {
   sessionId: string | null
   tags: TagSummary[]
   status: 'idle' | 'loading' | 'ready' | 'error'
   error: string | null
-  vaultVersion: number
 }
 
 const initialState = (): TagsCacheState => ({
   sessionId: null,
   tags: [],
   status: 'idle',
-  error: null,
-  vaultVersion: 0
+  error: null
 })
 
 const useTagsStore = create<TagsCacheState>(() => initialState())
 
 const EMPTY_TAGS: TagSummary[] = []
+let activeRequest: symbol | null = null
 
 /** The slice of the tags cache consumed by gallery UI for one session. */
 export interface TagsCacheView {
@@ -36,33 +35,29 @@ export function useTagsCache(sessionId: string): TagsCacheView {
   return { tags, status, error }
 }
 
-export function getTagsCacheVersion(): number {
-  return useTagsStore.getState().vaultVersion
-}
-
 export function invalidateTagsCache(): void {
-  useTagsStore.setState((state) => ({
-    status: 'idle',
-    vaultVersion: state.vaultVersion + 1
-  }))
+  activeRequest = null
+  useTagsStore.setState({ status: 'idle' })
 }
 
 export function clearTagsCache(): void {
+  activeRequest = null
   useTagsStore.setState(initialState())
 }
 
 export async function ensureTagsCache(sessionId: string, force?: boolean): Promise<void> {
   const state = useTagsStore.getState()
-  const requestVaultVersion = state.vaultVersion
 
-  if (state.sessionId === sessionId && state.status === 'ready' && !force) {
+  if (
+    state.sessionId === sessionId &&
+    !force &&
+    (state.status === 'ready' || state.status === 'loading')
+  ) {
     return
   }
 
-  if (state.sessionId === sessionId && state.status === 'loading') {
-    return
-  }
-
+  const request = Symbol()
+  activeRequest = request
   useTagsStore.setState((currentState) => ({
     sessionId,
     tags: currentState.sessionId === sessionId ? currentState.tags : [],
@@ -73,12 +68,7 @@ export async function ensureTagsCache(sessionId: string, force?: boolean): Promi
   try {
     const summaries = await window.naivault.loadTagSummaries(sessionId)
 
-    const currentState = useTagsStore.getState()
-    if (currentState.sessionId !== sessionId) return
-    if (currentState.vaultVersion !== requestVaultVersion) {
-      useTagsStore.setState({ status: 'idle' })
-      return
-    }
+    if (activeRequest !== request) return
 
     useTagsStore.setState({
       tags: sortTagSummaries(summaries),
@@ -86,8 +76,7 @@ export async function ensureTagsCache(sessionId: string, force?: boolean): Promi
       error: null
     })
   } catch (error) {
-    const currentState = useTagsStore.getState()
-    if (currentState.sessionId !== sessionId) return
+    if (activeRequest !== request) return
 
     useTagsStore.setState({
       status: 'error',
@@ -96,9 +85,8 @@ export async function ensureTagsCache(sessionId: string, force?: boolean): Promi
   }
 }
 
-export async function reloadTagsCache(sessionId: string): Promise<void> {
-  useTagsStore.setState({ status: 'idle' })
-  await ensureTagsCache(sessionId, true)
+export function reloadTagsCache(sessionId: string): Promise<void> {
+  return ensureTagsCache(sessionId, true)
 }
 
 function sortTagSummaries(tags: TagSummary[]): TagSummary[] {

@@ -46,7 +46,8 @@ fn run(options: args::Options) -> Result<(), String> {
     let (event_sender, event_receiver) = core::server::ServerEventSender::new();
     let config = core::server::ServerConfig {
         port: options.port,
-        password: options.server_password.clone(),
+        // Client authentication mirrors vault authentication in headless mode.
+        password: options.password.clone(),
         default_access: Some(options.acl.as_str().to_string()),
         item_rules: Vec::new(),
         lan_enabled: !options.loopback,
@@ -58,10 +59,6 @@ fn run(options: args::Options) -> Result<(), String> {
     let server = core::server::start(shared.clone(), config)
         .map_err(|error| format!("cannot start server: {error}"))?;
     let info = core::server::ServerInfo::from(&server);
-
-    // The store must stay open for the process lifetime; keep the handle
-    // alive so dropping never closes the vault out from under live requests.
-    std::mem::forget(shared);
 
     if options.no_tui || !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         logging::serve(&info, &options, event_receiver)
@@ -100,7 +97,7 @@ fn open_vault(vault_path: &Path, password: Option<&str>) -> Result<core::VaultSt
 fn expand_home(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/")
         && let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
+        return PathBuf::from(home).join(rest);
+    }
     PathBuf::from(path)
 }

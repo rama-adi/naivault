@@ -63,15 +63,6 @@ impl VaultStore {
                 Some(idx as i64),
                 legacy_backcompat,
             )?;
-        }
-        self.index_caption_links(
-            &image_id,
-            undesired_content,
-            "undesired",
-            None,
-            legacy_backcompat,
-        )?;
-        for (idx, row) in char_payload.iter().enumerate() {
             if let Some(undesired) = row.undesired_content.as_deref() {
                 self.index_caption_links(
                     &image_id,
@@ -82,6 +73,13 @@ impl VaultStore {
                 )?;
             }
         }
+        self.index_caption_links(
+            &image_id,
+            undesired_content,
+            "undesired",
+            None,
+            legacy_backcompat,
+        )?;
 
         tx.commit()?;
         Ok(image_id)
@@ -161,18 +159,14 @@ impl VaultStore {
 
     pub fn delete_image(&self, image_id: &str) -> Result<bool, StoreError> {
         self.ensure_tag_rebuild_not_active()?;
-        self.conn.execute(
-            "DELETE FROM category_images WHERE image_id = ?1",
-            params![image_id],
-        )?;
-        self.conn.execute(
-            "DELETE FROM v2_image_captions WHERE image_id = ?1",
-            params![image_id],
-        )?;
-        self.conn.execute(
-            "DELETE FROM image_captions WHERE image_id = ?1",
-            params![image_id],
-        )?;
+        // Imported v1 vaults may predate foreign-key cascades. Remove their
+        // links explicitly before deleting the image.
+        for table in ["category_images", "v2_image_captions", "image_captions"] {
+            self.conn.execute(
+                &format!("DELETE FROM {table} WHERE image_id = ?1"),
+                params![image_id],
+            )?;
+        }
         let deleted_images = self
             .conn
             .execute("DELETE FROM images WHERE id = ?1", params![image_id])?;

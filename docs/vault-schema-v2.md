@@ -30,11 +30,16 @@ The `images` table stores `image_codec`, `thumbnail_codec`, `image_original_size
 interruption. Zstandard encoding happens before AES-GCM encryption; reads decrypt and then decode,
 returning the exact bytes supplied to native storage. Rewrites run in batches in a dedicated Node
 worker, publish cumulative progress, and `VACUUM` only after every row reaches the selected codec so
-the final on-disk size reflects reclaimed SQLite pages. Within each four-row batch, decrypt,
-compression, and re-encryption run on a reusable Rust pool. The compression budget is capped at
+the final on-disk size reflects reclaimed SQLite pages. Each memory-budgeted batch is divided into
+worker-sized chunks; decrypt, compression, and re-encryption run on a reusable Rust pool. The compression budget is capped at
 eight active threads, drops to four or two row workers for larger payloads, and lets zstd-max use
 native zstd workers when a short batch leaves CPU capacity idle. SQLite selection and transaction
-writes remain serialized.
+writes remain serialized. Each completed chunk commits independently, and CPU work happens outside
+the write transaction. A failure preserves earlier committed chunks. Reopen the vault and run the
+same compression mode again to skip completed rows and continue; a corrupt payload still needs
+repair before its row can be converted. If only one payload in a row needs conversion, the other
+keeps its existing ciphertext instead of being recompressed. More frequent commits improve recovery
+granularity but can add disk-sync overhead; this does not guarantee faster full-vault rewrites.
 
 ## Migration
 

@@ -49,6 +49,9 @@ export declare class NativeVaultStore {
 
 export declare function generateThumbnailPayload(image: Buffer, width: number, height: number, maxEdge: number, maxBytes: number): Buffer
 
+/** Decode, resize, and encode on libuv's worker pool instead of the JS event loop. */
+export declare function generateThumbnailPayloadAsync(image: Buffer, width: number, height: number, maxEdge: number, maxBytes: number): Promise<Buffer>
+
 export interface NativeCaption {
   id: string
   imageId: string

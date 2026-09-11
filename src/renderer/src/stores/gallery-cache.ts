@@ -728,7 +728,7 @@ function primaryCaption(item: Thumbnail): string | null {
  * are debounced so a bulk import lands as one refetch, not one per image.
  */
 function installVaultChangeListener(): void {
-  if (typeof window === 'undefined' || !window.naivault?.onVaultChanged) return
+  if (!globalThis.window?.naivault?.onVaultChanged) return
   let pending: ReturnType<typeof setTimeout> | null = null
   window.naivault.onVaultChanged(({ sessionId }) => {
     if (pending) clearTimeout(pending)

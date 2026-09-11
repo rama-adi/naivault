@@ -62,7 +62,7 @@ pub struct DiscoveredVault {
 /// What [`announce`] leaves running for one LAN-visible server.
 pub(crate) struct Announcement {
     /// Threads to join on shutdown (the responder loop).
-    pub joins: Vec<JoinHandle<()>>,
+    pub join: Option<JoinHandle<()>>,
     /// The exact mDNS instance name other devices see, e.g.
     /// `Ramas-MacBook - archive.naivl [a1b2c3]`. Hosts show it as the
     /// "discoverable as" label so users can match dashboard against scanner.
@@ -114,7 +114,7 @@ pub(crate) fn announce(
         });
 
     Announcement {
-        joins: join.into_iter().collect(),
+        join: join.ok(),
         advertised_as,
     }
 }
@@ -221,8 +221,11 @@ fn record_response(found: &mut HashMap<String, DiscoveredVault>, info: &Resolved
         Some(instance_id) if !instance_id.is_empty() && instance_id.len() <= 128 => instance_id,
         _ => return,
     };
-    if info.txt_properties.get_property_val_str(txt::PROTOCOL_VERSION)
-        != Some(u32::from(PROTOCOL_VERSION).to_string()).as_deref()
+    if info
+        .txt_properties
+        .get_property_val_str(txt::PROTOCOL_VERSION)
+        .and_then(|version| version.parse::<u8>().ok())
+        != Some(PROTOCOL_VERSION)
         || info.addresses.is_empty()
     {
         return;
@@ -233,9 +236,7 @@ fn record_response(found: &mut HashMap<String, DiscoveredVault>, info: &Resolved
         .or_insert_with(|| DiscoveredVault {
             instance_id: instance_id.to_string(),
             http_port: info.port,
-            auth_required: info
-                .txt_properties
-                .get_property_val_str(txt::AUTH_REQUIRED)
+            auth_required: info.txt_properties.get_property_val_str(txt::AUTH_REQUIRED)
                 == Some("1"),
             computer_name: info
                 .txt_properties
@@ -263,13 +264,10 @@ fn record_response(found: &mut HashMap<String, DiscoveredVault>, info: &Resolved
 
 /// Clamps a caller-supplied timeout into the protocol's sane range.
 pub fn scan_timeout(timeout: Duration) -> Duration {
-    if timeout < Duration::from_millis(u64::from(SCAN_MIN_TIMEOUT_MS)) {
-        return Duration::from_millis(u64::from(SCAN_MIN_TIMEOUT_MS));
-    }
-    if timeout > Duration::from_millis(u64::from(SCAN_MAX_TIMEOUT_MS)) {
-        return Duration::from_millis(u64::from(SCAN_MAX_TIMEOUT_MS));
-    }
-    timeout
+    timeout.clamp(
+        Duration::from_millis(u64::from(SCAN_MIN_TIMEOUT_MS)),
+        Duration::from_millis(u64::from(SCAN_MAX_TIMEOUT_MS)),
+    )
 }
 
 pub fn scan_lan_vaults(timeout: Duration) -> Result<Vec<DiscoveredVault>, StoreError> {
@@ -364,7 +362,7 @@ mod tests {
     fn scan_discovers_a_running_responder_over_loopback() {
         let shutdown = Arc::new(AtomicBool::new(false));
         let announcement = announce(48_311, true, Some("loopback.naivl"), shutdown.clone());
-        assert!(!announcement.joins.is_empty(), "responder thread must spawn");
+        assert!(announcement.join.is_some(), "responder thread must spawn");
         assert!(
             announcement.advertised_as.contains("loopback.naivl"),
             "the label must carry the vault file name"
@@ -389,9 +387,7 @@ mod tests {
         assert!(!vault.addresses.is_empty());
 
         shutdown.store(true, Ordering::Release);
-        for join in announcement.joins {
-            join.join().unwrap();
-        }
+        announcement.join.unwrap().join().unwrap();
     }
 
     #[test]
@@ -418,7 +414,7 @@ mod tests {
         assert_eq!(by_file.get("b.naivl"), Some(&48_312));
 
         shutdown.store(true, Ordering::Release);
-        for join in first.joins.into_iter().chain(second.joins) {
+        for join in first.join.into_iter().chain(second.join) {
             join.join().unwrap();
         }
     }

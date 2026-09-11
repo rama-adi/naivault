@@ -56,28 +56,23 @@ pub struct CharacterCaption {
     pub centers: Option<serde_json::Value>,
 }
 
+fn caption(structure: Option<&PromptStructure>) -> Option<&PromptCaption> {
+    structure.and_then(|structure| structure.caption.as_ref())
+}
+
 pub fn extract_base_caption(parsed: &CommentMetadata) -> &str {
-    parsed
-        .prompt_structure
-        .as_ref()
-        .and_then(|p| p.caption.as_ref())
+    caption(parsed.prompt_structure.as_ref())
         .and_then(|c| c.base_caption.as_deref())
         .or(parsed.prompt.as_deref())
         .unwrap_or_default()
 }
 
 pub fn extract_chara_payload(parsed: &CommentMetadata) -> Vec<CharaCaptionPayload> {
-    let negative_rows = parsed
-        .negative_prompt_structure
-        .as_ref()
-        .and_then(|p| p.caption.as_ref())
-        .and_then(|c| c.char_captions.as_ref());
+    let negative_rows = caption(parsed.negative_prompt_structure.as_ref())
+        .and_then(|caption| caption.char_captions.as_ref());
 
-    parsed
-        .prompt_structure
-        .as_ref()
-        .and_then(|p| p.caption.as_ref())
-        .and_then(|c| c.char_captions.as_ref())
+    caption(parsed.prompt_structure.as_ref())
+        .and_then(|caption| caption.char_captions.as_ref())
         .map(|rows| {
             rows.iter()
                 .enumerate()
@@ -100,10 +95,7 @@ pub fn extract_chara_payload(parsed: &CommentMetadata) -> Vec<CharaCaptionPayloa
 }
 
 pub fn extract_undesired_content(parsed: &CommentMetadata) -> &str {
-    parsed
-        .negative_prompt_structure
-        .as_ref()
-        .and_then(|p| p.caption.as_ref())
+    caption(parsed.negative_prompt_structure.as_ref())
         .and_then(|c| c.base_caption.as_deref())
         .or(parsed.uc.as_deref())
         .unwrap_or_default()

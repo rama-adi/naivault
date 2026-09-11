@@ -399,6 +399,7 @@ describe('NaiVault main IPC contract', () => {
     await invoke(handlers, naivaultIpcChannels.openVault, { vaultPath: session.vaultPath })
     const watchHandler = handlers.get(naivaultIpcChannels.watchVaultChanges)
     if (!watchHandler) throw new Error('Missing change watch handler')
+    // SAFETY: this handler only uses the sender methods supplied by the fake above.
     await watchHandler(ipcEvent(sender as never))
 
     await vi.waitFor(() =>

@@ -169,16 +169,19 @@ impl VaultStore {
              ORDER BY rowid
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![target_codec, max_rows.max(1) as i64], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-            ))
-        })?;
+        let rows = stmt.query_map(
+            params![target_codec, max_rows.clamp(1, i64::MAX as usize) as i64],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            },
+        )?;
         let mut pending = Vec::new();
         let mut queued_bytes = 0usize;
         let queue_byte_budget = queue_byte_budget.max(1);
@@ -202,13 +205,12 @@ impl VaultStore {
             .unwrap_or(0);
         let worker_count = adaptive_worker_count(pool.current_num_threads(), largest_row);
         let vault_key = self.vault_key;
-        let tx = self.conn.unchecked_transaction()?;
         for chunk in pending.chunks(worker_count) {
             let zstd_workers =
                 internal_zstd_workers(pool.current_num_threads(), chunk.len(), largest_row, target);
             // Bound converted data to one worker-sized chunk. The original
             // encrypted batch remains resident, while decoded/encoded/output
-            // buffers exist for at most four rows before their serial writes.
+            // buffers exist for at most one worker-sized chunk.
             let converted = pool.install(|| {
                 chunk
                     .par_iter()
@@ -234,24 +236,29 @@ impl VaultStore {
                     )
                     .collect::<Result<Vec<_>, StoreError>>()
             })?;
-            for (row, converted) in chunk.iter().zip(converted) {
-                tx.execute(
-                    "UPDATE images
+            // Commit each completed chunk so a later conversion error or process
+            // interruption does not discard earlier work. Compression runs outside
+            // the write transaction to keep SQLite locks short.
+            let tx = self.conn.unchecked_transaction()?;
+            let mut update = tx.prepare_cached(
+                "UPDATE images
                      SET image = ?1, thumbnail = ?2, image_codec = ?3, thumbnail_codec = ?3,
                          image_original_size = ?4, thumbnail_original_size = ?5
                      WHERE id = ?6",
-                    params![
-                        converted.encrypted_image,
-                        converted.encrypted_thumbnail,
-                        target_codec,
-                        converted.image_original_size,
-                        converted.thumbnail_original_size,
-                        row.0
-                    ],
-                )?;
+            )?;
+            for (row, converted) in chunk.iter().zip(converted) {
+                update.execute(params![
+                    converted.encrypted_image,
+                    converted.encrypted_thumbnail,
+                    target_codec,
+                    converted.image_original_size,
+                    converted.thumbnail_original_size,
+                    row.0
+                ])?;
             }
+            drop(update);
+            tx.commit()?;
         }
-        tx.commit()?;
         // The final batch may be hundreds of megabytes. Release its encrypted
         // input queue before SQLite allocates memory for the final VACUUM.
         drop(pending);
@@ -330,15 +337,7 @@ fn compression_pool() -> Result<&'static rayon::ThreadPool, StoreError> {
 }
 
 fn encode_payload(bytes: &[u8], algorithm: CompressionAlgorithm) -> Result<Vec<u8>, StoreError> {
-    match algorithm {
-        CompressionAlgorithm::None => Ok(bytes.to_vec()),
-        CompressionAlgorithm::Zstd => {
-            compress_with_cached_context(&ZSTD_COMPRESSOR, bytes, ZSTD_LEVEL, 0)
-        }
-        CompressionAlgorithm::ZstdMax => {
-            compress_with_cached_context(&ZSTD_MAX_COMPRESSOR, bytes, ZSTD_MAX_LEVEL, 0)
-        }
-    }
+    compress_payload(bytes, algorithm, 0)
 }
 
 fn compress_with_cached_context(
@@ -372,6 +371,22 @@ fn decode_payload(bytes: &[u8], codec: i64) -> Result<Vec<u8>, StoreError> {
         CompressionAlgorithm::None => Ok(bytes.to_vec()),
         CompressionAlgorithm::Zstd | CompressionAlgorithm::ZstdMax => {
             zstd::decode_all(bytes).map_err(|_| StoreError::InvalidMetadata("payload decompress"))
+        }
+    }
+}
+
+fn compress_payload(
+    bytes: &[u8],
+    algorithm: CompressionAlgorithm,
+    zstd_workers: u32,
+) -> Result<Vec<u8>, StoreError> {
+    match algorithm {
+        CompressionAlgorithm::None => Ok(bytes.to_vec()),
+        CompressionAlgorithm::Zstd => {
+            compress_with_cached_context(&ZSTD_COMPRESSOR, bytes, ZSTD_LEVEL, 0)
+        }
+        CompressionAlgorithm::ZstdMax => {
+            compress_with_cached_context(&ZSTD_MAX_COMPRESSOR, bytes, ZSTD_MAX_LEVEL, zstd_workers)
         }
     }
 }
@@ -418,17 +433,16 @@ fn convert_payload(
         }
     };
     let original_size = plain.len() as i64;
-    let target_payload = match target {
-        CompressionAlgorithm::None => plain,
-        CompressionAlgorithm::Zstd => {
-            compress_with_cached_context(&ZSTD_COMPRESSOR, &plain, ZSTD_LEVEL, 0)?
-        }
-        CompressionAlgorithm::ZstdMax => compress_with_cached_context(
-            &ZSTD_MAX_COMPRESSOR,
-            &plain,
-            ZSTD_MAX_LEVEL,
-            zstd_workers,
-        )?,
+    // Mixed-codec rows can already have one payload in the requested format.
+    // Still decode it to authenticate the bytes and recover its original size,
+    // but avoid another expensive compression pass and preserve its ciphertext.
+    if codec == target.codec() {
+        return Ok((encrypted.to_vec(), original_size));
+    }
+    let target_payload = if target == CompressionAlgorithm::None {
+        plain
+    } else {
+        compress_payload(&plain, target, zstd_workers)?
     };
     Ok((encrypt_with_key(vault_key, &target_payload)?, original_size))
 }

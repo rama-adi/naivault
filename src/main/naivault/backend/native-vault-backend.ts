@@ -2,15 +2,11 @@ import { existsSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { basename } from 'node:path'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
-import { Worker } from 'node:worker_threads'
+import { runMaintenanceWorker } from './maintenance-worker'
 import { createNaiVaultError, type NaiVaultErrorCode } from '../../../shared/errors'
 import { stripNovelAiMetadataFromPng } from '../import-support'
-import {
-  loadNativeModule as loadNativeModuleFromDisk,
-  nativeModuleCandidates
-} from '../native-module'
+import { nativeModuleCandidates } from '../native-module'
 import type {
-  NativeModule,
   NativeServerInfo,
   VaultBackend,
   WorkerMigrationRequest,
@@ -155,170 +151,79 @@ const TAG_REBUILD_BATCH_SIZE = 2048
 // queue fill; this row cap prevents tiny thumbnails from creating huge queries.
 const COMPRESSION_MAX_QUEUE_ROWS = 256
 
-export function loadNativeModule(): NativeModule {
-  return loadNativeModuleFromDisk<NativeModule>()
-}
-
 function migrateVaultInWorker(
   request: WorkerMigrationRequest,
   onProgress: (message: WorkerProgressMessage) => void
 ): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(migrationWorkerSource(), {
-      eval: true,
-      workerData: request
-    })
-
-    worker.on(
-      'message',
-      (message: WorkerProgressMessage | { kind: 'done'; schemaVersion: number }) => {
-        if (message.kind === 'done') {
-          resolve(message.schemaVersion)
-          return
-        }
-        onProgress(message)
-      }
-    )
-    worker.on('error', reject)
-    worker.on('exit', (code) => {
-      if (code !== 0) reject(new Error(`Migration worker exited with code ${code}`))
-    })
-  })
+  return runMaintenanceWorker(migrationWorkerSource(), request, onProgress)
 }
 
 function rebuildTagsInWorker(
   request: WorkerTagRebuildRequest,
   onProgress: (message: WorkerTagRebuildProgressMessage) => void
 ): Promise<RebuildTagsResponse> {
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(tagRebuildWorkerSource(), {
-      eval: true,
-      workerData: request
-    })
-
-    worker.on(
-      'message',
-      (message: WorkerTagRebuildProgressMessage | { kind: 'done'; rebuiltCount: number }) => {
-        if (message.kind === 'done') {
-          resolve({ rebuiltCount: message.rebuiltCount })
-          return
-        }
-        onProgress(message)
-      }
-    )
-    worker.on('error', reject)
-    worker.on('exit', (code) => {
-      if (code !== 0) reject(new Error(`Tag rebuild worker exited with code ${code}`))
-    })
-  })
+  return runMaintenanceWorker(tagRebuildWorkerSource(), request, onProgress)
 }
 
 function compressVaultInWorker(
   request: WorkerCompressionRequest,
   onProgress: (message: WorkerCompressionProgressMessage) => void
 ): Promise<WorkerCompressionBatch> {
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(compressionWorkerSource(), {
-      eval: true,
-      workerData: request
-    })
+  return runMaintenanceWorker(compressionWorkerSource(), request, onProgress)
+}
 
-    worker.on(
-      'message',
-      (
-        message: WorkerCompressionProgressMessage | { kind: 'done'; batch: WorkerCompressionBatch }
-      ) => {
-        if (message.kind === 'done') {
-          resolve(message.batch)
-          return
+function maintenanceWorkerSource(body: string): string {
+  return `
+    const { parentPort, workerData } = require('node:worker_threads')
+    function loadNativeModule(candidates) {
+      const errors = []
+      for (const candidate of candidates) {
+        try {
+          return require(candidate)
+        } catch (error) {
+          errors.push(error && error.message ? error.message : String(error))
         }
-        onProgress(message)
       }
-    )
-    worker.on('error', reject)
-    worker.on('exit', (code) => {
-      if (code !== 0) reject(new Error(`Compression worker exited with code ${code}`))
-    })
-  })
+      throw new Error('Unable to load NaiVault native module in maintenance worker: ' + errors.join(' | '))
+    }
+    const native = loadNativeModule(workerData.nativeModuleCandidates)
+    const store = native.NativeVaultStore.openVault(workerData.vaultPath, workerData.password)
+    try {
+      parentPort.postMessage({ kind: 'opened' })
+      const result = (() => { ${body} })()
+      store.close()
+      parentPort.postMessage({ kind: 'done', result })
+    } catch (error) {
+      try { store.close() } catch {}
+      throw error
+    }
+  `
 }
 
 function migrationWorkerSource(): string {
-  return `
-    const { parentPort, workerData } = require('node:worker_threads')
-
-    function loadNativeModule(candidates) {
-      const errors = []
-      for (const candidate of candidates) {
-        try {
-          return require(candidate)
-        } catch (error) {
-          errors.push(error && error.message ? error.message : String(error))
-        }
-      }
-      throw new Error('Unable to load NaiVault native module in migration worker: ' + errors.join(' | '))
-    }
-
-    const native = loadNativeModule(workerData.nativeModuleCandidates)
-    const store = native.NativeVaultStore.openVault(workerData.vaultPath, workerData.password)
-    parentPort.postMessage({ kind: 'opened' })
-
-    try {
-      let lastBatch
-      do {
-        lastBatch = store.migrateToV2Batch(workerData.backcompatTarget, workerData.batchSize)
-        parentPort.postMessage({ kind: 'batch', ...lastBatch })
-      } while (!lastBatch.finalized)
-      store.close()
-      parentPort.postMessage({ kind: 'done', schemaVersion: lastBatch.schemaVersion })
-    } catch (error) {
-      try { store.close() } catch {}
-      throw error
-    }
-  `
+  return maintenanceWorkerSource(`
+    let lastBatch
+    do {
+      lastBatch = store.migrateToV2Batch(workerData.backcompatTarget, workerData.batchSize)
+      parentPort.postMessage({ kind: 'batch', ...lastBatch })
+    } while (!lastBatch.finalized)
+    return lastBatch.schemaVersion
+  `)
 }
 
 function tagRebuildWorkerSource(): string {
-  return `
-    const { parentPort, workerData } = require('node:worker_threads')
-
-    function loadNativeModule(candidates) {
-      const errors = []
-      for (const candidate of candidates) {
-        try {
-          return require(candidate)
-        } catch (error) {
-          errors.push(error && error.message ? error.message : String(error))
-        }
-      }
-      throw new Error('Unable to load NaiVault native module in tag rebuild worker: ' + errors.join(' | '))
-    }
-
-    const native = loadNativeModule(workerData.nativeModuleCandidates)
-    const store = native.NativeVaultStore.openVault(workerData.vaultPath, workerData.password)
-    parentPort.postMessage({ kind: 'opened' })
-
-    try {
-      let lastBatch
-      do {
-        lastBatch = store.rebuildTagIndexBatch(workerData.batchSize)
-        parentPort.postMessage({ kind: 'batch', ...lastBatch })
-      } while (!lastBatch.finalized)
-      const rebuiltCount = store.loadTagSummaries().length
-      store.close()
-      parentPort.postMessage({
-        kind: 'done',
-        rebuiltCount
-      })
-    } catch (error) {
-      try { store.close() } catch {}
-      throw error
-    }
-  `
+  return maintenanceWorkerSource(`
+    let lastBatch
+    do {
+      lastBatch = store.rebuildTagIndexBatch(workerData.batchSize)
+      parentPort.postMessage({ kind: 'batch', ...lastBatch })
+    } while (!lastBatch.finalized)
+    return { rebuiltCount: store.loadTagSummaries().length }
+  `)
 }
 
 function compressionWorkerSource(): string {
-  return `
-    const { parentPort, workerData } = require('node:worker_threads')
+  return maintenanceWorkerSource(`
     const { freemem, totalmem } = require('node:os')
 
     const MIB = 1024 * 1024
@@ -345,58 +250,36 @@ function compressionWorkerSource(): string {
       }
     }
 
-    function loadNativeModule(candidates) {
-      const errors = []
-      for (const candidate of candidates) {
-        try {
-          return require(candidate)
-        } catch (error) {
-          errors.push(error && error.message ? error.message : String(error))
-        }
+    let lastBatch
+    do {
+      const { availableMemoryBytes, queueByteBudget } = currentQueueByteBudget()
+      parentPort.postMessage({
+        kind: 'batch_started',
+        processed: lastBatch ? lastBatch.processed : 0,
+        remaining: lastBatch ? lastBatch.remaining : 0,
+        total: lastBatch ? lastBatch.total : 0,
+        finalBatch: Boolean(lastBatch && lastBatch.remaining <= lastBatch.queuedItems),
+        queueByteBudget,
+        availableMemoryBytes
+      })
+      const batch = store.compressVaultBatch(
+        workerData.algorithm,
+        workerData.originalVaultSize,
+        workerData.maxQueueRows,
+        queueByteBudget
+      )
+      const config = store.compressionConfig()
+      lastBatch = {
+        ...batch,
+        ...config,
+        originalVaultSize: config.originalVaultSize || workerData.originalVaultSize,
+        queueByteBudget,
+        availableMemoryBytes
       }
-      throw new Error('Unable to load NaiVault native module in compression worker: ' + errors.join(' | '))
-    }
-
-    const native = loadNativeModule(workerData.nativeModuleCandidates)
-    const store = native.NativeVaultStore.openVault(workerData.vaultPath, workerData.password)
-    parentPort.postMessage({ kind: 'opened' })
-
-    try {
-      let lastBatch
-      do {
-        const { availableMemoryBytes, queueByteBudget } = currentQueueByteBudget()
-        parentPort.postMessage({
-          kind: 'batch_started',
-          processed: lastBatch ? lastBatch.processed : 0,
-          remaining: lastBatch ? lastBatch.remaining : 0,
-          total: lastBatch ? lastBatch.total : 0,
-          finalBatch: Boolean(lastBatch && lastBatch.remaining <= lastBatch.queuedItems),
-          queueByteBudget,
-          availableMemoryBytes
-        })
-        const batch = store.compressVaultBatch(
-          workerData.algorithm,
-          workerData.originalVaultSize,
-          workerData.maxQueueRows,
-          queueByteBudget
-        )
-        const config = store.compressionConfig()
-        lastBatch = {
-          ...batch,
-          ...config,
-          originalVaultSize: config.originalVaultSize || workerData.originalVaultSize,
-          queueByteBudget,
-          availableMemoryBytes
-        }
-        parentPort.postMessage({ kind: 'batch', ...lastBatch })
-      } while (!lastBatch.finalized)
-      store.close()
-      parentPort.postMessage({ kind: 'done', batch: lastBatch })
-    } catch (error) {
-      try { store.close() } catch {}
-      throw error
-    }
-  `
+      parentPort.postMessage({ kind: 'batch', ...lastBatch })
+    } while (!lastBatch.finalized)
+    return lastBatch
+  `)
 }
 
 export class NativeVaultBackend implements VaultBackend {
@@ -643,7 +526,6 @@ export class NativeVaultBackend implements VaultBackend {
       await this.reopenNativeHandle(vaultPath, this.password)
       this.vaultPath = vaultPath
       this.lockMode = lockMode
-      this.clearRuntimeCaches()
       emit(response, 'completed', 'completed', 'Vault compression complete')
       return response
     } catch (error) {
@@ -778,7 +660,6 @@ export class NativeVaultBackend implements VaultBackend {
       await this.reopenNativeHandle(vaultPath, this.password)
       this.vaultPath = vaultPath
       this.lockMode = lockMode
-      this.clearRuntimeCaches()
       emit('reopen_vault', 'Reopened migrated vault', 100, undefined, 'completed')
       return { schemaVersion, backcompatTarget, migrated: true }
     } catch (error) {
@@ -849,7 +730,6 @@ export class NativeVaultBackend implements VaultBackend {
       await this.reopenNativeHandle(vaultPath, this.password)
       this.vaultPath = vaultPath
       this.lockMode = lockMode
-      this.clearRuntimeCaches()
       return response
     } catch (error) {
       if (!this.nativeOpen && vaultPath) {
@@ -1100,7 +980,6 @@ export class NativeVaultBackend implements VaultBackend {
       // against an empty replacement worker.
       this.nativeOpen = false
       this.nativeWorker = null
-      this.clearRuntimeCaches()
     })
     return this.nativeWorker
   }
@@ -1152,10 +1031,6 @@ export class NativeVaultBackend implements VaultBackend {
     await this.startLocalServer()
   }
 
-  clearRuntimeCaches(): void {
-    // Reads live behind the loopback server, which has no duplicate desktop cache.
-  }
-
   private async startLocalServer(): Promise<void> {
     const info = await this.startNativeServer(false)
     await this.connectLocalReader(info)
@@ -1177,6 +1052,7 @@ export class NativeVaultBackend implements VaultBackend {
       throw createNaiVaultError('native_failure', 'Local server has no address')
     const reader = new RemoteVaultBackend(info.localAddress)
     await reader.connect(this.lockMode === 'password' ? this.password : undefined)
+    await this.localReadBackend?.closeVault()
     this.localReadBackend = reader
   }
 

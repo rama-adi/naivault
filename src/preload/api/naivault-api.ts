@@ -1,4 +1,4 @@
-import { ipcRenderer } from 'electron'
+import { ipcRenderer, type IpcRenderer, type IpcRendererEvent } from 'electron'
 import {
   naivaultIpcChannels,
   type AddCategoryRequest,
@@ -62,16 +62,19 @@ import {
   type VaultServerInfo
 } from '../../shared'
 import { createIpcCaller, type Invoke } from './ipc-client'
-import { subscribeToCompressionProgress } from './compression-events'
-import { subscribeToVaultChanges } from './change-events'
-import { subscribeToMigrationProgress, type IpcEventSource } from './migration-events'
-import { subscribeToTagRebuildProgress } from './tag-rebuild-events'
 
 export function createNaiVaultPreloadApi(
   invoke: Invoke,
-  eventSource: IpcEventSource = ipcRenderer
+  eventSource: Pick<IpcRenderer, 'on' | 'removeListener'> = ipcRenderer
 ): NaiVaultApi {
   const call = createIpcCaller(invoke)
+  const subscribe = <T>(channel: string, listener: (event: T) => void): (() => void) => {
+    const handler = (_event: IpcRendererEvent, payload: T): void => listener(payload)
+    eventSource.on(channel, handler)
+    return () => {
+      eventSource.removeListener(channel, handler)
+    }
+  }
 
   return {
     createVault: (request: CreateVaultRequest) =>
@@ -100,14 +103,25 @@ export function createNaiVaultPreloadApi(
       call<VaultCompressionConfig>(naivaultIpcChannels.getVaultCompression, request),
     compressVault: (request: CompressVaultRequest) =>
       call<CompressVaultResponse>(naivaultIpcChannels.compressVault, request),
-    onCompressionProgress: (listener) => subscribeToCompressionProgress(listener, eventSource),
-    onVaultChanged: (listener) => subscribeToVaultChanges(listener, eventSource),
+    onCompressionProgress: (listener) =>
+      subscribe(naivaultIpcChannels.compressVaultProgress, listener),
+    onVaultChanged: (listener) => {
+      // Register the listener before starting the pump so its first push cannot be missed.
+      const unsubscribe = subscribe(naivaultIpcChannels.vaultChanged, listener)
+      void invoke(naivaultIpcChannels.watchVaultChanges)
+      return () => {
+        unsubscribe()
+        void invoke(naivaultIpcChannels.unwatchVaultChanges)
+      }
+    },
     migrateVaultSchema: (request: MigrateVaultSchemaRequest) =>
       call<MigrateVaultSchemaResponse>(naivaultIpcChannels.migrateVaultSchema, request),
-    onMigrationProgress: (listener) => subscribeToMigrationProgress(listener, eventSource),
+    onMigrationProgress: (listener) =>
+      subscribe(naivaultIpcChannels.migrateVaultSchemaProgress, listener),
     rebuildTags: (request: RebuildTagsRequest) =>
       call<RebuildTagsResponse>(naivaultIpcChannels.rebuildTags, request),
-    onTagRebuildProgress: (listener) => subscribeToTagRebuildProgress(listener, eventSource),
+    onTagRebuildProgress: (listener) =>
+      subscribe(naivaultIpcChannels.rebuildTagsProgress, listener),
     loadThumbnailPage: (request: ThumbnailPageRequest) =>
       call<ThumbnailPage>(naivaultIpcChannels.loadThumbnailPage, request),
     loadCaptions: (sessionId: string) =>

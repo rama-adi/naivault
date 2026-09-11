@@ -62,43 +62,32 @@ impl VaultStore {
                 .map_err(|_| StoreError::InvalidMetadata("lock_mode utf8"))?,
         )?;
 
-        let mut vault_key = [0_u8; VAULT_KEY_LEN];
-        match mode {
+        let vault_key = match mode {
             LockMode::Open => {
                 if master_password.is_some() {
                     return Err(StoreError::PasswordNotExpected);
                 }
-                let raw = get_meta(&conn, "vault_key_plain")?
-                    .ok_or(StoreError::InvalidMetadata("vault_key_plain missing"))?;
-                if raw.len() != VAULT_KEY_LEN {
-                    return Err(StoreError::InvalidMetadata("vault_key_plain length"));
-                }
-                vault_key.copy_from_slice(&raw);
+                read_fixed_meta::<VAULT_KEY_LEN>(&conn, "vault_key_plain")?
             }
             LockMode::MasterPassword => {
                 let password = master_password.ok_or(StoreError::MissingPassword)?;
                 let salt = read_fixed_meta::<{ SALT_LEN }>(&conn, "kdf_salt")?;
-                let memory_cost_kib = read_u32_meta(&conn, "kdf_memory_cost_kib")?;
-                let time_cost = read_u32_meta(&conn, "kdf_time_cost")?;
-                let parallelism = read_u32_meta(&conn, "kdf_parallelism")?;
                 let wrapped = get_meta(&conn, "vault_key_wrapped")?
                     .ok_or(StoreError::InvalidMetadata("vault_key_wrapped missing"))?;
                 let kek = derive_kek(
                     password,
                     salt,
                     KdfParams {
-                        memory_cost_kib,
-                        time_cost,
-                        parallelism,
+                        memory_cost_kib: read_u32_meta(&conn, "kdf_memory_cost_kib")?,
+                        time_cost: read_u32_meta(&conn, "kdf_time_cost")?,
+                        parallelism: read_u32_meta(&conn, "kdf_parallelism")?,
                     },
                 )?;
-                let plain = decrypt_with_key(&kek, &wrapped)?;
-                if plain.len() != VAULT_KEY_LEN {
-                    return Err(StoreError::InvalidMetadata("vault_key length"));
-                }
-                vault_key.copy_from_slice(&plain);
+                decrypt_with_key(&kek, &wrapped)?
+                    .try_into()
+                    .map_err(|_| StoreError::InvalidMetadata("vault_key length"))?
             }
-        }
+        };
 
         Ok(Self { conn, vault_key })
     }

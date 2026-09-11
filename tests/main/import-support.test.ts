@@ -135,6 +135,33 @@ describe('import metadata parsing', () => {
     expect(preview.metadataCommentJson).toBe(metadata)
   })
 
+  it('keeps the event loop available while resizing a large PNG', async () => {
+    const dimensions = { width: 4096, height: 4096 }
+    const png = createPng({ ...dimensions, text: {} })
+    const eventLoopTurn = new Promise<string>((resolve) =>
+      setImmediate(() => resolve('event-loop'))
+    )
+    const thumbnail = generateThumbnailPayload(png, 'image/png', dimensions)
+    expect(await Promise.race([thumbnail.then(() => 'thumbnail'), eventLoopTurn])).toBe(
+      'event-loop'
+    )
+    expect(parsePng(await thumbnail)).toMatchObject({ width: 384, height: 384 })
+  })
+
+  it('owns image bytes while native thumbnail work is pending', async () => {
+    const dimensions = { width: 64, height: 32 }
+    const png = createPng({ ...dimensions, text: {} })
+    const thumbnail = generateThumbnailPayload(png, 'image/png', dimensions)
+    png.fill(0)
+    expect(parsePng(await thumbnail)).toMatchObject(dimensions)
+  })
+
+  it('rejects invalid PNG bytes from the async native task', async () => {
+    await expect(
+      generateThumbnailPayload(new Uint8Array(32), 'image/png', { width: 8, height: 8 })
+    ).rejects.toThrow('decode png failed')
+  })
+
   it('rejects PNG images without NovelAI metadata', async () => {
     const dir = await mkdir(join(tmpdir(), `naivault-import-empty-${Date.now()}`), {
       recursive: true

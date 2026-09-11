@@ -30,7 +30,7 @@ test.describe('Electron app smoke workflow', () => {
     tempDir = await mkdtemp(join(tmpdir(), 'naivault-e2e-'))
     const vaultPath = join(tempDir, 'e2e.naivl')
     app = await electron.launch({
-      args: ['.'],
+      args: ['.', `--user-data-dir=${join(tempDir, 'profile')}`],
       cwd: process.cwd(),
       env: {
         ...process.env,
@@ -120,7 +120,7 @@ test.describe('Electron app smoke workflow', () => {
     await mkdir(visualArtifactDir, { recursive: true })
 
     app = await electron.launch({
-      args: ['.'],
+      args: ['.', `--user-data-dir=${join(tempDir, 'profile')}`],
       cwd: process.cwd(),
       env: {
         ...process.env,

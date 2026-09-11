@@ -1,13 +1,7 @@
 import { Worker } from 'node:worker_threads'
 import { nativeModuleCandidates } from '../native-module'
 import type {
-  NativeCaption,
-  NativeCategory,
   NativeCompressionConfig,
-  NativeFullImage,
-  NativeTagSummary,
-  NativeThumbnailPage,
-  NativeThumbnailSummaryPage,
   NativeVaultScanResult,
   NativeServerConfig,
   NativeServerInfo,
@@ -20,54 +14,11 @@ export interface NativeStoreSessionInfo {
   needsMigration: boolean
 }
 
-export interface NativeFilteredThumbnailSummaryFilter {
-  minCreatedAt?: number
-  sort: 'newest' | 'oldest'
-  categoryMode: 'any' | 'categorized' | 'uncategorized' | 'selected_any' | 'selected_all'
-  categoryIds: string[]
-  captionType?: string
-  captionText?: string
-}
-
-export interface NativeSummaryFallbackFilters {
-  sort?: 'newest' | 'oldest' | 'caption_asc' | 'caption_desc'
-  createdWithin?: 'any' | '24h' | '7d' | '30d' | '365d'
-  categoryMode?: 'any' | 'categorized' | 'uncategorized' | 'selected_any' | 'selected_all'
-  categoryIds?: string[]
-  search?: string
-  captionType?: string
-  captionText?: string
-}
-
 export interface NativeStoreWorkerOperations {
   createVault: [string, 'open' | 'password', string | undefined, NativeStoreSessionInfo]
   openVault: [string, string | undefined, NativeStoreSessionInfo]
   close: [void]
   compressionConfig: [NativeCompressionConfig]
-  loadThumbnailPage: [number, number, string | undefined, NativeThumbnailPage]
-  loadThumbnailSummaryPage: [number, number, string | undefined, NativeThumbnailSummaryPage]
-  loadFilteredThumbnailSummaryPage: [
-    NativeFilteredThumbnailSummaryFilter,
-    number,
-    number,
-    string | undefined,
-    NativeThumbnailSummaryPage
-  ]
-  loadFallbackFilteredThumbnailSummaryPage: [
-    NativeSummaryFallbackFilters,
-    number,
-    number,
-    string | undefined,
-    NativeThumbnailSummaryPage
-  ]
-  findImageIdsByCaption: [string, string, string[]]
-  loadImageCaptions: [string, NativeCaption[]]
-  loadThumbnailsByIds: [string[], number, number, NativeThumbnailPage]
-  loadCaptions: [NativeCaption[]]
-  loadTagSummaries: [NativeTagSummary[]]
-  loadCategories: [NativeCategory[]]
-  loadFullImage: [string, NativeFullImage]
-  loadImageMetadata: [string, string | undefined | null]
   insertImage: [
     string | undefined,
     string,
@@ -77,7 +28,6 @@ export interface NativeStoreWorkerOperations {
     number | undefined,
     string
   ]
-  updateThumbnail: [string, Uint8Array, boolean]
   deleteImage: [string, boolean]
   addCategory: [string, string]
   deleteCategory: [string, boolean]
@@ -89,24 +39,10 @@ export interface NativeStoreWorkerOperations {
   scanLanVaults: [number | undefined, NativeVaultScanResult[]]
 }
 
-/**
- * Every payload the store worker can attach to a successful reply: exactly the
- * result types declared by the operations in `NativeStoreWorkerOperations`.
- */
-type NativeStoreWorkerReply =
-  | NativeStoreSessionInfo
-  | NativeCompressionConfig
-  | NativeThumbnailPage
-  | NativeThumbnailSummaryPage
-  | NativeCaption[]
-  | NativeTagSummary[]
-  | NativeCategory[]
-  | NativeVaultScanResult[]
-  | NativeFullImage
-  | string[]
-  | string
-  | boolean
-  | undefined
+type OperationResult<Operation extends keyof NativeStoreWorkerOperations> =
+  NativeStoreWorkerOperations[Operation] extends [...unknown[], infer Result] ? Result : never
+
+type NativeStoreWorkerReply = OperationResult<keyof NativeStoreWorkerOperations>
 
 interface PendingReply {
   resolve: (value: NativeStoreWorkerReply) => void
@@ -131,8 +67,8 @@ export class NativeStoreWorkerError extends Error {
 /**
  * Owns the native addon and its active vault handle outside Electron's event loop.
  * The addon is synchronous, so every store operation is an RPC even when the caller
- * only needs a small result. Keeping a single worker also preserves SQLite's one-store
- * lifecycle and lets main-process caches stay lightweight and synchronous.
+ * only needs a small result. Gallery reads use the HTTP backend; this worker owns
+ * mutations, maintenance configuration, and the hosted server lifecycle.
  */
 export class NativeStoreWorkerClient {
   private worker: Worker | null = null
@@ -166,9 +102,7 @@ export class NativeStoreWorkerClient {
   call<Operation extends keyof NativeStoreWorkerOperations>(
     operation: Operation,
     ...args: NativeStoreWorkerOperations[Operation] extends [...infer Args, unknown] ? Args : never
-  ): Promise<
-    NativeStoreWorkerOperations[Operation] extends [...unknown[], infer Result] ? Result : never
-  > {
+  ): Promise<OperationResult<Operation>> {
     const id = this.nextId++
     const reply = new Promise<NativeStoreWorkerReply>((resolve, reject) => {
       this.pending.set(id, { resolve, reject })
@@ -177,9 +111,7 @@ export class NativeStoreWorkerClient {
     // SAFETY: the worker handler for `operation` resolves this id with exactly
     // the result type declared for that operation in NativeStoreWorkerOperations;
     // the wider reply union only exists because all operations share one channel.
-    return reply as Promise<
-      NativeStoreWorkerOperations[Operation] extends [...unknown[], infer Result] ? Result : never
-    >
+    return reply as Promise<OperationResult<Operation>>
   }
 
   private handleResponse(response: Response): void {
@@ -255,60 +187,9 @@ function nativeStoreWorkerSource(): string {
       },
       close() { if (store) store.close(); store = null },
       compressionConfig() { return requireStore().compressionConfig() },
-      loadThumbnailPage(limit, offset, categoryId) { return requireStore().loadThumbnailPage(limit, offset, categoryId) },
-      loadThumbnailSummaryPage(limit, offset, categoryId) { return requireStore().loadThumbnailSummaryPage(limit, offset, categoryId) },
-      loadFilteredThumbnailSummaryPage(filter, limit, offset, categoryId) {
-        return requireStore().loadFilteredThumbnailSummaryPage(filter, limit, offset, categoryId)
-      },
-      loadFallbackFilteredThumbnailSummaryPage(filters, limit, offset, categoryId) {
-        const activeStore = requireStore()
-        const items = []
-        let pageOffset = 0
-        const pageLimit = 500
-        for (let index = 0; index < 200; index += 1) {
-          const page = activeStore.loadThumbnailSummaryPage(pageLimit, pageOffset, categoryId)
-          items.push(...page.items)
-          if (typeof page.nextOffset === 'number') {
-            pageOffset = page.nextOffset
-            continue
-          }
-          const nextOffset = pageOffset + page.items.length
-          if (page.items.length < pageLimit || nextOffset >= page.total) break
-          pageOffset = nextOffset
-        }
-        const normalizedCaptionText = filters.captionText && filters.captionText.trim().toLowerCase()
-        const captionIds = normalizedCaptionText
-          ? new Set(
-              (filters.captionType
-                ? [filters.captionType]
-                : ['generic', 'undesired', 'chara', 'chara_undesired']
-              ).flatMap((captionType) => activeStore.findImageIdsByCaption(captionType, normalizedCaptionText))
-            )
-          : null
-        const filtered = items
-          .filter((item) => summaryMatchesFilters(item, filters))
-          .filter((item) => !captionIds || captionIds.has(item.id))
-          .sort((left, right) => compareSummaryItems(left, right, filters.sort || 'newest'))
-        const pageItems = filtered.slice(offset, offset + limit)
-        const nextOffset = offset + pageItems.length
-        return {
-          items: pageItems,
-          total: filtered.length,
-          nextOffset: nextOffset < filtered.length ? nextOffset : undefined
-        }
-      },
-      findImageIdsByCaption(captionType, text) { return requireStore().findImageIdsByCaption(captionType, text) },
-      loadImageCaptions(imageId) { return requireStore().loadImageCaptions(imageId) },
-      loadThumbnailsByIds(imageIds, limit, offset) { return requireStore().loadThumbnailsByIds(imageIds, limit, offset) },
-      loadCaptions() { return requireStore().loadCaptions() },
-      loadTagSummaries() { return requireStore().loadTagSummaries() },
-      loadCategories() { return requireStore().loadCategories() },
-      loadFullImage(imageId) { return requireStore().loadFullImage(imageId) },
-      loadImageMetadata(imageId) { return requireStore().loadImageMetadata(imageId) },
       insertImage(imageId, metadataCommentJson, imageType, image, thumbnail, createdAt) {
         return requireStore().insertImage(imageId, metadataCommentJson, imageType, image, thumbnail, createdAt)
       },
-      updateThumbnail(imageId, thumbnail) { return requireStore().updateThumbnail(imageId, thumbnail) },
       deleteImage(imageId) { return requireStore().deleteImage(imageId) },
       addCategory(title) { return requireStore().addCategory(title) },
       deleteCategory(categoryId) { return requireStore().deleteCategory(categoryId) },
@@ -327,10 +208,7 @@ function nativeStoreWorkerSource(): string {
         const handler = handlers[operation]
         if (!handler) throw new Error('Unknown native store operation: ' + operation)
         const value = handler(...args)
-        // Native image reads return freshly allocated Buffers. Transfer full backing
-        // buffers rather than cloning multi-megabyte image/thumbnail payloads back
-        // onto Electron's event loop. Views into a shared slab stay cloned safely.
-        parentPort.postMessage({ id, ok: true, value }, collectTransferables(value))
+        parentPort.postMessage({ id, ok: true, value })
       } catch (error) {
         parentPort.postMessage({
           id,
@@ -343,65 +221,5 @@ function nativeStoreWorkerSource(): string {
       }
     })
 
-    function summaryMatchesFilters(item, filters) {
-      const searchText = buildSearchText(item)
-      const search = filters.search && filters.search.trim().toLowerCase()
-      if (search && !searchText.includes(search)) return false
-      const cutoff = createdWithinCutoff(filters.createdWithin)
-      if (cutoff && item.createdAt * 1000 < cutoff) return false
-      const categoryMode = filters.categoryMode || 'any'
-      const categoryIds = filters.categoryIds || []
-      const itemCategoryIds = new Set(item.categories.map((category) => category.id))
-      if (categoryMode === 'categorized' && item.categories.length === 0) return false
-      if (categoryMode === 'uncategorized' && item.categories.length > 0) return false
-      if (categoryMode === 'selected_any' && !categoryIds.some((id) => itemCategoryIds.has(id))) return false
-      if (categoryMode === 'selected_all' && (categoryIds.length === 0 || !categoryIds.every((id) => itemCategoryIds.has(id)))) return false
-      return true
-    }
-
-    function buildSearchText(item) {
-      return [item.id, item.searchText, ...item.categories.map((category) => category.title)]
-        .filter(Boolean)
-        .join('\\n')
-        .toLowerCase()
-    }
-
-    function compareSummaryItems(left, right, sort) {
-      if (sort === 'oldest') return left.createdAt - right.createdAt
-      if (sort === 'caption_asc') return (left.primaryCaption || '').localeCompare(right.primaryCaption || '')
-      if (sort === 'caption_desc') return (right.primaryCaption || '').localeCompare(left.primaryCaption || '')
-      return right.createdAt - left.createdAt
-    }
-
-    function createdWithinCutoff(createdWithin) {
-      const now = Date.now()
-      if (createdWithin === '24h') return now - 24 * 60 * 60 * 1000
-      if (createdWithin === '7d') return now - 7 * 24 * 60 * 60 * 1000
-      if (createdWithin === '30d') return now - 30 * 24 * 60 * 60 * 1000
-      if (createdWithin === '365d') return now - 365 * 24 * 60 * 60 * 1000
-      return null
-    }
-
-    function collectTransferables(value, transferables = [], seen = new Set()) {
-      if (!value || typeof value !== 'object' || seen.has(value)) return transferables
-      seen.add(value)
-      if (ArrayBuffer.isView(value)) {
-        if (
-          !Buffer.isBuffer(value) &&
-          value.buffer instanceof ArrayBuffer &&
-          value.byteOffset === 0 &&
-          value.byteLength === value.buffer.byteLength
-        ) {
-          if (!transferables.includes(value.buffer)) transferables.push(value.buffer)
-        }
-        return transferables
-      }
-      if (Array.isArray(value)) {
-        for (const item of value) collectTransferables(item, transferables, seen)
-      } else {
-        for (const item of Object.values(value)) collectTransferables(item, transferables, seen)
-      }
-      return transferables
-    }
   `
 }

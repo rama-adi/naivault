@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-05-20T15:55:11.210Z",
+  "generatedAt": "2026-09-11T07:23:10.732Z",
   "fixture": {
     "imageCount": 160,
     "lockMode": "open",
@@ -11,8 +11,8 @@
     "note": "No Swift baseline was produced in T010 because NaiVaultSwift/** is outside this Worker scope."
   },
   "storageAudit": {
-    "vaultFileBytes": 1069056,
-    "meanVaultBytesPerImage": 6681.6
+    "vaultFileBytes": 1150976,
+    "meanVaultBytesPerImage": 7193.6
   },
   "electronBaseline": {
     "runner": "vitest node performance.now",
@@ -20,65 +20,65 @@
       {
         "name": "thumbnail_page_50",
         "iterations": 8,
-        "meanMs": 4.292,
-        "minMs": 3.507,
-        "maxMs": 6.571
+        "meanMs": 4.76,
+        "minMs": 3.28,
+        "maxMs": 7.066
       },
       {
         "name": "filter_caption_search_full_result_set",
         "iterations": 6,
-        "meanMs": 3.464,
-        "minMs": 3.387,
-        "maxMs": 3.592
+        "meanMs": 2.944,
+        "minMs": 2.722,
+        "maxMs": 3.246
       },
       {
         "name": "tag_selection_caption_detail",
         "iterations": 6,
-        "meanMs": 3.988,
-        "minMs": 3.38,
-        "maxMs": 5.197
+        "meanMs": 3.199,
+        "minMs": 2.81,
+        "maxMs": 4.028
       },
       {
         "name": "category_thumbnail_page_50",
         "iterations": 8,
-        "meanMs": 1.548,
-        "minMs": 1.138,
-        "maxMs": 2.435
+        "meanMs": 3.897,
+        "minMs": 2.859,
+        "maxMs": 6.252
       },
       {
         "name": "full_image_load",
         "iterations": 8,
-        "meanMs": 0.021,
-        "minMs": 0.001,
-        "maxMs": 0.157
+        "meanMs": 0.776,
+        "minMs": 0.465,
+        "maxMs": 1.83
       },
       {
         "name": "category_assignment_loop_20",
         "iterations": 1,
-        "meanMs": 9.867,
-        "minMs": 9.867,
-        "maxMs": 9.867
+        "meanMs": 8.05,
+        "minMs": 8.05,
+        "maxMs": 8.05
       },
       {
         "name": "insert_delete_loop_20",
         "iterations": 1,
-        "meanMs": 49.414,
-        "minMs": 49.414,
-        "maxMs": 49.414
+        "meanMs": 35.086,
+        "minMs": 35.086,
+        "maxMs": 35.086
       },
       {
         "name": "single_import_preview_and_insert",
         "iterations": 4,
-        "meanMs": 3.518,
-        "minMs": 2.878,
-        "maxMs": 4.418
+        "meanMs": 3.091,
+        "minMs": 2.282,
+        "maxMs": 4.688
       },
       {
         "name": "native_backend_create_open_close_temp_vault",
         "iterations": 3,
-        "meanMs": 15.255,
-        "minMs": 13.799,
-        "maxMs": 16.412
+        "meanMs": 26.876,
+        "minMs": 26.236,
+        "maxMs": 27.942
       }
     ]
   }

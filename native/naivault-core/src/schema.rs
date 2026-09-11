@@ -95,30 +95,14 @@ pub fn initialize_schema(conn: &Connection) -> Result<(), StoreError> {
 }
 
 fn migrate_add_compression_columns(conn: &Connection) -> Result<(), StoreError> {
-    ensure_column(
-        conn,
-        "images",
-        "image_codec",
-        "ALTER TABLE images ADD COLUMN image_codec INTEGER NOT NULL DEFAULT 0",
-    )?;
-    ensure_column(
-        conn,
-        "images",
-        "thumbnail_codec",
-        "ALTER TABLE images ADD COLUMN thumbnail_codec INTEGER NOT NULL DEFAULT 0",
-    )?;
-    ensure_column(
-        conn,
-        "images",
-        "image_original_size",
-        "ALTER TABLE images ADD COLUMN image_original_size INTEGER NULL",
-    )?;
-    ensure_column(
-        conn,
-        "images",
-        "thumbnail_original_size",
-        "ALTER TABLE images ADD COLUMN thumbnail_original_size INTEGER NULL",
-    )?;
+    for (column, definition) in [
+        ("image_codec", "INTEGER NOT NULL DEFAULT 0"),
+        ("thumbnail_codec", "INTEGER NOT NULL DEFAULT 0"),
+        ("image_original_size", "INTEGER NULL"),
+        ("thumbnail_original_size", "INTEGER NULL"),
+    ] {
+        ensure_column(conn, "images", column, definition)?;
+    }
     Ok(())
 }
 
@@ -130,37 +114,15 @@ fn migrate_add_created_at_columns(conn: &Connection) -> Result<(), StoreError> {
         return Ok(());
     }
 
-    ensure_column(
-        conn,
-        "images",
-        "created_at",
-        "ALTER TABLE images ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
-    )?;
-    ensure_column(
-        conn,
-        "captions",
-        "created_at",
-        "ALTER TABLE captions ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
-    )?;
-    ensure_column(
-        conn,
-        "categories",
-        "created_at",
-        "ALTER TABLE categories ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
-    )?;
-
-    conn.execute(
-        "UPDATE images SET created_at = CAST(strftime('%s','now') AS INTEGER) WHERE created_at = 0",
-        [],
-    )?;
-    conn.execute(
-        "UPDATE captions SET created_at = CAST(strftime('%s','now') AS INTEGER) WHERE created_at = 0",
-        [],
-    )?;
-    conn.execute(
-        "UPDATE categories SET created_at = CAST(strftime('%s','now') AS INTEGER) WHERE created_at = 0",
-        [],
-    )?;
+    for table in ["images", "captions", "categories"] {
+        ensure_column(conn, table, "created_at", "INTEGER NOT NULL DEFAULT 0")?;
+        conn.execute(
+            &format!(
+                "UPDATE {table} SET created_at = CAST(strftime('%s','now') AS INTEGER) WHERE created_at = 0"
+            ),
+            [],
+        )?;
+    }
     set_meta(conn, CREATED_AT_BACKFILL_META_KEY, b"1")?;
     Ok(())
 }
@@ -169,7 +131,7 @@ fn ensure_column(
     conn: &Connection,
     table_name: &str,
     column_name: &str,
-    alter_sql: &str,
+    definition: &str,
 ) -> Result<(), StoreError> {
     let pragma = format!("PRAGMA table_info({table_name})");
     let mut stmt = conn.prepare(&pragma)?;
@@ -180,7 +142,10 @@ fn ensure_column(
             return Ok(());
         }
     }
-    conn.execute(alter_sql, [])?;
+    conn.execute(
+        &format!("ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}"),
+        [],
+    )?;
     Ok(())
 }
 

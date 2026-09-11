@@ -7,6 +7,7 @@ import {
   type MigrationProgressEvent,
   type NaiVaultResult,
   type TagRebuildProgressEvent,
+  type VaultChangedEvent,
   type VaultSession
 } from '../../src/shared'
 
@@ -242,6 +243,22 @@ describe('NaiVault preload API contract', () => {
 
     unsubscribe()
     expect(source.removals).toEqual([subscription])
+  })
+
+  it('registers change events before starting the pump and unregisters on cleanup', () => {
+    const source = new FakeProgressEvents<VaultChangedEvent>()
+    const listener = vi.fn()
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === 'naivault:vault:changed:watch') {
+        source.subscriptions[0]?.deliver({ sessionId: 'session-1' })
+      }
+      return { ok: true, value: undefined }
+    })
+    const unsubscribe = createNaiVaultPreloadApi(invoke, source).onVaultChanged(listener)
+    expect(listener).toHaveBeenCalledWith({ sessionId: 'session-1' })
+    unsubscribe()
+    expect(source.removals).toEqual(source.subscriptions)
+    expect(invoke).toHaveBeenLastCalledWith('naivault:vault:changed:unwatch')
   })
 
   it('throws NaiVaultApiError with normalized error details for failed results', async () => {

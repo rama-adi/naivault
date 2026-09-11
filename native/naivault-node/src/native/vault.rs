@@ -17,7 +17,7 @@ use super::{
     NativeServerInfo, NativeTagRebuildBatch, NativeTagSummary, NativeThumbnailFilter,
     NativeThumbnailPage, NativeThumbnailSummaryPage, code_error, js_server_config,
     map_db_open_error, map_store_error, native_category, native_thumbnail_page,
-    native_thumbnail_summary_page, parse_lock_mode, parse_thumbnail_filter,
+    native_thumbnail_summary_page, page_caption, parse_lock_mode, parse_thumbnail_filter,
 };
 
 #[napi]
@@ -37,11 +37,9 @@ impl NativeVaultStore {
         let mode = parse_lock_mode(&lock_mode)?;
         let conn = Connection::open(vault_path).map_err(map_db_open_error)?;
         core::configure_connection(&conn).map_err(map_db_open_error)?;
-        let store = core::VaultStore::create(conn, mode, password.as_deref()).map_err(map_store_error)?;
-        Ok(Self {
-            inner: Arc::new(Mutex::new(Some(store))),
-            server: Mutex::new(None),
-        })
+        let store =
+            core::VaultStore::create(conn, mode, password.as_deref()).map_err(map_store_error)?;
+        Ok(Self::new(store))
     }
 
     #[napi(factory)]
@@ -52,10 +50,7 @@ impl NativeVaultStore {
         let conn = Connection::open(vault_path).map_err(map_db_open_error)?;
         core::configure_connection(&conn).map_err(map_db_open_error)?;
         let store = core::VaultStore::unlock(conn, password.as_deref()).map_err(map_store_error)?;
-        Ok(Self {
-            inner: Arc::new(Mutex::new(Some(store))),
-            server: Mutex::new(None),
-        })
+        Ok(Self::new(store))
     }
 
     #[napi]
@@ -286,17 +281,7 @@ impl NativeVaultStore {
     #[napi]
     pub fn load_image_captions(&self, image_id: String) -> Result<Vec<NativeCaption>> {
         let captions = self.with_store(|store| store.load_image_captions(&image_id))?;
-        Ok(captions
-            .into_iter()
-            .map(|caption| NativeCaption {
-                // Page payloads never carry the parent image id; callers pair
-                // rows with the id of the item they requested them for.
-                image_id: String::new(),
-                id: caption.id,
-                text: caption.text,
-                caption_type: caption.caption_type,
-            })
-            .collect())
+        Ok(captions.into_iter().map(page_caption).collect())
     }
 
     #[napi]
@@ -364,7 +349,7 @@ impl NativeVaultStore {
         thumbnail: Buffer,
         created_at: Option<i64>,
     ) -> Result<String> {
-        let id = self.with_store(|store| {
+        self.mutate(|store| {
             store.insert_image(core::ImageInput {
                 id: image_id.as_deref(),
                 metadata_comment_json: &metadata_comment_json,
@@ -373,42 +358,35 @@ impl NativeVaultStore {
                 thumbnail_bytes: thumbnail.as_ref(),
                 created_at,
             })
-        })?;
-        self.notify_server_mutation();
-        Ok(id)
+        })
     }
 
     #[napi]
     pub fn update_thumbnail(&self, image_id: String, thumbnail: Buffer) -> Result<bool> {
-        self.with_store(|store| store.update_thumbnail(&image_id, thumbnail.as_ref()))
+        self.mutate(|store| store.update_thumbnail(&image_id, thumbnail.as_ref()))
     }
 
     #[napi]
     pub fn delete_image(&self, image_id: String) -> Result<bool> {
-        let deleted = self.with_store(|store| store.delete_image(&image_id))?;
-        self.notify_server_mutation();
-        Ok(deleted)
+        self.mutate(|store| store.delete_image(&image_id))
     }
 
     #[napi]
     pub fn add_category(&self, title: String) -> Result<String> {
-        let id = self.with_store(|store| store.add_category(&title))?;
-        self.notify_server_mutation();
-        Ok(id)
+        self.mutate(|store| store.add_category(&title))
     }
 
     #[napi]
     pub fn delete_category(&self, category_id: String) -> Result<bool> {
-        let deleted = self.with_store(|store| store.delete_category(&category_id))?;
-        self.notify_server_mutation();
-        Ok(deleted)
+        self.mutate(|store| store.delete_category(&category_id))
     }
 
     #[napi]
     pub fn assign_category(&self, image_id: String, category_id: String) -> Result<bool> {
-        self.with_store(|store| store.assign_image_to_category(&image_id, &category_id))?;
-        self.notify_server_mutation();
-        Ok(true)
+        self.mutate(|store| {
+            store.assign_image_to_category(&image_id, &category_id)?;
+            Ok(true)
+        })
     }
 
     /// Wakes every `/v1/changes` long-poll watcher. Host-local writes bypass
@@ -429,6 +407,13 @@ impl NativeVaultStore {
 }
 
 impl NativeVaultStore {
+    fn new(store: core::VaultStore) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Some(store))),
+            server: Mutex::new(None),
+        }
+    }
+
     fn with_store<T>(
         &self,
         action: impl FnOnce(&core::VaultStore) -> std::result::Result<T, core::StoreError>,
@@ -441,5 +426,14 @@ impl NativeVaultStore {
             .as_ref()
             .ok_or_else(|| code_error("closed_session", "vault session is closed"))?;
         action(store).map_err(map_store_error)
+    }
+
+    fn mutate<T>(
+        &self,
+        action: impl FnOnce(&core::VaultStore) -> std::result::Result<T, core::StoreError>,
+    ) -> Result<T> {
+        let result = self.with_store(action)?;
+        self.notify_server_mutation();
+        Ok(result)
     }
 }

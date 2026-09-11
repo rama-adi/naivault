@@ -7,7 +7,10 @@
 use crate::discovery::announce;
 use crate::error::StoreError;
 use crate::metadata::ImageInput;
-use crate::store::{CategoryRecord, VaultStore};
+use crate::store::{
+    CategoryRecord, ThumbnailSummaryCategoryMode, ThumbnailSummaryFilter, ThumbnailSummarySort,
+    VaultStore,
+};
 use base64::Engine;
 use crossbeam_channel as channel;
 use rand::RngCore;
@@ -17,7 +20,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -177,6 +180,8 @@ pub struct ServerInfo {
 pub const PROTOCOL_VERSION: u8 = 1;
 
 const MAX_REQUEST_BYTES: usize = 128 * 1024 * 1024;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 
 type Response = (u16, &'static str, Vec<u8>);
 
@@ -303,6 +308,12 @@ impl ServerHandle {
 impl Drop for ServerHandle {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        // Wake the blocking accept call so shutdown does not need a polling
+        // timer on every request. LAN listeners also accept loopback traffic.
+        if let Some(port) = self.info.port {
+            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            let _ = TcpStream::connect_timeout(&address, Duration::from_millis(100));
+        }
         // Joining is what makes the guarantee real: only once these return
         // are the HTTP listener and every discovery responder socket closed,
         // so the ports are rebindable the moment the handle is gone — no
@@ -378,7 +389,8 @@ impl ServerState {
 pub fn start(
     store: Arc<Mutex<Option<VaultStore>>>,
     config: ServerConfig,
-) -> std::result::Result<ServerHandle, StoreError> {    let port = config.port.unwrap_or(0);
+) -> std::result::Result<ServerHandle, StoreError> {
+    let port = config.port.unwrap_or(0);
     let lan_enabled = config.lan_enabled;
     let bind_address = if lan_enabled {
         Ipv4Addr::UNSPECIFIED
@@ -386,7 +398,6 @@ pub fn start(
         Ipv4Addr::LOCALHOST
     };
     let listener = TcpListener::bind((bind_address, port)).map_err(StoreError::server)?;
-    listener.set_nonblocking(true).map_err(StoreError::server)?;
     let bound_port = listener.local_addr().map_err(StoreError::server)?.port();
 
     let policy = AccessPolicy::from_config(&config)?;
@@ -431,7 +442,7 @@ pub fn start(
             config.vault_file_name.as_deref(),
             shutdown.clone(),
         );
-        joins.extend(announcement.joins);
+        joins.extend(announcement.join);
         discoverable_as = Some(announcement.advertised_as);
     }
 
@@ -461,26 +472,64 @@ pub fn start(
 }
 
 fn serve(listener: TcpListener, state: Arc<ServerState>, shutdown: Arc<AtomicBool>) {
+    let active_connections = Arc::new(AtomicUsize::new(0));
     while !shutdown.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some(connection) = ConnectionGuard::try_acquire(active_connections.clone())
+                else {
+                    reject_overloaded(stream);
+                    continue;
+                };
                 let state = state.clone();
-                thread::spawn(move || handle_connection(stream, state));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10));
+                let _ = thread::Builder::new().spawn(move || {
+                    let _connection = connection;
+                    handle_connection(stream, state);
+                });
             }
             Err(_) => break,
         }
     }
 }
 
+/// Keeps slow or malicious peers from creating an unbounded number of OS
+/// threads. The guard releases its slot even when request handling returns
+/// early after a parse or socket error.
+struct ConnectionGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl ConnectionGuard {
+    fn try_acquire(active: Arc<AtomicUsize>) -> Option<Self> {
+        active
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < MAX_CONCURRENT_CONNECTIONS).then_some(count + 1)
+            })
+            .ok()
+            .map(|_| Self { active })
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn reject_overloaded(mut stream: TcpStream) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let _ = write_response(
+        &mut stream,
+        503,
+        "application/json",
+        br#"{"error":"server_busy"}"#,
+    );
+}
+
 fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
-    // The listener is nonblocking so the shutdown flag can be observed, but
-    // accepted sockets inherit that mode on macOS. Response bodies can be much
-    // larger than a socket buffer, so switch back before `write_all` sends an
-    // image or thumbnail page.
-    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     let client = stream
@@ -505,13 +554,15 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
             return;
         }
     };
+    let method = request.method.clone();
+    let path = request.path.clone();
     let response = route(request, &state, &client);
-    let ((status, content_type, body), (method, path)) = (&response.0, &response.1);
+    let (status, content_type, body) = &response;
     emit(
         &state,
         ServerEvent::Request {
-            method: method.clone(),
-            path: path.clone(),
+            method,
+            path,
             status: *status,
             bytes: body.len() as u64,
             client,
@@ -528,10 +579,11 @@ struct Request {
     body: Vec<u8>,
 }
 
-fn read_request(stream: &mut TcpStream) -> std::io::Result<Request> {
+fn read_request(stream: &mut impl Read) -> std::io::Result<Request> {
     let mut bytes = Vec::with_capacity(4096);
     let mut chunk = [0_u8; 4096];
     let header_end;
+    let mut search_from = 0;
     loop {
         let count = stream.read(&mut chunk)?;
         if count == 0 {
@@ -541,27 +593,38 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Request> {
             ));
         }
         bytes.extend_from_slice(&chunk[..count]);
-        if bytes.len() > MAX_REQUEST_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "too large",
-            ));
-        }
-        if let Some(index) = bytes.windows(4).position(|value| value == b"\r\n\r\n") {
-            header_end = index + 4;
+        if let Some(index) = bytes[search_from..]
+            .windows(4)
+            .position(|value| value == b"\r\n\r\n")
+        {
+            header_end = search_from + index + 4;
+            if header_end > MAX_HEADER_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "headers too large",
+                ));
+            }
             break;
         }
+        if bytes.len() > MAX_HEADER_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "headers too large",
+            ));
+        }
+        // The delimiter can straddle two reads, so retain the final three
+        // bytes in the next search while avoiding a quadratic full rescan.
+        search_from = bytes.len().saturating_sub(3);
     }
     let header_text = std::str::from_utf8(&bytes[..header_end])
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "header utf8"))?
-        .to_owned();
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "header utf8"))?;
     let mut lines = header_text.split("\r\n");
     let start = lines
         .next()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "request line"))?;
     let mut start_parts = start.split_whitespace();
     let method = start_parts.next().unwrap_or_default().to_string();
-    let target = start_parts.next().unwrap_or_default();
+    let target = start_parts.next().unwrap_or_default().to_string();
     let version = start_parts.next().unwrap_or_default();
     if method.is_empty()
         || target.is_empty()
@@ -576,9 +639,25 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Request> {
     let mut headers = HashMap::new();
     for line in lines.filter(|line| !line.is_empty()) {
         let Some((name, value)) = line.split_once(':') else {
-            continue;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "malformed header",
+            ));
         };
-        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty() || (name == "content-length" && headers.contains_key(&name)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "duplicate or empty header",
+            ));
+        }
+        headers.insert(name, value.trim().to_string());
+    }
+    if headers.contains_key("transfer-encoding") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "transfer encoding unsupported",
+        ));
     }
     let content_length = headers
         .get("content-length")
@@ -586,13 +665,16 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Request> {
         .transpose()
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "content length"))?
         .unwrap_or(0);
-    if content_length > MAX_REQUEST_BYTES {
+    let request_length = header_end
+        .checked_add(content_length)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "request too large"))?;
+    if request_length > MAX_REQUEST_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "too large",
         ));
     }
-    while bytes.len() < header_end + content_length {
+    while bytes.len() < request_length {
         let count = stream.read(&mut chunk)?;
         if count == 0 {
             return Err(std::io::Error::new(
@@ -602,7 +684,7 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Request> {
         }
         bytes.extend_from_slice(&chunk[..count]);
     }
-    let (path, raw_query) = target.split_once('?').unwrap_or((target, ""));
+    let (path, raw_query) = target.split_once('?').unwrap_or((&target, ""));
     Ok(Request {
         method,
         path: path.to_string(),
@@ -612,32 +694,28 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Request> {
     })
 }
 
-fn route(
-    request: Request,
-    state: &ServerState,
-    client: &str,
-) -> (Response, (String, String)) {
-    let describe = || (request.method.clone(), request.path.clone());
+fn route(request: Request, state: &ServerState, client: &str) -> Response {
     if request.method == "GET" && request.path == "/v1/info" {
-        let mode = if state.policy().permits_item("__vault_write__", RemotePermission::Write) {
+        let mode = if state
+            .policy()
+            .permits_item("__vault_write__", RemotePermission::Write)
+        {
             "write"
         } else {
             "read-only"
         };
-        return (
-            json_response(json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "authRequired": state.password_hash.is_some(),
-                "mode": mode
-            })),
-            describe(),
-        );
+        return json_response(json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "authRequired": state.password_hash.is_some(),
+            "mode": mode,
+            "filteredSummaries": state.policy().is_unrestricted()
+        }));
     }
     if request.method == "POST" && request.path == "/v1/auth" {
-        return (authenticate(&request.body, state, client), describe());
+        return authenticate(&request.body, state, client);
     }
     if !is_authorized(&request, state) {
-        return (json_error(401, "unauthorized"), describe());
+        return json_error(401, "unauthorized");
     }
 
     let result = match (request.method.as_str(), request.path.as_str()) {
@@ -716,6 +794,20 @@ fn route(
             }
             cbor_response(&page)
         }),
+        ("GET", "/v1/filtered-summaries") => with_store(state, |store| {
+            if !state.policy().is_unrestricted() {
+                return cbor_response(&json!({ "unsupported": true }));
+            }
+            let (limit, offset, category) = page_params(&request.query)?;
+            let filter = summary_filter(&request.query)?;
+            let page = store.load_filtered_thumbnail_summary(
+                &filter,
+                limit,
+                offset,
+                category.as_deref(),
+            )?;
+            cbor_response(&page)
+        }),
         ("GET", "/v1/thumbnails") => with_store(state, |store| {
             let (limit, offset, category) = page_params(&request.query)?;
             let ids = request.query.get("ids").map(|raw| {
@@ -764,7 +856,8 @@ fn route(
         ("GET", "/v1/captions") => with_store(state, |store| {
             let mut captions = store.load_captions()?;
             let policy = state.policy();
-            captions.retain(|caption| policy.permits_item(&caption.image_id, RemotePermission::Read));
+            captions
+                .retain(|caption| policy.permits_item(&caption.image_id, RemotePermission::Read));
             Ok(json_response(captions))
         }),
         ("GET", "/v1/changes") => changes_route(state, &request.query),
@@ -773,15 +866,14 @@ fn route(
         }
         _ => Ok(json_error(404, "not_found")),
     };
-    let response = match result {
+    match result {
         Ok(response) => response,
         // Client faults get distinct statuses so remote backends can show
         // actionable messages instead of a generic server error.
         Err(StoreError::WriteDenied) => json_error(403, "forbidden"),
         Err(StoreError::InvalidMetadata(_)) => json_error(400, "bad_request"),
         Err(_) => json_error(500, "server_error"),
-    };
-    (response, describe())
+    }
 }
 
 /// Gates mutation routes behind the vault-level write permission, which only
@@ -886,7 +978,12 @@ fn authenticate(body: &[u8], state: &ServerState, client: &str) -> Response {
         _ => false,
     };
     if allowed {
-        emit(state, ServerEvent::Authenticated { client: client.to_string() });
+        emit(
+            state,
+            ServerEvent::Authenticated {
+                client: client.to_string(),
+            },
+        );
         json_response(json!({ "token": state.bearer_token }))
     } else {
         json_error(401, "unauthorized")
@@ -915,6 +1012,50 @@ fn page_params(
         parse("offset", 0)?,
         query.get("categoryId").cloned(),
     ))
+}
+
+fn summary_filter(
+    query: &HashMap<String, String>,
+) -> std::result::Result<ThumbnailSummaryFilter, StoreError> {
+    let sort = match query.get("sort").map(String::as_str).unwrap_or("newest") {
+        "newest" => ThumbnailSummarySort::Newest,
+        "oldest" => ThumbnailSummarySort::Oldest,
+        _ => return Err(StoreError::InvalidMetadata("summary sort")),
+    };
+    let category_mode = match query
+        .get("categoryMode")
+        .map(String::as_str)
+        .unwrap_or("any")
+    {
+        "any" => ThumbnailSummaryCategoryMode::Any,
+        "categorized" => ThumbnailSummaryCategoryMode::Categorized,
+        "uncategorized" => ThumbnailSummaryCategoryMode::Uncategorized,
+        "selected_any" => ThumbnailSummaryCategoryMode::SelectedAny,
+        "selected_all" => ThumbnailSummaryCategoryMode::SelectedAll,
+        _ => return Err(StoreError::InvalidMetadata("summary category mode")),
+    };
+    let min_created_at = query
+        .get("minCreatedAt")
+        .map(|value| value.parse::<i64>())
+        .transpose()
+        .map_err(|_| StoreError::InvalidMetadata("summary minimum date"))?;
+    let category_ids = query
+        .get("categoryIds")
+        .map(|ids| {
+            ids.split(',')
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(ThumbnailSummaryFilter {
+        min_created_at,
+        sort,
+        category_mode,
+        category_ids,
+        caption_type: None,
+        caption_text: None,
+    })
 }
 
 fn cbor_response(value: &impl serde::Serialize) -> std::result::Result<Response, StoreError> {
@@ -960,7 +1101,9 @@ fn write_response(
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     write!(
@@ -1035,7 +1178,59 @@ mod tests {
     use super::*;
     use crate::store::LockMode;
     use rusqlite::Connection;
+    use std::io::Cursor;
     use tempfile::tempdir;
+
+    #[test]
+    fn request_parser_reads_a_body_when_headers_cross_the_read_buffer_boundary() {
+        let padding = "a".repeat(4_060);
+        let wire = format!(
+            "POST /v1/auth?source=test HTTP/1.1\r\nX-Padding: {padding}\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+
+        let request = read_request(&mut Cursor::new(wire)).unwrap();
+
+        assert_eq!(request.body, b"{}");
+        assert_eq!(
+            request.query.get("source").map(String::as_str),
+            Some("test")
+        );
+    }
+
+    #[test]
+    fn request_parser_rejects_conflicting_message_framing() {
+        let wire = b"POST /v1/auth HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}";
+
+        let error = read_request(&mut Cursor::new(wire)).err().unwrap();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn request_parser_applies_the_limit_to_headers_and_body_together() {
+        let wire = format!(
+            "POST /v1/auth HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            MAX_REQUEST_BYTES
+        );
+
+        let error = read_request(&mut Cursor::new(wire)).err().unwrap();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn connection_guard_caps_and_releases_request_slots() {
+        let active = Arc::new(AtomicUsize::new(MAX_CONCURRENT_CONNECTIONS - 1));
+        let guard = ConnectionGuard::try_acquire(active.clone()).unwrap();
+
+        assert!(ConnectionGuard::try_acquire(active.clone()).is_none());
+        drop(guard);
+
+        assert_eq!(
+            active.load(Ordering::Acquire),
+            MAX_CONCURRENT_CONNECTIONS - 1
+        );
+    }
 
     #[test]
     fn policy_is_default_read_only_and_has_a_write_hook() {
@@ -1215,6 +1410,20 @@ mod tests {
             .get(&serde_cbor::Value::Text("items".to_string()))
             .unwrap();
         assert!(matches!(items, serde_cbor::Value::Array(values) if values.is_empty()));
+        let filtered = request(
+            port,
+            &format!(
+                "GET /v1/filtered-summaries?limit=10 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+        let response: serde_cbor::Value = serde_cbor::from_slice(&filtered.1).unwrap();
+        let serde_cbor::Value::Map(fields) = response else {
+            panic!("restricted filtered response must be a map")
+        };
+        assert_eq!(
+            fields.get(&serde_cbor::Value::Text("unsupported".into())),
+            Some(&serde_cbor::Value::Bool(true))
+        );
         for path in ["categories", "tags", "captions"] {
             let response = request(
                 port,
@@ -1284,6 +1493,57 @@ mod tests {
         );
         assert_eq!(full.0, 200);
         assert_eq!(&full.1, b"image-bytes");
+        server.stop();
+    }
+
+    #[test]
+    fn filtered_summaries_are_filtered_and_paged_in_the_store() {
+        let dir = tempdir().unwrap();
+        let connection = Connection::open(dir.path().join("server-filter.naivl")).unwrap();
+        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
+        for (id, created_at) in [("old", 1), ("categorized", 2), ("new", 3)] {
+            store
+                .insert_image(crate::metadata::ImageInput {
+                    id: Some(id),
+                    metadata_comment_json: "{}",
+                    image_type: "image/png",
+                    image_bytes: b"image",
+                    thumbnail_bytes: b"thumb",
+                    created_at: Some(created_at),
+                })
+                .unwrap();
+        }
+        let category = store.add_category("selected").unwrap();
+        store
+            .assign_image_to_category("categorized", &category)
+            .unwrap();
+        let server = start(Arc::new(Mutex::new(Some(store))), ServerConfig::default()).unwrap();
+        let port = server.info.port.unwrap();
+        let auth = request(
+            port,
+            "POST /v1/auth HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        let token = serde_json::from_slice::<serde_json::Value>(&auth.1).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let page = request(
+            port,
+            &format!(
+                "GET /v1/filtered-summaries?categoryMode=categorized&sort=oldest&limit=1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        );
+
+        assert_eq!(page.0, 200);
+        let page: serde_cbor::Value = serde_cbor::from_slice(&page.1).unwrap();
+        let serde_cbor::Value::Map(fields) = page else {
+            panic!("filtered response must be a map")
+        };
+        assert_eq!(
+            fields.get(&serde_cbor::Value::Text("total".into())),
+            Some(&serde_cbor::Value::Integer(1))
+        );
         server.stop();
     }
 
@@ -1408,10 +1668,10 @@ mod tests {
         };
         let baseline = authorized("/v1/changes");
         assert_eq!(baseline.0, 200);
-        let baseline_cursor = serde_json::from_slice::<serde_json::Value>(&baseline.1).unwrap()
-            ["cursor"]
-            .as_u64()
-            .unwrap();
+        let baseline_cursor =
+            serde_json::from_slice::<serde_json::Value>(&baseline.1).unwrap()["cursor"]
+                .as_u64()
+                .unwrap();
 
         // An embedder-side mutation (host app writes bypass HTTP) wakes the
         // parked poll long before its timeout.
@@ -1432,7 +1692,10 @@ mod tests {
         thread::sleep(Duration::from_millis(150));
         server.notify_change();
         let (elapsed, response) = watcher.join().unwrap();
-        assert!(elapsed < Duration::from_secs(5), "poll woke late: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "poll woke late: {elapsed:?}"
+        );
         assert_eq!(response.0, 200);
         let body = serde_json::from_slice::<serde_json::Value>(&response.1).unwrap();
         assert_eq!(body["changed"], json!(true));
@@ -1440,10 +1703,10 @@ mod tests {
 
         // A failed HTTP mutation must not move the cursor.
         let current = authorized("/v1/changes");
-        let current_cursor = serde_json::from_slice::<serde_json::Value>(&current.1).unwrap()
-            ["cursor"]
-            .as_u64()
-            .unwrap();
+        let current_cursor =
+            serde_json::from_slice::<serde_json::Value>(&current.1).unwrap()["cursor"]
+                .as_u64()
+                .unwrap();
         let bad_payload = json!({
             "metadataCommentJson": "{}",
             "imageType": "image/png",
@@ -1460,9 +1723,7 @@ mod tests {
             ),
         );
         assert_eq!(bad_insert.0, 400);
-        let unchanged = authorized(&format!(
-            "/v1/changes?since={current_cursor}&timeoutMs=200"
-        ));
+        let unchanged = authorized(&format!("/v1/changes?since={current_cursor}&timeoutMs=200"));
         let body = serde_json::from_slice::<serde_json::Value>(&unchanged.1).unwrap();
         assert_eq!(body["changed"], json!(false));
 

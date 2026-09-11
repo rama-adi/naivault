@@ -85,122 +85,6 @@ export interface VaultBackend {
   waitForChanges?(since?: number, timeoutMs?: number): Promise<{ changed: boolean; cursor: number }>
 }
 
-export interface NativeVaultStore {
-  close(): void
-  schemaVersion(): number
-  needsSchemaMigration(): boolean
-  backcompatTarget(): number | null
-  compressionConfig(): NativeCompressionConfig
-  compressVaultBatch(
-    algorithm: CompressionAlgorithm,
-    originalVaultSize: number,
-    maxRows: number,
-    queueByteBudget: number
-  ): NativeCompressionBatch
-  migrateToV2(backcompatTarget?: number | null): number
-  migrateToV2Batch(backcompatTarget: number | null | undefined, limit: number): NativeMigrationBatch
-  rebuildTagIndexBatch(limit: number): NativeTagRebuildBatch
-  loadThumbnailPage(limit: number, offset: number, categoryId?: string): NativeThumbnailPage
-  loadThumbnailSummaryPage(
-    limit: number,
-    offset: number,
-    categoryId?: string
-  ): NativeThumbnailSummaryPage
-  loadFilteredThumbnailSummaryPage(
-    filter: NativeFilteredThumbnailSummaryFilter,
-    limit: number,
-    offset: number,
-    categoryId?: string
-  ): NativeThumbnailSummaryPage
-  findImageIdsByCaption(captionType: string, normalizedText: string): string[]
-  loadImageCaptions(imageId: string): NativeCaption[]
-  loadThumbnailsByIds(imageIds: string[], limit: number, offset: number): NativeThumbnailPage
-  loadCaptions(): NativeCaption[]
-  loadTagSummaries(): NativeTagSummary[]
-  loadCategories(): NativeCategory[]
-  loadFullImage(imageId: string): NativeFullImage
-  loadImageMetadata(imageId: string): string | undefined | null
-  insertImage(
-    imageId: string | undefined,
-    metadataCommentJson: string,
-    imageType: string,
-    image: Uint8Array,
-    thumbnail: Uint8Array,
-    createdAt?: number
-  ): string
-  updateThumbnail(imageId: string, thumbnail: Uint8Array): boolean
-  deleteImage(imageId: string): boolean
-  addCategory(title: string): string
-  deleteCategory(categoryId: string): boolean
-  assignCategory(imageId: string, categoryId: string): boolean
-}
-
-export interface NativeVaultStoreConstructor {
-  createVault(vaultPath: string, lockMode: 'open' | 'password', password?: string): NativeVaultStore
-  openVault(vaultPath: string, password?: string): NativeVaultStore
-}
-
-export interface NativeModule {
-  NativeVaultStore: NativeVaultStoreConstructor
-}
-
-export interface NativeCaption {
-  id: string
-  imageId?: string
-  text: string
-  captionType: string
-}
-
-export interface NativeTagSummary {
-  text: string
-  captionType: string
-  imageCount: number
-  imageIds: string[]
-}
-
-export interface NativeCategory {
-  id: string
-  title: string
-  imageCount?: number
-}
-
-export interface NativeThumbnail {
-  id: string
-  thumbnail: Uint8Array
-  createdAt: number
-  captions: NativeCaption[]
-  categories: NativeCategory[]
-}
-
-export interface NativeThumbnailPage {
-  items: NativeThumbnail[]
-  total: number
-  nextOffset?: number
-}
-
-export interface NativeThumbnailSummary {
-  id: string
-  createdAt: number
-  primaryCaption?: string
-  searchText: string
-  categories: NativeCategory[]
-}
-
-export interface NativeThumbnailSummaryPage {
-  items: NativeThumbnailSummary[]
-  total: number
-  nextOffset?: number
-}
-
-export interface NativeFilteredThumbnailSummaryFilter {
-  minCreatedAt?: number
-  sort: 'newest' | 'oldest'
-  categoryMode: 'any' | 'categorized' | 'uncategorized' | 'selected_any' | 'selected_all'
-  categoryIds: string[]
-  captionType?: string
-  captionText?: string
-}
-
 export interface NativeMigrationBatch {
   schemaVersion: number
   processed: number
@@ -285,13 +169,6 @@ export interface WorkerTagRebuildRequest {
 export type WorkerTagRebuildProgressMessage =
   | { kind: 'opened' }
   | ({ kind: 'batch' } & NativeTagRebuildBatch)
-
-export interface NativeFullImage {
-  imageId: string
-  mimeType: string
-  data: Uint8Array
-  createdAt: number
-}
 
 export interface NativeServerAccessRule {
   imageId: string

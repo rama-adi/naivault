@@ -64,6 +64,18 @@ Options:
 
 In the TUI, press `q` to stop serving and release the ports. SIGTERM works the same way.
 
+The server accepts up to 64 concurrent requests, including long polls, and sends a best-effort
+503 response when full. HTTP headers are limited to 64 KiB and the complete request to 128 MiB;
+request bodies must use `Content-Length`, since chunked transfer encoding is unsupported.
+Desktop reads retry transient connection failures and selected temporary HTTP errors up to three
+attempts. Each ordinary attempt has a 15-second deadline covering both headers and body; change
+feed polls allow their requested wait plus five seconds. Writes are attempted once to avoid
+duplicating mutations. Closing or reconnecting a vault cancels requests from the old session.
+The listener wakes immediately for new connections instead of polling on a timer. Compatible
+servers handle date/category filters and newest/oldest paging in SQLite; older servers and text
+filters retain the client-side fallback. Thumbnail decoding and resizing run on native workers,
+and bulk preview scans process at most four files concurrently.
+
 LAN-visible servers announce themselves over mDNS (Bonjour); the dashboard shows
 the exact name under `discover`, e.g. `Ramas-MacBook - main.naivl [a1b2c3]`. The
 desktop app's scan list shows the same announcement as

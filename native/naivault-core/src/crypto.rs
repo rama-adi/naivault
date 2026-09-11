@@ -11,15 +11,17 @@ const NONCE_LEN: usize = 12;
 pub(crate) const SALT_LEN: usize = 16;
 
 pub fn new_vault_key() -> [u8; VAULT_KEY_LEN] {
-    let mut vault_key = [0_u8; VAULT_KEY_LEN];
-    rand::thread_rng().fill_bytes(&mut vault_key);
-    vault_key
+    random_bytes()
 }
 
 pub fn new_salt() -> [u8; SALT_LEN] {
-    let mut salt = [0_u8; SALT_LEN];
-    rand::thread_rng().fill_bytes(&mut salt);
-    salt
+    random_bytes()
+}
+
+fn random_bytes<const LEN: usize>() -> [u8; LEN] {
+    let mut bytes = [0; LEN];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    bytes
 }
 
 pub fn derive_kek(

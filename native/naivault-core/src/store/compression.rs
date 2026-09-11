@@ -118,7 +118,7 @@ impl VaultStore {
                     + COALESCE(thumbnail_original_size, MAX(length(thumbnail) - 28, 0))), 0),
                 COALESCE(SUM(MAX(length(image) - 28, 0)
                     + MAX(length(thumbnail) - 28, 0)), 0)
-             FROM images",
+             FROM images INDEXED BY idx_images_compression_stats",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
@@ -161,17 +161,39 @@ impl VaultStore {
             .conn
             .query_row("SELECT COUNT(*) FROM images", [], |row| row.get(0))?;
         let mut stmt = self.conn.prepare(
-            "SELECT id, image, thumbnail, image_codec, thumbnail_codec,
-                COALESCE(image_original_size, MAX(length(image) - 28, 0))
-                    + COALESCE(thumbnail_original_size, MAX(length(thumbnail) - 28, 0))
-             FROM images
+            "SELECT rowid, length(image) + length(thumbnail)
+             FROM images INDEXED BY idx_images_compression_stats
              WHERE image_codec != ?1 OR thumbnail_codec != ?1
              ORDER BY rowid
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(
+        let candidates = stmt.query_map(
             params![target_codec, max_rows.clamp(1, i64::MAX as usize) as i64],
-            |row| {
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?;
+        let mut selected = Vec::new();
+        let mut queued_bytes = 0usize;
+        let queue_byte_budget = queue_byte_budget.max(1);
+        for candidate in candidates {
+            let candidate = candidate?;
+            let row_bytes = candidate.1.max(0) as usize;
+            if !selected.is_empty() && queued_bytes.saturating_add(row_bytes) > queue_byte_budget {
+                break;
+            }
+            queued_bytes = queued_bytes.saturating_add(row_bytes);
+            selected.push(candidate);
+        }
+        drop(stmt);
+
+        let mut load = self.conn.prepare_cached(
+            "SELECT id, image, thumbnail, image_codec, thumbnail_codec,
+                    COALESCE(image_original_size, MAX(length(image) - 28, 0))
+                        + COALESCE(thumbnail_original_size, MAX(length(thumbnail) - 28, 0))
+                 FROM images WHERE rowid = ?1",
+        )?;
+        let mut pending = Vec::with_capacity(selected.len());
+        for (rowid, _) in selected {
+            let row = load.query_row(params![rowid], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, Vec<u8>>(1)?,
@@ -180,21 +202,10 @@ impl VaultStore {
                     row.get::<_, i64>(4)?,
                     row.get::<_, i64>(5)?,
                 ))
-            },
-        )?;
-        let mut pending = Vec::new();
-        let mut queued_bytes = 0usize;
-        let queue_byte_budget = queue_byte_budget.max(1);
-        for row in rows {
-            let row = row?;
-            let row_bytes = row.1.len().saturating_add(row.2.len());
-            if !pending.is_empty() && queued_bytes.saturating_add(row_bytes) > queue_byte_budget {
-                break;
-            }
-            queued_bytes = queued_bytes.saturating_add(row_bytes);
+            })?;
             pending.push(row);
         }
-        drop(stmt);
+        drop(load);
         let queued_items = pending.len() as u32;
 
         let pool = compression_pool()?;
@@ -264,7 +275,9 @@ impl VaultStore {
         drop(pending);
 
         let remaining: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM images WHERE image_codec != ?1 OR thumbnail_codec != ?1",
+            "SELECT COUNT(*)
+             FROM images INDEXED BY idx_images_compression_stats
+             WHERE image_codec != ?1 OR thumbnail_codec != ?1",
             params![target_codec],
             |row| row.get(0),
         )?;

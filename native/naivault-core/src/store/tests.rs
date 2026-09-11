@@ -92,6 +92,58 @@ fn schema_marks_created_at_backfill_complete() {
 }
 
 #[test]
+fn compression_scans_use_the_payload_free_covering_index() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    crate::schema::initialize_schema(&conn).expect("initialize schema");
+
+    for query in [
+        "SELECT COUNT(*) FROM images INDEXED BY idx_images_compression_stats
+         WHERE image_codec != 1 OR thumbnail_codec != 1",
+        "SELECT
+            COALESCE(SUM(COALESCE(image_original_size, MAX(length(image) - 28, 0))
+                + COALESCE(thumbnail_original_size, MAX(length(thumbnail) - 28, 0))), 0),
+            COALESCE(SUM(MAX(length(image) - 28, 0)
+                + MAX(length(thumbnail) - 28, 0)), 0)
+         FROM images INDEXED BY idx_images_compression_stats",
+        "SELECT rowid, length(image) + length(thumbnail)
+         FROM images INDEXED BY idx_images_compression_stats
+         WHERE image_codec != 1 OR thumbnail_codec != 1
+         ORDER BY rowid LIMIT 100",
+    ] {
+        let plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+            .expect("prepare query plan")
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("query plan")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("read query plan")
+            .join(" ");
+        assert!(
+            plan.contains("USING INDEX idx_images_compression_stats")
+                || plan.contains("USING COVERING INDEX idx_images_compression_stats"),
+            "query should avoid scanning payload table pages: {plan}"
+        );
+
+        let table_column_reads = conn
+            .prepare(&format!("EXPLAIN {query}"))
+            .expect("prepare bytecode")
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
+            })
+            .expect("query bytecode")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("read bytecode")
+            .into_iter()
+            .filter(|(opcode, cursor)| opcode == "Column" && *cursor == 0)
+            .count();
+        assert_eq!(
+            table_column_reads, 0,
+            "compression scans must read metadata from the index without loading images rows"
+        );
+    }
+}
+
+#[test]
 fn compression_is_batched_cumulative_and_roundtrips_exact_bytes() {
     let conn = Connection::open_in_memory().expect("in-memory db");
     let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");

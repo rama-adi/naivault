@@ -82,6 +82,14 @@ pub fn initialize_schema(conn: &Connection) -> Result<(), StoreError> {
         "
         CREATE INDEX IF NOT EXISTS idx_images_created_at ON images(created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_images_created_at_id ON images(created_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_images_compression_stats ON images(
+            image_codec,
+            thumbnail_codec,
+            image_original_size,
+            thumbnail_original_size,
+            length(image),
+            length(thumbnail)
+        );
         CREATE INDEX IF NOT EXISTS idx_captions_created_at ON captions(created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_categories_created_at ON categories(created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_category_images_category_id_image_id ON category_images(category_id, image_id);

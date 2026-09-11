@@ -28,7 +28,9 @@ Vault compression is configured through `vault_metadata`:
 The `images` table stores `image_codec`, `thumbnail_codec`, `image_original_size`, and
 `thumbnail_original_size` per row. Per-row codecs keep partially rewritten vaults readable after an
 interruption. Zstandard encoding happens before AES-GCM encryption; reads decrypt and then decode,
-returning the exact bytes supplied to native storage. Rewrites run in batches in a dedicated Node
+returning the exact bytes supplied to native storage. A compact SQLite index stores codecs and
+payload sizes so queue selection and progress totals do not repeatedly read the image payload pages.
+Existing vaults build this index once when opened. Rewrites run in batches in a dedicated Node
 worker, publish cumulative progress, and `VACUUM` only after every row reaches the selected codec so
 the final on-disk size reflects reclaimed SQLite pages. Each memory-budgeted batch is divided into
 worker-sized chunks; decrypt, compression, and re-encryption run on a reusable Rust pool. The compression budget is capped at
@@ -42,6 +44,13 @@ same compression mode again to skip completed rows and continue; a corrupt paylo
 repair before its row can be converted. If only one payload in a row needs conversion, the other
 keeps its existing ciphertext instead of being recompressed. More frequent commits improve recovery
 granularity but can add disk-sync overhead; this does not guarantee faster full-vault rewrites.
+
+SQLite rolls back an interrupted write transaction when the vault is reopened. On macOS its
+temporary compaction files are unlinked while open and reclaimed by the OS when the process exits.
+Do not manually remove a vault's `-journal`, `-wal`, or `-shm` files: they may be needed for recovery.
+Final compaction is atomic but must restart if interrupted; completed payload conversions remain
+committed. The forced-process-termination regression verifies journal recovery, exact payload bytes,
+and resuming from the last committed compression batch.
 
 ## Migration
 
@@ -59,7 +68,8 @@ Choosing upgrade:
 - For `backcompat_target = null`, clears legacy `images.base_caption`, `images.charas_caption`, `captions`, and `image_captions`, then vacuums the database so the discarded v1 metadata can reduce the final `.naivl` file size.
 - Reopens the migrated vault in the main process, clears stale full-image and thumbnail caches, and repopulates the renderer gallery cache while showing actual cached thumbnail counts.
 
-The migration page shows a destructive alert while work is in progress because interrupting the app during schema writes or `VACUUM` can corrupt the vault file.
+The migration page shows an alert while work is in progress. SQLite transactions protect schema
+writes and `VACUUM` against process interruption; reopening recovers the last committed state.
 
 Backfill is intentionally lossy for old images: v1 did not store the full NovelAI JSON or undesired content, so migration can only preserve the base and character captions that v1 already had. New v2 imports preserve full NovelAI metadata, including v4 per-character prompts, per-character undesired content, centers, sampler/settings, and raw extra fields.
 

@@ -83,6 +83,12 @@ export interface VaultBackend {
    * remote sessions); callers must tolerate its absence.
    */
   waitForChanges?(since?: number, timeoutMs?: number): Promise<{ changed: boolean; cursor: number }>
+  /**
+   * Resolves once any running maintenance (compression, migration, tag
+   * rebuild) has finished. The native server is down while a maintenance
+   * worker owns the vault file, so status checks must wait for this first.
+   */
+  whenIdle?(): Promise<void>
   /** Notifies when an open vault dies underneath the session (native worker crash). */
   onSessionLost?(listener: (reason: string) => void): () => void
   /**

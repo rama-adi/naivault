@@ -400,6 +400,10 @@ export class NativeVaultBackend implements VaultBackend {
     await this.closeCurrent()
   }
 
+  whenIdle(): Promise<void> {
+    return this.waitForMaintenance()
+  }
+
   /**
    * Closes the vault and stops the worker thread. The exit is not reported as
    * a lost session: the vault was already closed on purpose.

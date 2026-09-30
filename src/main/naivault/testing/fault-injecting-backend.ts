@@ -93,6 +93,7 @@ export class FaultInjectingVaultBackend implements VaultBackend {
   ) => Promise<{ changed: boolean; cursor: number }>
   onSessionLost?: (listener: (reason: string) => void) => () => void
   dispose?: () => Promise<void>
+  whenIdle?: () => Promise<void>
 
   constructor(
     private readonly inner: VaultBackend,
@@ -102,6 +103,7 @@ export class FaultInjectingVaultBackend implements VaultBackend {
     // Lifecycle notifications pass straight through; there is nothing to inject.
     this.onSessionLost = inner.onSessionLost?.bind(inner)
     this.dispose = inner.dispose?.bind(inner)
+    this.whenIdle = inner.whenIdle?.bind(inner)
     const getVaultServer = inner.getVaultServer?.bind(inner)
     if (getVaultServer) {
       this.getVaultServer = () => this.run('getVaultServer', undefined, getVaultServer)

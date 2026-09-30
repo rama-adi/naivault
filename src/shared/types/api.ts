@@ -20,7 +20,10 @@ import type {
   BulkIngestFolder,
   BulkIngestFolderRequest,
   BulkIngestScanRequest,
-  BulkIngestScanResponse
+  BulkIngestPreviewFilesRequest,
+  BulkIngestScanResponse,
+  BulkIngestTrashSourcesRequest,
+  BulkIngestTrashSourcesResponse
 } from './bulk-ingest'
 import type {
   CompressVaultRequest,
@@ -55,7 +58,8 @@ import type {
   ImportImageFileResponse,
   ImportPreview,
   ImportPreviewRequest,
-  SelectImportFileResponse
+  SelectImportFileResponse,
+  SelectImportFilesResponse
 } from './import'
 import type {
   MigrateVaultSchemaRequest,
@@ -120,6 +124,12 @@ export interface NaiVaultApi {
   previewImport(request: ImportPreviewRequest): Promise<ImportPreview>
   importImageFile(request: ImportImageFileRequest): Promise<ImportImageFileResponse>
   createBulkIngestFolder(): Promise<BulkIngestFolder>
+  selectImportFiles(): Promise<SelectImportFilesResponse>
+  selectBulkIngestFolder(): Promise<BulkIngestFolder | null>
+  previewBulkIngestFiles(request: BulkIngestPreviewFilesRequest): Promise<BulkIngestScanResponse>
+  trashBulkIngestSources(
+    request: BulkIngestTrashSourcesRequest
+  ): Promise<BulkIngestTrashSourcesResponse>
   openBulkIngestFolder(request: BulkIngestFolderRequest): Promise<void>
   scanBulkIngestFolder(request: BulkIngestScanRequest): Promise<BulkIngestScanResponse>
   cleanupBulkIngestFolder(request: BulkIngestFolderRequest): Promise<BulkIngestCleanupResponse>

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { access, copyFile, mkdir, readdir, readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, extname, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path'
 import { inflateSync } from 'node:zlib'
 import { shell, type Shell } from 'electron'
 import { createNaiVaultError } from '../../shared/errors'
@@ -14,6 +14,8 @@ import type {
   BulkIngestFolder,
   BulkIngestScanResponse,
   BulkIngestScanRow,
+  BulkIngestTrashSourcesRequest,
+  BulkIngestTrashSourcesResponse,
   Caption,
   ImportPreview,
   NovelAIMetadata
@@ -33,6 +35,9 @@ export type JsonValue =
   | { [key: string]: JsonValue }
 
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+const temporaryBulkFolders = new Set<string>()
+/** Folders the user picked in the native dialog; the only places sources may be trashed from. */
+const selectedBulkFolders = new Set<string>()
 const BULK_FOLDER_NAME = 'UPLOAD IMAGES HERE'
 export const THUMBNAIL_MAX_EDGE = 384
 export const THUMBNAIL_MAX_BYTES = 512 * 1024
@@ -64,6 +69,7 @@ export async function createBulkIngestFolder(): Promise<BulkIngestFolder> {
   const folderPath = join(tmpdir(), `naivault-bulk-${randomUUID()}`)
   const uploadPath = join(folderPath, BULK_FOLDER_NAME)
   await mkdir(uploadPath, { recursive: true })
+  temporaryBulkFolders.add(resolve(folderPath))
   return { folderPath, uploadPath }
 }
 
@@ -80,21 +86,52 @@ export async function cleanupBulkIngestFolder(request: {
   folderPath: string
 }): Promise<BulkIngestCleanupResponse> {
   const folderPath = resolve(request.folderPath)
-  if (!basename(folderPath).startsWith('naivault-bulk-')) {
+  if (!temporaryBulkFolders.has(folderPath)) {
     throw createNaiVaultError(
       'invalid_import',
       'Bulk ingest cleanup is limited to NaiVault temp folders.'
     )
   }
   await rm(folderPath, { recursive: true, force: true })
+  temporaryBulkFolders.delete(folderPath)
   return { cleaned: true }
 }
 
+export function rememberSelectedBulkFolder(folderPath: string): void {
+  selectedBulkFolders.add(resolve(folderPath))
+}
+
+/**
+ * Temp folders are scanned recursively (users drag whole folders into them); a
+ * user-chosen import folder is scanned one level deep so sibling projects are never swept in.
+ */
 export async function scanBulkIngestFolder(request: {
   folderPath: string
 }): Promise<BulkIngestScanResponse> {
   const uploadPath = await resolveUploadPath(request.folderPath)
-  const filePaths = await collectSupportedFiles(uploadPath)
+  const recursive = temporaryBulkFolders.has(resolve(request.folderPath))
+  const filePaths = await collectSupportedFiles(uploadPath, recursive)
+  return {
+    folderPath: request.folderPath,
+    rows: await previewBulkRows(filePaths, (filePath) => relative(uploadPath, filePath))
+  }
+}
+
+/** Previews individually picked files with the same row shape as a folder scan. */
+export async function previewBulkIngestFiles(request: {
+  filePaths: string[]
+}): Promise<BulkIngestScanResponse> {
+  const filePaths = [...new Set(request.filePaths.map((filePath) => resolve(filePath)))]
+  return {
+    folderPath: '',
+    rows: await previewBulkRows(filePaths, (filePath) => basename(filePath))
+  }
+}
+
+async function previewBulkRows(
+  filePaths: string[],
+  label: (filePath: string) => string
+): Promise<BulkIngestScanRow[]> {
   const rows: BulkIngestScanRow[] = []
   let nextFile = 0
   // Bound concurrent reads and native decodes: folders can contain thousands
@@ -105,17 +142,51 @@ export async function scanBulkIngestFolder(request: {
       const preview = await previewImportFile(filePath)
       rows.push({
         ...preview,
-        relativePath: relative(uploadPath, filePath),
+        relativePath: label(filePath),
         supported: supportedBulkExtensions.has(extname(filePath).toLowerCase())
       })
     }
   }
   await Promise.all(Array.from({ length: Math.min(4, filePaths.length) }, previewNextFile))
+  return rows.sort((first, second) => first.relativePath.localeCompare(second.relativePath))
+}
 
-  return {
-    folderPath: request.folderPath,
-    rows: rows.sort((first, second) => first.relativePath.localeCompare(second.relativePath))
+/**
+ * Moves imported source images to the OS trash (recoverable, never a hard delete). Only
+ * supported image files directly inside a folder the user picked in the native dialog
+ * qualify; anything else is counted as failed and left untouched.
+ */
+export async function trashBulkIngestSources(
+  request: BulkIngestTrashSourcesRequest,
+  electronShell: Pick<Shell, 'trashItem'> = shell
+): Promise<BulkIngestTrashSourcesResponse> {
+  const folderPath = resolve(request.folderPath)
+  if (!selectedBulkFolders.has(folderPath)) {
+    throw createNaiVaultError(
+      'invalid_import',
+      'Source files can only be removed from a folder chosen for import.'
+    )
   }
+  const trashed: string[] = []
+  let failed = 0
+  for (const candidate of request.filePaths) {
+    const filePath = resolve(candidate)
+    try {
+      const eligible =
+        dirname(filePath) === folderPath &&
+        supportedBulkExtensions.has(extname(filePath).toLowerCase()) &&
+        (await stat(filePath)).isFile()
+      if (!eligible) {
+        failed += 1
+        continue
+      }
+      await electronShell.trashItem(filePath)
+      trashed.push(filePath)
+    } catch {
+      failed += 1
+    }
+  }
+  return { trashed, failed }
 }
 
 export async function previewImportFile(filePath: string): Promise<ImportPreview> {
@@ -417,17 +488,20 @@ export async function dropFilesToBulkIngestFolder(
 }
 
 async function resolveUploadPath(folderPath: string): Promise<string> {
-  const uploadPath = join(resolve(folderPath), BULK_FOLDER_NAME)
-  await access(uploadPath, constants.R_OK | constants.W_OK)
+  const resolved = resolve(folderPath)
+  const uploadPath = temporaryBulkFolders.has(resolved)
+    ? join(resolved, BULK_FOLDER_NAME)
+    : resolved
+  await access(uploadPath, constants.R_OK)
   return uploadPath
 }
 
-async function collectSupportedFiles(folderPath: string): Promise<string[]> {
+async function collectSupportedFiles(folderPath: string, recursive: boolean): Promise<string[]> {
   const entries = await readdir(folderPath, { withFileTypes: true })
   const files = await Promise.all(
     entries.map(async (entry): Promise<string[]> => {
       const childPath = join(folderPath, entry.name)
-      if (entry.isDirectory()) return collectSupportedFiles(childPath)
+      if (entry.isDirectory()) return recursive ? collectSupportedFiles(childPath, true) : []
       if (entry.isFile() && supportedBulkExtensions.has(extname(entry.name).toLowerCase())) {
         return [childPath]
       }

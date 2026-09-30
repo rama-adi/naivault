@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { deflateSync } from 'node:zlib'
@@ -12,12 +12,105 @@ import {
   generateThumbnailPayload,
   parseNovelAiMetadata,
   parsePng,
+  previewBulkIngestFiles,
   previewImportFile,
+  rememberSelectedBulkFolder,
   scanBulkIngestFolder,
-  stripNovelAiMetadataFromPng
+  stripNovelAiMetadataFromPng,
+  trashBulkIngestSources
 } from '../../src/main/naivault/import-support'
 
 describe('import metadata parsing', () => {
+  it('scans a chosen folder one level deep and refuses to delete it even with a temp-like name', async () => {
+    const folderPath = await mkdtemp(join(tmpdir(), 'naivault-bulk-user-'))
+    const png = createPng({ width: 8, height: 8, text: { Comment: '{"prompt":"forest"}' } })
+    try {
+      await mkdir(join(folderPath, 'nested'))
+      await writeFile(join(folderPath, 'root.png'), png)
+      await writeFile(join(folderPath, 'nested', 'child.png'), png)
+      const result = await scanBulkIngestFolder({ folderPath })
+      expect(result.rows.map((row) => row.relativePath)).toEqual(['root.png'])
+      await expect(cleanupBulkIngestFolder({ folderPath })).rejects.toBeDefined()
+      expect(await readFile(join(folderPath, 'root.png'))).toEqual(png)
+    } finally {
+      await rm(folderPath, { recursive: true, force: true })
+    }
+  })
+
+  it('scans temp folders recursively so dragged-in subfolders are included', async () => {
+    const folder = await createBulkIngestFolder()
+    const png = createPng({ width: 8, height: 8, text: { Comment: '{"prompt":"forest"}' } })
+    try {
+      await mkdir(join(folder.uploadPath, 'batch'))
+      await writeFile(join(folder.uploadPath, 'batch', 'child.png'), png)
+      const result = await scanBulkIngestFolder({ folderPath: folder.folderPath })
+      expect(result.rows.map((row) => row.relativePath)).toEqual([join('batch', 'child.png')])
+    } finally {
+      await cleanupBulkIngestFolder({ folderPath: folder.folderPath })
+    }
+  })
+
+  it('previews picked files once each, including unreadable ones as invalid rows', async () => {
+    const folderPath = await mkdtemp(join(tmpdir(), 'naivault-bulk-files-'))
+    const png = createPng({ width: 8, height: 8, text: { Comment: '{"prompt":"forest"}' } })
+    try {
+      await writeFile(join(folderPath, 'a.png'), png)
+      await writeFile(join(folderPath, 'broken.png'), Buffer.from('not a png'))
+      const result = await previewBulkIngestFiles({
+        filePaths: [
+          join(folderPath, 'a.png'),
+          join(folderPath, 'a.png'),
+          join(folderPath, 'broken.png')
+        ]
+      })
+      expect(result.rows.map((row) => [row.relativePath, row.canImport])).toEqual([
+        ['a.png', true],
+        ['broken.png', false]
+      ])
+    } finally {
+      await rm(folderPath, { recursive: true, force: true })
+    }
+  })
+
+  it('trashes only supported files directly inside a folder the user chose', async () => {
+    const folderPath = await mkdtemp(join(tmpdir(), 'naivault-bulk-trash-'))
+    const outside = await mkdtemp(join(tmpdir(), 'naivault-bulk-outside-'))
+    const trashed: string[] = []
+    const shell = { trashItem: async (path: string) => void trashed.push(path) }
+    try {
+      await mkdir(join(folderPath, 'nested'))
+      await writeFile(join(folderPath, 'a.png'), 'x')
+      await writeFile(join(folderPath, 'notes.txt'), 'x')
+      await writeFile(join(folderPath, 'nested', 'deep.png'), 'x')
+      await writeFile(join(outside, 'b.png'), 'x')
+
+      // A folder that never came from the picker is refused outright.
+      await expect(
+        trashBulkIngestSources({ folderPath, filePaths: [join(folderPath, 'a.png')] }, shell)
+      ).rejects.toMatchObject({ code: 'invalid_import' })
+
+      rememberSelectedBulkFolder(folderPath)
+      const result = await trashBulkIngestSources(
+        {
+          folderPath,
+          filePaths: [
+            join(folderPath, 'a.png'),
+            join(folderPath, 'notes.txt'),
+            join(folderPath, 'nested', 'deep.png'),
+            join(outside, 'b.png'),
+            join(folderPath, 'missing.png')
+          ]
+        },
+        shell
+      )
+      expect(trashed).toEqual([join(folderPath, 'a.png')])
+      expect(result).toEqual({ trashed: [join(folderPath, 'a.png')], failed: 4 })
+    } finally {
+      await rm(folderPath, { recursive: true, force: true })
+      await rm(outside, { recursive: true, force: true })
+    }
+  })
+
   it('extracts NovelAI Comment metadata and normalizes preview fields', async () => {
     const metadata = JSON.stringify({
       prompt: 'masterpiece, castle',

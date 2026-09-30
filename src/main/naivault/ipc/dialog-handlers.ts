@@ -4,6 +4,7 @@ import type {
   CheckVaultPathsExistRequest,
   CheckVaultPathsExistResponse,
   SelectImportFileResponse,
+  SelectImportFilesResponse,
   SelectVaultPathResponse
 } from '../../../shared'
 
@@ -54,4 +55,15 @@ export async function selectImportFile(
     filters: [{ name: 'PNG images with NovelAI metadata', extensions: ['png'] }]
   })
   return { filePath: result.canceled ? null : (result.filePaths[0] ?? null) }
+}
+
+export async function selectImportFiles(
+  dialogApis: DialogApis = defaultDialogApis
+): Promise<SelectImportFilesResponse> {
+  const result = await dialogApis.dialog.showOpenDialog({
+    title: 'Select images to import',
+    properties: ['openFile', 'multiSelections'],
+    filters: [{ name: 'PNG images with NovelAI metadata', extensions: ['png'] }]
+  })
+  return { filePaths: result.canceled ? [] : result.filePaths }
 }

@@ -313,6 +313,24 @@ describe('NaiVault main IPC contract', () => {
     })
   })
 
+  it('selects an existing bulk ingest directory and handles cancellation', async () => {
+    const handlers = createIpcHarness()
+    electronMocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: ['/photos'] })
+    await expect(invoke(handlers, naivaultIpcChannels.selectBulkIngestFolder)).resolves.toEqual({
+      ok: true,
+      value: { folderPath: '/photos', uploadPath: '/photos', external: true }
+    })
+    expect(electronMocks.showOpenDialog).toHaveBeenLastCalledWith({
+      title: 'Choose bulk import folder',
+      properties: ['openDirectory']
+    })
+    electronMocks.showOpenDialog.mockResolvedValueOnce({ canceled: true, filePaths: [] })
+    await expect(invoke(handlers, naivaultIpcChannels.selectBulkIngestFolder)).resolves.toEqual({
+      ok: true,
+      value: null
+    })
+  })
+
   it('scans the local network for vault servers without an active session', async () => {
     const session: VaultSession = {
       id: 'scan-session',

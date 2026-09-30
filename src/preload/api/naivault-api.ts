@@ -45,6 +45,10 @@ import {
   type RebuildTagsRequest,
   type RebuildTagsResponse,
   type SelectImportFileResponse,
+  type SelectImportFilesResponse,
+  type BulkIngestPreviewFilesRequest,
+  type BulkIngestTrashSourcesRequest,
+  type BulkIngestTrashSourcesResponse,
   type SelectVaultPathResponse,
   type TagSummary,
   type ThumbnailPage,
@@ -157,6 +161,13 @@ export function createNaiVaultPreloadApi(
       call<ImportPreview>(naivaultIpcChannels.previewImport, request),
     importImageFile: (request: ImportImageFileRequest) =>
       call<ImportImageFileResponse>(naivaultIpcChannels.importImageFile, request),
+    selectImportFiles: () => call<SelectImportFilesResponse>(naivaultIpcChannels.selectImportFiles),
+    selectBulkIngestFolder: () =>
+      call<BulkIngestFolder | null>(naivaultIpcChannels.selectBulkIngestFolder),
+    previewBulkIngestFiles: (request: BulkIngestPreviewFilesRequest) =>
+      call<BulkIngestScanResponse>(naivaultIpcChannels.previewBulkIngestFiles, request),
+    trashBulkIngestSources: (request: BulkIngestTrashSourcesRequest) =>
+      call<BulkIngestTrashSourcesResponse>(naivaultIpcChannels.trashBulkIngestSources, request),
     createBulkIngestFolder: () =>
       call<BulkIngestFolder>(naivaultIpcChannels.createBulkIngestFolder),
     openBulkIngestFolder: (request: BulkIngestFolderRequest) =>

@@ -25,6 +25,10 @@ export interface SelectImportFileResponse {
   filePath: string | null
 }
 
+export interface SelectImportFilesResponse {
+  filePaths: string[]
+}
+
 export interface ImportImageFileRequest {
   sessionId: string
   filePath: string

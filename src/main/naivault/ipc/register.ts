@@ -1,5 +1,5 @@
-import { clipboard, dialog as electronDialog, nativeImage } from 'electron'
-import type { Clipboard, IpcMain } from 'electron'
+import { clipboard, dialog as electronDialog, nativeImage, shell } from 'electron'
+import type { Clipboard, IpcMain, Shell } from 'electron'
 import type {
   Caption,
   Category,
@@ -37,9 +37,13 @@ import type {
   BulkIngestFolderRequest,
   BulkIngestScanRequest,
   BulkIngestScanResponse,
+  BulkIngestPreviewFilesRequest,
+  BulkIngestTrashSourcesRequest,
+  BulkIngestTrashSourcesResponse,
   CheckVaultPathsExistRequest,
   CheckVaultPathsExistResponse,
   SelectImportFileResponse,
+  SelectImportFilesResponse,
   SelectVaultPathResponse,
   NovelAIMetadata,
   OpenVaultRequest,
@@ -66,7 +70,10 @@ import {
   createBulkIngestFolder,
   dropFilesToBulkIngestFolder,
   openBulkIngestFolder,
-  scanBulkIngestFolder
+  previewBulkIngestFiles,
+  rememberSelectedBulkFolder,
+  scanBulkIngestFolder,
+  trashBulkIngestSources
 } from '../import-support'
 import { PlaceholderVaultBackend, type VaultBackend } from '../backend'
 import { NaiVaultSessionService } from '../session'
@@ -74,6 +81,7 @@ import {
   checkVaultPathsExist,
   selectCreateVaultPath,
   selectImportFile,
+  selectImportFiles,
   selectOpenVaultPath,
   type DialogApis
 } from './dialog-handlers'
@@ -86,12 +94,15 @@ import { asResult } from './result'
 export interface NaiVaultNativeApis extends DialogApis {
   clipboard: Pick<Clipboard, 'writeImage'>
   nativeImage: typeof nativeImage
+  /** Reveals bulk ingest folders and trashes imported sources on request. */
+  shell: Pick<Shell, 'openPath' | 'trashItem'>
 }
 
-const defaultNativeApis: NaiVaultNativeApis = {
+export const defaultNativeApis: NaiVaultNativeApis = {
   clipboard,
   dialog: electronDialog,
-  nativeImage
+  nativeImage,
+  shell
 }
 
 export function registerNaiVaultIpcHandlers(
@@ -273,6 +284,9 @@ export function registerNaiVaultIpcHandlers(
   ipcMain.handle(naivaultIpcChannels.selectImportFile, () =>
     asResult<[], SelectImportFileResponse>(() => selectImportFile(nativeApis), [])
   )
+  ipcMain.handle(naivaultIpcChannels.selectImportFiles, () =>
+    asResult<[], SelectImportFilesResponse>(() => selectImportFiles(nativeApis), [])
+  )
   ipcMain.handle(
     naivaultIpcChannels.checkVaultPathsExist,
     (_event, request: CheckVaultPathsExistRequest) =>
@@ -289,13 +303,43 @@ export function registerNaiVaultIpcHandlers(
       [request]
     )
   )
+  ipcMain.handle(naivaultIpcChannels.selectBulkIngestFolder, () =>
+    asResult<[], BulkIngestFolder | null>(async () => {
+      const result = await nativeApis.dialog.showOpenDialog({
+        title: 'Choose bulk import folder',
+        properties: ['openDirectory']
+      })
+      const folderPath = result.filePaths[0]
+      if (result.canceled || !folderPath) return null
+      rememberSelectedBulkFolder(folderPath)
+      return { folderPath, uploadPath: folderPath, external: true }
+    }, [])
+  )
+  ipcMain.handle(
+    naivaultIpcChannels.previewBulkIngestFiles,
+    (_event, request: BulkIngestPreviewFilesRequest) =>
+      asResult<[BulkIngestPreviewFilesRequest], BulkIngestScanResponse>(previewBulkIngestFiles, [
+        request
+      ])
+  )
+  ipcMain.handle(
+    naivaultIpcChannels.trashBulkIngestSources,
+    (_event, request: BulkIngestTrashSourcesRequest) =>
+      asResult<[BulkIngestTrashSourcesRequest], BulkIngestTrashSourcesResponse>(
+        (trashRequest) => trashBulkIngestSources(trashRequest, nativeApis.shell),
+        [request]
+      )
+  )
   ipcMain.handle(naivaultIpcChannels.createBulkIngestFolder, () =>
     asResult<[], BulkIngestFolder>(createBulkIngestFolder, [])
   )
   ipcMain.handle(
     naivaultIpcChannels.openBulkIngestFolder,
     (_event, request: BulkIngestFolderRequest) =>
-      asResult<[BulkIngestFolderRequest], void>(openBulkIngestFolder, [request])
+      asResult<[BulkIngestFolderRequest], void>(
+        (folderRequest) => openBulkIngestFolder(folderRequest, nativeApis.shell),
+        [request]
+      )
   )
   ipcMain.handle(
     naivaultIpcChannels.scanBulkIngestFolder,

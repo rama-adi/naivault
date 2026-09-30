@@ -22,3 +22,9 @@ naivault-core = { path = "naivault-core" }
 
 [profile.release]
 strip = true
+
+# The macOS 27 toolchain's strip rewrites the addon's LINKEDIT string pool
+# misaligned, and dyld then refuses to load it ("mis-aligned LINKEDIT string
+# pool"). Keep symbols in the napi addon until that is fixed upstream.
+[profile.release.package.naivault_node]
+strip = false

@@ -12,6 +12,8 @@ export type ListenerMethod =
   | 'onTagRebuildProgress'
   | 'onSessionLost'
   | 'onNovelAiDownload'
+  | 'onNovelAiFileChooser'
+  | 'onOpenVaultsChanged'
 
 /** IPC methods that return a promise, i.e. everything faults can be injected into. */
 export type AsyncApiMethod = Exclude<keyof NaiVaultApi, ListenerMethod>

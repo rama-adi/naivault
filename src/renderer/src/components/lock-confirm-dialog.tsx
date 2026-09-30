@@ -1,6 +1,5 @@
 import { LockIcon } from 'lucide-react'
 import { ReactNode, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
 import { errorMessage, type CaughtError } from '../lib/session-utils'
 import { useVaultSession } from '../routes/session'
 import {
@@ -32,7 +31,6 @@ export function LockConfirmDialog({
   onConfirm?: () => Promise<void>
 }): React.JSX.Element {
   const { lockVault } = useVaultSession()
-  const navigate = useNavigate()
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -42,8 +40,9 @@ export function LockConfirmDialog({
     setError(null)
     try {
       await (onConfirm ?? lockVault)()
+      // No navigation here: another open vault may take over (the route follows it), and
+      // when none is left the unlocked-route guard returns to the splash.
       setOpen(false)
-      navigate('/', { replace: true })
     } catch (nextError) {
       // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
       setError(errorMessage(nextError as CaughtError))

@@ -13,6 +13,7 @@ import {
 import { flushSync } from 'react-dom'
 import type { Thumbnail } from '../../../../shared'
 import { cn } from '../../lib/utils'
+import { recallGalleryScroll, rememberGalleryScroll } from '../../lib/vault-view-memory'
 import type { FullImageSource, FullImageStatus } from './types'
 import {
   estimateGridColumnCount,
@@ -89,7 +90,8 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
   onBackgroundClick,
   activeIndex,
   privacyMode,
-  contextMenu
+  contextMenu,
+  scrollMemoryKey
 }: {
   sessionId: string
   items: Thumbnail[]
@@ -106,8 +108,14 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
   activeIndex: number
   privacyMode: boolean
   contextMenu: React.JSX.Element
+  /** Remembers the scroll position under this key (per vault) and restores it on mount. */
+  scrollMemoryKey?: string
 }): React.JSX.Element {
   const parentRef = useRef<HTMLDivElement | null>(null)
+  // Read once: the grid mounts where the user left this view, e.g. after switching vaults.
+  const [initialScrollOffset] = useState(() =>
+    scrollMemoryKey === undefined ? 0 : recallGalleryScroll(sessionId, scrollMemoryKey)
+  )
   const lastColumnCountRef = useRef(4)
   const activeReflowAnimationsRef = useRef<Animation[]>([])
   const lastTileSnapshotRef = useRef<TileSnapshot | null>(null)
@@ -128,9 +136,16 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
     if (remaining <= rowHeight * 4) onLoadMore()
   }, [hasMore, loading, onLoadMore, rowHeight])
 
-  // Scrolling only checks whether to fetch more. Tile snapshots for the reflow animation are
-  // taken in content space when items or columns change, never per scroll frame.
-  const handleGridScroll = requestMoreIfNearEnd
+  // Scrolling only checks whether to fetch more (and records the offset). Tile snapshots for
+  // the reflow animation are taken in content space when items or columns change, never per
+  // scroll frame.
+  const handleGridScroll = useCallback((): void => {
+    requestMoreIfNearEnd()
+    const element = parentRef.current
+    if (element && scrollMemoryKey !== undefined) {
+      rememberGalleryScroll(sessionId, scrollMemoryKey, element.scrollTop)
+    }
+  }, [requestMoreIfNearEnd, scrollMemoryKey, sessionId])
 
   const handleGridPointerDown = useCallback(
     (event: PointerEvent<HTMLDivElement>): void => {
@@ -295,8 +310,14 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
       return () => element.removeEventListener('scroll', measure)
     },
     overscan: 2,
-    initialRect: { width: 960, height: 720 }
+    initialRect: { width: 960, height: 720 },
+    initialOffset: initialScrollOffset
   })
+
+  useLayoutEffect(() => {
+    const element = parentRef.current
+    if (element && initialScrollOffset > 0) element.scrollTop = initialScrollOffset
+  }, [initialScrollOffset])
 
   useLayoutEffect(() => {
     rowVirtualizer.measure()

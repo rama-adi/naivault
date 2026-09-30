@@ -2,6 +2,16 @@
 export interface RecentRemoteClient {
   host: string
   connectedAt: string
+  /** The server's vault name when it was last connected (entries from older builds lack it). */
+  displayName?: string
+  /** The server's computer name when it was last connected. */
+  computerName?: string
+}
+
+/** Labels to keep with a recent server, from the session or the LAN scan that found it. */
+export interface RecentRemoteClientLabels {
+  displayName?: string
+  computerName?: string
 }
 
 const RECENT_REMOTE_CLIENTS_KEY = 'naivault.recentRemoteClients'
@@ -22,19 +32,31 @@ export function loadRecentRemoteClients(): RecentRemoteClient[] {
         // produce, so a corrupted entry with a non-string host or connectedAt is still dropped.
         return entry.host === String(entry.host) && entry.connectedAt === String(entry.connectedAt)
       })
+      .map(withValidLabels)
       .slice(0, RECENT_REMOTE_CLIENTS_LIMIT)
   } catch {
     return []
   }
 }
 
-export function rememberRecentRemoteClient(host: string): RecentRemoteClient[] {
+export function rememberRecentRemoteClient(
+  host: string,
+  labels: RecentRemoteClientLabels = {}
+): RecentRemoteClient[] {
   const normalizedHost = host.trim()
   if (!normalizedHost || !('window' in globalThis)) return loadRecentRemoteClients()
 
+  const existing = loadRecentRemoteClients()
+  const previous = existing.find((entry) => entry.host === normalizedHost)
+  const entry: RecentRemoteClient = { host: normalizedHost, connectedAt: new Date().toISOString() }
+  // A reconnect that reports no label keeps the one remembered from last time.
+  const displayName = labels.displayName?.trim() || previous?.displayName
+  const computerName = labels.computerName?.trim() || previous?.computerName
+  if (displayName) entry.displayName = displayName
+  if (computerName) entry.computerName = computerName
   const next: RecentRemoteClient[] = [
-    { host: normalizedHost, connectedAt: new Date().toISOString() },
-    ...loadRecentRemoteClients().filter((entry) => entry.host !== normalizedHost)
+    entry,
+    ...existing.filter((candidate) => candidate.host !== normalizedHost)
   ].slice(0, RECENT_REMOTE_CLIENTS_LIMIT)
 
   try {
@@ -51,4 +73,12 @@ export function clearRecentRemoteClients(): void {
   } catch {
     // Ignore storage errors.
   }
+}
+
+/** Keeps a stored label only when it is text; older or corrupted entries simply lack it. */
+function withValidLabels(entry: RecentRemoteClient): RecentRemoteClient {
+  const valid: RecentRemoteClient = { host: entry.host, connectedAt: entry.connectedAt }
+  if (entry.displayName === String(entry.displayName)) valid.displayName = entry.displayName
+  if (entry.computerName === String(entry.computerName)) valid.computerName = entry.computerName
+  return valid
 }

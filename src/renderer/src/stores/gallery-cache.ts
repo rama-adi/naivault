@@ -40,6 +40,8 @@ interface GalleryRouteFilter {
 interface HydrationControl {
   requestId: number
   promise: Promise<void> | null
+  /** What the in-flight `promise` is doing; a parked revalidation must rerun on return. */
+  mode: HydrationMode | null
   hydrationPauseCount: number
   hydrationResumeListeners: Set<() => void>
 }
@@ -85,6 +87,7 @@ const nextRequestId = (): number => ++requestSequence
 const initialControl = (): HydrationControl => ({
   requestId: nextRequestId(),
   promise: null,
+  mode: null,
   hydrationPauseCount: 0,
   hydrationResumeListeners: new Set()
 })
@@ -110,6 +113,20 @@ const initialState = (): GalleryStoreState => ({
 })
 
 const useGalleryStore = create<GalleryStoreState>(() => initialState())
+
+/**
+ * Galleries of open vaults that are not showing, most recently used last. The store holds
+ * one live gallery (the active vault's); switching parks it here whole (items, filters,
+ * search, route, paging progress) and restores the incoming vault's, so switching back is
+ * instant. A parked gallery never fetches; a vault change marks it stale instead.
+ */
+interface ParkedGallery {
+  state: GalleryStoreState
+  stale: boolean
+}
+
+const parkedGalleries = new Map<string, ParkedGallery>()
+const PARKED_GALLERY_LIMIT = 6
 
 export function useGalleryCache(sessionId: string): GalleryCacheSnapshot {
   return useGalleryStore((state) =>
@@ -159,23 +176,8 @@ export function configureGallerySession(
   const nextRouteFilter = normalizeRouteFilter(options)
 
   if (state.sessionId !== sessionId) {
-    resumeHydrationWaiters(state.control)
-    const nextState: GalleryStoreState = {
-      ...initialState(),
-      sessionId,
-      routeKey,
-      filters: nextFilters,
-      routeFilter: nextRouteFilter
-    }
-    nextState.visibleImageIds = filterThumbnails(
-      nextState.items,
-      nextState.filters,
-      '',
-      nextState.routeFilter
-    )
-    nextState.snapshot = buildSnapshot(nextState)
-    useGalleryStore.setState(nextState, true)
-    return
+    activateGallerySession(sessionId)
+    if (useGalleryStore.getState().routeKey === routeKey) return
   }
 
   useGalleryStore.setState((current) =>
@@ -280,6 +282,7 @@ export function ensureGalleryCache(
   const offset = mode === 'append' ? (state.nextOffset ?? state.items.length) : 0
   const promise = hydrateThumbnailCache(requestId, { sessionId, ...request, offset }, mode)
   control.promise = promise
+  control.mode = mode
   return promise
 }
 
@@ -317,13 +320,80 @@ export function loadNextGalleryCachePage(
   return ensureGalleryCache(sessionId, { request })
 }
 
+/**
+ * Drops one vault's gallery, live or parked (it closed, or its data was rewritten), or
+ * every gallery when no id is given.
+ */
 export function clearGalleryCache(sessionId?: string): void {
+  if (sessionId) parkedGalleries.delete(sessionId)
+  else parkedGalleries.clear()
   const state = useGalleryStore.getState()
   if (sessionId && state.sessionId !== sessionId) return
 
-  state.control.requestId = nextRequestId()
-  resumeHydrationWaiters(state.control)
+  abandonHydration(state.control)
   useGalleryStore.setState(initialState(), true)
+}
+
+/**
+ * Makes `sessionId` the live gallery: the outgoing one is parked with its in-flight pages
+ * abandoned (their request id no longer matches, so they cannot land in any gallery), and
+ * the incoming one is restored as it was left. A parked gallery that went stale revalidates
+ * in the background with its items still on screen. `null` parks the live gallery only.
+ */
+export function activateGallerySession(sessionId: string | null): void {
+  const live = useGalleryStore.getState()
+  if (live.sessionId === sessionId) return
+  if (live.sessionId) parkLiveGallery(live)
+
+  const parked = sessionId ? parkedGalleries.get(sessionId) : undefined
+  if (!sessionId) {
+    useGalleryStore.setState(initialState(), true)
+    return
+  }
+  if (!parked) {
+    const fresh: GalleryStoreState = { ...initialState(), sessionId }
+    fresh.snapshot = buildSnapshot(fresh)
+    useGalleryStore.setState(fresh, true)
+    return
+  }
+
+  parkedGalleries.delete(sessionId)
+  useGalleryStore.setState(publish({ ...parked.state, control: initialControl() }), true)
+  if (parked.stale && (parked.state.items.length > 0 || parked.state.complete)) {
+    void ensureGalleryCache(sessionId, { force: true })
+  }
+}
+
+/** A vault that is not showing changed: refetch when it is shown again, not now. */
+export function markGallerySessionStale(sessionId: string): void {
+  const parked = parkedGalleries.get(sessionId)
+  if (parked) parked.stale = true
+}
+
+function parkLiveGallery(live: GalleryStoreState): void {
+  if (!live.sessionId) return
+  const interruptedRevalidation =
+    live.control.promise !== null && live.control.mode === 'revalidate'
+  abandonHydration(live.control)
+  const previous = parkedGalleries.get(live.sessionId)
+  parkedGalleries.delete(live.sessionId)
+  parkedGalleries.set(live.sessionId, {
+    // An interrupted append resumes from `nextOffset` on return; only the loading flag goes.
+    state: { ...live, loading: false },
+    stale: interruptedRevalidation || Boolean(previous?.stale)
+  })
+  while (parkedGalleries.size > PARKED_GALLERY_LIMIT) {
+    const oldest = parkedGalleries.keys().next().value
+    if (oldest === undefined) break
+    parkedGalleries.delete(oldest)
+  }
+}
+
+function abandonHydration(control: HydrationControl): void {
+  control.requestId = nextRequestId()
+  control.promise = null
+  control.mode = null
+  resumeHydrationWaiters(control)
 }
 
 export function pauseGalleryCacheHydration(sessionId: string): () => void {
@@ -370,7 +440,7 @@ export function removeCachedThumbnails(sessionId: string, imageIds: string[]): v
       total: current.total === null ? null : Math.max(0, current.total - removedIds.size)
     })
   )
-  invalidateTagsCache()
+  invalidateTagsCache(sessionId)
 }
 
 export function assignCachedCategory(
@@ -924,14 +994,20 @@ function primaryCaption(item: Thumbnail): string | null {
  */
 function installVaultChangeListener(): void {
   if (!globalThis.window?.naivault?.onVaultChanged) return
-  let pending: ReturnType<typeof setTimeout> | null = null
+  // Every open vault reports its own changes; debounce each one separately.
+  const pending = new Map<string, ReturnType<typeof setTimeout>>()
   window.naivault.onVaultChanged(({ sessionId }) => {
-    if (pending) clearTimeout(pending)
-    pending = setTimeout(() => {
-      pending = null
-      invalidateTagsCache()
-      void refreshGalleryCache(sessionId)
-    }, 250)
+    const previous = pending.get(sessionId)
+    if (previous) clearTimeout(previous)
+    pending.set(
+      sessionId,
+      setTimeout(() => {
+        pending.delete(sessionId)
+        invalidateTagsCache(sessionId)
+        if (useGalleryStore.getState().sessionId === sessionId) void refreshGalleryCache(sessionId)
+        else markGallerySessionStale(sessionId)
+      }, 250)
+    )
   })
 }
 

@@ -96,7 +96,7 @@ describe('tags cache request ownership', () => {
     let second!: Promise<void>
     act(() => {
       first = ensureTagsCache('session')
-      invalidateTagsCache()
+      invalidateTagsCache('session')
       second = ensureTagsCache('session')
     })
     await act(async () => {

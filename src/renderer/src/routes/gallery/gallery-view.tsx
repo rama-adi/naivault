@@ -114,6 +114,14 @@ export function GalleryView({
     [imageIds, sessionId]
   )
   const thumbnailCache = useGalleryCache(sessionId)
+  // One scroll memory per gallery view of a vault, so switching back lands where it was.
+  const scrollMemoryKey = [
+    title,
+    categoryId ?? '',
+    tagFilter?.type ?? '',
+    tagFilter?.text ?? '',
+    initialFilters?.categoryMode ?? ''
+  ].join('\x01')
   const [privacyMode, setPrivacyMode] = usePrivacyMode()
   const [mode, setMode] = useState<GalleryMode>('grid')
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
@@ -941,6 +949,7 @@ export function GalleryView({
           activeIndex={primarySelectionIndex}
           privacyMode={privacyMode}
           contextMenu={actionsMenu}
+          scrollMemoryKey={scrollMemoryKey}
         />
       )}
       {visibleItems.length > 0 && mode === 'gallery' && (

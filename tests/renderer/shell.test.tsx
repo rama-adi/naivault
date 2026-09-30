@@ -54,7 +54,7 @@ describe('shell route guards', () => {
 
   it('falls back to the splash when restoring the session fails', async () => {
     const vault = createFakeVault()
-    vault.faults.fail('getSession', { code: 'native_failure' })
+    vault.faults.fail('listOpenVaults', { code: 'native_failure' })
     renderApp('/items', { vault })
 
     expect(await screen.findByRole('heading', { name: 'NaiVault' })).toBeInTheDocument()

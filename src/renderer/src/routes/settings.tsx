@@ -97,7 +97,7 @@ export function SettingsPage(): React.JSX.Element {
       const result = await window.naivault.rebuildTags({ sessionId: session.id })
       setPhase('resyncing')
       setProgress((current) => ({ ...current, detail: 'Refreshing vault views' }))
-      invalidateTagsCache()
+      invalidateTagsCache(session.id)
       await Promise.all([
         ensureTagsCache(session.id, true),
         reloadCategories(),

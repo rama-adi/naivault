@@ -18,6 +18,11 @@ asarUnpack:
 # Dev runs use the stock Electron binary, whose cookies stay unencrypted.
 electronFuses:
   enableCookieEncryption: true
+  # Flipping a fuse rewrites Electron Framework and invalidates its signature. Unsigned
+  # builds (no identity, so electron-builder skips signing) must be ad-hoc re-signed, or
+  # Apple Silicon kills the app at launch with "Code Signature Invalid". A real identity
+  # still signs over this afterwards.
+  resetAdHocDarwinSignature: true
 win:
   executableName: naivault
 nsis:
@@ -26,6 +31,11 @@ nsis:
   uninstallDisplayName: ${productName}
   createDesktopShortcut: always
 mac:
+  # No paid Apple Developer account: skip identity signing (auto-discovery would otherwise
+  # grab an "Apple Development" cert and fail). The fuse step ad-hoc signs the bundle, which
+  # is all Apple Silicon needs to launch it locally. To ship notarized builds, set a
+  # Developer ID here (or via CSC_NAME) and enable notarize.
+  identity: null
   entitlementsInherit: build/entitlements.mac.plist
   extendInfo:
     - NSCameraUsageDescription: Application requests access to the device's camera.

@@ -4,14 +4,20 @@ directories:
   buildResources: build
 files:
   - out/**
+  # The e2e fault-injection harness is only reachable in unpackaged test runs.
+  - '!out/main/harness-*.js'
   - package.json
   - native/naivault-node/index.js
   - native/naivault-node/package.json
-  - native/naivault-node/*.node
+  # Only the per-platform addon the loader requires (a stray index.node is never loaded).
+  - native/naivault-node/index.*.node
   - resources/**
 asarUnpack:
-  - native/naivault-node/*.node
+  - native/naivault-node/index.*.node
   - resources/**
+# The UI is English-only; Chromium's other 50+ UI locales are ~45 MB of dead weight.
+electronLanguages:
+  - en
 # Packaged builds encrypt Chromium's cookie store with the OS keychain, which covers the
 # embedded NovelAI login kept in the persist:novelai partition. One-way: existing cookies
 # are encrypted on write, and turning the fuse off again would make the store unreadable.

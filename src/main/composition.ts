@@ -1,5 +1,6 @@
 import { NativeVaultBackend, type VaultBackend } from './naivault/backend'
 import { defaultNativeApis, type NaiVaultNativeApis } from './naivault/ipc/register'
+import type { VaultSession } from '../shared/types'
 
 /**
  * Composition root for the main process: the one place that decides which
@@ -7,8 +8,20 @@ import { defaultNativeApis, type NaiVaultNativeApis } from './naivault/ipc/regis
  * through constructor/function parameters, so tests can swap any of them.
  */
 export interface MainDependencies {
-  backend: VaultBackend
+  /**
+   * Builds the backend for one local vault. Called once per vault opened
+   * (plus once for LAN scanning), so every open vault gets its own engine
+   * worker and loopback server and a crash only loses that vault.
+   */
+  createLocalBackend: () => VaultBackend
   nativeApis: NaiVaultNativeApis
+  /** Lets the e2e harness see which vault is active; production ignores it. */
+  bindSessions?: (sessions: SessionView) => void
+}
+
+/** What the composition root may learn about open vaults after IPC registration. */
+export interface SessionView {
+  getSession(): VaultSession | null
 }
 
 export interface MainRuntime {
@@ -17,7 +30,7 @@ export interface MainRuntime {
 }
 
 export function createLiveDependencies(): MainDependencies {
-  return { backend: new NativeVaultBackend(), nativeApis: defaultNativeApis }
+  return { createLocalBackend: () => new NativeVaultBackend(), nativeApis: defaultNativeApis }
 }
 
 /**

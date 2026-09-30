@@ -1,8 +1,19 @@
-import { createNaiVaultError } from '../../shared/errors'
+import { realpath } from 'node:fs/promises'
+import { basename, dirname, join, resolve } from 'node:path'
+import {
+  createNaiVaultError,
+  normalizeNaiVaultError,
+  type NaiVaultErrorCode,
+  type NaiVaultSerializedError
+} from '../../shared/errors'
 import { orderByReachability, rankLanAddresses } from './lan-addresses'
 import type { WebContents } from 'electron'
 import { naivaultIpcChannels } from '../../shared/types'
-import type { SessionLostEvent, VaultChangedEvent } from '../../shared/types'
+import type {
+  OpenVaultsChangedEvent,
+  SessionLostEvent,
+  VaultChangedEvent
+} from '../../shared/types'
 import type {
   Caption,
   Category,
@@ -15,6 +26,7 @@ import type {
   FullImage,
   FullImageRequest,
   GetVaultCompressionRequest,
+  GetVaultServerRequest,
   ImageMetadataRequest,
   InsertImageRequest,
   InsertImageResponse,
@@ -27,8 +39,10 @@ import type {
   MigrationProgressEvent,
   NovelAIMetadata,
   OpenVaultRequest,
+  OpenVaultsState,
   RebuildTagsRequest,
   RebuildTagsResponse,
+  SetActiveVaultRequest,
   TagRebuildProgressEvent,
   TagSummary,
   AddCategoryRequest,
@@ -51,106 +65,209 @@ import type {
   VaultServerInfo,
   ConnectRemoteVaultRequest,
   ScanRemoteVaultsRequest,
-  DiscoveredRemoteVault
+  DiscoveredRemoteVault,
+  VerifyRemoteVaultRequest,
+  VerifyRemoteVaultResponse
 } from '../../shared/types'
 import type { VaultBackend } from './backend'
-import { RemoteVaultBackend, normalizeRemoteEndpoint } from './backend/remote-vault-backend'
+import {
+  RemoteVaultBackend,
+  normalizeRemoteEndpoint,
+  type RemoteVaultTransportOptions
+} from './backend/remote-vault-backend'
 import { previewImportFile, readImportImageForInsert } from './import-support'
+import { isString, parseLabel } from './untrusted'
 
+/** The part of a remote backend the service drives beyond the shared VaultBackend surface. */
+export interface RemoteSessionBackend extends VaultBackend {
+  connect(password?: string): Promise<VaultSession>
+  verify(password?: string): Promise<VerifyRemoteVaultResponse>
+}
+
+export type RemoteBackendFactory = (
+  endpoint: string,
+  transport?: RemoteVaultTransportOptions
+) => RemoteSessionBackend
+
+export type SessionBroadcast = (
+  channel: string,
+  payload: OpenVaultsChangedEvent | SessionLostEvent
+) => void
+
+export interface NaiVaultSessionServiceOptions {
+  /** Builds the backend for each remote session and password check; tests swap in fakes. */
+  createRemoteBackend?: RemoteBackendFactory
+  /**
+   * Delivers `openVaultsChanged` and `sessionLost` to every window. Without it
+   * they reach only the renderers watching vault changes.
+   */
+  broadcast?: SessionBroadcast
+}
+
+/** A password check must answer quickly; the connect dialog waits on it. */
+const VERIFY_TRANSPORT: RemoteVaultTransportOptions = { requestTimeoutMs: 8_000, readAttempts: 1 }
+
+/** Change-feed failures that retrying cannot fix (no feed, revoked access). */
+const PERMANENT_FEED_ERRORS = new Set<NaiVaultErrorCode>([
+  'invalid_vault',
+  'not_implemented',
+  'wrong_password',
+  'access_denied'
+])
+
+const createLiveRemoteBackend: RemoteBackendFactory = (endpoint, transport) =>
+  new RemoteVaultBackend(endpoint, transport)
+
+interface ChangePump {
+  stopped: boolean
+}
+
+/** One open vault: its own backend (worker thread + loopback server, or remote client). */
+interface SessionEntry {
+  session: VaultSession
+  backend: VaultBackend
+  /** Resolved vault path or normalized endpoint; opening the same one again reuses this entry. */
+  identity: string
+  /** "Lock this app" on a hosted vault: still open and serving, but unusable from this UI. */
+  locked: boolean
+  /** LAN server settings to restore when a locked hosted vault is unlocked again. */
+  lanBeforeLock: Pick<VaultServerInfo, 'port' | 'defaultAccess' | 'itemRules'> | null
+  pump: ChangePump | null
+  /** Activation order; the most recently active unlocked vault takes over when the active one goes. */
+  lastActiveAt: number
+  detachSessionLost: (() => void) | undefined
+}
+
+/**
+ * Every vault open in this process. Each vault gets its own backend, so data
+ * calls for different vaults never share a worker, a loopback server or a
+ * queue, and an engine crash only takes down the vault it belonged to.
+ * Exactly one unlocked vault (or none) is active: the one the UI shows and
+ * NovelAI captures import into.
+ */
 export class NaiVaultSessionService {
-  private activeSession: VaultSession | null = null
-  private uiLocked = false
-  /** LAN mode to restore when a locked hosted vault is unlocked again. */
-  private hostedLanBeforeLock = false
-  private backend: VaultBackend
+  private readonly entries = new Map<string, SessionEntry>()
+  private activeSessionId: string | null = null
+  private activationClock = 0
+  private readonly createRemoteBackend: RemoteBackendFactory
+  private readonly broadcast: SessionBroadcast
+  /** Lazily created native backend that only runs LAN scans; it never opens a vault. */
+  private scanner: VaultBackend | null = null
   /** Renderers that asked to hear about vault mutations. */
   private changeTargets = new Set<WebContents>()
-  private changePump: { sessionId: string; stopped: boolean } | null = null
   /**
-   * Tail of the session lifecycle queue. Create/open/close/connect all swap the
-   * one active vault on a single native worker, so overlapping calls (a double
-   * click, a recent-vault click racing the open dialog) must not interleave.
+   * Tail of the session lifecycle queue. Opens, closes, connects, locks and
+   * unlocks are serialized so overlapping calls (a double click, a recent-vault
+   * click racing the open dialog) cannot both register the same vault or race
+   * a close. Data calls never go through it, so a slow open of one vault does
+   * not stall reads from another.
    */
   private lifecycleTail: Promise<void> = Promise.resolve()
 
-  constructor(private readonly localBackend: VaultBackend) {
-    this.backend = localBackend
-    localBackend.onSessionLost?.((reason) => this.handleLocalSessionLost(reason))
+  constructor(
+    private readonly createLocalBackend: () => VaultBackend,
+    options: NaiVaultSessionServiceOptions = {}
+  ) {
+    this.createRemoteBackend = options.createRemoteBackend ?? createLiveRemoteBackend
+    this.broadcast =
+      options.broadcast ?? ((channel, payload) => this.sendToWatchers(channel, payload))
   }
 
   /**
-   * The local vault died without a lock (engine crash). Forget the session so
-   * getSession stops reporting it, and tell renderers to return to the splash
-   * instead of failing every later action with "session ended".
+   * A vault died without being closed (engine crash). Forget only that
+   * session, tell renderers so they leave it instead of failing every later
+   * action with "session ended", and hand the active slot to another vault.
    */
-  private handleLocalSessionLost(reason: string): void {
-    const session = this.activeSession
-    if (!session || this.backend !== this.localBackend) return
-    this.activeSession = null
-    if (this.changePump) this.changePump.stopped = true
-    const event: SessionLostEvent = { sessionId: session.id, reason }
-    for (const target of this.changeTargets) {
-      if (target.isDestroyed()) continue
-      target.send(naivaultIpcChannels.sessionLost, event)
-    }
+  private handleSessionLost(entry: SessionEntry, reason: string): void {
+    if (this.entries.get(entry.session.id) !== entry) return
+    this.forget(entry)
+    void this.releaseBackend(entry).catch(() => undefined)
+    const event: SessionLostEvent = { sessionId: entry.session.id, reason }
+    this.broadcast(naivaultIpcChannels.sessionLost, event)
+    this.emitOpenVaults()
   }
 
   /**
-   * Registers a renderer for `vaultChanged` pushes. The pump only runs while
-   * at least one target is subscribed, so idle apps hold no connections.
+   * Registers a renderer for `vaultChanged` pushes. Pumps only run while at
+   * least one target is subscribed, so idle apps hold no connections.
    */
   watchVaultChanges(target: WebContents): void {
     this.changeTargets.add(target)
     target.once('destroyed', () => {
       this.changeTargets.delete(target)
     })
-    this.ensureChangePump()
+    for (const entry of this.entries.values()) this.ensureChangePump(entry)
   }
 
   unwatchVaultChanges(target: WebContents): void {
     this.changeTargets.delete(target)
   }
 
-  private broadcastChange(sessionId: string): void {
-    const event: VaultChangedEvent = { sessionId }
+  private sendToWatchers(
+    channel: string,
+    payload: VaultChangedEvent | SessionLostEvent | OpenVaultsChangedEvent
+  ): void {
     for (const target of this.changeTargets) {
       if (target.isDestroyed()) continue
-      target.send(naivaultIpcChannels.vaultChanged, event)
+      target.send(channel, payload)
     }
   }
 
+  private broadcastChange(sessionId: string): void {
+    const event: VaultChangedEvent = { sessionId }
+    this.sendToWatchers(naivaultIpcChannels.vaultChanged, event)
+  }
+
   /**
-   * Keeps one long-poll loop alive against the active session's vault. Both
-   * directions flow through it: remote-client writes bump the hosted server's
-   * cursor (seen via the loopback reader), and host-local writes are reported
-   * to that same server by the native layer. Remote sessions poll their host
-   * directly.
+   * Keeps one long-poll loop per open, unlocked vault. Both directions flow
+   * through it: remote-client writes bump the hosted server's cursor (seen via
+   * the loopback reader), and host-local writes are reported to that same
+   * server by the native layer. Remote sessions poll their host directly.
+   * Each vault has its own server, so the loops never contend.
    */
-  private ensureChangePump(): void {
-    if (this.changePump || !this.activeSession) return
-    if (!this.changeTargets.size) return
-    const session = this.activeSession
-    const backend = this.backend
+  private ensureChangePump(entry: SessionEntry): void {
+    if (entry.pump || entry.locked || !this.changeTargets.size) return
+    const backend = entry.backend
     if (!backend.waitForChanges) return
-    const pump = { sessionId: session.id, stopped: false }
-    this.changePump = pump
+    const pump: ChangePump = { stopped: false }
+    entry.pump = pump
+    const sessionId = entry.session.id
+    const live = (): boolean =>
+      !pump.stopped && this.entries.get(sessionId) === entry && !entry.locked
     void (async () => {
       let cursor: number | undefined
-      while (!pump.stopped && this.activeSession?.id === session.id && this.backend === backend) {
+      let failures = 0
+      while (live()) {
         try {
           // First iteration establishes the baseline cursor without firing;
           // later iterations block server-side until something mutates.
           const update = await backend.waitForChanges?.(cursor)
-          if (!update || pump.stopped) break
+          if (!update || !live()) break
+          // After an outage (server restarted for LAN, host blipped) the new
+          // baseline cannot tell what was missed, so report a change.
+          const recovered = cursor === undefined && failures > 0
+          failures = 0
           cursor = update.cursor
-          if (update.changed && !pump.stopped) this.broadcastChange(session.id)
-        } catch {
-          // Server closed or session switched; stop quietly.
-          break
+          if (update.changed || recovered) this.broadcastChange(sessionId)
+        } catch (error) {
+          // The server restarts when LAN sharing toggles, and remote hosts
+          // blip; retry with backoff for as long as the session stays open.
+          // A server that refuses the feed outright will not start serving it.
+          // SAFETY: backends reject with NaiVault envelopes or Errors.
+          const { code } = normalizeNaiVaultError(error as NaiVaultSerializedError | Error)
+          if (PERMANENT_FEED_ERRORS.has(code)) break
+          failures += 1
+          cursor = undefined
+          await delay(Math.min(5_000, 250 * 2 ** Math.min(failures, 5)))
         }
       }
-      if (this.changePump === pump) this.changePump = null
+      if (entry.pump === pump) entry.pump = null
     })()
+  }
+
+  private stopChangePump(entry: SessionEntry): void {
+    if (entry.pump) entry.pump.stopped = true
+    entry.pump = null
   }
 
   private runLifecycle<T>(operation: () => Promise<T>): Promise<T> {
@@ -167,12 +284,19 @@ export class NaiVaultSessionService {
   }
 
   private async performCreateVault(request: CreateVaultRequest): Promise<VaultSession> {
-    await this.useLocalBackend()
-    const session = await this.backend.createVault(request)
-    this.activeSession = session
-    this.uiLocked = false
-    this.ensureChangePump()
-    return session
+    const identity = await localIdentity(requireVaultPath(request?.vaultPath))
+    // Creating over a vault that is open here would rewrite a live SQLite file.
+    if (this.findByIdentity(identity)) {
+      throw createNaiVaultError('invalid_vault', 'That vault is already open in NaiVault.')
+    }
+    const backend = this.createLocalBackend()
+    const session = await this.openWith(backend, () => backend.createVault(request))
+    return this.register(
+      { ...session, displayName: session.displayName ?? basename(session.vaultPath) },
+      backend,
+      identity,
+      request.activate !== false
+    )
   }
 
   openVault(request: OpenVaultRequest): Promise<VaultSession> {
@@ -180,66 +304,21 @@ export class NaiVaultSessionService {
   }
 
   private async performOpenVault(request: OpenVaultRequest): Promise<VaultSession> {
-    await this.useLocalBackend()
-    const session = await this.backend.openVault(request)
-    this.activeSession = session
-    this.uiLocked = false
-    this.ensureChangePump()
-    return session
-  }
-
-  closeVault(request: CloseVaultRequest = {}): Promise<CloseVaultResponse> {
-    return this.runLifecycle(() => this.performCloseVault(request))
-  }
-
-  private async performCloseVault(request: CloseVaultRequest): Promise<CloseVaultResponse> {
-    // Closing is the one request that may omit its session: "close whatever is open".
-    const session = this.requireActiveSession(request.sessionId ?? this.activeSession?.id)
-    await this.backend.closeVault(session)
-    this.backend = this.localBackend
-    this.activeSession = null
-    this.uiLocked = false
-    return { closed: true }
-  }
-
-  async migrateVaultSchema(
-    request: MigrateVaultSchemaRequest,
-    onProgress?: (event: MigrationProgressEvent) => void
-  ): Promise<MigrateVaultSchemaResponse> {
-    const session = this.requireActiveSession(request.sessionId)
-    const response = await this.backend.migrateVaultSchema(request, onProgress)
-    this.activeSession = {
-      ...session,
-      schemaVersion: response.schemaVersion,
-      backcompatTarget: response.backcompatTarget,
-      needsMigration: false
+    const identity = await localIdentity(requireVaultPath(request?.vaultPath))
+    const existing = this.findByIdentity(identity)
+    // One file, one SQLite handle: reopening an open vault returns its session.
+    if (existing) {
+      if (existing.locked) return this.performUnlock(existing, request.password)
+      return this.reuse(existing, request.activate !== false)
     }
-    return response
-  }
-
-  async getVaultCompression(request: GetVaultCompressionRequest): Promise<VaultCompressionConfig> {
-    this.requireActiveSession(request.sessionId)
-    return this.backend.getVaultCompression(request)
-  }
-
-  async compressVault(
-    request: CompressVaultRequest,
-    onProgress?: (event: CompressionProgressEvent) => void
-  ): Promise<CompressVaultResponse> {
-    this.requireActiveSession(request.sessionId)
-    return this.backend.compressVault(request, onProgress)
-  }
-
-  async rebuildTags(
-    request: RebuildTagsRequest,
-    onProgress?: (event: TagRebuildProgressEvent) => void
-  ): Promise<RebuildTagsResponse> {
-    this.requireActiveSession(request.sessionId)
-    return this.backend.rebuildTags(request, onProgress)
-  }
-
-  getSession(): VaultSession | null {
-    return this.uiLocked ? null : this.activeSession
+    const backend = this.createLocalBackend()
+    const session = await this.openWith(backend, () => backend.openVault(request))
+    return this.register(
+      { ...session, displayName: session.displayName ?? basename(session.vaultPath) },
+      backend,
+      identity,
+      request.activate !== false
+    )
   }
 
   connectRemoteVault(request: ConnectRemoteVaultRequest): Promise<VaultSession> {
@@ -249,80 +328,295 @@ export class NaiVaultSessionService {
   private async performConnectRemoteVault(
     request: ConnectRemoteVaultRequest
   ): Promise<VaultSession> {
-    if (this.activeSession) await this.backend.closeVault(this.activeSession)
-    const endpoint = normalizeRemoteEndpoint(request.host)
-    const remote = new RemoteVaultBackend(endpoint)
-    const session = await remote.connect(request.password)
-    this.backend = remote
-    this.activeSession = session
-    this.uiLocked = false
-    this.ensureChangePump()
-    return session
+    const endpoint = normalizeRemoteEndpoint(request?.host)
+    const identity = `remote:${endpoint}`
+    const existing = this.findByIdentity(identity)
+    if (existing) return this.reuse(existing, request.activate !== false)
+    // A failed connect leaves every open vault exactly as it was.
+    const remote = this.createRemoteBackend(endpoint)
+    const session = await this.openWith(remote, () => remote.connect(request.password))
+    return this.register(
+      {
+        ...session,
+        displayName:
+          session.displayName ?? parseLabel(request.displayName) ?? new URL(endpoint).host,
+        remoteComputerName: session.remoteComputerName ?? parseLabel(request.computerName)
+      },
+      remote,
+      identity,
+      request.activate !== false
+    )
   }
 
-  async getVaultServer(): Promise<VaultServerInfo> {
-    if (!this.backend.getVaultServer) return stoppedServerInfo()
-    return this.backend.getVaultServer()
+  /** Checks a remote vault's password without opening a session or touching open ones. */
+  async verifyRemoteVault(request: VerifyRemoteVaultRequest): Promise<VerifyRemoteVaultResponse> {
+    const endpoint = normalizeRemoteEndpoint(request?.host)
+    return this.createRemoteBackend(endpoint, VERIFY_TRANSPORT).verify(request.password)
+  }
+
+  closeVault(request: CloseVaultRequest = {}): Promise<CloseVaultResponse> {
+    return this.runLifecycle(() => this.performCloseVault(request))
+  }
+
+  private async performCloseVault(request: CloseVaultRequest): Promise<CloseVaultResponse> {
+    // Closing may omit its session: "close the vault I am looking at". Locked
+    // hosted vaults can be closed by id, which also stops their LAN server.
+    const sessionId = request?.sessionId ?? this.activeSessionId ?? undefined
+    const entry = sessionId === undefined ? undefined : this.entries.get(sessionId)
+    if (!entry) throw createNaiVaultError('closed_session')
+    await this.closeEntry(entry)
+    return { closed: true }
+  }
+
+  /** Closes every open vault, including locked hosted ones. Used on quit. */
+  closeAllVaults(): Promise<CloseVaultResponse> {
+    return this.runLifecycle(async () => {
+      const entries = [...this.entries.values()]
+      const results = await Promise.allSettled(entries.map((entry) => this.closeEntry(entry)))
+      const failure = results.find((result) => result.status === 'rejected')
+      if (failure) throw failure.reason
+      return { closed: true as const }
+    })
+  }
+
+  private async closeEntry(entry: SessionEntry): Promise<void> {
+    // Unregister first so calls racing the close are rejected here instead of
+    // reaching a backend that is halfway shut.
+    if (this.entries.get(entry.session.id) === entry) {
+      this.forget(entry)
+      this.emitOpenVaults()
+    }
+    await this.releaseBackend(entry)
+  }
+
+  /** The active vault, or null when no unlocked vault is open. */
+  getSession(): VaultSession | null {
+    const entry = this.activeSessionId ? this.entries.get(this.activeSessionId) : undefined
+    return entry ? { ...entry.session } : null
+  }
+
+  /** Any open, unlocked vault by id, active or not. */
+  getOpenSession(sessionId: string | undefined): VaultSession | null {
+    const entry = sessionId === undefined ? undefined : this.entries.get(sessionId)
+    return entry && !entry.locked ? { ...entry.session } : null
+  }
+
+  /** Like getOpenSession, but rejects with `closed_session` for unknown or locked vaults. */
+  requireOpenSession(sessionId: string | undefined): VaultSession {
+    return { ...this.requireSession(sessionId).session }
+  }
+
+  listOpenVaults(): OpenVaultsState {
+    return {
+      sessions: [...this.entries.values()].map((entry) =>
+        entry.locked ? { ...entry.session, locked: true } : { ...entry.session }
+      ),
+      activeSessionId: this.activeSessionId
+    }
+  }
+
+  async setActiveVault(request: SetActiveVaultRequest): Promise<OpenVaultsState> {
+    const entry = this.requireSession(request?.sessionId)
+    if (this.activeSessionId !== entry.session.id) {
+      this.activate(entry)
+      this.emitOpenVaults()
+    } else {
+      entry.lastActiveAt = ++this.activationClock
+    }
+    return this.listOpenVaults()
+  }
+
+  async migrateVaultSchema(
+    request: MigrateVaultSchemaRequest,
+    onProgress?: (event: MigrationProgressEvent) => void
+  ): Promise<MigrateVaultSchemaResponse> {
+    const entry = this.requireSession(request?.sessionId)
+    const response = await entry.backend.migrateVaultSchema(request, onProgress)
+    entry.session = {
+      ...entry.session,
+      schemaVersion: response.schemaVersion,
+      backcompatTarget: response.backcompatTarget,
+      needsMigration: false
+    }
+    if (this.entries.get(entry.session.id) === entry) this.emitOpenVaults()
+    return response
+  }
+
+  async getVaultCompression(request: GetVaultCompressionRequest): Promise<VaultCompressionConfig> {
+    return this.requireSession(request?.sessionId).backend.getVaultCompression(request)
+  }
+
+  async compressVault(
+    request: CompressVaultRequest,
+    onProgress?: (event: CompressionProgressEvent) => void
+  ): Promise<CompressVaultResponse> {
+    return this.requireSession(request?.sessionId).backend.compressVault(request, onProgress)
+  }
+
+  async rebuildTags(
+    request: RebuildTagsRequest,
+    onProgress?: (event: TagRebuildProgressEvent) => void
+  ): Promise<RebuildTagsResponse> {
+    return this.requireSession(request?.sessionId).backend.rebuildTags(request, onProgress)
+  }
+
+  /**
+   * Server status for one vault; defaults to the active one. With no active
+   * vault and exactly one locked hosted vault, reports that one, which is how
+   * the splash knows to offer "Unlock Hosted Vault".
+   */
+  async getVaultServer(request?: GetVaultServerRequest): Promise<VaultServerInfo> {
+    const entry = this.serverEntry(request?.sessionId)
+    if (!entry?.backend.getVaultServer) return stoppedServerInfo()
+    return entry.backend.getVaultServer()
+  }
+
+  private serverEntry(sessionId: string | undefined): SessionEntry | undefined {
+    if (sessionId !== undefined) return this.entries.get(sessionId)
+    if (this.activeSessionId) return this.entries.get(this.activeSessionId)
+    const locked = [...this.entries.values()].filter((entry) => entry.locked)
+    return locked.length === 1 ? locked[0] : undefined
   }
 
   async startVaultServer(request: StartVaultServerRequest): Promise<VaultServerInfo> {
-    this.requireActiveSession(request.sessionId)
-    if (!this.backend.startVaultServer) throw createNaiVaultError('not_implemented')
-    const info = await this.backend.startVaultServer(request)
-    this.ensureChangePump()
+    const entry = this.requireSession(request?.sessionId)
+    const backend = entry.backend
+    if (!backend.startVaultServer) throw createNaiVaultError('not_implemented')
+    // Each hosted vault needs its own port. When the preferred one already
+    // belongs to another open vault, let the OS pick instead of failing.
+    const preferredPort =
+      request.preferredPort !== undefined &&
+      (await this.portUsedByOtherVault(entry, request.preferredPort))
+        ? undefined
+        : request.preferredPort
+    const info = await backend.startVaultServer({ ...request, preferredPort })
+    // Restarting the server drops the pump's long poll; it reconnects itself.
+    this.ensureChangePump(entry)
     return info
   }
 
+  private async portUsedByOtherVault(entry: SessionEntry, port: number): Promise<boolean> {
+    const others = [...this.entries.values()].filter(
+      (other) => other !== entry && other.backend.getVaultServer
+    )
+    const infos = await Promise.all(
+      others.map((other) => other.backend.getVaultServer?.().catch(() => null))
+    )
+    return infos.some((info) => info?.state === 'running' && info.port === port)
+  }
+
   async stopVaultServer(request: StopVaultServerRequest): Promise<VaultServerInfo> {
-    this.requireActiveSession(request.sessionId)
-    if (!this.backend.stopVaultServer) throw createNaiVaultError('not_implemented')
-    return this.backend.stopVaultServer()
+    const entry = this.requireSession(request?.sessionId)
+    if (!entry.backend.stopVaultServer) throw createNaiVaultError('not_implemented')
+    const info = await entry.backend.stopVaultServer()
+    this.ensureChangePump(entry)
+    return info
   }
 
   async updateVaultServerAccess(request: UpdateVaultServerAccessRequest): Promise<VaultServerInfo> {
-    this.requireActiveSession(request.sessionId)
-    if (!this.backend.updateVaultServerAccess) throw createNaiVaultError('not_implemented')
-    return this.backend.updateVaultServerAccess(request)
+    const entry = this.requireSession(request?.sessionId)
+    if (!entry.backend.updateVaultServerAccess) throw createNaiVaultError('not_implemented')
+    return entry.backend.updateVaultServerAccess(request)
   }
 
-  async lockVaultServer(request: LockVaultServerRequest): Promise<void> {
-    this.requireActiveSession(request.sessionId)
-    const server = await this.getVaultServer()
-    if (server.state !== 'running') throw createNaiVaultError('closed_session')
-    // Locking must cut other devices off: drop the LAN listener (and with it
-    // the discovery announcement) while keeping the loopback reader this app
-    // itself uses. Unlocking restores the previous LAN mode.
-    this.hostedLanBeforeLock = server.lanEnabled
-    if (this.backend.stopVaultServer) await this.backend.stopVaultServer()
-    this.uiLocked = true
+  /**
+   * "Lock this app" for one hosted vault. The vault stays open, but this UI
+   * cannot use it until it is unlocked with its password; other open vaults
+   * are unaffected and one of them becomes active.
+   */
+  lockVaultServer(request: LockVaultServerRequest): Promise<void> {
+    return this.runLifecycle(async () => {
+      const entry = this.requireSession(request?.sessionId)
+      const server = entry.backend.getVaultServer
+        ? await entry.backend.getVaultServer()
+        : stoppedServerInfo()
+      if (server.state !== 'running') throw createNaiVaultError('closed_session')
+      // Locking must cut other devices off: drop the LAN listener (and with it
+      // the discovery announcement) while keeping the loopback reader this app
+      // itself uses. Unlocking restores the previous LAN mode.
+      entry.lanBeforeLock = server.lanEnabled
+        ? { port: server.port, defaultAccess: server.defaultAccess, itemRules: server.itemRules }
+        : null
+      if (entry.backend.stopVaultServer) await entry.backend.stopVaultServer()
+      if (this.entries.get(entry.session.id) !== entry) return
+      entry.locked = true
+      this.stopChangePump(entry)
+      if (this.activeSessionId === entry.session.id) this.activateNext()
+      this.emitOpenVaults()
+    })
   }
 
-  async unlockVaultServer(request: UnlockVaultServerRequest): Promise<VaultSession> {
-    if (!this.activeSession || !this.uiLocked) throw createNaiVaultError('closed_session')
-    const valid = this.backend.validateHostedVaultPassword
-      ? await this.backend.validateHostedVaultPassword(request.password)
+  /**
+   * Unlocks a locked hosted vault and makes it active. Without a session id
+   * it unlocks the only locked vault; with several locked, the id is required.
+   */
+  unlockVaultServer(request: UnlockVaultServerRequest): Promise<VaultSession> {
+    return this.runLifecycle(async () => {
+      const sessionId = request?.sessionId
+      const named = sessionId === undefined ? undefined : this.entries.get(sessionId)
+      // Another window may have unlocked it already; there is nothing to check.
+      if (named && !named.locked) return this.reuse(named, true)
+      const locked = [...this.entries.values()].filter((entry) => entry.locked)
+      const entry =
+        sessionId !== undefined
+          ? locked.find((candidate) => candidate.session.id === sessionId)
+          : locked.length === 1
+            ? locked[0]
+            : undefined
+      if (!entry) {
+        throw createNaiVaultError(
+          'closed_session',
+          locked.length > 1 && sessionId === undefined
+            ? 'Several hosted vaults are locked; name the one to unlock.'
+            : undefined
+        )
+      }
+      return this.performUnlock(entry, request?.password)
+    })
+  }
+
+  private async performUnlock(
+    entry: SessionEntry,
+    password: string | undefined
+  ): Promise<VaultSession> {
+    const valid = entry.backend.validateHostedVaultPassword
+      ? await entry.backend.validateHostedVaultPassword(password)
       : false
     if (!valid) throw createNaiVaultError('wrong_password')
-    const restoreLan = this.hostedLanBeforeLock
-    this.hostedLanBeforeLock = false
-    this.uiLocked = false
-    // The loopback server survives locks; restart the pump in case it died.
-    this.ensureChangePump()
-    if (restoreLan && this.backend.startVaultServer) {
+    if (this.entries.get(entry.session.id) !== entry) throw createNaiVaultError('closed_session')
+    const restoreLan = entry.lanBeforeLock
+    entry.lanBeforeLock = null
+    entry.locked = false
+    this.activate(entry)
+    // The loopback server survives locks; restart the pump for this vault.
+    this.ensureChangePump(entry)
+    if (restoreLan && entry.backend.startVaultServer) {
       try {
-        await this.backend.startVaultServer({ sessionId: this.activeSession.id })
+        await entry.backend.startVaultServer({
+          sessionId: entry.session.id,
+          preferredPort: restoreLan.port,
+          defaultAccess: restoreLan.defaultAccess,
+          itemRules: restoreLan.itemRules
+        })
+        this.ensureChangePump(entry)
       } catch {
         // The vault stays unlocked locally even if re-sharing fails; LAN
         // access can be re-enabled from settings.
       }
     }
-    return this.activeSession
+    this.emitOpenVaults()
+    return { ...entry.session }
   }
 
-  /** LAN discovery needs no active session; it only listens for mDNS announcements. */
+  /**
+   * LAN discovery needs no open vault; it only listens for mDNS announcements.
+   * It runs on a dedicated backend so it works whatever kind of vault (local,
+   * remote, locked or none) is open.
+   */
   async scanRemoteVaults(request?: ScanRemoteVaultsRequest): Promise<DiscoveredRemoteVault[]> {
-    if (!this.backend.scanRemoteVaults) throw createNaiVaultError('not_implemented')
-    const vaults = await this.backend.scanRemoteVaults(request ?? {})
+    this.scanner ??= this.createLocalBackend()
+    if (!this.scanner.scanRemoteVaults) throw createNaiVaultError('not_implemented')
+    const vaults = await this.scanner.scanRemoteVaults(request ?? {})
     // Hosts announce VM-bridge and VPN addresses too; put the one this device can
     // actually reach first, since clients connect to addresses[0].
     return Promise.all(
@@ -334,67 +628,56 @@ export class NaiVaultSessionService {
   }
 
   async loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage> {
-    this.requireActiveSession(request.sessionId)
-    return this.backend.loadThumbnailPage(request)
+    return this.requireSession(request?.sessionId).backend.loadThumbnailPage(request)
   }
 
   async loadCaptions(sessionId: string): Promise<Caption[]> {
-    this.requireActiveSession(sessionId)
-    return this.backend.loadCaptions(sessionId)
+    return this.requireSession(sessionId).backend.loadCaptions(sessionId)
   }
 
   async loadTagSummaries(sessionId: string): Promise<TagSummary[]> {
-    this.requireActiveSession(sessionId)
-    return this.backend.loadTagSummaries(sessionId)
+    return this.requireSession(sessionId).backend.loadTagSummaries(sessionId)
   }
 
   async loadCategories(sessionId: string): Promise<Category[]> {
-    this.requireActiveSession(sessionId)
-    return this.backend.loadCategories(sessionId)
+    return this.requireSession(sessionId).backend.loadCategories(sessionId)
   }
 
   async loadFullImage(request: FullImageRequest): Promise<FullImage> {
-    this.requireActiveSession(request.sessionId)
-    return this.backend.loadFullImage(request)
+    return this.requireSession(request?.sessionId).backend.loadFullImage(request)
   }
 
   async loadImageMetadata(request: ImageMetadataRequest): Promise<NovelAIMetadata | null> {
-    this.requireActiveSession(request.sessionId)
-    return this.backend.loadImageMetadata(request)
+    return this.requireSession(request?.sessionId).backend.loadImageMetadata(request)
   }
 
   async insertImage(request: InsertImageRequest): Promise<InsertImageResponse> {
-    this.requireActiveSession(request.sessionId)
-    return this.backend.insertImage(request)
+    return this.requireSession(request?.sessionId).backend.insertImage(request)
   }
 
   async deleteImage(request: DeleteImageRequest): Promise<DeleteImageResponse> {
-    this.requireActiveSession(request.sessionId)
-    return this.backend.deleteImage(request)
+    return this.requireSession(request?.sessionId).backend.deleteImage(request)
   }
 
   async addCategory(request: AddCategoryRequest): Promise<AddCategoryResponse> {
-    this.requireActiveSession(request.sessionId)
-    return this.backend.addCategory(request)
+    return this.requireSession(request?.sessionId).backend.addCategory(request)
   }
 
   async deleteCategory(request: DeleteCategoryRequest): Promise<DeleteCategoryResponse> {
-    this.requireActiveSession(request.sessionId)
-    return this.backend.deleteCategory(request)
+    return this.requireSession(request?.sessionId).backend.deleteCategory(request)
   }
 
   async assignCategory(request: AssignCategoryRequest): Promise<AssignCategoryResponse> {
-    this.requireActiveSession(request.sessionId)
-    return this.backend.assignCategory(request)
+    return this.requireSession(request?.sessionId).backend.assignCategory(request)
   }
 
   async previewImport(request: ImportPreviewRequest): Promise<ImportPreview> {
-    if (request.sessionId) this.requireActiveSession(request.sessionId)
+    if (request.sessionId) this.requireSession(request.sessionId)
     return previewImportFile(request.filePath)
   }
 
   async importImageFile(request: ImportImageFileRequest): Promise<ImportImageFileResponse> {
-    this.requireActiveSession(request.sessionId)
+    this.requireSession(request?.sessionId)
     const insert = await readImportImageForInsert(request.filePath)
     const response = await this.insertImage({
       sessionId: request.sessionId,
@@ -411,21 +694,131 @@ export class NaiVaultSessionService {
   }
 
   /**
-   * Session-scoped requests must name the active session exactly. A missing or
-   * stale id is rejected rather than applied to whatever vault is open now.
+   * Session-scoped requests must name an open, unlocked vault exactly. A
+   * missing or stale id is rejected rather than applied to some other vault.
    */
-  private requireActiveSession(sessionId: string | undefined): VaultSession {
-    if (!this.activeSession || sessionId !== this.activeSession.id)
-      throw createNaiVaultError('closed_session')
-    return this.activeSession
+  private requireSession(sessionId: string | undefined): SessionEntry {
+    const entry = sessionId === undefined ? undefined : this.entries.get(sessionId)
+    if (!entry || entry.locked) throw createNaiVaultError('closed_session')
+    return entry
   }
 
-  private async useLocalBackend(): Promise<void> {
-    if (this.backend === this.localBackend) return
-    if (this.activeSession) await this.backend.closeVault(this.activeSession)
-    this.backend = this.localBackend
-    this.activeSession = null
+  private findByIdentity(identity: string): SessionEntry | undefined {
+    for (const entry of this.entries.values()) if (entry.identity === identity) return entry
+    return undefined
   }
+
+  /** Runs an open/create/connect on a fresh backend, releasing it if that fails. */
+  private async openWith(
+    backend: VaultBackend,
+    open: () => Promise<VaultSession>
+  ): Promise<VaultSession> {
+    try {
+      return await open()
+    } catch (error) {
+      await disposeBackend(backend).catch(() => undefined)
+      throw error
+    }
+  }
+
+  private register(
+    session: VaultSession,
+    backend: VaultBackend,
+    identity: string,
+    activate: boolean
+  ): VaultSession {
+    const entry: SessionEntry = {
+      session,
+      backend,
+      identity,
+      locked: false,
+      lanBeforeLock: null,
+      pump: null,
+      lastActiveAt: 0,
+      detachSessionLost: undefined
+    }
+    entry.detachSessionLost = backend.onSessionLost?.((reason) =>
+      this.handleSessionLost(entry, reason)
+    )
+    this.entries.set(session.id, entry)
+    // The active slot is only ever empty when nothing unlocked is open.
+    if (activate || !this.activeSessionId) this.activate(entry)
+    this.ensureChangePump(entry)
+    this.emitOpenVaults()
+    return { ...session }
+  }
+
+  private reuse(entry: SessionEntry, activate: boolean): VaultSession {
+    if (activate && this.activeSessionId !== entry.session.id) {
+      this.activate(entry)
+      this.emitOpenVaults()
+    }
+    return { ...entry.session }
+  }
+
+  private activate(entry: SessionEntry): void {
+    this.activeSessionId = entry.session.id
+    entry.lastActiveAt = ++this.activationClock
+  }
+
+  /** Hands the active slot to the most recently active unlocked vault, or empties it. */
+  private activateNext(): void {
+    let next: SessionEntry | undefined
+    for (const entry of this.entries.values()) {
+      if (entry.locked) continue
+      if (!next || entry.lastActiveAt > next.lastActiveAt) next = entry
+    }
+    if (next) this.activate(next)
+    else this.activeSessionId = null
+  }
+
+  /** Drops a vault from the registry; the caller releases its backend. */
+  private forget(entry: SessionEntry): void {
+    this.entries.delete(entry.session.id)
+    this.stopChangePump(entry)
+    entry.detachSessionLost?.()
+    entry.detachSessionLost = undefined
+    if (this.activeSessionId === entry.session.id) this.activateNext()
+  }
+
+  private async releaseBackend(entry: SessionEntry): Promise<void> {
+    try {
+      await entry.backend.closeVault(entry.session)
+    } finally {
+      await disposeBackend(entry.backend).catch(() => undefined)
+    }
+  }
+
+  private emitOpenVaults(): void {
+    this.broadcast(naivaultIpcChannels.openVaultsChanged, this.listOpenVaults())
+  }
+}
+
+async function disposeBackend(backend: VaultBackend): Promise<void> {
+  await backend.dispose?.()
+}
+
+function requireVaultPath(vaultPath: string | undefined): string {
+  // IPC payloads are untrusted; a missing path must not resolve to the cwd.
+  if (!isString(vaultPath) || !vaultPath.trim()) throw createNaiVaultError('missing_file')
+  return vaultPath
+}
+
+/**
+ * The key two opens of the same vault file share: its real absolute path, so
+ * `./a.naivl`, a symlink and the absolute path all dedupe. A file that does
+ * not exist yet (create) resolves through its parent directory.
+ */
+async function localIdentity(vaultPath: string): Promise<string> {
+  const absolute = resolve(vaultPath)
+  const real = await realpath(absolute).catch(async () =>
+    join(await realpath(dirname(absolute)).catch(() => dirname(absolute)), basename(absolute))
+  )
+  return `local:${real}`
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolveDelay) => setTimeout(resolveDelay, ms))
 }
 
 function stoppedServerInfo(): VaultServerInfo {

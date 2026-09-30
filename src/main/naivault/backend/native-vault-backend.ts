@@ -400,6 +400,21 @@ export class NativeVaultBackend implements VaultBackend {
     await this.closeCurrent()
   }
 
+  /**
+   * Closes the vault and stops the worker thread. The exit is not reported as
+   * a lost session: the vault was already closed on purpose.
+   */
+  async dispose(): Promise<void> {
+    this.sessionLostListeners.clear()
+    try {
+      await this.closeVault()
+    } finally {
+      const worker = this.nativeWorker
+      this.nativeWorker = null
+      await worker?.terminate()
+    }
+  }
+
   async getVaultCompression(): Promise<VaultCompressionConfig> {
     try {
       await this.waitForMaintenance()

@@ -85,6 +85,12 @@ export interface VaultBackend {
   waitForChanges?(since?: number, timeoutMs?: number): Promise<{ changed: boolean; cursor: number }>
   /** Notifies when an open vault dies underneath the session (native worker crash). */
   onSessionLost?(listener: (reason: string) => void): () => void
+  /**
+   * Releases everything the backend owns (worker thread, loopback server) once
+   * its session is gone for good. The session service creates one backend per
+   * open vault and disposes it on close; a disposed backend is never reused.
+   */
+  dispose?(): Promise<void>
 }
 
 export interface NativeMigrationBatch {

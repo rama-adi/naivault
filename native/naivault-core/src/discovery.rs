@@ -212,7 +212,8 @@ fn respond_loop(
     }
 }
 
-fn computer_name() -> String {
+/// The host name announced over mDNS and reported by `/v1/info`.
+pub(crate) fn computer_name() -> String {
     match hostname::get() {
         Ok(name) => {
             let name = name.to_string_lossy().trim().to_string();

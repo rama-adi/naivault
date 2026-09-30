@@ -4,10 +4,14 @@ import { mkdir, rm } from 'node:fs/promises'
 import { basename, extname, join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import yauzl from 'yauzl'
-import { normalizeNaiVaultError, type NaiVaultSerializedError } from '../../../shared/errors'
+import {
+  createNaiVaultError,
+  normalizeNaiVaultError,
+  type NaiVaultSerializedError
+} from '../../../shared/errors'
 import type { NovelAiDownload, NovelAiDownloadKind } from '../../../shared/types'
 import { isNovelAiDownloadUrl } from './navigation-policy'
-import type { NovelAiImporter } from './vault-importer'
+import type { ImportTarget, NovelAiImporter } from './vault-importer'
 
 /** Guards against hostile or corrupt archives. NovelAI bulk exports are PNGs only. */
 export const ARCHIVE_LIMITS = {
@@ -39,13 +43,19 @@ export interface NovelAiDownloadManagerOptions {
   importer: NovelAiImporter
   /** Called with a fresh snapshot whenever a download changes. */
   emit: (download: NovelAiDownload) => void
+  /**
+   * The vault a download should land in, read when the download starts (the
+   * active vault). Switching vaults mid-download does not redirect it.
+   */
+  resolveTarget: () => ImportTarget | null
 }
 
 /**
  * Captures what the embedded NovelAI page downloads: saves it to a private temp folder
- * (no Save dialog), imports PNGs into the open vault, expands bulk ZIP exports, and
- * always removes the temp files. Imports run one at a time so a large ZIP cannot
- * starve the vault worker. Downloads it does not recognise are left to Chromium.
+ * (no Save dialog), imports PNGs into the vault that was active when the download
+ * started, expands bulk ZIP exports, and always removes the temp files. Imports run
+ * one at a time so a large ZIP cannot starve the vault worker. Downloads it does not
+ * recognise are left to Chromium.
  */
 export class NovelAiDownloadManager {
   private readonly downloads = new Map<string, NovelAiDownload>()
@@ -74,6 +84,7 @@ export class NovelAiDownloadManager {
     if (!kind || !isNovelAiDownloadUrl(item.getURL())) return false
 
     const id = randomUUID()
+    const target = this.options.resolveTarget()
     const folder = join(this.options.tempRoot, id)
     const savePath = join(folder, fileName)
     // setSavePath must run synchronously inside will-download to suppress the dialog;
@@ -92,7 +103,9 @@ export class NovelAiDownloadManager {
       imported: 0,
       duplicates: 0,
       failed: 0,
-      imageIds: []
+      imageIds: [],
+      sessionId: target?.sessionId,
+      vaultName: target?.vaultName
     }
     this.downloads.set(id, download)
     this.publish(download)
@@ -113,7 +126,7 @@ export class NovelAiDownloadManager {
       }
       download.state = 'importing'
       this.publish(download)
-      this.enqueue(() => this.ingest(download, savePath, folder))
+      this.enqueue(() => this.ingest(download, target, savePath, folder))
     })
     return true
   }
@@ -122,13 +135,24 @@ export class NovelAiDownloadManager {
     this.importQueue = this.importQueue.then(task, task)
   }
 
-  private async ingest(download: NovelAiDownload, savePath: string, folder: string): Promise<void> {
+  private async ingest(
+    download: NovelAiDownload,
+    startTarget: ImportTarget | null,
+    savePath: string,
+    folder: string
+  ): Promise<void> {
     try {
+      // With no vault open at the start, the one open once the file has
+      // arrived receives it.
+      const target = startTarget ?? this.options.resolveTarget()
+      if (!target) throw createNaiVaultError('closed_session', 'No vault is open to receive it.')
+      download.sessionId = target.sessionId
+      download.vaultName = target.vaultName
       if (download.kind === 'image') {
         download.found = 1
-        await this.importOne(download, savePath)
+        await this.importOne(download, target, savePath)
       } else {
-        await this.ingestArchive(download, savePath, join(folder, 'extracted'))
+        await this.ingestArchive(download, target, savePath, join(folder, 'extracted'))
       }
       download.state = settledState(download)
     } catch (error) {
@@ -141,9 +165,13 @@ export class NovelAiDownloadManager {
     }
   }
 
-  private async importOne(download: NovelAiDownload, filePath: string): Promise<void> {
+  private async importOne(
+    download: NovelAiDownload,
+    target: ImportTarget,
+    filePath: string
+  ): Promise<void> {
     try {
-      const result = await this.options.importer(filePath)
+      const result = await this.options.importer(filePath, target)
       if (result.status === 'duplicate') download.duplicates += 1
       else {
         download.imported += 1
@@ -158,6 +186,7 @@ export class NovelAiDownloadManager {
 
   private async ingestArchive(
     download: NovelAiDownload,
+    importTarget: ImportTarget,
     archivePath: string,
     extractTo: string
   ): Promise<void> {
@@ -183,10 +212,10 @@ export class NovelAiDownloadManager {
         }
         download.found += 1
         // Entry names are never used as paths (no zip-slip); only the index is.
-        const target = join(extractTo, `${index}.png`)
-        await pipeline(await openEntryStream(zip, entry), createWriteStream(target))
-        await this.importOne(download, target)
-        await rm(target, { force: true })
+        const entryPath = join(extractTo, `${index}.png`)
+        await pipeline(await openEntryStream(zip, entry), createWriteStream(entryPath))
+        await this.importOne(download, importTarget, entryPath)
+        await rm(entryPath, { force: true })
         this.publish(download)
       }
     } finally {

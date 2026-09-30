@@ -33,7 +33,10 @@ export class FaultInjectingWorkerClient extends NativeStoreWorkerClient {
       `worker.${operation}`,
       undefined,
       () => super.call(operation, ...args),
-      workerError
+      workerError,
+      // Each vault gets a fresh client whose thread may not have started yet;
+      // start it so the crash really kills the thread this call is posted to.
+      () => void this.getWorker().terminate()
     )
   }
 }

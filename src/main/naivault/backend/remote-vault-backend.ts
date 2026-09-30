@@ -28,9 +28,11 @@ import type {
   ThumbnailPage,
   ThumbnailPageRequest,
   VaultCompressionConfig,
-  VaultSession
+  VaultSession,
+  VerifyRemoteVaultResponse
 } from '../../../shared/types'
 import type { VaultBackend } from './types'
+import { parseLabel } from '../untrusted'
 
 interface RemoteCaption {
   id: string
@@ -74,7 +76,27 @@ interface RemoteResponse {
   status: number
 }
 
-interface RemoteVaultTransportOptions {
+/** `GET /v1/info` as older and newer servers send it; every field is optional on the wire. */
+interface RemoteInfoPayload {
+  protocolVersion?: number
+  authRequired?: boolean
+  mode?: string
+  filteredSummaries?: boolean
+  /** Added with multi-vault support; absent on older headless servers. */
+  fileName?: string
+  computerName?: string
+}
+
+interface RemoteVaultInfo {
+  protocolVersion: number | undefined
+  authRequired: boolean
+  mode: 'read' | 'write'
+  filteredSummaries: boolean
+  fileName?: string
+  computerName?: string
+}
+
+export interface RemoteVaultTransportOptions {
   /** Deadline for ordinary requests. Long polls get their requested timeout plus this margin. */
   requestTimeoutMs?: number
   /** Total attempts for idempotent reads, including the first request. */
@@ -111,19 +133,49 @@ export class RemoteVaultBackend implements VaultBackend {
   ) {}
 
   async connect(password?: string): Promise<VaultSession> {
+    const { info } = await this.handshake(password)
+    return {
+      id: randomUUID(),
+      vaultPath: this.endpoint,
+      lockMode: info.authRequired ? 'password' : 'open',
+      openedAt: new Date().toISOString(),
+      source: 'remote',
+      remoteHost: this.endpoint,
+      remoteAccess: info.mode,
+      displayName: info.fileName,
+      remoteComputerName: info.computerName
+    }
+  }
+
+  /**
+   * Checks the password the same way `connect` does, then drops the token so
+   * nothing stays signed in. Callers use a throwaway instance per check.
+   */
+  async verify(password?: string): Promise<VerifyRemoteVaultResponse> {
+    try {
+      const { info } = await this.handshake(password)
+      return {
+        endpoint: this.endpoint,
+        authRequired: info.authRequired,
+        mode: info.mode,
+        fileName: info.fileName,
+        computerName: info.computerName
+      }
+    } finally {
+      await this.closeVault()
+    }
+  }
+
+  /** `GET /v1/info` then `POST /v1/auth`; keeps the bearer token for later requests. */
+  private async handshake(password?: string): Promise<{ info: RemoteVaultInfo }> {
     this.abortActiveRequests()
     const generation = ++this.connectionGeneration
     this.token = null
     this.supportsFilteredSummaries = false
-    const info = await this.requestJson<{
-      protocolVersion: number
-      authRequired: boolean
-      mode?: string
-      filteredSummaries?: boolean
-    }>('/v1/info', false)
+    const info = parseRemoteInfo(await this.requestJson<RemoteInfoPayload>('/v1/info', false))
     if (generation !== this.connectionGeneration) throw createNaiVaultError('closed_session')
     if (info.protocolVersion !== 1) throw createNaiVaultError('invalid_vault', 'Protocol mismatch')
-    this.supportsFilteredSummaries = info.filteredSummaries === true
+    this.supportsFilteredSummaries = info.filteredSummaries
     const authBody = JSON.stringify({ password })
     const auth = await this.requestJson<{ token: string }>('/v1/auth', false, {
       method: 'POST',
@@ -137,15 +189,7 @@ export class RemoteVaultBackend implements VaultBackend {
     })
     if (generation !== this.connectionGeneration) throw createNaiVaultError('closed_session')
     this.token = auth.token
-    return {
-      id: randomUUID(),
-      vaultPath: this.endpoint,
-      lockMode: info.authRequired ? 'password' : 'open',
-      openedAt: new Date().toISOString(),
-      source: 'remote',
-      remoteHost: this.endpoint,
-      remoteAccess: info.mode === 'write' ? 'write' : 'read'
-    }
+    return { info }
   }
 
   async createVault(): Promise<VaultSession> {
@@ -541,6 +585,17 @@ async function retryDelay(baseMs: number, attempt: number, headers?: Headers): P
     ? Math.min(Math.max(0, retryAfterMs), 5_000)
     : Math.max(0, baseMs) * 2 ** (attempt - 1)
   if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs))
+}
+
+function parseRemoteInfo(payload: RemoteInfoPayload | null): RemoteVaultInfo {
+  return {
+    protocolVersion: payload?.protocolVersion,
+    authRequired: payload?.authRequired === true,
+    mode: payload?.mode === 'write' ? 'write' : 'read',
+    filteredSummaries: payload?.filteredSummaries === true,
+    fileName: parseLabel(payload?.fileName),
+    computerName: parseLabel(payload?.computerName)
+  }
 }
 
 export function normalizeRemoteEndpoint(host: string): string {

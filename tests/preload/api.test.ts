@@ -9,11 +9,12 @@ import {
   naivaultIpcChannels,
   type NaiVaultApi,
   type NaiVaultResult,
+  type OpenVaultsChangedEvent,
   type VaultChangedEvent
 } from '../../src/shared'
 
 type IpcHandleListener = Parameters<Pick<IpcMain, 'handle'>['handle']>[1]
-type ProgressPayload = VaultChangedEvent
+type ProgressPayload = VaultChangedEvent | OpenVaultsChangedEvent
 
 interface RecordedSubscription {
   channel: string
@@ -62,7 +63,7 @@ function loopbackInvoke(): Loopback {
   const handlers = new Map<string, IpcHandleListener>()
   registerNaiVaultIpcHandlers(
     { handle: (channel, listener) => void handlers.set(channel, listener) },
-    new PlaceholderVaultBackend(),
+    () => new PlaceholderVaultBackend(),
     {
       dialog: new ScriptedDialogs(() => undefined).dialog,
       clipboard: { writeImage: vi.fn() },
@@ -99,6 +100,7 @@ const subscriptionMethods = new Set<keyof NaiVaultApi>([
   'onTagRebuildProgress',
   'onVaultChanged',
   'onSessionLost',
+  'onOpenVaultsChanged',
   'onNovelAiDownload',
   'onNovelAiFileChooser'
 ])
@@ -185,6 +187,20 @@ describe('preload event subscriptions', () => {
       expect(source.removals).toEqual(source.subscriptions)
     }
   )
+
+  it('delivers open-vault changes from the broadcast channel', () => {
+    const source = new FakeEventSource()
+    const api = createNaiVaultPreloadApi(vi.fn(), source)
+    const listener = vi.fn()
+    const state: OpenVaultsChangedEvent = { sessions: [], activeSessionId: null }
+
+    const unsubscribe = api.onOpenVaultsChanged(listener)
+    source.deliver(naivaultIpcChannels.openVaultsChanged, state)
+    expect(listener).toHaveBeenCalledWith(state)
+
+    unsubscribe()
+    expect(source.removals).toEqual(source.subscriptions)
+  })
 
   it('registers change events before starting the pump so the first push is not lost', () => {
     const source = new FakeEventSource()

@@ -3,6 +3,9 @@ import { describe, expect, it, vi } from 'vitest'
 
 import type { VaultBackend } from '../../src/main/naivault/backend'
 import { registerNaiVaultIpcHandlers } from '../../src/main/naivault/ipc'
+import type { NaiVaultIpcOptions } from '../../src/main/naivault/ipc/register'
+import { serveVaultImage } from '../../src/main/naivault/protocols/full-image-protocol'
+import { NaiVaultSessionService } from '../../src/main/naivault/session'
 import type {
   Caption,
   Category,
@@ -17,8 +20,10 @@ import type {
   TagRebuildProgressEvent,
   TagSummary,
   ThumbnailPage,
+  VaultServerInfo,
   VaultSession
 } from '../../src/shared'
+import { createNaiVaultError } from '../../src/shared/errors'
 import { naivaultIpcChannels } from '../../src/shared'
 
 const electronMocks = vi.hoisted(() => ({
@@ -30,15 +35,24 @@ const electronMocks = vi.hoisted(() => ({
 
 type IpcHandleListener = Parameters<Pick<IpcMain, 'handle'>['handle']>[1]
 
-function createIpcHarness(backend?: VaultBackend): Map<string, IpcHandleListener> {
+interface IpcHarnessOptions extends NaiVaultIpcOptions {
+  /** One backend per vault opened; defaults to reusing `backend` for every vault. */
+  createLocalBackend?: () => VaultBackend
+}
+
+function createIpcHarness(
+  backend?: VaultBackend,
+  options: IpcHarnessOptions = {}
+): Map<string, IpcHandleListener> {
   const handlers = new Map<string, IpcHandleListener>()
+  const createLocalBackend = options.createLocalBackend ?? (backend ? () => backend : undefined)
   registerNaiVaultIpcHandlers(
     {
       handle: (channel, listener) => {
         handlers.set(channel, listener)
       }
     },
-    backend,
+    createLocalBackend,
     {
       clipboard: { writeImage: electronMocks.writeImage },
       dialog: {
@@ -46,7 +60,8 @@ function createIpcHarness(backend?: VaultBackend): Map<string, IpcHandleListener
         showSaveDialog: electronMocks.showSaveDialog
       },
       nativeImage: { createFromBuffer: electronMocks.createFromBuffer }
-    }
+    },
+    options
   )
   return handlers
 }
@@ -141,6 +156,16 @@ function createBackend(session: VaultSession): VaultBackend {
   }
 }
 
+const stoppedServer: VaultServerInfo = {
+  state: 'stopped',
+  networkAddresses: [],
+  lanEnabled: false,
+  requiresPassword: false,
+  defaultAccess: 'read',
+  itemRules: [],
+  protocolVersion: 1
+}
+
 async function invoke<T>(
   handlers: Map<string, IpcHandleListener>,
   channel: string,
@@ -162,6 +187,7 @@ describe('NaiVault main IPC contract', () => {
         // Change and session-lost notifications are pushed from the session service, not invoked.
         channel !== naivaultIpcChannels.vaultChanged &&
         channel !== naivaultIpcChannels.sessionLost &&
+        channel !== naivaultIpcChannels.openVaultsChanged &&
         channel !== naivaultIpcChannels.novelAiDownloadUpdated &&
         channel !== naivaultIpcChannels.novelAiFileChooserOpened
     )
@@ -183,7 +209,7 @@ describe('NaiVault main IPC contract', () => {
     })
   })
 
-  it('keeps an explicit one-active-session lifecycle and rejects closed sessions', async () => {
+  it('opens, serves and closes a vault, then rejects its closed session', async () => {
     const session: VaultSession = {
       id: 'session-1',
       vaultPath: '/tmp/demo.naivl',
@@ -193,16 +219,21 @@ describe('NaiVault main IPC contract', () => {
     const backend = createBackend(session)
     const handlers = createIpcHarness(backend)
 
+    const opened = { ...session, displayName: 'demo.naivl' }
     await expect(
       invoke(handlers, naivaultIpcChannels.openVault, {
         vaultPath: session.vaultPath,
         password: 'pw'
       })
-    ).resolves.toEqual({ ok: true, value: session })
+    ).resolves.toEqual({ ok: true, value: opened })
 
     await expect(invoke(handlers, naivaultIpcChannels.getSession)).resolves.toEqual({
       ok: true,
-      value: session
+      value: opened
+    })
+    await expect(invoke(handlers, naivaultIpcChannels.listOpenVaults)).resolves.toEqual({
+      ok: true,
+      value: { sessions: [opened], activeSessionId: session.id }
     })
     await expect(
       invoke(handlers, naivaultIpcChannels.loadThumbnailPage, {
@@ -232,6 +263,11 @@ describe('NaiVault main IPC contract', () => {
       ok: true,
       value: null
     })
+    await expect(invoke(handlers, naivaultIpcChannels.listOpenVaults)).resolves.toEqual({
+      ok: true,
+      value: { sessions: [], activeSessionId: null }
+    })
+    expect(backend.closeVault).toHaveBeenCalledTimes(1)
     await expect(
       invoke(handlers, naivaultIpcChannels.loadThumbnailPage, {
         sessionId: session.id,
@@ -296,10 +332,19 @@ describe('NaiVault main IPC contract', () => {
     })
     // Locking must cut other devices off: the LAN server is closed.
     expect(backend.stopVaultServer).toHaveBeenCalled()
+    // With nothing else open, the default server is the locked hosted vault's,
+    // which is how the splash offers to unlock it.
     await expect(invoke(handlers, naivaultIpcChannels.getVaultServer)).resolves.toMatchObject({
       ok: true,
       value: { state: 'stopped', lanEnabled: false }
     })
+    await expect(invoke(handlers, naivaultIpcChannels.listOpenVaults)).resolves.toMatchObject({
+      ok: true,
+      value: { sessions: [{ id: session.id, locked: true }], activeSessionId: null }
+    })
+    await expect(
+      invoke(handlers, naivaultIpcChannels.loadCategories, session.id)
+    ).resolves.toMatchObject({ ok: false, error: { code: 'closed_session' } })
     await expect(
       invoke(handlers, naivaultIpcChannels.unlockVaultServer, { password: 'wrong' })
     ).resolves.toMatchObject({ ok: false, error: { code: 'wrong_password' } })
@@ -307,9 +352,15 @@ describe('NaiVault main IPC contract', () => {
     expect(lanOn).toBe(false)
     await expect(
       invoke(handlers, naivaultIpcChannels.unlockVaultServer, { password: 'correct' })
-    ).resolves.toEqual({ ok: true, value: session })
-    // Unlocking restores the LAN server that was serving before the lock.
-    expect(backend.startVaultServer).toHaveBeenCalled()
+    ).resolves.toEqual({ ok: true, value: { ...session, displayName: 'host.naivl' } })
+    // Unlocking restores the LAN server that was serving before the lock, on
+    // the same port and with the same access policy.
+    expect(backend.startVaultServer).toHaveBeenLastCalledWith({
+      sessionId: session.id,
+      preferredPort: 43123,
+      defaultAccess: 'read',
+      itemRules: []
+    })
     await expect(invoke(handlers, naivaultIpcChannels.getVaultServer)).resolves.toEqual({
       ok: true,
       value: runningServer
@@ -334,6 +385,124 @@ describe('NaiVault main IPC contract', () => {
     })
   })
 
+  it('hosts two vaults at once, moving the second off a port the first already holds', async () => {
+    const servers = new Map<string, VaultServerInfo>()
+    const factory = (): VaultBackend => {
+      let opened: VaultSession | null = null
+      const backend = createBackend({
+        id: 'unused',
+        vaultPath: '/tmp/unused.naivl',
+        lockMode: 'open',
+        openedAt: '2026-10-01T00:00:00.000Z'
+      })
+      backend.openVault = vi.fn(async (request) => {
+        opened = {
+          id: `session-${request.vaultPath}`,
+          vaultPath: request.vaultPath,
+          lockMode: 'open',
+          openedAt: '2026-10-01T00:00:00.000Z'
+        }
+        return opened
+      })
+      backend.getVaultServer = vi.fn(async () => servers.get(opened?.id ?? '') ?? stoppedServer)
+      backend.startVaultServer = vi.fn(async (request) => {
+        const port = request.preferredPort ?? 50_000 + servers.size
+        const info = { ...stoppedServer, state: 'running' as const, port, lanEnabled: true }
+        servers.set(request.sessionId, info)
+        return info
+      })
+      return backend
+    }
+    const handlers = createIpcHarness(undefined, { createLocalBackend: factory })
+    const first = await invoke<{ ok: true; value: VaultSession }>(
+      handlers,
+      naivaultIpcChannels.openVault,
+      { vaultPath: '/tmp/first.naivl' }
+    )
+    const second = await invoke<{ ok: true; value: VaultSession }>(
+      handlers,
+      naivaultIpcChannels.openVault,
+      { vaultPath: '/tmp/second.naivl' }
+    )
+
+    await expect(
+      invoke(handlers, naivaultIpcChannels.startVaultServer, {
+        sessionId: first.value.id,
+        preferredPort: 47474
+      })
+    ).resolves.toMatchObject({ ok: true, value: { port: 47474 } })
+    const clash = await invoke<{ ok: true; value: VaultServerInfo }>(
+      handlers,
+      naivaultIpcChannels.startVaultServer,
+      { sessionId: second.value.id, preferredPort: 47474 }
+    )
+    expect(clash.value.port).not.toBe(47474)
+    await expect(
+      invoke(handlers, naivaultIpcChannels.getVaultServer, { sessionId: first.value.id })
+    ).resolves.toMatchObject({ ok: true, value: { port: 47474 } })
+    // Without an id, server status is the active vault's.
+    await expect(invoke(handlers, naivaultIpcChannels.getVaultServer)).resolves.toMatchObject({
+      ok: true,
+      value: { port: clash.value.port }
+    })
+  })
+
+  it('broadcasts open-vault changes to every window and keeps vaults open on a failed connect', async () => {
+    const session: VaultSession = {
+      id: 'local-session',
+      vaultPath: '/tmp/local.naivl',
+      lockMode: 'open',
+      openedAt: '2026-10-01T00:00:00.000Z'
+    }
+    const backend = createBackend(session)
+    const broadcast = vi.fn()
+    const failingRemote = {
+      ...createBackend(session),
+      connect: vi.fn(async () => {
+        throw createNaiVaultError('wrong_password')
+      }),
+      verify: vi.fn(async () => {
+        throw createNaiVaultError('wrong_password')
+      })
+    }
+    const createRemoteBackend = vi.fn(() => failingRemote)
+    const handlers = createIpcHarness(backend, { broadcast, createRemoteBackend })
+
+    await invoke(handlers, naivaultIpcChannels.openVault, { vaultPath: session.vaultPath })
+    expect(broadcast).toHaveBeenLastCalledWith(naivaultIpcChannels.openVaultsChanged, {
+      sessions: [{ ...session, displayName: 'local.naivl' }],
+      activeSessionId: session.id
+    })
+    broadcast.mockClear()
+
+    await expect(
+      invoke(handlers, naivaultIpcChannels.connectRemoteVault, {
+        host: '192.168.1.20:47474',
+        password: 'nope'
+      })
+    ).resolves.toMatchObject({ ok: false, error: { code: 'wrong_password' } })
+    expect(createRemoteBackend).toHaveBeenCalledWith('http://192.168.1.20:47474')
+    expect(failingRemote.closeVault).not.toHaveBeenCalled()
+    expect(backend.closeVault).not.toHaveBeenCalled()
+    expect(broadcast).not.toHaveBeenCalled()
+    await expect(invoke(handlers, naivaultIpcChannels.getSession)).resolves.toMatchObject({
+      ok: true,
+      value: { id: session.id }
+    })
+    await expect(
+      invoke(handlers, naivaultIpcChannels.verifyRemoteVault, { host: '192.168.1.20:47474' })
+    ).resolves.toMatchObject({ ok: false, error: { code: 'wrong_password' } })
+
+    await expect(invoke(handlers, naivaultIpcChannels.closeAllVaults)).resolves.toEqual({
+      ok: true,
+      value: { closed: true }
+    })
+    expect(broadcast).toHaveBeenLastCalledWith(naivaultIpcChannels.openVaultsChanged, {
+      sessions: [],
+      activeSessionId: null
+    })
+  })
+
   it('scans the local network for vault servers without an active session', async () => {
     const session: VaultSession = {
       id: 'scan-session',
@@ -355,6 +524,8 @@ describe('NaiVault main IPC contract', () => {
     ]
     backend.scanRemoteVaults = vi.fn(async () => discovered)
     const handlers = createIpcHarness(backend)
+    // Scans run on their own backend, so an open remote (or locked) vault
+    // cannot turn them into not_implemented.
 
     // Deliberately no openVault call first: discovery must work from the
     // locked splash screen before any vault is unlocked.
@@ -538,5 +709,70 @@ describe('NaiVault main IPC contract', () => {
       ok: true,
       value: { vaultPath: null }
     })
+  })
+})
+
+describe('per-vault change feeds and image URLs', () => {
+  it('runs one change pump per open vault and tags each push with its session', async () => {
+    let next = 0
+    const factory = (): VaultBackend => {
+      next += 1
+      const session: VaultSession = {
+        id: `pump-session-${next}`,
+        vaultPath: `/tmp/pump-${next}.naivl`,
+        lockMode: 'open',
+        openedAt: '2026-10-01T00:00:00.000Z'
+      }
+      const backend = createBackend(session)
+      let polls = 0
+      backend.waitForChanges = vi.fn(async (since?: number) => {
+        if (since === undefined) return { changed: false, cursor: 1 }
+        polls += 1
+        if (polls === 1) return { changed: true, cursor: 2 }
+        return new Promise<{ changed: boolean; cursor: number }>(() => {})
+      })
+      return backend
+    }
+    const handlers = createIpcHarness(undefined, { createLocalBackend: factory })
+    const sender = { send: vi.fn(), once: vi.fn(), isDestroyed: vi.fn(() => false) }
+    await invoke(handlers, naivaultIpcChannels.openVault, { vaultPath: '/tmp/pump-1.naivl' })
+    await invoke(handlers, naivaultIpcChannels.openVault, { vaultPath: '/tmp/pump-2.naivl' })
+    const watchHandler = handlers.get(naivaultIpcChannels.watchVaultChanges)
+    if (!watchHandler) throw new Error('Missing change watch handler')
+    // SAFETY: this handler only uses the sender methods supplied by the fake above.
+    await watchHandler(ipcEvent(sender as never))
+
+    await vi.waitFor(() => {
+      expect(sender.send).toHaveBeenCalledWith(naivaultIpcChannels.vaultChanged, {
+        sessionId: 'pump-session-1'
+      })
+      expect(sender.send).toHaveBeenCalledWith(naivaultIpcChannels.vaultChanged, {
+        sessionId: 'pump-session-2'
+      })
+    })
+  })
+
+  it('serves images for any open vault and answers 410 once that vault closes', async () => {
+    const backend = createBackend({
+      id: 'image-session',
+      vaultPath: '/tmp/image.naivl',
+      lockMode: 'open',
+      openedAt: '2026-10-01T00:00:00.000Z'
+    })
+    const service = new NaiVaultSessionService(() => backend)
+    await service.openVault({ vaultPath: '/tmp/image.naivl' })
+    const url = 'naivault-image://full?sessionId=image-session&imageId=image-1'
+
+    const served = await serveVaultImage(service, { url })
+    expect(served.status).toBe(200)
+    expect(served.headers.get('content-type')).toBe('image/png')
+
+    await service.closeVault({ sessionId: 'image-session' })
+    expect((await serveVaultImage(service, { url })).status).toBe(410)
+    backend.loadFullImage = vi.fn(async () => {
+      throw new Error('disk gone')
+    })
+    await service.openVault({ vaultPath: '/tmp/image.naivl' })
+    expect((await serveVaultImage(service, { url })).status).toBe(502)
   })
 })

@@ -27,8 +27,10 @@ import {
   novelAiPageForUrl
 } from '../../src/main/naivault/novelai/navigation-policy'
 import {
+  activeImportTarget,
   contentImageId,
   createVaultImporter,
+  type ImportTarget,
   type ImportedImage,
   type NovelAiVaultPort
 } from '../../src/main/naivault/novelai/vault-importer'
@@ -142,9 +144,11 @@ describe('NovelAI download capture', () => {
     await item.finish(png('first image'))
     await settle(updates, 'image.png')
 
-    expect(importer).toHaveBeenCalledWith(item.savePath)
+    expect(importer).toHaveBeenCalledWith(item.savePath, TARGET)
     expect(latest(updates, 'image.png')).toMatchObject({
       state: 'imported',
+      sessionId: 'session-1',
+      vaultName: 'a.naivl',
       found: 1,
       imported: 1,
       imageIds: ['nai_1']
@@ -302,8 +306,8 @@ describe('NovelAI vault importer', () => {
     const file = join(tempRoot, 'a.png')
     await writeFile(file, png('masterpiece, forest'))
 
-    const first = await importer(file)
-    const second = await importer(file)
+    const first = await importer(file, TARGET)
+    const second = await importer(file, TARGET)
 
     expect(first.status).toBe('imported')
     expect(second).toEqual({ status: 'duplicate', imageId: first.imageId })
@@ -313,15 +317,115 @@ describe('NovelAI vault importer', () => {
     expect(vault.assigned).toEqual([[first.imageId, 'c1']])
   })
 
-  it('refuses to import with no vault open', async () => {
+  it('refuses to import into a vault that closed, even if another is open now', async () => {
     const vault = new FakeVault()
-    vault.session = null
+    vault.sessions = [OTHER_SESSION]
+    vault.session = OTHER_SESSION
     const importer = createVaultImporter(vault, () => ({ autoCategoryIds: [] }))
     const file = join(tempRoot, 'a.png')
     await writeFile(file, png('prompt'))
 
-    await expect(importer(file)).rejects.toMatchObject({ code: 'closed_session' })
+    await expect(importer(file, TARGET)).rejects.toThrow(
+      'a.naivl was closed or locked before this image could be saved.'
+    )
     expect(vault.inserted).toHaveLength(0)
+  })
+})
+
+describe('NovelAI downloads across vault switches', () => {
+  it('imports into the vault that was active when the download started', async () => {
+    const vault = new FakeVault()
+    vault.sessions = [vault.session ?? OTHER_SESSION, OTHER_SESSION]
+    const updates: NovelAiDownload[] = []
+    const manager = new NovelAiDownloadManager({
+      tempRoot,
+      importer: createVaultImporter(vault, () => ({ autoCategoryIds: [] })),
+      resolveTarget: () => activeImportTarget(vault),
+      emit: (download) => updates.push(download)
+    })
+    const item = new FakeDownloadItem('switch.png', BLOB_URL)
+    manager.handle(item)
+    expect(latest(updates, 'switch.png')).toMatchObject({
+      sessionId: 'session-1',
+      vaultName: 'a.naivl'
+    })
+
+    // The user switches vaults while the file is still downloading.
+    vault.session = OTHER_SESSION
+    await item.finish(png('started in a'))
+    await settle(updates, 'switch.png')
+
+    expect(latest(updates, 'switch.png')).toMatchObject({ state: 'imported', imported: 1 })
+    expect(vault.inserted.map((insert) => insert.sessionId)).toEqual(['session-1'])
+  })
+
+  it('fails the download with a clear reason when its vault closed before import', async () => {
+    const vault = new FakeVault()
+    vault.sessions = [vault.session ?? OTHER_SESSION, OTHER_SESSION]
+    const updates: NovelAiDownload[] = []
+    const manager = new NovelAiDownloadManager({
+      tempRoot,
+      importer: createVaultImporter(vault, () => ({ autoCategoryIds: [] })),
+      resolveTarget: () => activeImportTarget(vault),
+      emit: (download) => updates.push(download)
+    })
+    const item = new FakeDownloadItem('closed.png', BLOB_URL)
+    manager.handle(item)
+
+    vault.sessions = [OTHER_SESSION]
+    vault.session = OTHER_SESSION
+    await item.finish(png('orphaned'))
+    await settle(updates, 'closed.png')
+
+    expect(latest(updates, 'closed.png')).toMatchObject({
+      state: 'failed',
+      sessionId: 'session-1',
+      error: 'a.naivl was closed or locked before this image could be saved.'
+    })
+    expect(vault.inserted).toHaveLength(0)
+  })
+
+  it('with no vault open at the start, uses the one open when the file arrives', async () => {
+    const vault = new FakeVault()
+    const active = vault.session
+    vault.session = null
+    const updates: NovelAiDownload[] = []
+    const manager = new NovelAiDownloadManager({
+      tempRoot,
+      importer: createVaultImporter(vault, () => ({ autoCategoryIds: [] })),
+      resolveTarget: () => activeImportTarget(vault),
+      emit: (download) => updates.push(download)
+    })
+    const item = new FakeDownloadItem('late.png', BLOB_URL)
+    manager.handle(item)
+    vault.session = active
+    await item.finish(png('late vault'))
+    await settle(updates, 'late.png')
+
+    expect(latest(updates, 'late.png')).toMatchObject({
+      state: 'imported',
+      sessionId: 'session-1'
+    })
+  })
+
+  it('refuses to import with no vault open', async () => {
+    const vault = new FakeVault()
+    vault.session = null
+    const updates: NovelAiDownload[] = []
+    const importer = vi.fn()
+    const manager = new NovelAiDownloadManager({
+      tempRoot,
+      importer,
+      resolveTarget: () => activeImportTarget(vault),
+      emit: (download) => updates.push(download)
+    })
+    const item = new FakeDownloadItem('nowhere.png', BLOB_URL)
+    manager.handle(item)
+    await item.finish(png('prompt'))
+    await settle(updates, 'nowhere.png')
+
+    expect(latest(updates, 'nowhere.png')).toMatchObject({ state: 'failed' })
+    expect(importer).not.toHaveBeenCalled()
   })
 })
 
@@ -351,11 +455,24 @@ interface ManagerUnderTest {
   updates: NovelAiDownload[]
 }
 
-function createManager(importer: (filePath: string) => Promise<ImportedImage>): ManagerUnderTest {
+const TARGET: ImportTarget = { sessionId: 'session-1', vaultName: 'a.naivl' }
+
+const OTHER_SESSION: VaultSession = {
+  id: 'session-2',
+  vaultPath: '/vaults/b.naivl',
+  lockMode: 'open',
+  openedAt: '2026-10-01T00:00:00.000Z',
+  displayName: 'b.naivl'
+}
+
+function createManager(
+  importer: (filePath: string, target: ImportTarget) => Promise<ImportedImage>
+): ManagerUnderTest {
   const updates: NovelAiDownload[] = []
   const manager = new NovelAiDownloadManager({
     tempRoot,
     importer,
+    resolveTarget: () => TARGET,
     emit: (download) => updates.push(download)
   })
   return { manager, updates }
@@ -422,17 +539,25 @@ class FakeDownloadItem extends EventEmitter implements DownloadItemPort {
 }
 
 class FakeVault implements NovelAiVaultPort {
+  /** The active vault. */
   session: VaultSession | null = {
     id: 'session-1',
     vaultPath: '/vaults/a.naivl',
     lockMode: 'open',
     openedAt: '2026-10-01T00:00:00.000Z'
   }
+  /** Every open vault; defaults to just the active one. */
+  sessions: VaultSession[] | null = null
   readonly inserted: InsertImageRequest[] = []
   readonly assigned: Array<[string, string]> = []
 
   getSession(): VaultSession | null {
     return this.session
+  }
+
+  getOpenSession(sessionId: string): VaultSession | null {
+    const open = this.sessions ?? (this.session ? [this.session] : [])
+    return open.find((session) => session.id === sessionId) ?? null
   }
 
   async loadThumbnailPage(request: { imageIds?: string[] }): Promise<ThumbnailPage> {

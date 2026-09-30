@@ -5,7 +5,7 @@ import { nativeImage } from 'electron'
 import { createNaiVaultError } from '../../../shared/errors'
 import { NativeVaultBackend } from '../backend'
 import type { NativeStoreWorkerClient } from '../backend/native-store-worker-client'
-import type { MainDependencies } from '../../composition'
+import type { MainDependencies, SessionView } from '../../composition'
 import { FaultEngine } from './fault-engine'
 import { FaultInjectingVaultBackend } from './fault-injecting-backend'
 import { FaultInjectingWorkerClient } from './fault-injecting-worker'
@@ -38,22 +38,44 @@ export function createE2eHarnessDependencies(environment: E2eHarnessEnvironment)
     }
   }
 
-  let liveWorker: NativeStoreWorkerClient | null = null
+  // One entry per backend the app created: each open vault has its own
+  // backend and worker, so a crash can target one vault and spare the rest.
+  const vaultEngines: VaultEngine[] = []
+  let sessions: SessionView | null = null
+  // `worker.*` crash rules kill the worker making the call; `backend.*` ones
+  // kill the active vault's worker.
   const engine = new FaultEngine({
     crashWorker: () => {
-      void liveWorker?.terminate()
+      void workerFor()?.terminate()
     }
   })
-  const nativeBackend = new NativeVaultBackend({
-    createWorkerClient: (onFailure) => {
-      const worker = new FaultInjectingWorkerClient(engine, (error) => {
-        if (liveWorker === worker) liveWorker = null
-        onFailure(error)
-      })
-      liveWorker = worker
-      return worker
-    }
-  })
+  const createLocalBackend = (): FaultInjectingVaultBackend => {
+    const tracked: VaultEngine = { worker: null, vaultPath: null }
+    vaultEngines.push(tracked)
+    const nativeBackend = new NativeVaultBackend({
+      createWorkerClient: (onFailure) => {
+        const worker = new FaultInjectingWorkerClient(engine, (error) => {
+          if (tracked.worker === worker) tracked.worker = null
+          onFailure(error)
+        })
+        tracked.worker = worker
+        return worker
+      }
+    })
+    return new FaultInjectingVaultBackend(nativeBackend, engine, (vaultPath) => {
+      assertInSandbox(vaultPath)
+      tracked.vaultPath = resolve(vaultPath)
+    })
+  }
+  /** The worker of the given vault, else the active vault's, else the newest vault's. */
+  const workerFor = (vaultPath?: string): NativeStoreWorkerClient | null => {
+    const target = vaultPath ?? sessions?.getSession()?.vaultPath
+    const candidates = vaultEngines.filter((tracked) => tracked.worker && tracked.vaultPath)
+    const match = target
+      ? candidates.findLast((tracked) => tracked.vaultPath === resolve(target))
+      : candidates.at(-1)
+    return match?.worker ?? null
+  }
   const dialogs = new ScriptedDialogs(assertInSandbox)
   const openedPaths: string[] = []
   const trashedPaths: string[] = []
@@ -65,8 +87,8 @@ export function createE2eHarnessDependencies(environment: E2eHarnessEnvironment)
     clear: () => engine.clear(),
     release: (ruleId) => engine.release(ruleId),
     parkedCalls: () => engine.parkedCalls(),
-    crashWorker: async () => {
-      const worker = liveWorker
+    crashWorker: async (selector) => {
+      const worker = workerFor(selector?.vaultPath)
       if (!worker) return false
       await worker.terminate()
       return true
@@ -82,7 +104,10 @@ export function createE2eHarnessDependencies(environment: E2eHarnessEnvironment)
   globalThis[E2E_HARNESS_GLOBAL] = control
 
   return {
-    backend: new FaultInjectingVaultBackend(nativeBackend, engine, assertInSandbox),
+    createLocalBackend,
+    bindSessions: (view) => {
+      sessions = view
+    },
     nativeApis: {
       dialog: dialogs.dialog,
       nativeImage,
@@ -108,6 +133,12 @@ export function createE2eHarnessDependencies(environment: E2eHarnessEnvironment)
       }
     }
   }
+}
+
+interface VaultEngine {
+  worker: NativeStoreWorkerClient | null
+  /** Set when the backend opens or creates a vault; the LAN scanner never does. */
+  vaultPath: string | null
 }
 
 function isInside(root: string, candidate: string): boolean {

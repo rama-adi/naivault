@@ -95,15 +95,18 @@ export class NativeStoreWorkerClient {
     worker.unref()
     worker.on('message', (response: Response) => this.handleResponse(response))
     worker.on('error', (error) => this.handleWorkerFailure(worker, error))
+    // The store worker never exits on its own, so any exit of the current one
+    // is a failure. A worker terminated before it came online exits with code
+    // 0; ignoring that would leave the calls posted to it pending forever.
     worker.on('exit', (code) => {
-      if (code !== 0)
-        this.handleWorkerFailure(worker, new Error(`Native store worker exited with code ${code}`))
+      this.handleWorkerFailure(worker, new Error(`Native store worker exited with code ${code}`))
     })
     this.worker = worker
     return worker
   }
 
-  private getWorker(): Worker {
+  /** The running worker thread, started on first use. Protected for the e2e fault client. */
+  protected getWorker(): Worker {
     return this.worker ?? this.startWorker()
   }
 

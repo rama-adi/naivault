@@ -94,8 +94,8 @@ function createWindow(): void {
 // This method will be called when Electron has finished
 // initialization and is ready to create browser windows.
 // Some APIs can only be used after this event occurs.
-// Active vault session service. Assigned once the app is ready; the quit
-// hook below uses it to release vault ports deterministically.
+// Vault session service. Assigned once the app is ready; the quit hook
+// below uses it to release vault ports deterministically.
 let sessionService: ReturnType<typeof registerNaiVaultIpcHandlers> | undefined
 
 app.whenReady().then(async () => {
@@ -148,10 +148,11 @@ app.whenReady().then(async () => {
   })
   const service = registerNaiVaultIpcHandlers(
     ipcMain,
-    dependencies.backend,
+    dependencies.createLocalBackend,
     dependencies.nativeApis,
-    { novelai }
+    { novelai, broadcast }
   )
+  dependencies.bindSessions?.(service)
   novelai.bindVault(service)
   configureNovelAiSession(session.fromPartition(NOVELAI_PARTITION), novelai.downloads)
   sessionService = service
@@ -175,12 +176,12 @@ app.on('window-all-closed', () => {
   }
 })
 
-// Close the active vault session while quitting so the LAN HTTP listener and
-// its discovery responders shut down cleanly and their ports are free again.
+// Close every open vault while quitting so their LAN HTTP listeners and
+// discovery responders shut down cleanly and their ports are free again.
 // The OS reclaims sockets at process exit anyway; this just makes release
 // deterministic and gives in-flight vault writes a chance to finish.
 app.on('will-quit', () => {
-  void sessionService?.closeVault().catch(() => {
+  void sessionService?.closeAllVaults().catch(() => {
     // Nothing sensible left to do during teardown; process exit reclaims.
   })
 })

@@ -22,6 +22,7 @@ const nonEnvelopeChannels = new Set<ChannelName>([
   naivaultIpcChannels.rebuildTagsProgress,
   naivaultIpcChannels.vaultChanged,
   naivaultIpcChannels.sessionLost,
+  naivaultIpcChannels.openVaultsChanged,
   naivaultIpcChannels.novelAiDownloadUpdated,
   naivaultIpcChannels.novelAiFileChooserOpened,
   naivaultIpcChannels.watchVaultChanges,
@@ -57,7 +58,7 @@ function register(backend: VaultBackend): Map<string, IpcHandleListener> {
   const handlers = new Map<string, IpcHandleListener>()
   registerNaiVaultIpcHandlers(
     { handle: (channel, listener) => void handlers.set(channel, listener) },
-    backend,
+    () => backend,
     inertNativeApis()
   )
   return handlers
@@ -185,7 +186,7 @@ describe('IPC boundary robustness', () => {
     const handlers = new Map<string, IpcHandleListener>()
     registerNaiVaultIpcHandlers(
       { handle: (channel, listener) => void handlers.set(channel, listener) },
-      backend,
+      () => backend,
       nativeApis
     )
     await handlers.get(naivaultIpcChannels.openVault)?.(event(), { vaultPath: session.vaultPath })
@@ -214,7 +215,7 @@ describe('IPC boundary robustness', () => {
     ).resolves.toEqual({ ok: true, value: [{ id: 'c1', title: 'Still here' }] })
     await expect(handlers.get(naivaultIpcChannels.getSession)?.(event())).resolves.toEqual({
       ok: true,
-      value: session
+      value: { ...session, displayName: 'ipc-boundary.naivl' }
     })
   })
 })

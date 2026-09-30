@@ -415,6 +415,7 @@ describe('NovelAI controller: images for the page', () => {
     }))
     controller.bindVault({
       getSession: () => session,
+      getOpenSession: (sessionId) => (sessionId === session.id ? session : null),
       loadThumbnailPage: vi.fn(),
       insertImage: vi.fn(),
       assignCategory: vi.fn(),

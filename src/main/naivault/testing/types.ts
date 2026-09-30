@@ -72,6 +72,10 @@ export interface ScriptedDialogCall {
   title?: string
 }
 
+export interface CrashWorkerSelector {
+  vaultPath?: string
+}
+
 /** Control surface exposed on `globalThis.__naivaultE2eHarness` in test builds only. */
 export interface NaiVaultE2eHarnessControl {
   readonly sandboxRoot: string
@@ -83,8 +87,11 @@ export interface NaiVaultE2eHarnessControl {
   release(ruleId: string): void
   /** Number of calls currently parked by `hang` rules. */
   parkedCalls(): number
-  /** Terminates the live native store worker; resolves once it has exited. */
-  crashWorker(): Promise<boolean>
+  /**
+   * Terminates the native store worker of one open vault (by path, else the
+   * active vault); resolves once it has exited. Other vaults keep their workers.
+   */
+  crashWorker(selector?: CrashWorkerSelector): Promise<boolean>
   /** Calls seen by the fault layer, oldest first (bounded). */
   calls(targetPrefix?: string): FaultCallRecord[]
   resetCalls(): void

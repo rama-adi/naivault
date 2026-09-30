@@ -4,7 +4,7 @@
 //! `VaultStore` mutex as the embedder. This keeps the vault key and SQLite
 //! lifecycle in one place and makes closing the store authoritative.
 
-use crate::discovery::announce;
+use crate::discovery::{announce, computer_name};
 use crate::error::StoreError;
 use crate::metadata::ImageInput;
 use crate::store::{
@@ -369,6 +369,10 @@ struct ServerState {
     changes: ChangeFeed,
     /// `None` when the host did not ask for events; sending then is a no-op.
     events: Option<ServerEventSender>,
+    /// Labels reported by `/v1/info` so clients can name the vault without a
+    /// LAN scan. Cosmetic, like the discovery announcement they mirror.
+    vault_file_name: Option<String>,
+    computer_name: String,
 }
 
 impl ServerState {
@@ -421,6 +425,8 @@ pub fn start(
         policy: RwLock::new(policy),
         changes: ChangeFeed::default(),
         events: config.events,
+        vault_file_name: config.vault_file_name.clone(),
+        computer_name: computer_name(),
     });
     let shutdown = Arc::new(AtomicBool::new(false));
     let loop_shutdown = shutdown.clone();
@@ -714,12 +720,19 @@ fn route(request: Request, state: &ServerState, client: &str) -> Response {
         } else {
             "read-only"
         };
-        return json_response(json!({
+        // `fileName` and `computerName` are newer additions; clients must
+        // tolerate their absence when talking to older servers.
+        let mut info = json!({
             "protocolVersion": PROTOCOL_VERSION,
             "authRequired": state.password_hash.is_some(),
             "mode": mode,
-            "filteredSummaries": state.policy().is_unrestricted()
-        }));
+            "filteredSummaries": state.policy().is_unrestricted(),
+            "computerName": state.computer_name
+        });
+        if let Some(file_name) = &state.vault_file_name {
+            info["fileName"] = json!(file_name);
+        }
+        return json_response(info);
     }
     if request.method == "POST" && request.path == "/v1/auth" {
         return authenticate(&request.body, state, client);
@@ -1322,6 +1335,8 @@ mod tests {
             policy: RwLock::new(AccessPolicy::default()),
             changes: ChangeFeed::default(),
             events: None,
+            vault_file_name: None,
+            computer_name: "test-host".to_string(),
         };
         assert_eq!(
             authenticate(br#"{"password":"wrong"}"#, &state, "127.0.0.1:9").0,
@@ -1331,6 +1346,40 @@ mod tests {
             authenticate(br#"{"password":"gate"}"#, &state, "127.0.0.1:9").0,
             200
         );
+    }
+
+    #[test]
+    fn info_reports_vault_labels_without_authentication() {
+        let dir = tempdir().unwrap();
+        let connection = Connection::open(dir.path().join("server-info.naivl")).unwrap();
+        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
+        let server = start(
+            Arc::new(Mutex::new(Some(store))),
+            ServerConfig {
+                password: Some("gate".to_string()),
+                vault_file_name: Some("archive.naivl".to_string()),
+                ..ServerConfig::default()
+            },
+        )
+        .unwrap();
+        let port = server.info.port.unwrap();
+        let (status, body) = request(port, "GET /v1/info HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(status, 200);
+        let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(info["fileName"], "archive.naivl");
+        assert_eq!(info["computerName"], computer_name());
+        assert_eq!(info["authRequired"], true);
+        server.stop();
+
+        // Without a configured file name the field is omitted, not null.
+        let connection = Connection::open(dir.path().join("server-info-2.naivl")).unwrap();
+        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
+        let server = start(Arc::new(Mutex::new(Some(store))), ServerConfig::default()).unwrap();
+        let port = server.info.port.unwrap();
+        let (_, body) = request(port, "GET /v1/info HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(info.get("fileName").is_none());
+        server.stop();
     }
 
     #[test]

@@ -13,8 +13,10 @@ import { FaultInjectingVaultBackend } from '../../src/main/naivault/testing/faul
 import { createNaiVaultError } from '../../src/shared/errors'
 import type { VaultSession } from '../../src/shared'
 
-const nativeFailure = (code: Parameters<typeof createNaiVaultError>[0], cause: string) =>
-  createNaiVaultError(code, cause)
+const nativeFailure = (
+  code: Parameters<typeof createNaiVaultError>[0],
+  cause: string
+): ReturnType<typeof createNaiVaultError> => createNaiVaultError(code, cause)
 
 afterEach(() => {
   globalThis.__naivaultE2eHarness = undefined
@@ -97,7 +99,14 @@ describe('fault engine', () => {
     openedAt: '2026-01-01T00:00:00.000Z'
   }
 
-  function harnessedBackend() {
+  interface HarnessedBackend {
+    engine: FaultEngine
+    backend: FaultInjectingVaultBackend
+    inner: PlaceholderVaultBackend
+    crashWorker: ReturnType<typeof vi.fn>
+  }
+
+  function harnessedBackend(): HarnessedBackend {
     const crashWorker = vi.fn()
     const engine = new FaultEngine({ crashWorker })
     const inner = new PlaceholderVaultBackend()

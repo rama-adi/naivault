@@ -23,7 +23,12 @@ afterEach(async () => {
 })
 
 /** A backend whose worker clients the test can reach, via the production DI seam. */
-function backendWithWorkerHandle() {
+interface BackendWithWorkers {
+  backend: NativeVaultBackend
+  workers: NativeStoreWorkerClient[]
+}
+
+function backendWithWorkerHandle(): BackendWithWorkers {
   const workers: NativeStoreWorkerClient[] = []
   const backend = new NativeVaultBackend({
     createWorkerClient: (onFailure) => {

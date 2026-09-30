@@ -1,4 +1,3 @@
-import { ReactNode } from 'react'
 import { cn } from '../lib/utils'
 
 export function PrivacyText({
@@ -7,7 +6,8 @@ export function PrivacyText({
   className
 }: {
   hidden: boolean
-  children: ReactNode
+  /** Plain text only: it doubles as the hover title and is what gets redacted. */
+  children: string
   className?: string
 }): React.JSX.Element {
   const displayChildren = hidden ? privatePlaceholder(children) : children
@@ -21,15 +21,14 @@ export function PrivacyText({
       )}
       aria-hidden={hidden ? true : undefined}
       // Always truncated, so expose the full text on hover (never when redacted).
-      title={!hidden && typeof children === 'string' ? children : undefined}
+      title={hidden ? undefined : children}
     >
       {displayChildren}
     </span>
   )
 }
 
-function privatePlaceholder(value: ReactNode): string {
-  const text = String(value ?? '')
+function privatePlaceholder(text: string): string {
   if (!text.trim()) return 'redacted'
   let visibleIndex = 0
   return Array.from(text)

@@ -52,7 +52,13 @@ class FakeEventSource implements Pick<IpcRenderer, 'on' | 'removeListener'> {
 }
 
 /** The real main-process handlers, reachable through a preload-style `invoke`. */
-function loopbackInvoke() {
+interface Loopback {
+  invoke: IpcRenderer['invoke']
+  missing: string[]
+  handled: (channel: string) => boolean
+}
+
+function loopbackInvoke(): Loopback {
   const handlers = new Map<string, IpcHandleListener>()
   registerNaiVaultIpcHandlers(
     { handle: (channel, listener) => void handlers.set(channel, listener) },

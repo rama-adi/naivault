@@ -293,13 +293,16 @@ export interface NaiVaultFixtures {
 export const test = base.extend<NaiVaultFixtures>({
   // Playwright requires the destructuring pattern even when no fixtures are used.
   // eslint-disable-next-line no-empty-pattern
-  naivault: async ({}, use, testInfo) => {
+  // `provide` is Playwright's fixture callback (usually named `use`, which trips the
+  // React hooks lint rule).
+  // eslint-disable-next-line no-empty-pattern -- Playwright resolves fixtures from this pattern
+  naivault: async ({}, provide, testInfo) => {
     const sandbox = await mkdtemp(join(tmpdir(), 'naivault-e2e-'))
     const naivault = new NaiVaultApp(sandbox)
     try {
       await naivault.launch()
       await naivault.locked.ready()
-      await use(naivault)
+      await provide(naivault)
       // Recoverable faults must surface as UI state, never as uncaught renderer errors.
       expect(naivault.pageErrors, 'uncaught renderer errors').toEqual([])
     } finally {

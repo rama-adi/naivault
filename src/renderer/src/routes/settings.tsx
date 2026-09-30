@@ -319,7 +319,7 @@ function SettingsSectionNav({
       const element = document.getElementById(id)
       return element ? [element] : []
     })
-    if (targets.length === 0 || typeof IntersectionObserver === 'undefined') return undefined
+    if (targets.length === 0 || !('IntersectionObserver' in window)) return undefined
     const observer = new IntersectionObserver(
       (entries) => {
         const visible = entries

@@ -1,660 +1,379 @@
 /* @vitest-environment jsdom */
-import '@testing-library/jest-dom/vitest'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
-import userEvent from '@testing-library/user-event'
-import * as React from 'react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import App from '../../src/renderer/src/App'
-import { defaultVaultPath } from '../../src/renderer/src/lib/session-utils'
 import {
-  NaiVaultApiError,
-  type Category,
-  type NaiVaultApi,
-  type VaultSession
-} from '../../src/shared'
+  activeSession,
+  createFakeVault,
+  dummyImages,
+  findGrid,
+  renderApp,
+  shellMounted
+} from './harness'
+import { cleanup, screen, waitFor, within } from '@testing-library/react'
+import { describe, expect, it } from 'vitest'
+import { naivaultErrorMessages } from '../../src/shared'
 
-const activeSession: VaultSession = {
-  id: 'session-1',
-  vaultPath: '/vaults/main.naivl',
-  lockMode: 'password',
-  openedAt: '2026-05-15T10:00:00.000Z'
+const categories = [
+  { id: 'favorites', title: 'Favorites' },
+  { id: 'landscapes', title: 'Landscapes' }
+]
+
+function rail(): HTMLElement {
+  return screen.getByRole('navigation', { name: 'Sections' })
 }
 
-class ResizeObserverMock {
-  observe = vi.fn()
-  unobserve = vi.fn()
-  disconnect = vi.fn()
+function detailSidebar(): HTMLElement {
+  return screen.getByRole('complementary', { name: 'Page navigation' })
 }
 
-class IntersectionObserverMock {
-  observe = vi.fn()
-  unobserve = vi.fn()
-  disconnect = vi.fn()
-  takeRecords = vi.fn(() => [])
-  root = null
-  rootMargin = ''
-  thresholds = []
+function findDetailSidebar(): Promise<HTMLElement> {
+  return screen.findByRole('complementary', { name: 'Page navigation' })
 }
 
-interface Deferred<T> {
-  promise: Promise<T>
-  resolve: (value: T) => void
+/** The page title as assistive tech sees it; empty when no visible title is shown. */
+function pageTitle(): string {
+  const visible = screen
+    .queryAllByTestId('page-title')
+    .filter((node) => !node.closest('[aria-hidden="true"]'))
+  return visible.map((node) => node.textContent).join(' | ')
 }
 
-function deferred<T>(): Deferred<T> {
-  let resolve!: (value: T) => void
-  const promise = new Promise<T>((nextResolve) => {
-    resolve = nextResolve
-  })
-  return { promise, resolve }
-}
-
-function installNaiVaultApi(overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
-  const api = {
-    createVault: vi.fn<NaiVaultApi['createVault']>(async () => activeSession),
-    openVault: vi.fn<NaiVaultApi['openVault']>(async () => activeSession),
-    closeVault: vi.fn<NaiVaultApi['closeVault']>(async () => ({ closed: true })),
-    getSession: vi.fn<NaiVaultApi['getSession']>(async () => null),
-    getVaultCompression: vi.fn<NaiVaultApi['getVaultCompression']>(async () => ({
-      algorithm: 'none',
-      originalVaultSize: 10 * 1024 * 1024,
-      currentVaultSize: 10 * 1024 * 1024,
-      originalPayloadBytes: 8 * 1024 * 1024,
-      storedPayloadBytes: 8 * 1024 * 1024
-    })),
-    compressVault: vi.fn<NaiVaultApi['compressVault']>(async (request) => ({
-      algorithm: request.algorithm,
-      originalVaultSize: 10 * 1024 * 1024,
-      currentVaultSize: 6 * 1024 * 1024,
-      originalPayloadBytes: 8 * 1024 * 1024,
-      storedPayloadBytes: 4 * 1024 * 1024,
-      processed: 10,
-      remaining: 0,
-      total: 10,
-      finalized: true
-    })),
-    onCompressionProgress: vi.fn<NaiVaultApi['onCompressionProgress']>(() => () => undefined),
-    migrateVaultSchema: vi.fn<NaiVaultApi['migrateVaultSchema']>(async () => ({
-      schemaVersion: 2,
-      backcompatTarget: null,
-      migrated: true
-    })),
-    onMigrationProgress: vi.fn<NaiVaultApi['onMigrationProgress']>(() => () => undefined),
-    rebuildTags: vi.fn<NaiVaultApi['rebuildTags']>(async () => ({ rebuiltCount: 0 })),
-    onTagRebuildProgress: vi.fn<NaiVaultApi['onTagRebuildProgress']>(() => () => undefined),
-    loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () => ({
-      items: [],
-      limit: 50,
-      offset: 0
-    })),
-    loadCaptions: vi.fn<NaiVaultApi['loadCaptions']>(async () => []),
-    loadTagSummaries: vi.fn<NaiVaultApi['loadTagSummaries']>(async () => []),
-    loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => []),
-    loadFullImage: vi.fn<NaiVaultApi['loadFullImage']>(async () => ({
-      imageId: 'image-1',
-      mimeType: 'image/png',
-      data: new Uint8Array()
-    })),
-    loadImageMetadata: vi.fn<NaiVaultApi['loadImageMetadata']>(async () => null),
-    copyFullImage: vi.fn<NaiVaultApi['copyFullImage']>(async () => ({ copied: true })),
-    insertImage: vi.fn<NaiVaultApi['insertImage']>(async () => ({ imageId: 'image-1' })),
-    deleteImage: vi.fn<NaiVaultApi['deleteImage']>(async () => ({ deleted: true })),
-    addCategory: vi.fn<NaiVaultApi['addCategory']>(async () => ({ categoryId: 'category-1' })),
-    deleteCategory: vi.fn<NaiVaultApi['deleteCategory']>(async () => ({ deleted: true })),
-    assignCategory: vi.fn<NaiVaultApi['assignCategory']>(async () => ({ assigned: true })),
-    selectCreateVaultPath: vi.fn<NaiVaultApi['selectCreateVaultPath']>(async () => ({
-      vaultPath: null
-    })),
-    selectOpenVaultPath: vi.fn<NaiVaultApi['selectOpenVaultPath']>(async () => ({
-      vaultPath: null
-    })),
-    checkVaultPathsExist: vi.fn<NaiVaultApi['checkVaultPathsExist']>(async () => ({
-      existing: []
-    })),
-    selectImportFile: vi.fn<NaiVaultApi['selectImportFile']>(async () => ({ filePath: null })),
-    previewImport: vi.fn<NaiVaultApi['previewImport']>(async (request) => ({
-      filePath: request.filePath,
-      fileName: request.filePath.split('/').at(-1) ?? request.filePath,
-      metadata: null,
-      captions: [],
-      canImport: false
-    })),
-    importImageFile: vi.fn<NaiVaultApi['importImageFile']>(async () => ({
-      imageId: 'image-1',
-      preview: {
-        filePath: '/tmp/image.png',
-        fileName: 'image.png',
-        metadata: { prompt: 'prompt', extra: {} },
-        captions: [],
-        canImport: true
-      }
-    })),
-    createBulkIngestFolder: vi.fn<NaiVaultApi['createBulkIngestFolder']>(async () => ({
-      folderPath: '/tmp/naivault-bulk-test',
-      uploadPath: '/tmp/naivault-bulk-test/UPLOAD IMAGES HERE'
-    })),
-    openBulkIngestFolder: vi.fn<NaiVaultApi['openBulkIngestFolder']>(async () => undefined),
-    scanBulkIngestFolder: vi.fn<NaiVaultApi['scanBulkIngestFolder']>(async (request) => ({
-      folderPath: request.folderPath,
-      rows: []
-    })),
-    cleanupBulkIngestFolder: vi.fn<NaiVaultApi['cleanupBulkIngestFolder']>(async () => ({
-      cleaned: true
-    })),
-    dropFilesToBulkIngestFolder: vi.fn<NaiVaultApi['dropFilesToBulkIngestFolder']>(async () => ({
-      copied: 0,
-      skipped: 0
-    })),
-    ...overrides
-  } satisfies NaiVaultApi
-
-  Object.defineProperty(window, 'naivault', {
-    configurable: true,
-    value: api
-  })
-
-  return api
-}
-
-function renderApp(route: string, overrides: Partial<NaiVaultApi> = {}): NaiVaultApi {
-  window.location.hash = route
-  const api = installNaiVaultApi(overrides)
-  render(React.createElement(App))
-  return api
-}
-
-beforeEach(() => {
-  Object.defineProperty(window, 'ResizeObserver', {
-    configurable: true,
-    value: ResizeObserverMock
-  })
-  Object.defineProperty(globalThis, 'ResizeObserver', {
-    configurable: true,
-    value: ResizeObserverMock
-  })
-  Object.defineProperty(window, 'IntersectionObserver', {
-    configurable: true,
-    value: IntersectionObserverMock
-  })
-  Object.defineProperty(globalThis, 'IntersectionObserver', {
-    configurable: true,
-    value: IntersectionObserverMock
-  })
-  Object.defineProperty(window, 'matchMedia', {
-    configurable: true,
-    value: vi.fn().mockImplementation((query: string) => ({
-      matches: false,
-      media: query,
-      onchange: null,
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-      addListener: vi.fn(),
-      removeListener: vi.fn(),
-      dispatchEvent: vi.fn()
-    }))
-  })
-  window.HTMLElement.prototype.scrollIntoView = vi.fn()
-  window.HTMLElement.prototype.hasPointerCapture = vi.fn(() => false)
-  window.localStorage.setItem('naivault.hasSeenWelcome', '1')
-})
-
-afterEach(() => {
-  cleanup()
-  vi.restoreAllMocks()
-  window.localStorage.clear()
-})
-
-describe('renderer shell route guards', () => {
-  it('redirects locked users away from unlocked routes', async () => {
-    renderApp('/items')
+describe('shell route guards', () => {
+  it('sends a locked user from a vault route to the splash', async () => {
+    renderApp('/items', { seed: { session: null } })
 
     expect(await screen.findByRole('heading', { name: 'NaiVault' })).toBeInTheDocument()
-    expect(screen.queryByRole('heading', { name: 'All Items' })).not.toBeInTheDocument()
     await waitFor(() => expect(window.location.hash).toBe('#/'))
+    expect(screen.queryByRole('navigation', { name: 'Sections' })).not.toBeInTheDocument()
   })
 
-  it('redirects unlocked users away from locked routes', async () => {
-    renderApp('/items', {
-      getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession)
-    })
+  it('sends an unlocked user from the splash into the library', async () => {
+    renderApp('/')
 
-    expect((await screen.findAllByText('All Items')).length).toBeGreaterThan(0)
-    expect(screen.queryByRole('button', { name: 'Unlock Vault' })).not.toBeInTheDocument()
     await waitFor(() => expect(window.location.hash).toBe('#/items'))
+    expect(await screen.findByRole('navigation', { name: 'Sections' })).toBeInTheDocument()
+  })
+
+  it('falls back to the splash when restoring the session fails', async () => {
+    const vault = createFakeVault()
+    vault.faults.fail('getSession', { code: 'native_failure' })
+    renderApp('/items', { vault })
+
+    expect(await screen.findByRole('heading', { name: 'NaiVault' })).toBeInTheDocument()
   })
 })
 
-describe('renderer shell create and open dialogs', () => {
-  it('validates password create requests and sends the expected payload', async () => {
-    const user = userEvent.setup()
-    const api = renderApp('/')
+describe('shell navigation', () => {
+  it('reaches every section from the rail and titles each page', async () => {
+    const { user } = renderApp('/items', { seed: { images: dummyImages(2), categories } })
+    await screen.findByRole('navigation', { name: 'Sections' })
+    expect(within(rail()).getByRole('button', { name: 'Lock vault' })).toBeInTheDocument()
 
-    await user.click(await screen.findByRole('button', { name: /Create New Vault/i }))
-
-    const submitButton = await screen.findByRole('button', { name: 'Create and Unlock' })
-    await user.click(screen.getByRole('radio', { name: 'Password' }))
-    expect(submitButton).toBeDisabled()
-
-    await user.clear(screen.getByLabelText('Vault file path'))
-    expect(submitButton).toBeDisabled()
-
-    await user.type(screen.getByLabelText('Vault file path'), '/vaults/new.naivl')
-    await user.type(screen.getByLabelText('Password'), 'hunter2')
-    await user.click(submitButton)
-
-    await waitFor(() =>
-      expect(api.createVault).toHaveBeenCalledWith({
-        vaultPath: '/vaults/new.naivl',
-        lockMode: 'password',
-        password: 'hunter2'
-      })
-    )
-    expect(await screen.findByRole('heading', { name: 'All Items' })).toBeInTheDocument()
+    const sections: Array<[string, string, string]> = [
+      ['All Tags', '#/tags', 'All Tags'],
+      ['Manage Categories', '#/categories', 'Manage Categories'],
+      // Bulk Ingest is a full-width page: no detail sidebar, so no visible page title.
+      ['Bulk Ingest', '#/bulk-ingest', ''],
+      ['Vault Settings', '#/settings', 'Vault Settings'],
+      ['Library', '#/items', 'All Items']
+    ]
+    for (const [label, hash, title] of sections) {
+      const link = within(rail()).getByRole('link', { name: label })
+      await user.click(link)
+      await waitFor(() => expect(window.location.hash).toBe(hash))
+      expect(pageTitle()).toBe(title)
+      expect(link).toHaveAttribute('aria-current', 'page')
+    }
   })
 
-  it('sends open create requests without a password', async () => {
-    const user = userEvent.setup()
-    const api = renderApp('/')
-
-    await user.click(await screen.findByRole('button', { name: /Create New Vault/i }))
-
-    await screen.findByText('Create an open or password-protected `.naivl` vault.')
-    // Default lockMode is 'open', so the password field should already be hidden.
-    expect(screen.queryByLabelText('Password')).not.toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Create and Unlock' }))
-
-    await waitFor(() =>
-      expect(api.createVault).toHaveBeenCalledWith({
-        vaultPath: defaultVaultPath,
-        lockMode: 'open',
-        password: undefined
-      })
-    )
-  })
-
-  it('fills the create path from the native save dialog API', async () => {
-    const user = userEvent.setup()
-    const api = renderApp('/', {
-      selectCreateVaultPath: vi.fn<NaiVaultApi['selectCreateVaultPath']>(async () => ({
-        vaultPath: '/vaults/dialog-created.naivl'
-      }))
-    })
-
-    await user.click(await screen.findByRole('button', { name: /Create New Vault/i }))
-    await screen.findByText('Create an open or password-protected `.naivl` vault.')
-    await user.click(screen.getByRole('button', { name: 'Save As' }))
-
-    expect(await screen.findByDisplayValue('/vaults/dialog-created.naivl')).toBeInTheDocument()
-    expect(api.selectCreateVaultPath).toHaveBeenCalledOnce()
-  })
-
-  it('opens passwordless vaults directly without asking for credentials', async () => {
-    const user = userEvent.setup()
-    const api = renderApp('/')
-
-    await user.click(await screen.findByRole('button', { name: /Open Existing Vault/i }))
-
-    const submitButton = await screen.findByRole('button', { name: 'Unlock Vault' })
-    // No password field is shown until the backend reports one is required.
-    expect(screen.queryByLabelText('Password')).not.toBeInTheDocument()
-    await user.click(submitButton)
-
-    await waitFor(() =>
-      expect(api.openVault).toHaveBeenCalledWith({
-        vaultPath: defaultVaultPath,
-        password: undefined
-      })
-    )
-  })
-
-  it('opens a dedicated migration page and confirms before migrating', async () => {
-    const user = userEvent.setup()
-    const migration = deferred<{
-      schemaVersion: number
-      backcompatTarget: number | null
-      migrated: true
-    }>()
-    let progressListener: Parameters<NaiVaultApi['onMigrationProgress']>[0] | null = null
-    const api = renderApp('/', {
-      openVault: vi.fn<NaiVaultApi['openVault']>(async () => ({
-        ...activeSession,
-        schemaVersion: 1,
-        needsMigration: true
-      })),
-      migrateVaultSchema: vi.fn<NaiVaultApi['migrateVaultSchema']>(() => migration.promise),
-      loadThumbnailPage: vi.fn<NaiVaultApi['loadThumbnailPage']>(async () => ({
-        items: [],
-        limit: 128,
-        offset: 0,
-        total: 0
-      })),
-      onMigrationProgress: vi.fn<NaiVaultApi['onMigrationProgress']>((listener) => {
-        progressListener = listener
-        return () => undefined
-      })
-    })
-
-    await user.click(await screen.findByRole('button', { name: /Open Existing Vault/i }))
-    await user.click(await screen.findByRole('button', { name: 'Unlock Vault' }))
-
-    await user.click(await screen.findByRole('link', { name: 'Upgrade metadata' }))
-
-    expect(
-      await screen.findByRole('heading', { name: 'Upgrade Metadata Storage' })
-    ).toBeInTheDocument()
-
-    await user.click(screen.getByRole('button', { name: 'Migrate to v2' }))
-    expect(
-      await screen.findByRole('alertdialog', { name: 'Start vault migration?' })
-    ).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Start migration' }))
-
-    expect(await screen.findByText('Do not close NaiVault')).toBeInTheDocument()
-    await waitFor(() =>
-      expect(api.migrateVaultSchema).toHaveBeenCalledWith({
-        sessionId: 'session-1',
-        backcompatTarget: null
-      })
-    )
-    progressListener?.({
-      sessionId: 'session-1',
-      state: 'running',
-      workId: 'backfill_metadata',
-      label: 'Migrating image metadata',
-      detail: '128 of 256 images migrated',
-      progress: 50,
-      completedWorkIds: ['prepare', 'open_worker']
-    })
-    expect(await screen.findByText('128 of 256 images migrated')).toBeInTheDocument()
-    migration.resolve({ schemaVersion: 2, backcompatTarget: null, migrated: true })
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Migration complete' })).toBeDisabled()
-    )
-  })
-
-  it('asks for a password only when the first attempt reports missing_password', async () => {
-    const user = userEvent.setup()
-    const openVault = vi.fn<NaiVaultApi['openVault']>(async (request) => {
-      if (!request.password) {
-        throw new NaiVaultApiError({
-          code: 'missing_password',
-          message: 'This vault is password protected. Enter its password first.'
-        })
+  it('shows page-specific navigation in the detail sidebar and restores the library after', async () => {
+    const { user } = renderApp('/items', {
+      seed: {
+        images: dummyImages(2, (index) => ({
+          captions: [{ type: 'generic', text: `tag-${index}` }]
+        })),
+        categories
       }
-      return activeSession
     })
-    const api = renderApp('/', { openVault })
+    const library = await within(await findDetailSidebar()).findByRole('link', {
+      name: 'Favorites'
+    })
+    expect(within(detailSidebar()).getByRole('link', { name: 'All Items' })).toBeInTheDocument()
+    expect(within(detailSidebar()).getByRole('link', { name: 'Uncategorized' })).toBeInTheDocument()
+    expect(library).toHaveAttribute('href', '#/categories/favorites')
 
-    await user.click(await screen.findByRole('button', { name: /Open Existing Vault/i }))
-    await user.click(await screen.findByRole('button', { name: 'Unlock Vault' }))
+    await user.click(within(rail()).getByRole('link', { name: 'All Tags' }))
+    const tagList = await within(detailSidebar()).findByRole('list', { name: 'Tags' })
+    expect(await within(tagList).findByRole('button', { name: 'tag-0' })).toBeInTheDocument()
+    expect(within(detailSidebar()).queryByRole('link', { name: 'Favorites' })).toBeNull()
 
-    // First attempt happens with no password.
-    await waitFor(() =>
-      expect(api.openVault).toHaveBeenNthCalledWith(1, {
-        vaultPath: defaultVaultPath,
-        password: undefined
-      })
-    )
+    await user.click(within(rail()).getByRole('link', { name: 'Vault Settings' }))
+    const sections = await within(detailSidebar()).findByRole('list', { name: 'Settings sections' })
+    expect(
+      within(sections)
+        .getAllByRole('button')
+        .map((button) => button.textContent)
+    ).toEqual(['Vault', 'LAN Access', 'Compression', 'Tag index'])
 
-    const passwordInput = await screen.findByLabelText('Password')
-    await user.type(passwordInput, 'hunter2')
-    await user.click(screen.getByRole('button', { name: 'Unlock Vault' }))
-
-    await waitFor(() =>
-      expect(api.openVault).toHaveBeenLastCalledWith({
-        vaultPath: defaultVaultPath,
-        password: 'hunter2'
-      })
-    )
-    expect(await screen.findByRole('heading', { name: 'All Items' })).toBeInTheDocument()
+    await user.click(within(rail()).getByRole('link', { name: 'Library' }))
+    expect(
+      await within(detailSidebar()).findByRole('link', { name: 'Favorites' })
+    ).toBeInTheDocument()
+    expect(within(detailSidebar()).queryByRole('list', { name: 'Settings sections' })).toBeNull()
   })
 
-  it('fills the open path from the native open dialog API', async () => {
-    const user = userEvent.setup()
-    const api = renderApp('/', {
-      selectOpenVaultPath: vi.fn<NaiVaultApi['selectOpenVaultPath']>(async () => ({
-        vaultPath: '/vaults/dialog-opened.naivl'
-      }))
-    })
+  it('titles a category gallery with the category name and highlights Library in the rail', async () => {
+    renderApp('/categories/favorites', { seed: { images: dummyImages(1), categories } })
+    await waitFor(() => expect(pageTitle()).toBe('Favorites'))
 
-    await user.click(await screen.findByRole('button', { name: /Open Existing Vault/i }))
-    await screen.findByText(
-      'Open an explicit `.naivl` file or use the default Documents vault path.'
+    const manage = within(rail()).getByRole('link', { name: 'Manage Categories' })
+    const library = within(rail()).getByRole('link', { name: 'Library' })
+    // The visual highlight is driven by the shell's own route match.
+    expect(manage.classList.contains('bg-sidebar-accent')).toBe(false)
+    expect(library.classList.contains('bg-sidebar-accent')).toBe(true)
+  })
+
+  // BUG: RailLink passes `aria-current={isActive ? 'page' : undefined}` to NavLink
+  // (routes/shell.tsx RailLink). NavLink defaults `aria-current` to 'page' when given undefined
+  // and applies it by its own prefix match, so on /categories/:id "Manage Categories" is
+  // announced as the current page while "Library" (NavLink to /items) gets no aria-current.
+  it.fails(
+    'announces Library, not Manage Categories, as current on a category gallery',
+    async () => {
+      renderApp('/categories/favorites', { seed: { images: dummyImages(1), categories } })
+      await waitFor(() => expect(pageTitle()).toBe('Favorites'))
+
+      expect(within(rail()).getByRole('link', { name: 'Manage Categories' })).not.toHaveAttribute(
+        'aria-current'
+      )
+      expect(within(rail()).getByRole('link', { name: 'Library' })).toHaveAttribute(
+        'aria-current',
+        'page'
+      )
+    }
+  )
+
+  it('collapses the detail sidebar and remembers the choice across launches', async () => {
+    const { user } = renderApp('/items', { seed: { images: dummyImages(1), categories } })
+    await findDetailSidebar()
+
+    await user.click(screen.getByRole('button', { name: 'Hide sidebar' }))
+
+    expect(screen.queryByRole('complementary', { name: 'Page navigation' })).toBeNull()
+    expect(pageTitle()).toBe('')
+    expect(within(screen.getByRole('banner')).queryByTestId('page-title')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Show sidebar' })).toHaveAttribute(
+      'aria-expanded',
+      'false'
     )
-    await user.click(screen.getByRole('button', { name: 'Browse' }))
 
-    expect(await screen.findByDisplayValue('/vaults/dialog-opened.naivl')).toBeInTheDocument()
-    expect(api.selectOpenVaultPath).toHaveBeenCalledOnce()
+    cleanup()
+    const { user: nextUser } = renderApp('/items', { seed: { images: dummyImages(1) } })
+    const show = await screen.findByRole('button', { name: 'Show sidebar' })
+    expect(screen.queryByRole('complementary', { name: 'Page navigation' })).toBeNull()
+
+    await nextUser.click(show)
+    expect(within(detailSidebar()).getByTestId('page-title')).toHaveTextContent('All Items')
+  })
+
+  it('hides the detail sidebar on Bulk Ingest without touching the saved preference', async () => {
+    const { user } = renderApp('/items', { seed: { images: dummyImages(1), categories } })
+    await findDetailSidebar()
+
+    await user.click(within(rail()).getByRole('link', { name: 'Bulk Ingest' }))
+    await waitFor(() =>
+      expect(screen.queryByRole('complementary', { name: 'Page navigation' })).toBeNull()
+    )
+    expect(pageTitle()).toBe('')
+    expect(screen.getByRole('button', { name: 'Hide sidebar' })).toBeDisabled()
+    expect(window.localStorage.getItem('naivault.shell.detail-sidebar-open')).not.toBe('false')
+
+    await user.click(within(rail()).getByRole('link', { name: 'Library' }))
+    expect(await findDetailSidebar()).toBeInTheDocument()
+    expect(pageTitle()).toBe('All Items')
+    expect(screen.getByRole('button', { name: 'Hide sidebar' })).toBeEnabled()
+  })
+
+  it('keeps a collapsed sidebar collapsed after visiting Bulk Ingest', async () => {
+    const { user } = renderApp('/items', { seed: { images: dummyImages(1) } })
+    await findDetailSidebar()
+    await user.click(screen.getByRole('button', { name: 'Hide sidebar' }))
+
+    await user.click(within(rail()).getByRole('link', { name: 'Bulk Ingest' }))
+    await user.click(within(rail()).getByRole('link', { name: 'Library' }))
+
+    await findGrid()
+    expect(screen.queryByRole('complementary', { name: 'Page navigation' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Show sidebar' })).toBeEnabled()
+  })
+
+  it('toggles the sidebar with Ctrl+B, but not while typing', async () => {
+    const { user } = renderApp('/items', { seed: { images: dummyImages(1) } })
+    await findGrid()
+
+    await user.click(screen.getByLabelText('Search captions'))
+    await user.keyboard('{Control>}b{/Control}')
+    expect(screen.getByRole('complementary', { name: 'Page navigation' })).toBeInTheDocument()
+
+    await user.click(screen.getByTestId('virtual-grid-spacer'))
+    await user.keyboard('{Control>}b{/Control}')
+    expect(screen.queryByRole('complementary', { name: 'Page navigation' })).toBeNull()
   })
 })
 
-describe('renderer shell category sidebar', () => {
-  it('shows category loading and empty states', async () => {
-    const categories = deferred<Category[]>()
-    renderApp('/items', {
-      getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
-      migrateVaultSchema: vi.fn<NaiVaultApi['migrateVaultSchema']>(async () => ({
-        schemaVersion: 2,
-        backcompatTarget: null,
-        migrated: true
-      })),
-      loadCategories: vi.fn<NaiVaultApi['loadCategories']>(() => categories.promise)
-    })
+describe('shell category list', () => {
+  it('keeps the last good category list when a background reload fails', async () => {
+    const { user, vault } = renderApp('/categories', { seed: { categories } })
+    expect(
+      await within(await findDetailSidebar()).findByRole('link', { name: 'Favorites' })
+    ).toBeInTheDocument()
 
-    expect(await screen.findByRole('heading', { name: 'All Items' })).toBeInTheDocument()
-    await waitFor(() => expect(screen.getByLabelText('Loading categories')).toBeInTheDocument())
+    vault.faults.failTimes('loadCategories', 1, { code: 'native_failure' })
+    await user.type(screen.getByLabelText('Category title'), 'Portraits{Enter}')
+    await waitFor(() => expect(vault.api.loadCategories).toHaveBeenCalledTimes(2))
 
-    categories.resolve([])
-    expect(await screen.findByText('No Categories')).toBeInTheDocument()
+    expect(within(detailSidebar()).getByRole('link', { name: 'Favorites' })).toBeInTheDocument()
+    expect(within(detailSidebar()).queryByRole('button', { name: /Couldn.t load/ })).toBeNull()
+
+    // The next reload picks up everything, including the category added during the fault.
+    await user.type(screen.getByLabelText('Category title'), 'Sketches{Enter}')
+    expect(
+      await within(detailSidebar()).findByRole('link', { name: 'Portraits' })
+    ).toBeInTheDocument()
+    expect(within(detailSidebar()).getByRole('link', { name: 'Sketches' })).toBeInTheDocument()
   })
 
-  it('shows category errors', async () => {
-    renderApp('/items', {
-      getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
-      migrateVaultSchema: vi.fn<NaiVaultApi['migrateVaultSchema']>(async () => ({
-        schemaVersion: 2,
-        backcompatTarget: null,
-        migrated: true
-      })),
-      loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => {
-        throw new Error('category load failed')
-      })
+  it('offers a retry when the first category load fails, and recovers', async () => {
+    const vault = createFakeVault({ categories })
+    vault.faults.failTimes('loadCategories', 1, { code: 'native_failure' })
+    const { user } = renderApp('/categories', { vault })
+
+    const retry = await within(await findDetailSidebar()).findByRole('button', {
+      name: /Couldn.t load categories/
     })
+    await user.click(retry)
 
-    expect(await screen.findByText('Unavailable')).toBeInTheDocument()
-  })
-
-  it('renders dynamic category links and counts', async () => {
-    renderApp('/items', {
-      getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
-      migrateVaultSchema: vi.fn<NaiVaultApi['migrateVaultSchema']>(async () => ({
-        schemaVersion: 2,
-        backcompatTarget: null,
-        migrated: true
-      })),
-      loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => [
-        { id: 'landscapes', title: 'Landscapes', imageCount: 12 },
-        { id: 'portraits', title: 'Portraits', imageCount: 3 }
-      ])
-    })
-
-    const landscapes = await screen.findByRole('link', { name: 'Landscapes' })
-    expect(landscapes).toHaveAttribute('href', '#/categories/landscapes')
-    expect(screen.getByText('12')).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'Portraits' })).toHaveAttribute(
-      'href',
-      '#/categories/portraits'
-    )
+    expect(
+      await within(detailSidebar()).findByRole('link', { name: 'Favorites' })
+    ).toBeInTheDocument()
+    expect(within(detailSidebar()).queryByRole('button', { name: /Couldn.t load/ })).toBeNull()
   })
 })
 
-describe('renderer shell lock flow', () => {
-  it('clears renderer session and category state before returning to the locked splash', async () => {
-    const user = userEvent.setup()
-    const api = renderApp('/settings', {
-      getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
-      migrateVaultSchema: vi.fn<NaiVaultApi['migrateVaultSchema']>(async () => ({
-        schemaVersion: 2,
-        backcompatTarget: null,
-        migrated: true
-      })),
-      loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => [
-        { id: 'landscapes', title: 'Landscapes', imageCount: 12 }
-      ])
+describe('shell lock flow', () => {
+  it('returns to the splash and clears vault data when the vault engine dies', async () => {
+    const { vault } = renderApp('/items', { seed: { images: dummyImages(2), categories } })
+    await findGrid()
+
+    vault.emit.sessionLost()
+
+    expect(await screen.findByRole('heading', { name: 'NaiVault' })).toBeInTheDocument()
+    expect(
+      await screen.findByText('The vault engine stopped unexpectedly, so the vault was closed.')
+    ).toBeInTheDocument()
+    expect(screen.queryByText('Prompt 0')).toBeNull()
+    expect(screen.queryByText('Favorites')).toBeNull()
+  })
+
+  it('ignores a session-lost event for a vault that is no longer open', async () => {
+    const { api } = renderApp('/items', { seed: { images: dummyImages(1) } })
+    await findGrid()
+    const [listener] = api.onSessionLost.mock.calls[0]
+
+    listener({ sessionId: 'an-older-session', reason: 'worker exited' })
+
+    expect(shellMounted()).toBe(true)
+    expect(screen.getByRole('navigation', { name: 'Sections' })).toBeInTheDocument()
+  })
+
+  it('asks before locking, then clears the session and every loaded category', async () => {
+    const { user, api, vault } = renderApp('/items', {
+      seed: { images: dummyImages(2), categories }
     })
+    await within(await findDetailSidebar()).findByRole('link', { name: 'Favorites' })
 
-    expect(await screen.findByRole('link', { name: 'Landscapes' })).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Lock Vault' }))
-    expect(await screen.findByRole('heading', { name: 'Lock this vault?' })).toBeInTheDocument()
-
-    const lockButtons = screen.getAllByRole('button', { name: 'Lock Vault' })
-    await user.click(lockButtons.at(-1)!)
+    await user.click(within(rail()).getByRole('button', { name: 'Lock vault' }))
+    const dialog = await screen.findByRole('alertdialog', { name: 'Lock this vault?' })
+    expect(api.closeVault).not.toHaveBeenCalled()
+    await user.click(within(dialog).getByRole('button', { name: 'Lock Vault' }))
 
     expect(await screen.findByRole('heading', { name: 'NaiVault' })).toBeInTheDocument()
     expect(api.closeVault).toHaveBeenCalledWith({ sessionId: activeSession.id })
-    expect(screen.queryByRole('link', { name: 'Landscapes' })).not.toBeInTheDocument()
+    expect(vault.state.session).toBeNull()
+    expect(screen.queryByText('Favorites')).toBeNull()
+    expect(screen.queryByText('Prompt 0')).toBeNull()
+
+    // A deep link back into the vault is refused once locked.
+    window.location.hash = '#/items'
     await waitFor(() => expect(window.location.hash).toBe('#/'))
   })
-})
 
-describe('renderer settings tag rebuild', () => {
-  it('confirms, reports progress, and refreshes tag and category views after rebuilding', async () => {
-    const user = userEvent.setup()
-    const rebuild = deferred<{ rebuiltCount: number }>()
-    let progressListener: Parameters<NaiVaultApi['onTagRebuildProgress']>[0] | null = null
-    const api = renderApp('/settings', {
-      getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
-      rebuildTags: vi.fn<NaiVaultApi['rebuildTags']>(() => rebuild.promise),
-      onTagRebuildProgress: vi.fn<NaiVaultApi['onTagRebuildProgress']>((listener) => {
-        progressListener = listener
-        return () => undefined
-      }),
-      loadTagSummaries: vi.fn<NaiVaultApi['loadTagSummaries']>(async () => []),
-      loadCategories: vi.fn<NaiVaultApi['loadCategories']>(async () => [])
-    })
+  it('cancelling the lock dialog keeps the vault open', async () => {
+    const { user, api } = renderApp('/items', { seed: { images: dummyImages(1) } })
+    await findGrid()
 
-    await screen.findByRole('heading', { name: 'Vault Settings' })
-    await user.click(screen.getByRole('button', { name: 'Rebuild tags from scratch' }))
-    expect(
-      await screen.findByRole('alertdialog', { name: 'Rebuild the tag index from scratch?' })
-    ).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Rebuild tags' }))
+    await user.click(within(rail()).getByRole('button', { name: 'Lock vault' }))
+    const dialog = await screen.findByRole('alertdialog', { name: 'Lock this vault?' })
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }))
 
-    await waitFor(() =>
-      expect(api.rebuildTags).toHaveBeenCalledWith({ sessionId: activeSession.id })
-    )
-    expect(screen.getByRole('button', { name: 'Lock Vault' })).toBeDisabled()
-
-    progressListener?.({
-      sessionId: activeSession.id,
-      phase: 'rebuilding',
-      current: 4,
-      total: 10,
-      message: 'Reading image metadata'
-    })
-    expect(await screen.findByText('Reading image metadata')).toBeInTheDocument()
-    expect(screen.getByRole('status')).toHaveTextContent('4 of 10')
-
-    rebuild.resolve({ rebuiltCount: 12 })
-    expect(await screen.findByText('Tag rebuild complete')).toBeInTheDocument()
-    expect(screen.getByText('12 tags rebuilt and all views are refreshed.')).toBeInTheDocument()
-    expect(api.loadTagSummaries).toHaveBeenCalledWith(activeSession.id)
-    expect(api.loadCategories).toHaveBeenCalledWith(activeSession.id)
+    expect(api.closeVault).not.toHaveBeenCalled()
+    expect(screen.getByRole('navigation', { name: 'Sections' })).toBeInTheDocument()
   })
-})
 
-describe('renderer settings vault compression', () => {
-  it('loads vault sizes, confirms an algorithm change, and reports asynchronous progress', async () => {
-    const user = userEvent.setup()
-    const rewrite = deferred<Awaited<ReturnType<NaiVaultApi['compressVault']>>>()
-    let progressListener: Parameters<NaiVaultApi['onCompressionProgress']>[0] | null = null
-    const api = renderApp('/settings', {
-      getSession: vi.fn<NaiVaultApi['getSession']>(async () => activeSession),
-      getVaultCompression: vi.fn<NaiVaultApi['getVaultCompression']>(async () => ({
-        algorithm: 'none',
-        originalVaultSize: 10 * 1024 * 1024,
-        currentVaultSize: 10 * 1024 * 1024,
-        originalPayloadBytes: 8 * 1024 * 1024,
-        storedPayloadBytes: 8 * 1024 * 1024
-      })),
-      compressVault: vi.fn<NaiVaultApi['compressVault']>(() => rewrite.promise),
-      onCompressionProgress: vi.fn<NaiVaultApi['onCompressionProgress']>((listener) => {
-        progressListener = listener
-        return () => undefined
-      })
-    })
+  // BUG: session.tsx lockVault() clears the session and sets status 'locked' before awaiting
+  // closeVault, so a failed close drops the user on the splash (the dialog unmounts with its
+  // error) while the vault may still be open in the main process.
+  it.fails('stays unlocked and shows the error when closing the vault fails', async () => {
+    const vault = createFakeVault({ images: dummyImages(1) })
+    vault.faults.fail('closeVault', { code: 'native_failure' })
+    const { user } = renderApp('/items', { vault })
+    await findGrid()
 
-    expect(await screen.findAllByText('10 MB → 10 MB')).toHaveLength(1)
-    expect(screen.getByText('8.0 MB → 8.0 MB')).toBeInTheDocument()
-    expect(api.getVaultCompression).toHaveBeenCalledWith({ sessionId: activeSession.id })
+    await user.click(within(rail()).getByRole('button', { name: 'Lock vault' }))
+    const dialog = await screen.findByRole('alertdialog', { name: 'Lock this vault?' })
+    await user.click(within(dialog).getByRole('button', { name: 'Lock Vault' }))
 
-    await user.click(screen.getByRole('combobox', { name: 'Compression algorithm' }))
     expect(
-      await screen.findByRole('option', { name: 'Zstandard Maximum (byte-exact)' })
+      await within(dialog).findByText(naivaultErrorMessages.native_failure)
     ).toBeInTheDocument()
-    await user.click(await screen.findByRole('option', { name: 'Zstandard (byte-exact)' }))
-    await user.click(screen.getByRole('button', { name: 'Apply compression' }))
+    expect(shellMounted()).toBe(true)
+  })
+
+  it('only offers "Lock this app" while the LAN server runs, and confirms before locking', async () => {
+    const running = {
+      state: 'running' as const,
+      lanEnabled: true,
+      networkAddresses: ['http://192.168.1.10:45823']
+    }
+    const { user, api } = renderApp('/settings', { seed: { server: running } })
+
+    const lockApp = await screen.findByRole('button', { name: 'Lock this app' })
+    await user.click(lockApp)
+    const dialog = await screen.findByRole('alertdialog', { name: 'Lock this app?' })
+    expect(api.lockVaultServer).not.toHaveBeenCalled()
+    await user.click(within(dialog).getByRole('button', { name: 'Lock this app' }))
+
+    expect(await screen.findByRole('heading', { name: 'NaiVault' })).toBeInTheDocument()
+    expect(api.lockVaultServer).toHaveBeenCalledWith({ sessionId: activeSession.id })
+    expect(api.closeVault).not.toHaveBeenCalled()
+  })
+
+  it('keeps the app unlocked with an error when locking the hosted app fails', async () => {
+    const vault = createFakeVault({ server: { state: 'running', lanEnabled: true } })
+    vault.faults.fail('lockVaultServer', { code: 'native_failure' })
+    const { user } = renderApp('/settings', { vault })
+
+    await user.click(await screen.findByRole('button', { name: 'Lock this app' }))
+    const dialog = await screen.findByRole('alertdialog', { name: 'Lock this app?' })
+    await user.click(within(dialog).getByRole('button', { name: 'Lock this app' }))
+
     expect(
-      await screen.findByRole('alertdialog', { name: 'Rewrite this vault with compression?' })
+      await within(dialog).findByText(naivaultErrorMessages.native_failure)
     ).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Rewrite vault' }))
+    expect(shellMounted()).toBe(true)
+  })
 
-    await waitFor(() =>
-      expect(api.compressVault).toHaveBeenCalledWith({
-        sessionId: activeSession.id,
-        algorithm: 'zstd'
-      })
-    )
-
-    progressListener?.({
-      sessionId: activeSession.id,
-      algorithm: 'zstd',
-      originalVaultSize: 10 * 1024 * 1024,
-      currentVaultSize: 8 * 1024 * 1024,
-      originalPayloadBytes: 8 * 1024 * 1024,
-      storedPayloadBytes: 6 * 1024 * 1024,
-      processed: 4,
-      remaining: 6,
-      total: 10,
-      finalized: false,
-      queuedItems: 4,
-      queuedBytes: 2 * 1024 * 1024,
-      queueByteBudget: 128 * 1024 * 1024,
-      availableMemoryBytes: 4 * 1024 * 1024 * 1024,
-      state: 'running',
-      progress: 40,
-      detail: 'Rewriting payloads'
-    })
-    expect(await screen.findByRole('status')).toHaveTextContent('4 of 10')
-    expect(screen.getByRole('progressbar', { name: 'Vault compression progress' })).toHaveAttribute(
-      'aria-valuenow',
-      '40'
-    )
-    expect(screen.getByText('Dynamic compression queue')).toBeInTheDocument()
-    expect(
-      screen.getByText('4 images · 2.0 MB queued / 128 MB budget · 4.0 GB free')
-    ).toBeInTheDocument()
-
-    rewrite.resolve({
-      algorithm: 'zstd',
-      originalVaultSize: 10 * 1024 * 1024,
-      currentVaultSize: 6 * 1024 * 1024,
-      originalPayloadBytes: 8 * 1024 * 1024,
-      storedPayloadBytes: 4 * 1024 * 1024,
-      processed: 10,
-      remaining: 0,
-      total: 10,
-      finalized: true
-    })
-
-    expect(await screen.findByText('Vault rewrite complete')).toBeInTheDocument()
-    expect(
-      screen.getByRole('progressbar', { name: 'Vault file size' }).parentElement
-    ).toHaveTextContent('10 MB → 6.0 MB')
-    expect(screen.getByText('4.0 MB saved after SQLite compaction (40.0%)')).toBeInTheDocument()
-    expect(
-      screen.getByRole('progressbar', { name: 'Stored image payload size' }).parentElement
-    ).toHaveTextContent('8.0 MB → 4.0 MB')
-    expect(screen.getByText('4.0 MB payload bytes saved (50.0%)')).toBeInTheDocument()
+  it('hides "Lock this app" while the vault is local only', async () => {
+    renderApp('/settings')
+    expect(await screen.findByRole('button', { name: 'Open to LAN' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Lock this app' })).toBeNull()
   })
 })

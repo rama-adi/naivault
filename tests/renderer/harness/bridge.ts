@@ -1,0 +1,32 @@
+import type { VaultChangedEvent } from '../../../src/shared'
+
+/**
+ * The gallery cache subscribes to `window.naivault.onVaultChanged` once, when its module is
+ * first evaluated. Tests swap the fake API per test, so the subscription has to land on
+ * something that outlives any single fake: this hub. Every fake API routes both its own
+ * `onVaultChanged` subscriptions and its `emitVaultChanged` calls through it.
+ *
+ * This module must be evaluated before any renderer module; `harness/index.tsx` imports it
+ * first, and test files import the harness before anything under `src/renderer`.
+ */
+type VaultChangedListener = (event: VaultChangedEvent) => void
+
+const vaultChangedListeners = new Set<VaultChangedListener>()
+
+export function subscribeVaultChanged(listener: VaultChangedListener): () => void {
+  vaultChangedListeners.add(listener)
+  return () => {
+    vaultChangedListeners.delete(listener)
+  }
+}
+
+export function emitVaultChangedToHub(event: VaultChangedEvent): void {
+  for (const listener of Array.from(vaultChangedListeners)) listener(event)
+}
+
+// A placeholder so module-level subscribers find a bridge before the first test installs a fake.
+Object.defineProperty(window, 'naivault', {
+  configurable: true,
+  writable: true,
+  value: { onVaultChanged: subscribeVaultChanged }
+})

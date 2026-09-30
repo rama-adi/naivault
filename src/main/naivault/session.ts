@@ -1,4 +1,5 @@
 import { createNaiVaultError } from '../../shared/errors'
+import { orderByReachability, rankLanAddresses } from './lan-addresses'
 import type { WebContents } from 'electron'
 import { naivaultIpcChannels } from '../../shared/types'
 import type { VaultChangedEvent } from '../../shared/types'
@@ -269,7 +270,15 @@ export class NaiVaultSessionService {
   /** LAN discovery needs no active session; it only listens for mDNS announcements. */
   async scanRemoteVaults(request?: ScanRemoteVaultsRequest): Promise<DiscoveredRemoteVault[]> {
     if (!this.backend.scanRemoteVaults) throw createNaiVaultError('not_implemented')
-    return this.backend.scanRemoteVaults(request ?? {})
+    const vaults = await this.backend.scanRemoteVaults(request ?? {})
+    // Hosts announce VM-bridge and VPN addresses too; put the one this device can
+    // actually reach first, since clients connect to addresses[0].
+    return Promise.all(
+      vaults.map(async (vault) => ({
+        ...vault,
+        addresses: await orderByReachability(rankLanAddresses(vault.addresses))
+      }))
+    )
   }
 
   async loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage> {

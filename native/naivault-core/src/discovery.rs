@@ -36,6 +36,35 @@ const RECV_TICK: Duration = Duration::from_millis(100);
 const SCAN_MIN_TIMEOUT_MS: u32 = 250;
 const SCAN_MAX_TIMEOUT_MS: u32 = 15_000;
 
+// ServiceDaemon is a handle: dropping it does not stop its background thread.
+// Own shutdown here so early returns also release sockets and advertisements.
+struct DiscoveryDaemon(ServiceDaemon);
+
+impl Drop for DiscoveryDaemon {
+    fn drop(&mut self) {
+        if let Ok(status) = self.0.shutdown() {
+            let _ = status.recv_timeout(Duration::from_secs(1));
+        }
+    }
+}
+
+fn instance_name(computer_name: &str, file_name: Option<&str>, suffix: &str) -> String {
+    let mut label = match file_name {
+        Some(file) => format!("{computer_name} - {file}"),
+        None => computer_name.to_string(),
+    };
+    let suffix = format!(" [{suffix}]");
+    // DNS labels are limited to 63 bytes, including the unique suffix. Keep
+    // full human-readable names in TXT records even when the label is shortened.
+    let mut end = label.len().min(63 - suffix.len());
+    while !label.is_char_boundary(end) {
+        end -= 1;
+    }
+    label.truncate(end);
+    label.push_str(&suffix);
+    label
+}
+
 /// TXT keys shared by advertiser and scanner. Unknown keys are ignored so the
 /// protocol can grow without a version bump.
 mod txt {
@@ -91,10 +120,7 @@ pub(crate) fn announce(
     // would otherwise fight over one record, so a short id suffix disambiguates
     // while the human-readable part stays in front for other DNS-SD browsers.
     let suffix: String = instance_id.chars().take(6).collect();
-    let advertised_as = match &file_name {
-        Some(file) => format!("{computer_name} - {file} [{suffix}]"),
-        None => format!("{computer_name} [{suffix}]"),
-    };
+    let advertised_as = instance_name(&computer_name, file_name.as_deref(), &suffix);
 
     let join = thread::Builder::new()
         .name("naivault-discovery".to_string())
@@ -131,6 +157,7 @@ fn respond_loop(
     let Ok(daemon) = ServiceDaemon::new() else {
         return;
     };
+    let daemon = DiscoveryDaemon(daemon);
 
     // The SRV target only needs to be unique; clients connect to the A/AAAA
     // addresses carried in the answer, never to this literal hostname.
@@ -156,10 +183,17 @@ fn respond_loop(
 
     // An empty IP plus addr_auto lets the stack announce every local interface,
     // which mirrors how v1 answered once per subnet broadcast address.
-    let info = ServiceInfo::new(SERVICE_TYPE, fullname, &host_name, "", http_port, properties)
-        .map(ServiceInfo::enable_addr_auto);
+    let info = ServiceInfo::new(
+        SERVICE_TYPE,
+        fullname,
+        &host_name,
+        "",
+        http_port,
+        properties,
+    )
+    .map(ServiceInfo::enable_addr_auto);
 
-    match info.and_then(|info| daemon.register(info)) {
+    match info.and_then(|info| daemon.0.register(info)) {
         Ok(()) => {}
         // Best effort: stay silent rather than fail the server.
         Err(error) => {
@@ -194,8 +228,11 @@ fn computer_name() -> String {
 
 /// Browses `_naivault._tcp` for up to `timeout` and collects announcements.
 pub(crate) fn scan(timeout: Duration) -> Result<Vec<DiscoveredVault>, StoreError> {
-    let daemon = ServiceDaemon::new().map_err(|error| StoreError::Server(error.to_string()))?;
+    let daemon = DiscoveryDaemon(
+        ServiceDaemon::new().map_err(|error| StoreError::Server(error.to_string()))?,
+    );
     let receiver = daemon
+        .0
         .browse(SERVICE_TYPE)
         .map_err(|error| StoreError::Server(error.to_string()))?;
 
@@ -210,7 +247,6 @@ pub(crate) fn scan(timeout: Duration) -> Result<Vec<DiscoveredVault>, StoreError
         }
     }
 
-    let _ = daemon.stop_browse(SERVICE_TYPE);
     let mut results: Vec<DiscoveredVault> = found.into_values().collect();
     results.sort_by(|left, right| left.instance_id.cmp(&right.instance_id));
     Ok(results)
@@ -226,7 +262,10 @@ fn record_response(found: &mut HashMap<String, DiscoveredVault>, info: &Resolved
         .get_property_val_str(txt::PROTOCOL_VERSION)
         .and_then(|version| version.parse::<u8>().ok())
         != Some(PROTOCOL_VERSION)
-        || info.addresses.is_empty()
+        || !info
+            .addresses
+            .iter()
+            .any(|address| address.to_ip_addr().is_ipv4())
     {
         return;
     }
@@ -280,6 +319,46 @@ mod tests {
     use std::collections::HashSet;
     use std::net::Ipv4Addr;
 
+    #[test]
+    fn instance_labels_fit_dns_limits_without_splitting_unicode_or_losing_suffix() {
+        for name in ["long-name".repeat(20), "写真".repeat(30)] {
+            let label = instance_name(&name, Some("archive.naivl"), "abc123");
+            assert!(label.len() <= 63);
+            assert!(label.ends_with(" [abc123]"));
+        }
+        assert_eq!(
+            instance_name("host", Some("vault.naivl"), "abc123"),
+            "host - vault.naivl [abc123]"
+        );
+    }
+
+    #[test]
+    fn dropping_discovery_owner_stops_daemon_even_with_another_handle() {
+        let daemon = ServiceDaemon::new().unwrap();
+        let observer = daemon.clone();
+        drop(DiscoveryDaemon(daemon));
+        assert_eq!(
+            observer
+                .status()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap(),
+            mdns_sd::DaemonStatus::Shutdown
+        );
+    }
+
+    #[test]
+    fn ipv6_only_responses_do_not_create_unusable_results() {
+        let mut info = resolved_service(Some("abc"), None, 8000, "0", "", Ipv4Addr::LOCALHOST);
+        info.addresses = ServiceInfo::new(SERVICE_TYPE, "ipv6", "host.local.", "::1", 8000, None)
+            .unwrap()
+            .as_resolved_service()
+            .addresses;
+        let mut found = HashMap::new();
+        record_response(&mut found, &info);
+        assert!(found.is_empty());
+    }
+
     fn resolved_service(
         instance_id: Option<&str>,
         protocol_version: Option<u32>,
@@ -323,13 +402,27 @@ mod tests {
 
         record_response(
             &mut found,
-            &resolved_service(Some("abc"), None, 8000, "1", "archive.naivl", Ipv4Addr::new(192, 168, 1, 50)),
+            &resolved_service(
+                Some("abc"),
+                None,
+                8000,
+                "1",
+                "archive.naivl",
+                Ipv4Addr::new(192, 168, 1, 50),
+            ),
         );
         // A second interface answering for the same instance must merge into
         // one entry instead of duplicating it.
         record_response(
             &mut found,
-            &resolved_service(Some("abc"), None, 8000, "1", "archive.naivl", Ipv4Addr::new(192, 168, 1, 51)),
+            &resolved_service(
+                Some("abc"),
+                None,
+                8000,
+                "1",
+                "archive.naivl",
+                Ipv4Addr::new(192, 168, 1, 51),
+            ),
         );
         assert_eq!(found.len(), 1);
         let vault = found.get("abc").unwrap();
@@ -342,7 +435,14 @@ mod tests {
         // Duplicate replies for the same interface must not add entries.
         record_response(
             &mut found,
-            &resolved_service(Some("abc"), None, 8000, "1", "archive.naivl", Ipv4Addr::new(192, 168, 1, 50)),
+            &resolved_service(
+                Some("abc"),
+                None,
+                8000,
+                "1",
+                "archive.naivl",
+                Ipv4Addr::new(192, 168, 1, 50),
+            ),
         );
         assert_eq!(found.get("abc").unwrap().addresses.len(), 2);
 
@@ -353,7 +453,14 @@ mod tests {
         );
         record_response(
             &mut found,
-            &resolved_service(Some("def"), Some(99), 8000, "0", "", Ipv4Addr::new(192, 168, 1, 53)),
+            &resolved_service(
+                Some("def"),
+                Some(99),
+                8000,
+                "0",
+                "",
+                Ipv4Addr::new(192, 168, 1, 53),
+            ),
         );
         assert_eq!(found.len(), 1, "invalid announcements must be ignored");
     }
@@ -371,10 +478,15 @@ mod tests {
         let mut discovered = Vec::new();
         for _ in 0..30 {
             discovered = scan(Duration::from_millis(400)).expect("scan must not fail");
-            if !discovered.is_empty() {
+            if discovered
+                .iter()
+                .any(|vault| vault.file_name.as_deref() == Some("loopback.naivl"))
+            {
                 break;
             }
         }
+        shutdown.store(true, Ordering::Release);
+        announcement.join.unwrap().join().unwrap();
         assert!(!discovered.is_empty(), "responder must answer probes");
 
         let vault = discovered
@@ -385,9 +497,24 @@ mod tests {
         assert!(vault.auth_required);
         assert!(!vault.computer_name.is_empty());
         assert!(!vault.addresses.is_empty());
+    }
 
+    #[test]
+    fn long_vault_name_is_discovered_on_repeated_scans() {
+        let file = format!("{}.naivl", "写真".repeat(20));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let announcement = announce(48_313, false, Some(&file), shutdown.clone());
+        let scans: Vec<_> = (0..3).map(|_| scan(Duration::from_secs(2))).collect();
         shutdown.store(true, Ordering::Release);
         announcement.join.unwrap().join().unwrap();
+        for results in scans {
+            assert!(
+                results
+                    .unwrap()
+                    .iter()
+                    .any(|vault| vault.file_name.as_deref() == Some(&file))
+            );
+        }
     }
 
     #[test]
@@ -401,7 +528,10 @@ mod tests {
         let mut found = Vec::new();
         for _ in 0..30 {
             found = scan(Duration::from_millis(400)).expect("scan must not fail");
-            let files: HashSet<&str> = found.iter().filter_map(|v| v.file_name.as_deref()).collect();
+            let files: HashSet<&str> = found
+                .iter()
+                .filter_map(|v| v.file_name.as_deref())
+                .collect();
             if files.contains("a.naivl") && files.contains("b.naivl") {
                 break;
             }
@@ -421,8 +551,17 @@ mod tests {
 
     #[test]
     fn timeout_clamping_matches_the_documented_range() {
-        assert_eq!(scan_timeout(Duration::from_millis(10)), Duration::from_millis(250));
-        assert_eq!(scan_timeout(Duration::from_millis(5_000)), Duration::from_millis(5_000));
-        assert_eq!(scan_timeout(Duration::from_secs(60)), Duration::from_millis(15_000));
+        assert_eq!(
+            scan_timeout(Duration::from_millis(10)),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            scan_timeout(Duration::from_millis(5_000)),
+            Duration::from_millis(5_000)
+        );
+        assert_eq!(
+            scan_timeout(Duration::from_secs(60)),
+            Duration::from_millis(15_000)
+        );
     }
 }

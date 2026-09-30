@@ -26,6 +26,11 @@ mac:
     - NSMicrophoneUsageDescription: Application requests access to the device's microphone.
     - NSDocumentsFolderUsageDescription: Application requests access to the user's Documents folder.
     - NSDownloadsFolderUsageDescription: Application requests access to the user's Downloads folder.
+    # macOS 15+ gates multicast behind Local Network privacy; without these the
+    # mDNS scan and announcement are silently dropped in packaged builds.
+    - NSLocalNetworkUsageDescription: NaiVault finds and shares vaults with devices on your local network.
+    - NSBonjourServices:
+        - _naivault._tcp
   notarize: false
 dmg:
   artifactName: ${name}-${version}.${ext}

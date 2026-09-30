@@ -71,11 +71,27 @@ export function RemoteClientDialog({
     const normalizedHost = host.trim()
     if (!normalizedHost || busy) return
 
+    // A discovered server lists every address it announced; if the preferred one does not
+    // answer (VPN or VM-bridge address), fall back to the others before giving up.
+    const discovered = scanResults?.find((vault) => vault.addresses.includes(normalizedHost))
+    const candidates = discovered
+      ? [normalizedHost, ...discovered.addresses.filter((address) => address !== normalizedHost)]
+      : [normalizedHost]
+
     setBusy(true)
     setError(null)
     try {
-      await onConnect({ host: normalizedHost, password: password || undefined })
-      onOpenChange(false)
+      for (const [index, candidate] of candidates.entries()) {
+        try {
+          await onConnect({ host: candidate, password: password || undefined })
+          onOpenChange(false)
+          return
+        } catch (caught) {
+          const unreachable =
+            caught instanceof Object && 'code' in caught && caught.code === 'unreachable_host'
+          if (!unreachable || index === candidates.length - 1) throw caught
+        }
+      }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught))
     } finally {

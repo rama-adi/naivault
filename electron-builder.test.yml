@@ -1,0 +1,9 @@
+# Local smoke-test packaging: the release config without flipping any Electron fuse. The
+# cookie-encryption fuse makes every launch reach for the macOS keychain (a prompt on
+# unsigned builds). The fuse tool still runs only to ad-hoc re-sign the bundle, which
+# packaging changes (e.g. dropped locales) would otherwise leave with a broken seal.
+extends: ./electron-builder.yml
+# `extends` deep-merges, so the release fuse must be switched off explicitly.
+electronFuses:
+  enableCookieEncryption: false
+  resetAdHocDarwinSignature: true

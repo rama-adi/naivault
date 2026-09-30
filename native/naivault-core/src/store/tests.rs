@@ -1443,3 +1443,33 @@ fn compression_preserves_already_converted_payload_in_mixed_codec_row() {
         vec![1; 1024]
     );
 }
+
+#[test]
+fn summary_page_by_ids_returns_only_those_images_in_request_order() {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
+    for (image_id, created_at) in [("img-a", 10), ("img-b", 20), ("img-c", 30)] {
+        store
+            .insert_image(ImageInput {
+                id: Some(image_id),
+                metadata_comment_json: &metadata_with_prompt(image_id),
+                image_type: "png",
+                image_bytes: b"image",
+                thumbnail_bytes: b"thumb",
+                created_at: Some(created_at),
+            })
+            .expect("insert image");
+    }
+
+    let ids = ["img-c".to_string(), "missing".to_string(), "img-a".to_string()];
+    let page = store
+        .load_thumbnail_summary_by_ids(&ids, 10, 0)
+        .expect("load by ids");
+    let found: Vec<&str> = page.items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(found, ["img-c", "img-a"]);
+
+    let absent = store
+        .load_thumbnail_summary_by_ids(&["nai_unknown".to_string()], 1, 0)
+        .expect("load absent id");
+    assert!(absent.items.is_empty(), "an unknown id must not return other images");
+}

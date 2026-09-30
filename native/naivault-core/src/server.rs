@@ -694,6 +694,16 @@ fn read_request(stream: &mut impl Read) -> std::io::Result<Request> {
     })
 }
 
+/// The comma-separated `ids` query parameter, when present.
+fn id_list(query: &HashMap<String, String>) -> Option<Vec<String>> {
+    query.get("ids").map(|raw| {
+        raw.split(',')
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    })
+}
+
 fn route(request: Request, state: &ServerState, client: &str) -> Response {
     if request.method == "GET" && request.path == "/v1/info" {
         let mode = if state
@@ -782,7 +792,12 @@ fn route(request: Request, state: &ServerState, client: &str) -> Response {
         }
         ("GET", "/v1/summaries") => with_store(state, |store| {
             let (limit, offset, category) = page_params(&request.query)?;
-            let mut page = store.load_thumbnail_summary(limit, offset, category.as_deref())?;
+            // `ids` narrows the page exactly as it does for /v1/thumbnails; ignoring it made
+            // id lookups (tag galleries, import dedupe) return an unrelated first page.
+            let mut page = match id_list(&request.query) {
+                Some(ids) => store.load_thumbnail_summary_by_ids(&ids, limit, offset)?,
+                None => store.load_thumbnail_summary(limit, offset, category.as_deref())?,
+            };
             let policy = state.policy();
             if !policy.is_unrestricted() {
                 page.items
@@ -810,13 +825,7 @@ fn route(request: Request, state: &ServerState, client: &str) -> Response {
         }),
         ("GET", "/v1/thumbnails") => with_store(state, |store| {
             let (limit, offset, category) = page_params(&request.query)?;
-            let ids = request.query.get("ids").map(|raw| {
-                raw.split(',')
-                    .filter(|id| !id.is_empty())
-                    .map(ToOwned::to_owned)
-                    .collect::<Vec<_>>()
-            });
-            let mut page = match (ids, category) {
+            let mut page = match (id_list(&request.query), category) {
                 (Some(ids), _) => store.load_thumbnails_by_ids(&ids, limit, offset)?,
                 (None, Some(category)) => {
                     store.load_thumbnails_by_category_id(&category, limit, offset)?

@@ -107,6 +107,40 @@ impl VaultStore {
         }
     }
 
+    /// Summaries for exactly these images, in the order given (missing ids are skipped).
+    pub fn load_thumbnail_summary_by_ids(
+        &self,
+        image_ids: &[String],
+        limit: usize,
+        offset: usize,
+    ) -> Result<ThumbnailSummaryPage, StoreError> {
+        let limit = limit.clamp(1, MAX_THUMBNAIL_PAGE_SIZE);
+        let total = image_ids.len();
+        let page_ids = image_ids
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .cloned()
+            .collect::<Vec<_>>();
+        if page_ids.is_empty() {
+            return self.build_thumbnail_summary_page(Vec::new(), total, offset);
+        }
+
+        let marks = placeholders(page_ids.len());
+        let sql = format!("SELECT id, created_at FROM images WHERE id IN ({marks})");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut created_by_id = stmt
+            .query_map(params_from_iter(page_ids.iter().map(|id| id.as_str())), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<HashMap<_, _>, _>>()?;
+        let rows_out = page_ids
+            .into_iter()
+            .filter_map(|id| created_by_id.remove(&id).map(|created_at| (id, created_at)))
+            .collect::<Vec<_>>();
+        self.build_thumbnail_summary_page(rows_out, total, offset)
+    }
+
     pub fn load_filtered_thumbnail_summary(
         &self,
         filter: &ThumbnailSummaryFilter,

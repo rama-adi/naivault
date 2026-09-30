@@ -12,6 +12,12 @@ files:
 asarUnpack:
   - native/naivault-node/*.node
   - resources/**
+# Packaged builds encrypt Chromium's cookie store with the OS keychain, which covers the
+# embedded NovelAI login kept in the persist:novelai partition. One-way: existing cookies
+# are encrypted on write, and turning the fuse off again would make the store unreadable.
+# Dev runs use the stock Electron binary, whose cookies stay unencrypted.
+electronFuses:
+  enableCookieEncryption: true
 win:
   executableName: naivault
 nsis:

@@ -46,6 +46,9 @@ import {
   type RebuildTagsResponse,
   type SelectImportFileResponse,
   type SelectImportFilesResponse,
+  type NovelAiConfig,
+  type NovelAiDownload,
+  type SetNovelAiConfigRequest,
   type BulkIngestPreviewFilesRequest,
   type BulkIngestTrashSourcesRequest,
   type BulkIngestTrashSourcesResponse,
@@ -121,6 +124,14 @@ export function createNaiVaultPreloadApi(
     // Delivered to renderers subscribed through onVaultChanged, which the gallery
     // cache does for the app's lifetime.
     onSessionLost: (listener) => subscribe(naivaultIpcChannels.sessionLost, listener),
+    listNovelAiDownloads: () => call<NovelAiDownload[]>(naivaultIpcChannels.listNovelAiDownloads),
+    clearNovelAiDownloads: () => call<NovelAiDownload[]>(naivaultIpcChannels.clearNovelAiDownloads),
+    getNovelAiConfig: (sessionId: string) =>
+      call<NovelAiConfig>(naivaultIpcChannels.getNovelAiConfig, sessionId),
+    setNovelAiConfig: (request: SetNovelAiConfigRequest) =>
+      call<NovelAiConfig>(naivaultIpcChannels.setNovelAiConfig, request),
+    onNovelAiDownload: (listener) =>
+      subscribe(naivaultIpcChannels.novelAiDownloadUpdated, listener),
     migrateVaultSchema: (request: MigrateVaultSchemaRequest) =>
       call<MigrateVaultSchemaResponse>(naivaultIpcChannels.migrateVaultSchema, request),
     onMigrationProgress: (listener) =>

@@ -11,6 +11,7 @@ import {
 } from './routes/gallery/gallery'
 import { LockedRoute, LockedSplash } from './routes/locked'
 import { MigrationPage } from './routes/migration'
+import { NovelAiPage } from './routes/novelai/novelai-page'
 import { SessionProvider } from './routes/session'
 import { SettingsPage } from './routes/settings'
 import { UnlockedRoute, VaultShell } from './routes/shell'
@@ -36,6 +37,7 @@ function App(): React.JSX.Element {
                   <Route path="categories/:categoryId" element={<CategoryGalleryPage />} />
                   <Route path="uncategorized" element={<UncategorizedGalleryPage />} />
                   <Route path="settings" element={<SettingsPage />} />
+                  <Route path="novelai" element={<NovelAiPage />} />
                 </Route>
               </Route>
               <Route path="*" element={<Navigate to="/" replace />} />

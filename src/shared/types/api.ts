@@ -67,6 +67,7 @@ import type {
   MigrationProgressEvent
 } from './migration'
 import type { NovelAIMetadata } from './novelai'
+import type { NovelAiConfig, NovelAiDownload, SetNovelAiConfigRequest } from './novelai-embed'
 import type {
   RebuildTagsRequest,
   RebuildTagsResponse,
@@ -102,6 +103,11 @@ export interface NaiVaultApi {
   onCompressionProgress(listener: (event: CompressionProgressEvent) => void): () => void
   onVaultChanged(listener: (event: VaultChangedEvent) => void): () => void
   onSessionLost(listener: (event: SessionLostEvent) => void): () => void
+  listNovelAiDownloads(): Promise<NovelAiDownload[]>
+  clearNovelAiDownloads(): Promise<NovelAiDownload[]>
+  getNovelAiConfig(sessionId: string): Promise<NovelAiConfig>
+  setNovelAiConfig(request: SetNovelAiConfigRequest): Promise<NovelAiConfig>
+  onNovelAiDownload(listener: (download: NovelAiDownload) => void): () => void
   migrateVaultSchema(request: MigrateVaultSchemaRequest): Promise<MigrateVaultSchemaResponse>
   onMigrationProgress(listener: (event: MigrationProgressEvent) => void): () => void
   rebuildTags(request: RebuildTagsRequest): Promise<RebuildTagsResponse>

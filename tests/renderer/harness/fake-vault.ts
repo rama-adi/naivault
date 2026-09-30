@@ -12,6 +12,8 @@ import {
   type NaiVaultApi,
   type NaiVaultErrorCode,
   type NovelAIMetadata,
+  type NovelAiConfig,
+  type NovelAiDownload,
   type SessionLostEvent,
   type TagRebuildProgressEvent,
   type TagSummary,
@@ -21,7 +23,12 @@ import {
   type VaultServerInfo,
   type VaultSession
 } from '../../../src/shared'
-import { emitVaultChangedToHub, subscribeVaultChanged } from './bridge'
+import {
+  emitNovelAiDownloadToHub,
+  emitVaultChangedToHub,
+  subscribeNovelAiDownload,
+  subscribeVaultChanged
+} from './bridge'
 import {
   Faults,
   type ApiArgs,
@@ -135,6 +142,8 @@ export interface FakeVault {
     tagRebuildProgress(event: TagRebuildProgressEvent): void
     /** The vault engine died under the renderer (not a user lock). */
     sessionLost(reason?: string): void
+    /** Main pushed a NovelAI download update. */
+    novelAiDownload(download: NovelAiDownload): void
   }
 }
 
@@ -166,6 +175,8 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
   const migrationListeners = new Set<(event: MigrationProgressEvent) => void>()
   const tagRebuildListeners = new Set<(event: TagRebuildProgressEvent) => void>()
   const sessionLostListeners = new Set<(event: SessionLostEvent) => void>()
+  const novelAiDownloads = new Map<string, NovelAiDownload>()
+  let novelAiConfig: NovelAiConfig = { autoCategoryIds: [] }
   const dialogs: FakeVault['dialogs'] = {
     selectImportFiles: [],
     selectBulkIngestFolder: [],
@@ -513,6 +524,26 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     async previewBulkIngestFiles(request) {
       return { folderPath: '', rows: request.filePaths.map((path) => previewFile(path)) }
     },
+    async listNovelAiDownloads() {
+      return [...novelAiDownloads.values()]
+    },
+    async clearNovelAiDownloads() {
+      for (const [id, download] of novelAiDownloads) {
+        if (download.state !== 'downloading' && download.state !== 'importing') {
+          novelAiDownloads.delete(id)
+        }
+      }
+      return [...novelAiDownloads.values()]
+    },
+    async getNovelAiConfig(sessionId) {
+      requireSession(sessionId)
+      return { autoCategoryIds: [...novelAiConfig.autoCategoryIds] }
+    },
+    async setNovelAiConfig(request) {
+      requireSession(request.sessionId)
+      novelAiConfig = { autoCategoryIds: [...request.config.autoCategoryIds] }
+      return { autoCategoryIds: [...novelAiConfig.autoCategoryIds] }
+    },
     async trashBulkIngestSources(request) {
       const trashed = request.filePaths.filter((path) => files.delete(path))
       trashedPaths.push(...trashed)
@@ -623,7 +654,12 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     ),
     onSessionLost: vi.fn<NaiVaultApi['onSessionLost']>((listener) =>
       subscribe(sessionLostListeners, listener)
-    )
+    ),
+    onNovelAiDownload: vi.fn<NaiVaultApi['onNovelAiDownload']>(subscribeNovelAiDownload),
+    listNovelAiDownloads: wrap('listNovelAiDownloads'),
+    clearNovelAiDownloads: wrap('clearNovelAiDownloads'),
+    getNovelAiConfig: wrap('getNovelAiConfig'),
+    setNovelAiConfig: wrap('setNovelAiConfig')
   }
 
   return {
@@ -667,6 +703,10 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
       compressionProgress: (event) => notify(compressionListeners, event),
       migrationProgress: (event) => notify(migrationListeners, event),
       tagRebuildProgress: (event) => notify(tagRebuildListeners, event),
+      novelAiDownload(download) {
+        novelAiDownloads.set(download.id, download)
+        emitNovelAiDownloadToHub(download)
+      },
       sessionLost(reason = 'native worker exited') {
         const lost = session
         if (!lost) return

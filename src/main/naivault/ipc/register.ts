@@ -62,7 +62,10 @@ import type {
   VaultServerInfo,
   ConnectRemoteVaultRequest,
   ScanRemoteVaultsRequest,
-  DiscoveredRemoteVault
+  DiscoveredRemoteVault,
+  NovelAiConfig,
+  NovelAiDownload,
+  SetNovelAiConfigRequest
 } from '../../../shared'
 import { naivaultIpcChannels } from '../../../shared'
 import {
@@ -86,6 +89,8 @@ import {
   type DialogApis
 } from './dialog-handlers'
 import { asResult } from './result'
+import { inertNovelAiHost, type NovelAiHost } from '../novelai/controller'
+import { createNaiVaultError } from '../../../shared/errors'
 
 /**
  * The native Electron surface the IPC handlers depend on. Dependency injection
@@ -105,12 +110,24 @@ export const defaultNativeApis: NaiVaultNativeApis = {
   shell
 }
 
+export interface NaiVaultIpcOptions {
+  /** The embedded NovelAI capture pipeline; inert unless the app wires one in. */
+  novelai?: NovelAiHost
+}
+
 export function registerNaiVaultIpcHandlers(
   ipcMain: Pick<IpcMain, 'handle'>,
   backend: VaultBackend = new PlaceholderVaultBackend(),
-  nativeApis: NaiVaultNativeApis = defaultNativeApis
+  nativeApis: NaiVaultNativeApis = defaultNativeApis,
+  options: NaiVaultIpcOptions = {}
 ): NaiVaultSessionService {
   const service = new NaiVaultSessionService(backend)
+  const novelai = options.novelai ?? inertNovelAiHost
+  const activeSessionFor = (sessionId: string): VaultSession => {
+    const session = service.getSession()
+    if (!session || session.id !== sessionId) throw createNaiVaultError('closed_session')
+    return session
+  }
 
   ipcMain.handle(naivaultIpcChannels.createVault, (_event, request: CreateVaultRequest) =>
     asResult<[CreateVaultRequest], VaultSession>(service.createVault.bind(service), [request])
@@ -361,6 +378,25 @@ export function registerNaiVaultIpcHandlers(
         [request]
       )
   )
+  ipcMain.handle(naivaultIpcChannels.listNovelAiDownloads, () =>
+    asResult<[], NovelAiDownload[]>(() => novelai.listDownloads(), [])
+  )
+  ipcMain.handle(naivaultIpcChannels.clearNovelAiDownloads, () =>
+    asResult<[], NovelAiDownload[]>(() => novelai.clearDownloads(), [])
+  )
+  ipcMain.handle(naivaultIpcChannels.getNovelAiConfig, (_event, sessionId: string) =>
+    asResult<[string], NovelAiConfig>((id) => novelai.getConfig(activeSessionFor(id)), [sessionId])
+  )
+  ipcMain.handle(naivaultIpcChannels.setNovelAiConfig, (_event, request: SetNovelAiConfigRequest) =>
+    asResult<[SetNovelAiConfigRequest], NovelAiConfig>(
+      (payload) =>
+        novelai.setConfig(
+          activeSessionFor(payload?.sessionId),
+          parseNovelAiConfig(payload?.config)
+        ),
+      [request]
+    )
+  )
   ipcMain.handle(naivaultIpcChannels.watchVaultChanges, (event) => {
     service.watchVaultChanges(event.sender)
   })
@@ -369,4 +405,15 @@ export function registerNaiVaultIpcHandlers(
   })
 
   return service
+}
+
+/** Renderer payloads are untrusted: keep only well-formed category ids. */
+function parseNovelAiConfig(config: NovelAiConfig | undefined): NovelAiConfig {
+  const ids = Array.isArray(config?.autoCategoryIds) ? config.autoCategoryIds : []
+  // Structured clone keeps strings primitive, so the prototype identifies them exactly.
+  return {
+    autoCategoryIds: ids.filter(
+      (id): id is string => id !== null && Object.getPrototypeOf(id) === String.prototype
+    )
+  }
 }

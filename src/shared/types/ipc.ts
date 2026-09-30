@@ -48,7 +48,12 @@ export const naivaultIpcChannels = {
   watchVaultChanges: 'naivault:vault:changed:watch',
   unwatchVaultChanges: 'naivault:vault:changed:unwatch',
   vaultChanged: 'naivault:vault:changed',
-  sessionLost: 'naivault:session:lost'
+  sessionLost: 'naivault:session:lost',
+  listNovelAiDownloads: 'naivault:novelai:list-downloads',
+  clearNovelAiDownloads: 'naivault:novelai:clear-downloads',
+  getNovelAiConfig: 'naivault:novelai:get-config',
+  setNovelAiConfig: 'naivault:novelai:set-config',
+  novelAiDownloadUpdated: 'naivault:novelai:download-updated'
 } as const
 
 /** Pushed to subscribed renderers whenever the active vault mutates. */

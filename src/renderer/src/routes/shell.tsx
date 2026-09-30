@@ -13,6 +13,7 @@ import {
   SettingsIcon,
   TagsIcon,
   UploadIcon,
+  WandSparklesIcon,
   type LucideIcon
 } from 'lucide-react'
 import { forwardRef, useCallback, useEffect, useMemo, useState, type ComponentProps } from 'react'
@@ -42,6 +43,7 @@ import { vaultName } from '../lib/session-utils'
 import { useGalleryItems } from '../stores/gallery-cache'
 import { usePrivacyMode } from '../stores/privacy-mode'
 import { BootScreen } from './locked'
+import { NovelAiHost } from './novelai/novelai-host'
 import { useVaultSession } from './session'
 
 const DETAIL_SIDEBAR_STORAGE_KEY = 'naivault.shell.detail-sidebar-open'
@@ -97,16 +99,19 @@ export function VaultShell(): React.JSX.Element {
             >
               <DetailSidebar />
             </div>
-            <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background text-foreground">
+            {/* isolate: the warm NovelAI webview parks at a negative z-index behind the
+                opaque page when another route is showing. */}
+            <div className="relative isolate flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background text-foreground">
               <main
                 data-slot="shell-content"
-                className="min-h-0 min-w-0 flex-1 overflow-auto p-4 sm:p-5 xl:p-6"
+                className="min-h-0 min-w-0 flex-1 overflow-auto bg-background p-4 sm:p-5 xl:p-6"
               >
                 <RouteTransition>
                   <Outlet />
                 </RouteTransition>
               </main>
               <UiSlotOutlet name="inspector" className="flex shrink-0" />
+              <NovelAiHost />
             </div>
           </div>
         </div>
@@ -189,6 +194,7 @@ function IconRail(): React.JSX.Element {
       <RailLink to="/tags" label="All Tags" icon={TagsIcon} />
       <RailLink to="/categories" label="Manage Categories" icon={BoxesIcon} />
       <RailLink to="/bulk-ingest" label="Bulk Ingest" icon={UploadIcon} />
+      <RailLink to="/novelai" label="NovelAI" icon={WandSparklesIcon} />
       <div className="mt-auto flex flex-col items-center gap-1">
         {session?.needsMigration && (
           <RailLink to="/migration" label="Upgrade metadata" icon={ArrowUpCircleIcon} />
@@ -455,6 +461,8 @@ function resolvePageTitle(pathname: string, categories: Category[]): PageTitleIn
       return { label: 'Uncategorized' }
     case 'settings':
       return { label: 'Vault Settings' }
+    case 'novelai':
+      return { label: 'NovelAI' }
     case 'categories': {
       if (!sub) return { label: 'Manage Categories' }
       const category = categories.find((entry) => entry.id === sub)

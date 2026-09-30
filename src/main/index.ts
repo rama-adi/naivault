@@ -1,9 +1,17 @@
-import { app, shell, BrowserWindow, ipcMain, nativeTheme, protocol } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, nativeTheme, protocol, session } from 'electron'
 import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
 import { createMainDependencies } from './composition'
 import { registerNaiVaultIpcHandlers } from './naivault/ipc'
+import { NovelAiConfigStore } from './naivault/novelai/config-store'
+import { NovelAiController } from './naivault/novelai/controller'
+import {
+  applyNovelAiGuestPolicy,
+  configureNovelAiSession,
+  hardenWebviewAttach
+} from './naivault/novelai/guest-policy'
+import { NOVELAI_PARTITION, naivaultIpcChannels } from '../shared/types'
 import {
   FULL_IMAGE_PROTOCOL,
   registerFullImageProtocol
@@ -30,7 +38,9 @@ function createWindow(): void {
     autoHideMenuBar: true,
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
-      sandbox: false
+      sandbox: false,
+      // Hosts the embedded NovelAI page; every attach is vetted by hardenWebviewAttach.
+      webviewTag: true
     }
   }
   if (process.platform === 'darwin') {
@@ -55,6 +65,8 @@ function createWindow(): void {
   mainWindow.webContents.on('did-finish-load', () => {
     broadcastFullscreen(mainWindow.isFullScreen())
   })
+
+  mainWindow.webContents.on('will-attach-webview', hardenWebviewAttach)
 
   mainWindow.webContents.setWindowOpenHandler((details) => {
     shell.openExternal(details.url)
@@ -98,11 +110,29 @@ app.whenReady().then(async () => {
     isPackaged: app.isPackaged,
     env: process.env
   })
+  // Every <webview> guest is the NovelAI page; lock down where it can go and what it opens.
+  app.on('web-contents-created', (_event, contents) => {
+    if (contents.getType() === 'webview') applyNovelAiGuestPolicy(contents, shell)
+  })
+  const novelai = new NovelAiController({
+    config: new NovelAiConfigStore(join(app.getPath('userData'), 'novelai.json')),
+    tempRoot: join(app.getPath('temp'), 'naivault-novelai'),
+    emit: (download) => {
+      for (const window of BrowserWindow.getAllWindows()) {
+        if (!window.isDestroyed()) {
+          window.webContents.send(naivaultIpcChannels.novelAiDownloadUpdated, download)
+        }
+      }
+    }
+  })
   const service = registerNaiVaultIpcHandlers(
     ipcMain,
     dependencies.backend,
-    dependencies.nativeApis
+    dependencies.nativeApis,
+    { novelai }
   )
+  novelai.bindVault(service)
+  configureNovelAiSession(session.fromPartition(NOVELAI_PARTITION), novelai.downloads)
   sessionService = service
   registerFullImageProtocol(service)
 

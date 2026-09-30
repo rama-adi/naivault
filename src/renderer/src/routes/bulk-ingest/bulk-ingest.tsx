@@ -14,8 +14,9 @@ import type { BulkIngestFolder, BulkIngestScanRow } from '../../../../shared'
 import {
   BulkEmptyState,
   BulkModePicker,
+  BulkModeSwitch,
+  BulkOptionsPanel,
   BulkRowList,
-  BulkSidebar,
   IngestOutcomeBanner
 } from './bulk-ingest-panels'
 import {
@@ -31,7 +32,7 @@ import {
 import { Button } from '../../components/ui/button'
 import { Progress } from '../../components/ui/progress'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../../components/ui/tooltip'
-import { UiSlot } from '../../components/ui-slots'
+import { useHideDetailSidebar } from '../../components/shell-layout'
 import { errorMessage, type CaughtError } from '../../lib/session-utils'
 import { cn } from '../../lib/utils'
 import { refreshGalleryCache } from '../../stores/gallery-cache'
@@ -41,6 +42,8 @@ import type { BulkMode, BulkPhase, IngestOutcome, ProgressState } from './types'
 
 export function BulkIngestPage(): React.JSX.Element {
   const { session, categories, reloadCategories } = useVaultSession()
+  // A single full-width page: its own options column replaces the shell's detail sidebar.
+  useHideDetailSidebar()
   const [mode, setMode] = useState<BulkMode | null>(null)
   const [phase, setPhase] = useState<BulkPhase>('idle')
   const [folder, setFolder] = useState<BulkIngestFolder | null>(null)
@@ -430,11 +433,10 @@ export function BulkIngestPage(): React.JSX.Element {
         }
       : {}
 
-  const sidebar = useMemo(
+  const optionsPanel = useMemo(
     () => (
-      <BulkSidebar
+      <BulkOptionsPanel
         mode={mode}
-        onSelectMode={requestMode}
         categories={categories}
         selectedCategoryIds={selectedCategoryIds}
         onToggleCategory={toggleCategory}
@@ -451,7 +453,6 @@ export function BulkIngestPage(): React.JSX.Element {
       createCategory,
       mode,
       phase,
-      requestMode,
       selectedCategoryIds,
       toggleCategory,
       trashSources
@@ -459,70 +460,72 @@ export function BulkIngestPage(): React.JSX.Element {
   )
 
   return (
-    <section className="flex h-full min-h-0 min-w-0 flex-col gap-3">
-      <UiSlot name="detailSidebar" id="bulk-ingest-sidebar">
-        {sidebar}
-      </UiSlot>
-
+    <section className="flex h-full min-h-0 min-w-0 flex-col gap-4">
       {!mode ? (
         <BulkModePicker onSelect={requestMode} />
       ) : (
         <>
-          <SourceBar
-            mode={mode}
-            folder={folder}
-            busy={busy}
-            rowCount={rows.length}
-            onAddFiles={() => void addFiles()}
-            onChooseFolder={() => void chooseFolder()}
-            onScan={() => void scanFolder()}
-            onResetTemp={() => void resetTempFolder()}
-          />
-          {outcome && <IngestOutcomeBanner outcome={outcome} mode={mode} />}
-          <div
-            className={cn(
-              'flex min-h-0 flex-1 flex-col rounded-item transition-shadow duration-200',
-              dragActive && 'ring-2 ring-ring/60'
-            )}
-            data-testid="bulk-drop-zone"
-            {...dropHandlers}
-          >
-            {phase === 'preparing' || (phase === 'scanning' && rows.length === 0) ? (
-              <BulkEmptyState mode={mode} loading />
-            ) : rows.length === 0 ? (
-              <BulkEmptyState
+          <BulkModeSwitch mode={mode} onSelect={requestMode} disabled={busy} />
+          <div className="grid min-h-0 flex-1 gap-4 md:grid-cols-[minmax(0,1fr)_17rem]">
+            <div className="flex min-h-0 min-w-0 flex-col gap-3">
+              <SourceBar
                 mode={mode}
-                error={phase === 'error' ? error : null}
-                folderReady={Boolean(folder)}
-                completed={Boolean(outcome?.folderRemoved)}
+                folder={folder}
+                busy={busy}
+                rowCount={rows.length}
                 onAddFiles={() => void addFiles()}
                 onChooseFolder={() => void chooseFolder()}
                 onScan={() => void scanFolder()}
-                onOpenFolder={() => folder && void openFolder(folder)}
-                onStartBatch={() => void createTempFolder()}
+                onResetTemp={() => void resetTempFolder()}
               />
-            ) : (
-              <BulkRowList
-                rows={rows}
-                excludedPaths={excludedPaths}
-                rowErrors={rowErrors}
-                removable={mode === 'files'}
-                disabled={phase === 'ingesting'}
-                onToggleRow={toggleRowExclusion}
-                onRemoveRow={removeRow}
+              {outcome && <IngestOutcomeBanner outcome={outcome} mode={mode} />}
+              <div
+                className={cn(
+                  'flex min-h-0 flex-1 flex-col rounded-item transition-shadow duration-200',
+                  dragActive && 'ring-2 ring-ring/60'
+                )}
+                data-testid="bulk-drop-zone"
+                {...dropHandlers}
+              >
+                {phase === 'preparing' || (phase === 'scanning' && rows.length === 0) ? (
+                  <BulkEmptyState mode={mode} loading />
+                ) : rows.length === 0 ? (
+                  <BulkEmptyState
+                    mode={mode}
+                    error={phase === 'error' ? error : null}
+                    folderReady={Boolean(folder)}
+                    completed={Boolean(outcome?.folderRemoved)}
+                    onAddFiles={() => void addFiles()}
+                    onChooseFolder={() => void chooseFolder()}
+                    onScan={() => void scanFolder()}
+                    onOpenFolder={() => folder && void openFolder(folder)}
+                    onStartBatch={() => void createTempFolder()}
+                  />
+                ) : (
+                  <BulkRowList
+                    rows={rows}
+                    excludedPaths={excludedPaths}
+                    rowErrors={rowErrors}
+                    removable={mode === 'files'}
+                    disabled={phase === 'ingesting'}
+                    onToggleRow={toggleRowExclusion}
+                    onRemoveRow={removeRow}
+                  />
+                )}
+              </div>
+              <IngestBar
+                phase={phase}
+                validCount={validRows.length}
+                skippedCount={rows.length - validRows.length}
+                categoryCount={selectedCategories.length}
+                progress={progress}
+                canIngest={Boolean(session) && validRows.length > 0 && phase === 'ready'}
+                onIngest={() => setConfirmIngestOpen(true)}
+                onCancel={cancelIngest}
               />
-            )}
+            </div>
+            {optionsPanel}
           </div>
-          <IngestBar
-            phase={phase}
-            validCount={validRows.length}
-            skippedCount={rows.length - validRows.length}
-            categoryCount={selectedCategories.length}
-            progress={progress}
-            canIngest={Boolean(session) && validRows.length > 0 && phase === 'ready'}
-            onIngest={() => setConfirmIngestOpen(true)}
-            onCancel={cancelIngest}
-          />
         </>
       )}
 

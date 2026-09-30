@@ -19,6 +19,7 @@ import { forwardRef, useCallback, useEffect, useMemo, useState, type ComponentPr
 import { Navigate, NavLink, Outlet, useLocation, useMatch } from 'react-router-dom'
 import type { Category } from '../../../shared'
 import { LockConfirmDialog } from '../components/lock-confirm-dialog'
+import { useDetailSidebarHiddenByPage } from '../components/shell-layout'
 import { UiSlotOutlet, UiSlotsProvider } from '../components/ui-slots'
 import {
   SidebarGroup,
@@ -71,6 +72,8 @@ export function VaultShell(): React.JSX.Element {
     setDetailOpen(open)
     writeDetailSidebarOpen(open)
   }, [])
+  const hiddenByPage = useDetailSidebarHiddenByPage()
+  const showDetail = detailOpen && !hiddenByPage
 
   return (
     <UiSlotsProvider>
@@ -87,10 +90,10 @@ export function VaultShell(): React.JSX.Element {
             <div
               className={cn(
                 'flex shrink-0 overflow-hidden transition-[width,opacity] duration-300 ease-soft',
-                detailOpen ? 'w-60 opacity-100' : 'w-0 opacity-0'
+                showDetail ? 'w-60 opacity-100' : 'w-0 opacity-0'
               )}
-              aria-hidden={!detailOpen}
-              inert={!detailOpen}
+              aria-hidden={!showDetail}
+              inert={!showDetail}
             >
               <DetailSidebar />
             </div>
@@ -130,6 +133,8 @@ function ShellHeader(): React.JSX.Element {
   const isFullscreen = useIsFullscreen()
   const macTrafficLightInset = platform === 'darwin' && !isFullscreen
   const { open, toggleSidebar } = useSidebar()
+  // Full-width pages hide the detail sidebar themselves; the toggle would do nothing there.
+  const hiddenByPage = useDetailSidebarHiddenByPage()
   const ToggleIcon = open ? PanelLeftCloseIcon : PanelLeftOpenIcon
 
   return (
@@ -142,7 +147,11 @@ function ShellHeader(): React.JSX.Element {
               onClick={toggleSidebar}
               aria-label={open ? 'Hide sidebar' : 'Show sidebar'}
               aria-expanded={open}
-              className="app-no-drag flex size-8 items-center justify-center rounded-item text-sidebar-foreground/70 transition-colors hover:bg-sidebar-accent hover:text-sidebar-foreground"
+              disabled={hiddenByPage}
+              className={cn(
+                'app-no-drag flex size-8 items-center justify-center rounded-item text-sidebar-foreground/70 transition-[background-color,color,opacity] duration-200 ease-soft hover:bg-sidebar-accent hover:text-sidebar-foreground',
+                hiddenByPage && 'pointer-events-none opacity-0'
+              )}
             >
               <ToggleIcon className="size-4" />
             </button>
@@ -152,10 +161,7 @@ function ShellHeader(): React.JSX.Element {
           </TooltipContent>
         </Tooltip>
       </div>
-      {/* With the detail sidebar hidden, the page title moves up into the window bar. */}
-      <div className="flex min-w-0 flex-1 items-center">
-        {!open && <PageTitle className="app-no-drag text-sm" />}
-      </div>
+      <div className="min-w-0 flex-1" />
       <UiSlotOutlet
         name="navigationToolbar"
         className={cn(
@@ -266,7 +272,7 @@ function DetailSidebar(): React.JSX.Element {
       className="flex w-60 shrink-0 select-none flex-col border-r border-sidebar-border/70 bg-[color-mix(in_srgb,var(--sidebar)_55%,var(--background))] [&_[data-slot=sidebar-menu-button]]:rounded-item [&_[data-slot=sidebar-menu-button]]:transition-[background-color,color] [&_[data-slot=sidebar-menu-button]]:duration-150"
     >
       <div className="flex h-14 shrink-0 items-center px-4">
-        <PageTitle as="h1" className="text-lg" />
+        <PageTitle className="text-lg" />
       </div>
       {/* Pages register their own navigation here (tag list, settings sections); gallery
           routes and pages without one show the vault library. */}
@@ -459,20 +465,14 @@ function resolvePageTitle(pathname: string, categories: Category[]): PageTitleIn
   }
 }
 
-function PageTitle({
-  as: Heading = 'p',
-  className
-}: {
-  as?: 'h1' | 'p'
-  className?: string
-}): React.JSX.Element {
+function PageTitle({ className }: { className?: string }): React.JSX.Element {
   const { pathname } = useLocation()
   const { categories } = useVaultSession()
   const [privacyMode] = usePrivacyMode()
   const title = resolvePageTitle(pathname, categories)
 
   return (
-    <Heading
+    <h1
       data-testid="page-title"
       className={cn('min-w-0 truncate font-serif font-bold text-sidebar-foreground', className)}
     >
@@ -483,7 +483,7 @@ function PageTitle({
       >
         <PrivacyText hidden={privacyMode && Boolean(title.private)}>{title.label}</PrivacyText>
       </span>
-    </Heading>
+    </h1>
   )
 }
 

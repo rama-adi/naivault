@@ -33,14 +33,7 @@ import {
 } from '../../components/ui/empty'
 import { Input } from '../../components/ui/input'
 import { Skeleton } from '../../components/ui/skeleton'
-import {
-  SidebarGroup,
-  SidebarGroupContent,
-  SidebarGroupLabel,
-  SidebarMenu,
-  SidebarMenuButton,
-  SidebarMenuItem
-} from '../../components/ui/sidebar'
+import { ToggleGroup, ToggleGroupItem } from '../../components/ui/toggle-group'
 import type { BulkMode, IngestOutcome } from './types'
 
 const ROW_HEIGHT = 64
@@ -115,10 +108,43 @@ export function BulkModePicker({
   )
 }
 
-/** Mode switcher, category picker and mode options, shown in the shell's detail sidebar. */
-export function BulkSidebar({
+/** Segmented switch between the three import modes, shown above the working area. */
+export function BulkModeSwitch({
   mode,
-  onSelectMode,
+  onSelect,
+  disabled
+}: {
+  mode: BulkMode
+  onSelect: (mode: BulkMode) => void
+  disabled: boolean
+}): React.JSX.Element {
+  return (
+    <ToggleGroup
+      type="single"
+      value={mode}
+      onValueChange={(value) => {
+        const next = BULK_MODES.find((entry) => entry.mode === value)
+        if (next) onSelect(next.mode)
+      }}
+      variant="outline"
+      size="sm"
+      aria-label="Import mode"
+      disabled={disabled}
+      className="w-fit rounded-item"
+    >
+      {BULK_MODES.map(({ mode: itemMode, label, icon: Icon }) => (
+        <ToggleGroupItem key={itemMode} value={itemMode} aria-label={label}>
+          <Icon data-icon="inline-start" />
+          {label}
+        </ToggleGroupItem>
+      ))}
+    </ToggleGroup>
+  )
+}
+
+/** Categories to assign and per-mode options, beside the image list. */
+export function BulkOptionsPanel({
+  mode,
   categories,
   selectedCategoryIds,
   onToggleCategory,
@@ -129,7 +155,6 @@ export function BulkSidebar({
   disabled
 }: {
   mode: BulkMode | null
-  onSelectMode: (mode: BulkMode) => void
   categories: Category[]
   selectedCategoryIds: Set<string>
   onToggleCategory: (categoryId: string) => void
@@ -156,114 +181,100 @@ export function BulkSidebar({
   }
 
   return (
-    <div className="no-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto">
-      <SidebarGroup className="pt-0">
-        <SidebarGroupLabel>Mode</SidebarGroupLabel>
-        <SidebarGroupContent>
-          <SidebarMenu aria-label="Import mode">
-            {BULK_MODES.map(({ mode: itemMode, label, icon: Icon }) => (
-              <SidebarMenuItem key={itemMode}>
-                <SidebarMenuButton
-                  isActive={mode === itemMode}
-                  disabled={disabled}
-                  onClick={() => onSelectMode(itemMode)}
-                  aria-pressed={mode === itemMode}
-                >
-                  <Icon />
-                  <span>{label}</span>
-                </SidebarMenuButton>
-              </SidebarMenuItem>
-            ))}
-          </SidebarMenu>
-        </SidebarGroupContent>
-      </SidebarGroup>
-
-      {mode === 'folder' && (
-        <SidebarGroup className="pt-0">
-          <SidebarGroupLabel>After import</SidebarGroupLabel>
-          <SidebarGroupContent>
-            <label className="flex cursor-pointer items-start gap-2 rounded-item px-2 py-1.5 text-sm transition-colors hover:bg-sidebar-accent/60">
-              <Checkbox
-                checked={trashSources}
-                disabled={disabled}
-                onCheckedChange={(value) => onTrashSourcesChange(value === true)}
-                className="mt-0.5"
-                aria-label="Move imported files to the trash"
-              />
-              <span className="flex flex-col gap-0.5">
-                <span className="font-semibold">Move imported files to the trash</span>
-                <span className="text-xs text-sidebar-foreground/60">
-                  Only files that imported successfully. Recoverable from the trash.
-                </span>
-              </span>
-            </label>
-          </SidebarGroupContent>
-        </SidebarGroup>
-      )}
-
-      <SidebarGroup className="min-h-0 flex-1 pt-0">
-        <div className="flex items-center justify-between pr-1">
-          <SidebarGroupLabel>Assign categories</SidebarGroupLabel>
+    <aside
+      aria-label="Import options"
+      className="flex min-h-0 flex-col gap-4 overflow-y-auto rounded-xl border bg-card p-3"
+    >
+      <section className="flex flex-col gap-2">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-sm">Assign categories</h3>
           {selectedCategoryIds.size > 0 && (
             <button
               type="button"
               onClick={onClearCategories}
               disabled={disabled}
-              className="rounded-md px-1.5 text-xs text-sidebar-foreground/60 transition-colors hover:text-sidebar-foreground"
+              className="rounded-md px-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
             >
               Clear
             </button>
           )}
         </div>
-        <SidebarGroupContent className="flex flex-col gap-2">
-          <SidebarMenu aria-label="Assign categories to imported images">
-            {categories.map((category) => {
-              const selected = selectedCategoryIds.has(category.id)
-              return (
-                <SidebarMenuItem key={category.id}>
-                  <SidebarMenuButton
-                    isActive={selected}
-                    disabled={disabled}
-                    aria-pressed={selected}
-                    onClick={() => onToggleCategory(category.id)}
-                  >
-                    <span
-                      aria-hidden
-                      className={cn(
-                        'flex size-4 shrink-0 items-center justify-center rounded-[5px] border border-sidebar-border transition-colors duration-150',
-                        selected && 'border-secondary bg-secondary text-secondary-foreground'
-                      )}
-                    >
-                      {selected && <CheckIcon className="size-3 animate-in zoom-in-50" />}
-                    </span>
-                    <span className="min-w-0 truncate">{category.title}</span>
-                  </SidebarMenuButton>
-                </SidebarMenuItem>
-              )
-            })}
-          </SidebarMenu>
-          <form onSubmit={(event) => void submit(event)} className="flex items-center gap-1 px-1">
-            <Input
-              value={draft}
-              onChange={(event) => setDraft(event.target.value)}
-              placeholder="New category"
-              aria-label="New category"
-              disabled={disabled || creating}
-              className="h-7 text-xs"
+        <p className="text-xs text-muted-foreground">Applied to every image in this import.</p>
+        <div
+          role="group"
+          aria-label="Assign categories to imported images"
+          className="flex flex-col gap-0.5"
+        >
+          {categories.map((category) => {
+            const selected = selectedCategoryIds.has(category.id)
+            return (
+              <button
+                key={category.id}
+                type="button"
+                aria-pressed={selected}
+                disabled={disabled}
+                onClick={() => onToggleCategory(category.id)}
+                className={cn(
+                  'flex min-w-0 items-center gap-2 rounded-item px-2 py-1.5 text-left text-sm font-semibold transition-colors duration-150 ease-soft hover:bg-muted disabled:opacity-50',
+                  selected && 'bg-muted text-secondary'
+                )}
+              >
+                <span
+                  aria-hidden
+                  className={cn(
+                    'flex size-4 shrink-0 items-center justify-center rounded-[5px] border border-input transition-colors duration-150',
+                    selected && 'border-secondary bg-secondary text-secondary-foreground'
+                  )}
+                >
+                  {selected && <CheckIcon className="size-3 animate-in zoom-in-50" />}
+                </span>
+                <span className="min-w-0 truncate">{category.title}</span>
+              </button>
+            )
+          })}
+        </div>
+        <form onSubmit={(event) => void submit(event)} className="flex items-center gap-1">
+          <Input
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            placeholder="New category"
+            aria-label="New category"
+            disabled={disabled || creating}
+            className="h-8 text-sm"
+          />
+          <Button
+            type="submit"
+            size="icon-sm"
+            variant="ghost"
+            disabled={disabled || creating || draft.trim().length === 0}
+            aria-label="Create category"
+          >
+            <PlusIcon />
+          </Button>
+        </form>
+      </section>
+
+      {mode === 'folder' && (
+        <section className="flex flex-col gap-2 border-t pt-3 animate-in fade-in-0 duration-200">
+          <h3 className="text-sm">After import</h3>
+          <label className="flex cursor-pointer items-start gap-2 rounded-item p-1.5 text-sm transition-colors hover:bg-muted">
+            <Checkbox
+              checked={trashSources}
+              disabled={disabled}
+              onCheckedChange={(value) => onTrashSourcesChange(value === true)}
+              className="mt-0.5"
+              aria-label="Move imported files to the trash"
             />
-            <Button
-              type="submit"
-              size="icon-xs"
-              variant="ghost"
-              disabled={disabled || creating || draft.trim().length === 0}
-              aria-label="Create category"
-            >
-              <PlusIcon />
-            </Button>
-          </form>
-        </SidebarGroupContent>
-      </SidebarGroup>
-    </div>
+            <span className="flex flex-col gap-0.5">
+              <span className="font-semibold">Move imported files to the trash</span>
+              <span className="text-xs text-muted-foreground">
+                Only files that imported successfully. Recoverable from the trash.
+              </span>
+            </span>
+          </label>
+        </section>
+      )}
+    </aside>
   )
 }
 
@@ -380,10 +391,16 @@ export function BulkEmptyState({
   )
 }
 
+interface EmptyStateCopy {
+  icon: React.JSX.Element
+  title: string
+  description: string
+}
+
 function emptyContent(
   mode: BulkMode,
   state: { error: string | null; folderReady: boolean; completed: boolean }
-): { icon: React.JSX.Element; title: string; description: string } {
+): EmptyStateCopy {
   if (state.error) {
     return { icon: <AlertCircleIcon />, title: 'Something went wrong', description: state.error }
   }

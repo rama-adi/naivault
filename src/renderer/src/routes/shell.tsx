@@ -16,7 +16,7 @@ import {
   type LucideIcon
 } from 'lucide-react'
 import { forwardRef, useCallback, useEffect, useMemo, useState, type ComponentProps } from 'react'
-import { Navigate, NavLink, Outlet, useLocation, useMatch } from 'react-router-dom'
+import { Link, Navigate, NavLink, Outlet, useLocation, useMatch } from 'react-router-dom'
 import type { Category } from '../../../shared'
 import { LockConfirmDialog } from '../components/lock-confirm-dialog'
 import { useDetailSidebarHiddenByPage } from '../components/shell-layout'
@@ -222,7 +222,7 @@ function RailLink({
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <NavLink
+        <Link
           to={to}
           aria-label={label}
           aria-current={isActive ? 'page' : undefined}
@@ -232,7 +232,7 @@ function RailLink({
           )}
         >
           <Icon aria-hidden />
-        </NavLink>
+        </Link>
       </TooltipTrigger>
       <TooltipContent side="right">{label}</TooltipContent>
     </Tooltip>

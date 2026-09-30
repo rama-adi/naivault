@@ -13,6 +13,8 @@ export interface IngestOutcome {
   imported: number
   failed: number
   cancelled: boolean
+  /** Imported images whose category assignment failed; they stay imported. */
+  assignFailed?: number
   /** Scan-folder mode: imported sources moved to the trash. */
   trashed?: number
   /** Scan-folder mode: imported sources that could not be moved to the trash. */

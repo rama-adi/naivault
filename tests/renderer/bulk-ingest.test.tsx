@@ -394,7 +394,7 @@ describe('bulk ingest: partial failures', () => {
   // BUG: when importImageFile succeeds but a category assignment for that image then fails,
   // bulk-ingest.tsx counts the row as failed and keeps it (the assign loop shares the
   // import's try/catch), so a retry imports the same file a second time.
-  it.fails('does not import a file twice when only its category assignment failed', async () => {
+  it('does not import a file twice when only its category assignment failed', async () => {
     const vault = bulkVault(['/downloads/a.png'])
     vault.dialogs.selectImportFiles.push(['/downloads/a.png'])
     vault.faults.failTimes('assignCategory', 1, { code: 'native_failure' })

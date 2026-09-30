@@ -135,21 +135,18 @@ describe('shell navigation', () => {
   // (routes/shell.tsx RailLink). NavLink defaults `aria-current` to 'page' when given undefined
   // and applies it by its own prefix match, so on /categories/:id "Manage Categories" is
   // announced as the current page while "Library" (NavLink to /items) gets no aria-current.
-  it.fails(
-    'announces Library, not Manage Categories, as current on a category gallery',
-    async () => {
-      renderApp('/categories/favorites', { seed: { images: dummyImages(1), categories } })
-      await waitFor(() => expect(pageTitle()).toBe('Favorites'))
+  it('announces Library, not Manage Categories, as current on a category gallery', async () => {
+    renderApp('/categories/favorites', { seed: { images: dummyImages(1), categories } })
+    await waitFor(() => expect(pageTitle()).toBe('Favorites'))
 
-      expect(within(rail()).getByRole('link', { name: 'Manage Categories' })).not.toHaveAttribute(
-        'aria-current'
-      )
-      expect(within(rail()).getByRole('link', { name: 'Library' })).toHaveAttribute(
-        'aria-current',
-        'page'
-      )
-    }
-  )
+    expect(within(rail()).getByRole('link', { name: 'Manage Categories' })).not.toHaveAttribute(
+      'aria-current'
+    )
+    expect(within(rail()).getByRole('link', { name: 'Library' })).toHaveAttribute(
+      'aria-current',
+      'page'
+    )
+  })
 
   it('collapses the detail sidebar and remembers the choice across launches', async () => {
     const { user } = renderApp('/items', { seed: { images: dummyImages(1), categories } })
@@ -321,7 +318,7 @@ describe('shell lock flow', () => {
   // BUG: session.tsx lockVault() clears the session and sets status 'locked' before awaiting
   // closeVault, so a failed close drops the user on the splash (the dialog unmounts with its
   // error) while the vault may still be open in the main process.
-  it.fails('stays unlocked and shows the error when closing the vault fails', async () => {
+  it('stays unlocked and shows the error when closing the vault fails', async () => {
     const vault = createFakeVault({ images: dummyImages(1) })
     vault.faults.fail('closeVault', { code: 'native_failure' })
     const { user } = renderApp('/items', { vault })

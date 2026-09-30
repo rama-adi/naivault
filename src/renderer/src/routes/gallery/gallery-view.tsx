@@ -186,11 +186,10 @@ export function GalleryView({
     selectedIdsRef.current = selectedIds
     anchorIdRef.current = anchorId
     modeRef.current = mode
-  })
-
-  useEffect(() => {
+    // Resync every commit: after a delete the neighbour can take the same index number,
+    // and an index-keyed effect would keep the stale pre-delete position.
     primarySelectionIndexRef.current = primarySelectionIndex
-  }, [primarySelectionIndex])
+  })
 
   useLayoutEffect(() => {
     configureGallerySession(sessionId, {

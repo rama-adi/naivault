@@ -288,13 +288,20 @@ export function IngestOutcomeBanner({
   const parts = [`Imported ${outcome.imported} image(s)`]
   if (outcome.failed > 0) parts.push(`${outcome.failed} failed and stayed in the list`)
   if (outcome.cancelled) parts.push('cancelled before the end')
+  if (outcome.assignFailed) {
+    parts.push(`${outcome.assignFailed} imported without all their categories`)
+  }
   if (outcome.trashed !== undefined) parts.push(`${outcome.trashed} source file(s) moved to trash`)
   if (outcome.trashFailed) {
     parts.push(`${outcome.trashFailed} source file(s) could not be moved to trash`)
   }
   if (outcome.folderRemoved) parts.push('temp folder removed')
   else if (mode === 'temp' && outcome.imported > 0) parts.push('temp folder kept for the rest')
-  const failed = outcome.failed > 0 || outcome.cancelled || Boolean(outcome.trashFailed)
+  const failed =
+    outcome.failed > 0 ||
+    outcome.cancelled ||
+    Boolean(outcome.trashFailed) ||
+    Boolean(outcome.assignFailed)
   return (
     <Alert
       variant={failed ? 'destructive' : 'default'}

@@ -163,11 +163,13 @@ const useSessionStore = create<SessionStore>((set, get) => {
     },
     async lockVault(): Promise<void> {
       const currentSessionId = get().session?.id
-      clearSensitiveState()
-      set({ status: 'locked' })
+      // Close first: if it fails the vault is still open in main, so the UI must stay
+      // unlocked and the lock dialog must be able to show the error.
       await window.naivault.closeVault(
         currentSessionId ? { sessionId: currentSessionId } : undefined
       )
+      clearSensitiveState()
+      set({ status: 'locked' })
     },
     async lockServer(): Promise<void> {
       const currentSessionId = get().session?.id

@@ -241,7 +241,7 @@ describe('gallery viewer', () => {
   // stores the neighbour's index from the pre-delete index map; the ref sync effect
   // (gallery-view.tsx:191) does not re-run because the new primary index equals the old one,
   // so loadSelectedThenPrefetch (gallery-view.tsx:346) reads visibleItemsRef at a stale index.
-  it.fails('shows the neighbour image after deleting mid-list in the viewer', async () => {
+  it('shows the neighbour image after deleting mid-list in the viewer', async () => {
     const { user, vault } = renderApp('/items', { seed: { images: dummyImages(5) } })
     await findGrid()
     await user.dblClick(tile('image-2'))

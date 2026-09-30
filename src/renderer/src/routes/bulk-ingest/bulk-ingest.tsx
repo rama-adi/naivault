@@ -10,7 +10,7 @@ import {
 } from 'lucide-react'
 import { DragEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import type { BulkIngestFolder, BulkIngestScanRow } from '../../../../shared'
+import type { BulkIngestFolder, BulkIngestScanRow, NaiVaultApi } from '../../../../shared'
 import {
   BulkEmptyState,
   BulkModePicker,
@@ -238,6 +238,7 @@ export function BulkIngestPage(): React.JSX.Element {
 
     const importedPaths: string[] = []
     const failures = new Map<string, string>()
+    let assignFailures = 0
     try {
       for (const row of batch) {
         if (controller.signal.aborted) break
@@ -246,26 +247,29 @@ export function BulkIngestPage(): React.JSX.Element {
           total: batch.length,
           fileName: row.relativePath
         })
+        let imageId: string
         try {
-          const response = await window.naivault.importImageFile({
-            sessionId: session.id,
-            filePath: row.filePath
-          })
-          await Promise.all(
-            categoriesToAssign.map((category) =>
-              window.naivault.assignCategory({
-                sessionId: session.id,
-                imageId: response.imageId,
-                categoryId: category.id
-              })
-            )
-          )
-          importedPaths.push(row.filePath)
+          imageId = (
+            await window.naivault.importImageFile({ sessionId: session.id, filePath: row.filePath })
+          ).imageId
         } catch (importError) {
           // One unreadable file must not strand the rest of the batch.
           // SAFETY: IPC rejections are Error instances or structured-clone vault-error envelopes.
           failures.set(row.filePath, errorMessage(importError as CaughtError))
+          continue
         }
+        // The image is in the vault now; a failed assignment must not mark it for re-import.
+        importedPaths.push(row.filePath)
+        // Retry each failed assignment once so a transient error does not leave the image
+        // uncategorized; only a second failure is reported.
+        const assignOnce = (categoryId: string): ReturnType<NaiVaultApi['assignCategory']> =>
+          window.naivault.assignCategory({ sessionId: session.id, imageId, categoryId })
+        const assigned = await Promise.allSettled(
+          categoriesToAssign.map((category) =>
+            assignOnce(category.id).catch(() => assignOnce(category.id))
+          )
+        )
+        if (assigned.some((result) => result.status === 'rejected')) assignFailures += 1
       }
     } finally {
       abortRef.current = null
@@ -284,7 +288,8 @@ export function BulkIngestPage(): React.JSX.Element {
     const nextOutcome: IngestOutcome = {
       imported: importedPaths.length,
       failed: failures.size,
-      cancelled
+      cancelled,
+      assignFailed: assignFailures > 0 ? assignFailures : undefined
     }
 
     if (batchMode === 'folder' && trashSources && target && importedPaths.length > 0) {

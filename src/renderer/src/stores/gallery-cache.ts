@@ -74,8 +74,16 @@ const emptySnapshot: GalleryCacheSnapshot = {
   nextOffset: null
 }
 
+/**
+ * Hydration request ids come from one counter for the renderer's lifetime. Resetting
+ * it with the store let a page still in flight from a locked vault match the next
+ * vault's first request id and overwrite its gallery.
+ */
+let requestSequence = 0
+const nextRequestId = (): number => ++requestSequence
+
 const initialControl = (): HydrationControl => ({
-  requestId: 0,
+  requestId: nextRequestId(),
   promise: null,
   hydrationPauseCount: 0,
   hydrationResumeListeners: new Set()
@@ -222,7 +230,7 @@ export function ensureGalleryCache(
   if (control.promise && !options.force) return control.promise
   if (state.complete && !options.force) return Promise.resolve()
 
-  const requestId = control.requestId + 1
+  const requestId = nextRequestId()
   control.requestId = requestId
 
   const request = options.request
@@ -297,7 +305,7 @@ export function clearGalleryCache(sessionId?: string): void {
   const state = useGalleryStore.getState()
   if (sessionId && state.sessionId !== sessionId) return
 
-  state.control.requestId += 1
+  state.control.requestId = nextRequestId()
   resumeHydrationWaiters(state.control)
   useGalleryStore.setState(initialState(), true)
 }

@@ -107,7 +107,7 @@ describe('gallery cache background revalidation', () => {
   // (stores/gallery-cache.ts initialControl/initialState), so the next vault's first hydration
   // reuses request id 1 and the locked vault's late page passes the staleness check. Flip to
   // `it` once request ids are monotonic across clears.
-  it.fails('never lets a page from a locked vault land in the next unlocked vault', async () => {
+  it('never lets a page from a locked vault land in the next unlocked vault', async () => {
     // Vault A is hydrating when the user locks it and opens vault B.
     const vaultA = vaultWith(3)
     const pageLoad = vaultA.faults.hold('loadThumbnailPage', { snapshot: true })

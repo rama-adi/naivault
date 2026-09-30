@@ -1,10 +1,14 @@
 import {
   AlertTriangleIcon,
+  ArchiveIcon,
+  NetworkIcon,
+  PackageIcon,
+  TagsIcon,
+  type LucideIcon,
   CheckCircle2Icon,
   Loader2Icon,
   LockIcon,
-  RefreshCwIcon,
-  SettingsIcon
+  RefreshCwIcon
 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { LockConfirmDialog } from '../components/lock-confirm-dialog'
@@ -21,13 +25,7 @@ import {
 } from '../components/ui/alert-dialog'
 import { Button } from '../components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card'
-import {
-  Field,
-  FieldContent,
-  FieldDescription,
-  FieldGroup,
-  FieldLabel
-} from '../components/ui/field'
+import { FieldDescription } from '../components/ui/field'
 import { Progress } from '../components/ui/progress'
 import {
   errorMessage,
@@ -37,6 +35,16 @@ import {
   vaultName
 } from '../lib/session-utils'
 import { refreshGalleryCache } from '../stores/gallery-cache'
+import { usePrivacyMode } from '../stores/privacy-mode'
+import { UiSlot } from '../components/ui-slots'
+import {
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem
+} from '../components/ui/sidebar'
+import { PrivacyText } from '../components/privacy-text'
 import { ensureTagsCache, invalidateTagsCache } from '../stores/tags-cache'
 import { useVaultSession } from './session'
 import { VaultCompressionCard } from './vault-compression-card'
@@ -46,6 +54,7 @@ type TagRebuildPhase = 'idle' | 'rebuilding' | 'resyncing' | 'done' | 'error'
 
 export function SettingsPage(): React.JSX.Element {
   const { session, reloadCategories, lockServer } = useVaultSession()
+  const [privacyMode] = usePrivacyMode()
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [phase, setPhase] = useState<TagRebuildPhase>('idle')
   const [progress, setProgress] = useState({ current: 0, total: 0, detail: '' })
@@ -104,71 +113,58 @@ export function SettingsPage(): React.JSX.Element {
     }
   }
 
+  const sectionNav = useMemo(
+    () => (
+      <SettingsSectionNav
+        sections={isRemoteSession ? SETTINGS_SECTIONS.slice(0, 1) : SETTINGS_SECTIONS}
+      />
+    ),
+    [isRemoteSession]
+  )
+
   return (
     <section className="mx-auto flex w-full max-w-4xl flex-col gap-4">
-      <div className="flex items-center gap-3">
-        <span
-          aria-hidden
-          className="flex size-10 items-center justify-center rounded-lg bg-primary/10 text-primary"
-        >
-          <SettingsIcon className="size-6" />
-        </span>
-        <div className="flex flex-col gap-1">
-          <h1 className="text-2xl font-semibold tracking-tight">Vault Settings</h1>
-          <p className="text-sm text-muted-foreground">
-            Session and lock state for the active vault.
-          </p>
-        </div>
-      </div>
-      <div className="grid gap-4 lg:grid-cols-[1fr_18rem]">
+      <UiSlot name="detailSidebar" id="settings-sections">
+        {sectionNav}
+      </UiSlot>
+      <p className="text-sm text-muted-foreground">Session and lock state for the active vault.</p>
+      <div id="settings-vault" className="grid scroll-mt-4 gap-4 lg:grid-cols-[1fr_18rem]">
         <Card>
           <CardHeader>
             <CardTitle>Vault</CardTitle>
             <CardDescription>Active vault session details.</CardDescription>
           </CardHeader>
           <CardContent>
-            <FieldGroup>
-              <Field orientation="horizontal">
-                <FieldLabel>Name</FieldLabel>
-                <FieldContent>
-                  <p className="select-text truncate text-sm font-medium">
-                    {vaultName(session?.vaultPath)}
-                  </p>
-                </FieldContent>
-              </Field>
-              <Field orientation="horizontal">
-                <FieldLabel>Location</FieldLabel>
-                <FieldContent>
-                  <p className="select-text break-all font-mono text-xs">
+            <dl className="grid grid-cols-[6.5rem_minmax(0,1fr)] items-baseline gap-x-4 gap-y-3 text-sm">
+              <dt className="font-bold">Name</dt>
+              <dd className="min-w-0 font-medium">
+                <PrivacyText hidden={privacyMode} className="select-text">
+                  {vaultName(session?.vaultPath)}
+                </PrivacyText>
+              </dd>
+              <dt className="font-bold">Location</dt>
+              <dd className="min-w-0 font-mono text-xs">
+                {privacyMode ? (
+                  <PrivacyText hidden>{session?.vaultPath ?? ''}</PrivacyText>
+                ) : (
+                  <span className="select-text break-all">
                     {session?.vaultPath ?? 'No active vault'}
-                  </p>
-                </FieldContent>
-              </Field>
-              <Field orientation="horizontal">
-                <FieldLabel>Status</FieldLabel>
-                <FieldContent>
-                  <span className="inline-flex items-center gap-1.5 text-sm font-medium">
-                    <span
-                      aria-hidden
-                      className="size-2 rounded-full bg-secondary shadow-[0_0_0_3px_color-mix(in_srgb,var(--secondary)_22%,transparent)]"
-                    />
-                    Unlocked
                   </span>
-                </FieldContent>
-              </Field>
-              <Field orientation="horizontal">
-                <FieldLabel>Lock mode</FieldLabel>
-                <FieldContent>
-                  <p className="text-sm">{lockModeLabel(session?.lockMode)}</p>
-                </FieldContent>
-              </Field>
-              <Field orientation="horizontal">
-                <FieldLabel>Opened</FieldLabel>
-                <FieldContent>
-                  <p className="text-sm">{formatDate(session?.openedAt)}</p>
-                </FieldContent>
-              </Field>
-            </FieldGroup>
+                )}
+              </dd>
+              <dt className="font-bold">Status</dt>
+              <dd className="inline-flex items-center gap-1.5 font-medium">
+                <span
+                  aria-hidden
+                  className="size-2 rounded-full bg-secondary shadow-[0_0_0_3px_color-mix(in_srgb,var(--secondary)_22%,transparent)]"
+                />
+                Unlocked
+              </dd>
+              <dt className="font-bold">Lock mode</dt>
+              <dd>{lockModeLabel(session?.lockMode)}</dd>
+              <dt className="font-bold">Opened</dt>
+              <dd>{formatDate(session?.openedAt)}</dd>
+            </dl>
           </CardContent>
         </Card>
         <Card>
@@ -192,16 +188,22 @@ export function SettingsPage(): React.JSX.Element {
           </CardContent>
         </Card>
       </div>
-      {!isRemoteSession && <ServerAccessCard session={session} onLock={lockServer} />}
       {!isRemoteSession && (
-        <VaultCompressionCard
-          session={session}
-          disabled={tagBusy}
-          onBusyChange={setCompressionBusy}
-        />
+        <div id="settings-lan" className="scroll-mt-4">
+          <ServerAccessCard session={session} onLock={lockServer} />
+        </div>
       )}
       {!isRemoteSession && (
-        <Card>
+        <div id="settings-compression" className="scroll-mt-4">
+          <VaultCompressionCard
+            session={session}
+            disabled={tagBusy}
+            onBusyChange={setCompressionBusy}
+          />
+        </div>
+      )}
+      {!isRemoteSession && (
+        <Card id="settings-tags" className="scroll-mt-4">
           <CardHeader>
             <CardTitle>Tag index</CardTitle>
             <CardDescription>
@@ -294,5 +296,65 @@ export function SettingsPage(): React.JSX.Element {
         </AlertDialogContent>
       </AlertDialog>
     </section>
+  )
+}
+
+const SETTINGS_SECTIONS: Array<{ id: string; label: string; icon: LucideIcon }> = [
+  { id: 'settings-vault', label: 'Vault', icon: ArchiveIcon },
+  { id: 'settings-lan', label: 'LAN Access', icon: NetworkIcon },
+  { id: 'settings-compression', label: 'Compression', icon: PackageIcon },
+  { id: 'settings-tags', label: 'Tag index', icon: TagsIcon }
+]
+
+/** Section list for the shell's detail sidebar; follows the section scrolled into view. */
+function SettingsSectionNav({
+  sections
+}: {
+  sections: typeof SETTINGS_SECTIONS
+}): React.JSX.Element {
+  const [activeId, setActiveId] = useState(sections[0]?.id ?? '')
+
+  useEffect(() => {
+    const targets = sections.flatMap(({ id }) => {
+      const element = document.getElementById(id)
+      return element ? [element] : []
+    })
+    if (targets.length === 0 || typeof IntersectionObserver === 'undefined') return undefined
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const visible = entries
+          .filter((entry) => entry.isIntersecting)
+          .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)
+        if (visible[0]) setActiveId(visible[0].target.id)
+      },
+      { rootMargin: '0px 0px -60% 0px' }
+    )
+    for (const target of targets) observer.observe(target)
+    return () => observer.disconnect()
+  }, [sections])
+
+  return (
+    <SidebarGroup className="pt-0">
+      <SidebarGroupContent>
+        <SidebarMenu aria-label="Settings sections">
+          {sections.map(({ id, label, icon: Icon }) => (
+            <SidebarMenuItem key={id}>
+              <SidebarMenuButton
+                isActive={activeId === id}
+                onClick={() => {
+                  setActiveId(id)
+                  document
+                    .getElementById(id)
+                    ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                }}
+              >
+                <Icon />
+                <span>{label}</span>
+              </SidebarMenuButton>
+            </SidebarMenuItem>
+          ))}
+        </SidebarMenu>
+      </SidebarGroupContent>
+    </SidebarGroup>
   )
 }

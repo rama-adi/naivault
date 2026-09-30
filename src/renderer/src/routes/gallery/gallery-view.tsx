@@ -88,6 +88,7 @@ const INSPECTOR_HANDLE_WIDTH = 8
 export function GalleryView({
   title,
   titleBadge,
+  showTitle,
   sessionId,
   categoryId,
   imageIds,
@@ -123,7 +124,8 @@ export function GalleryView({
   const [inspectorOpen, setInspectorOpen] = useState(false)
   const [inspectorWidth, setInspectorWidth] = useState(INSPECTOR_DEFAULT_WIDTH)
   const [inspectorResizing, setInspectorResizing] = useState(false)
-  const [deleteConfirm, setDeleteConfirm] = useState<{ count: number } | null>(null)
+  // The confirm dialog owns the exact ids it names; the live selection may change underneath.
+  const [deleteConfirm, setDeleteConfirm] = useState<{ ids: string[] } | null>(null)
 
   const sectionRef = useRef<HTMLElement | null>(null)
   const [fullImageCache] = useState(() => new BoundedFullImageSourceCache(FULL_IMAGE_CACHE_LIMIT))
@@ -134,6 +136,10 @@ export function GalleryView({
   const inspectorWrapperRef = useRef<HTMLDivElement | null>(null)
   const primarySelectionIndexRef = useRef(-1)
   const visibleItemsRef = useRef<Thumbnail[]>([])
+  const visibleIndexByIdRef = useRef<Map<string, number>>(new Map())
+  const selectedIdsRef = useRef(selectedIds)
+  const anchorIdRef = useRef(anchorId)
+  const modeRef = useRef(mode)
   const lastGalleryMoveDirectionRef = useRef<Direction>(1)
 
   const items = thumbnailCache.items
@@ -172,9 +178,15 @@ export function GalleryView({
     ? visibleItems.length
     : Math.max(visibleItems.length, thumbnailCache.total ?? items.length)
 
-  useEffect(() => {
+  // Event handlers read these through refs so their identities stay stable and memoized
+  // tiles do not all re-render on every click or arrow-key step.
+  useLayoutEffect(() => {
     visibleItemsRef.current = visibleItems
-  }, [visibleItems])
+    visibleIndexByIdRef.current = visibleIndexById
+    selectedIdsRef.current = selectedIds
+    anchorIdRef.current = anchorId
+    modeRef.current = mode
+  })
 
   useEffect(() => {
     primarySelectionIndexRef.current = primarySelectionIndex
@@ -206,8 +218,14 @@ export function GalleryView({
       force: reloadKey > 0,
       request: thumbnailRequest
     })
-    void ensureTagsCache(sessionId)
   }, [reloadKey, sessionId, thumbnailRequest])
+
+  // Warm the Tags page only once thumbnails are in, so it never competes with hydration.
+  useEffect(() => {
+    if (!thumbnailCache.complete) return undefined
+    const handle = window.setTimeout(() => void ensureTagsCache(sessionId), 1500)
+    return () => window.clearTimeout(handle)
+  }, [sessionId, thumbnailCache.complete])
 
   useEffect(() => {
     if (visibleItems.length > 0) return
@@ -249,12 +267,12 @@ export function GalleryView({
     setAnchorId(nextItem.imageId)
   }, [mode, primarySelection, visibleItems])
 
+  // Keep keyboard focus on the gallery after switching modes, including from the header
+  // toggle, so arrows and shortcuts keep working without clicking a tile first.
   useEffect(() => {
-    if (mode !== 'gallery') {
-      sectionRef.current?.blur()
-      return
-    }
-    sectionRef.current?.focus()
+    const section = sectionRef.current
+    if (!section || section.contains(document.activeElement)) return
+    section.focus({ preventScroll: true })
   }, [mode])
 
   useEffect(() => {
@@ -349,14 +367,11 @@ export function GalleryView({
     }
   }, [fullImageCache, mode, primarySelectionId, sessionId])
 
-  const selectOnly = useCallback(
-    (item: Thumbnail, index?: number): void => {
-      primarySelectionIndexRef.current = index ?? visibleIndexById.get(item.imageId) ?? -1
-      setSelectedIds(new Set([item.imageId]))
-      setAnchorId(item.imageId)
-    },
-    [visibleIndexById]
-  )
+  const selectOnly = useCallback((item: Thumbnail, index?: number): void => {
+    primarySelectionIndexRef.current = index ?? visibleIndexByIdRef.current.get(item.imageId) ?? -1
+    setSelectedIds(new Set([item.imageId]))
+    setAnchorId(item.imageId)
+  }, [])
 
   const clearSelection = useCallback((): void => {
     setSelectedIds((current) => {
@@ -369,7 +384,7 @@ export function GalleryView({
 
   const handleItemClick = useCallback(
     (event: MouseEvent<HTMLButtonElement>, item: Thumbnail): void => {
-      if (mode === 'gallery') {
+      if (modeRef.current === 'gallery') {
         selectOnly(item)
         return
       }
@@ -388,78 +403,105 @@ export function GalleryView({
         return
       }
 
-      if (event.shiftKey && anchorId) {
-        setSelectedIds(selectionRange(visibleItems, anchorId, item.imageId))
+      const anchor = anchorIdRef.current
+      if (event.shiftKey && anchor) {
+        setSelectedIds(selectionRange(visibleItemsRef.current, anchor, item.imageId))
         return
       }
 
       selectOnly(item)
     },
-    [anchorId, mode, selectOnly, visibleItems]
+    [selectOnly]
+  )
+
+  const handleItemOpen = useCallback(
+    (item: Thumbnail): void => {
+      selectOnly(item)
+      setMode('gallery')
+    },
+    [selectOnly]
   )
 
   const handleItemContextMenu = useCallback(
     (item: Thumbnail): void => {
-      if (selectedIds.has(item.imageId)) return
+      if (selectedIdsRef.current.has(item.imageId)) return
       selectOnly(item)
     },
-    [selectOnly, selectedIds]
+    [selectOnly]
   )
 
-  const performDelete = useCallback(async (): Promise<void> => {
-    const ids = [...selectedIds]
-    if (ids.length === 0) return
-    const results = await Promise.allSettled(
-      ids.map(async (imageId) => ({
-        imageId,
-        response: await window.naivault.deleteImage({
-          sessionId,
-          imageId
-        })
-      }))
-    )
-    const deletedIds = results.flatMap((result) =>
-      result.status === 'fulfilled' && result.value.response.deleted ? [result.value.imageId] : []
-    )
-    const failedCount = ids.length - deletedIds.length
+  const performDelete = useCallback(
+    async (ids: string[]): Promise<void> => {
+      if (ids.length === 0) return
+      // In the viewer, land on the neighbour of the deleted image instead of jumping to the start.
+      const doomed = new Set(ids)
+      const items = visibleItemsRef.current
+      const originIndex = primarySelectionIndexRef.current
+      const neighbour =
+        modeRef.current === 'gallery' && originIndex >= 0
+          ? (items.slice(originIndex + 1).find((item) => !doomed.has(item.imageId)) ??
+            items
+              .slice(0, originIndex)
+              .reverse()
+              .find((item) => !doomed.has(item.imageId)))
+          : undefined
+      const results = await Promise.allSettled(
+        ids.map(async (imageId) => ({
+          imageId,
+          response: await window.naivault.deleteImage({
+            sessionId,
+            imageId
+          })
+        }))
+      )
+      const deletedIds = results.flatMap((result) =>
+        result.status === 'fulfilled' && result.value.response.deleted ? [result.value.imageId] : []
+      )
+      const failedCount = ids.length - deletedIds.length
 
-    if (deletedIds.length > 0) {
-      toast.success(
-        deletedIds.length === 1 ? 'Deleted image' : `Deleted ${deletedIds.length} images`
-      )
-      removeCachedThumbnails(sessionId, deletedIds)
-      setSelectedIds((current) => {
-        const next = new Set(current)
-        for (const imageId of deletedIds) next.delete(imageId)
-        return next
-      })
-      if (anchorId && deletedIds.includes(anchorId)) setAnchorId(null)
-      primarySelectionIndexRef.current = -1
-      await onCategoriesChanged?.()
-    }
-    if (failedCount > 0) {
-      const firstFailure = results.find((result) => result.status === 'rejected')
-      // SAFETY: allSettled rejection reasons here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
-      toast.error(
-        firstFailure?.status === 'rejected'
-          ? errorMessage(firstFailure.reason as CaughtError)
-          : `${failedCount} image${failedCount === 1 ? '' : 's'} could not be deleted`
-      )
-    }
-  }, [anchorId, onCategoriesChanged, selectedIds, sessionId])
+      if (deletedIds.length > 0) {
+        toast.success(
+          deletedIds.length === 1 ? 'Deleted image' : `Deleted ${deletedIds.length} images`
+        )
+        removeCachedThumbnails(sessionId, deletedIds)
+        if (neighbour && deletedIds.length === ids.length) {
+          selectOnly(neighbour)
+        } else {
+          setSelectedIds((current) => {
+            const next = new Set(current)
+            for (const imageId of deletedIds) next.delete(imageId)
+            return next
+          })
+          if (anchorIdRef.current && deletedIds.includes(anchorIdRef.current)) setAnchorId(null)
+          primarySelectionIndexRef.current = -1
+        }
+        await onCategoriesChanged?.()
+      }
+      if (failedCount > 0) {
+        const firstFailure = results.find((result) => result.status === 'rejected')
+        // SAFETY: allSettled rejection reasons here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+        toast.error(
+          firstFailure?.status === 'rejected'
+            ? errorMessage(firstFailure.reason as CaughtError)
+            : `${failedCount} image${failedCount === 1 ? '' : 's'} could not be deleted`
+        )
+      }
+    },
+    [onCategoriesChanged, selectOnly, sessionId]
+  )
 
   const requestDelete = useCallback((): void => {
-    const count = selectedIds.size
-    if (count === 0) return
-    if (count > 1) {
-      setDeleteConfirm({ count })
+    const ids = [...selectedIdsRef.current]
+    if (ids.length === 0) return
+    if (ids.length > 1) {
+      setDeleteConfirm({ ids })
       return
     }
-    void performDelete()
-  }, [performDelete, selectedIds.size])
+    void performDelete(ids)
+  }, [performDelete])
 
   const copySelection = useCallback(async (): Promise<void> => {
-    const ids = [...selectedIds]
+    const ids = [...selectedIdsRef.current]
     if (ids.length === 0) return
     try {
       for (const imageId of ids) {
@@ -472,11 +514,11 @@ export function GalleryView({
       // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
       toast.error(errorMessage(copyError as CaughtError))
     }
-  }, [selectedIds, sessionId])
+  }, [sessionId])
 
   const assignSelection = useCallback(
     async (nextCategoryId: string): Promise<void> => {
-      const ids = [...selectedIds]
+      const ids = [...selectedIdsRef.current]
       if (ids.length === 0) return
       try {
         await Promise.all(
@@ -497,7 +539,7 @@ export function GalleryView({
         toast.error(errorMessage(assignError as CaughtError))
       }
     },
-    [categories, onCategoriesChanged, selectedIds, sessionId]
+    [categories, onCategoriesChanged, sessionId]
   )
 
   const moveSelection = useCallback(
@@ -505,13 +547,13 @@ export function GalleryView({
       const currentIndex = primarySelectionIndexRef.current
       if (currentIndex < 0) return
       const nextIndex = currentIndex + direction
-      const nextItem = visibleItems[nextIndex]
+      const nextItem = visibleItemsRef.current[nextIndex]
       if (nextItem) {
         lastGalleryMoveDirectionRef.current = direction
         selectOnly(nextItem, nextIndex)
       }
     },
-    [selectOnly, visibleItems]
+    [selectOnly]
   )
 
   const moveSelectionByRow = useCallback(
@@ -519,20 +561,23 @@ export function GalleryView({
       const currentIndex = primarySelectionIndexRef.current
       if (currentIndex < 0) return
       const nextIndex = currentIndex + direction * columnCount
-      const nextItem = visibleItems[nextIndex]
+      const nextItem = visibleItemsRef.current[nextIndex]
       if (nextItem) {
         lastGalleryMoveDirectionRef.current = direction
         selectOnly(nextItem, nextIndex)
       }
     },
-    [selectOnly, visibleItems]
+    [selectOnly]
   )
 
   const [gridColumnCount, setGridColumnCount] = useState(4)
 
   const handleKeyDown = useCallback(
     (event: KeyboardEvent<HTMLElement>): void => {
-      if (shouldIgnoreAppShortcutTarget(event.target)) return
+      // React bubbles events out of portals (dialogs, menus) through this section; only
+      // handle keys that actually originate inside the gallery's own DOM.
+      if (!(event.target instanceof Node) || !event.currentTarget.contains(event.target)) return
+      if (shouldIgnoreAppShortcutTarget(event.target, event.key)) return
 
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'a') {
         event.preventDefault()
@@ -552,6 +597,12 @@ export function GalleryView({
       if ((event.metaKey || event.ctrlKey) && event.key === 'Backspace') {
         event.preventDefault()
         requestDelete()
+        return
+      }
+
+      if (event.key === 'Escape' && mode === 'gallery') {
+        event.preventDefault()
+        setMode('grid')
         return
       }
 
@@ -716,6 +767,73 @@ export function GalleryView({
     handleAssignSelection
   ])
 
+  const closeInspector = useCallback((): void => setInspectorOpen(false), [])
+  const toggleInspector = useCallback((): void => setInspectorOpen((open) => !open), [])
+  const handleInspectorAssign = useCallback(
+    (nextCategoryId: string): Promise<void> => assignSelection(nextCategoryId),
+    [assignSelection]
+  )
+  // The inspector only receives an item while open: a hidden inspector must not fetch
+  // metadata over IPC for every selection change.
+  const inspectedItem = inspectorOpen ? (primarySelection ?? null) : null
+  const inspectorNode = useMemo(
+    () => (
+      <div
+        ref={inspectorWrapperRef}
+        className={cn(
+          'flex h-full min-w-0 overflow-hidden bg-background',
+          !inspectorResizing && 'transition-[width] duration-200 ease-out',
+          !inspectorOpen && 'pointer-events-none'
+        )}
+        style={{ width: inspectorOpen ? inspectorWidth + INSPECTOR_HANDLE_WIDTH : 0 }}
+        aria-hidden={!inspectorOpen}
+        inert={!inspectorOpen}
+      >
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize inspector"
+          aria-valuemin={INSPECTOR_MIN_WIDTH}
+          aria-valuenow={Math.round(inspectorWidth)}
+          className="group relative flex w-2 shrink-0 cursor-col-resize items-center justify-center bg-background"
+          onPointerDown={startInspectorResize}
+        >
+          <span className="h-8 w-1 rounded-sm bg-sidebar-border transition-colors group-hover:bg-sidebar-ring/60" />
+        </div>
+        <div
+          ref={inspectorPanelRef}
+          className="min-w-0 shrink-0 bg-background"
+          style={{ width: inspectorWidth }}
+        >
+          <InspectorPanel
+            sessionId={sessionId}
+            item={inspectedItem}
+            selectedCount={selectedIds.size}
+            categories={categories}
+            privacyMode={privacyMode}
+            onClose={closeInspector}
+            onAssign={handleInspectorAssign}
+            metadataCache={metadataCache}
+          />
+        </div>
+      </div>
+    ),
+    [
+      categories,
+      closeInspector,
+      handleInspectorAssign,
+      inspectedItem,
+      inspectorOpen,
+      inspectorResizing,
+      inspectorWidth,
+      metadataCache,
+      privacyMode,
+      selectedIds.size,
+      sessionId,
+      startInspectorResize
+    ]
+  )
+
   const galleryBody = (
     <>
       <GalleryHeaderControls
@@ -723,7 +841,7 @@ export function GalleryView({
         setMode={setMode}
         privacyMode={privacyMode}
         setPrivacyMode={setPrivacyMode}
-        onInspect={() => setInspectorOpen((open) => !open)}
+        onInspect={toggleInspector}
         inspectorDisabled={selectedIds.size === 0}
         inspectorOpen={inspectorOpen}
       />
@@ -731,6 +849,7 @@ export function GalleryView({
         title={title}
         privacyTitle={Boolean(categoryId || tagFilter)}
         titleBadge={titleBadge}
+        showTitle={showTitle}
         search={search}
         setSearch={setSearch}
         selectedCount={selectedIds.size}
@@ -818,7 +937,9 @@ export function GalleryView({
           loading={thumbnailCache.loading}
           hasMore={!thumbnailCache.complete}
           onLoadMore={handleLoadMore}
+          onItemOpen={handleItemOpen}
           onBackgroundClick={clearSelection}
+          activeIndex={primarySelectionIndex}
           privacyMode={privacyMode}
           contextMenu={actionsMenu}
         />
@@ -836,7 +957,7 @@ export function GalleryView({
           onNext={handleNext}
           onSelect={selectOnly}
           onHover={handleGalleryHoverPrefetch}
-          onBackgroundClick={clearSelection}
+          activeIndex={primarySelectionIndex}
           privacyMode={privacyMode}
         />
       )}
@@ -851,7 +972,7 @@ export function GalleryView({
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Delete {deleteConfirm?.count} images?</AlertDialogTitle>
+            <AlertDialogTitle>Delete {deleteConfirm?.ids.length} images?</AlertDialogTitle>
             <AlertDialogDescription>
               This permanently removes the selected images from this vault. This cannot be undone.
             </AlertDialogDescription>
@@ -862,8 +983,9 @@ export function GalleryView({
               variant="destructive"
               onClick={(event) => {
                 event.preventDefault()
+                const ids = deleteConfirm?.ids ?? []
                 setDeleteConfirm(null)
-                void performDelete()
+                void performDelete(ids)
               }}
             >
               Delete
@@ -887,46 +1009,7 @@ export function GalleryView({
     >
       {galleryBody}
       <UiSlot name="inspector" id="gallery-inspector">
-        <div
-          ref={inspectorWrapperRef}
-          className={cn(
-            'flex h-full min-w-0 overflow-hidden bg-background',
-            !inspectorResizing && 'transition-[width] duration-200 ease-out',
-            !inspectorOpen && 'pointer-events-none'
-          )}
-          style={{ width: inspectorOpen ? inspectorWidth + INSPECTOR_HANDLE_WIDTH : 0 }}
-          aria-hidden={!inspectorOpen}
-          inert={!inspectorOpen}
-        >
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="Resize inspector"
-            aria-valuemin={INSPECTOR_MIN_WIDTH}
-            aria-valuenow={Math.round(inspectorWidth)}
-            className="group relative flex w-2 shrink-0 cursor-col-resize items-center justify-center bg-background"
-            onPointerDown={startInspectorResize}
-          >
-            <span className="h-8 w-1 rounded-sm bg-sidebar-border transition-colors group-hover:bg-sidebar-ring/60" />
-          </div>
-          <div
-            ref={inspectorPanelRef}
-            className="min-w-0 shrink-0 bg-background"
-            style={{ width: inspectorWidth }}
-          >
-            <InspectorPanel
-              sessionId={sessionId}
-              item={primarySelection ?? null}
-              categories={categories}
-              privacyMode={privacyMode}
-              onClose={() => setInspectorOpen(false)}
-              onAssigned={async () => {
-                await onCategoriesChanged?.()
-              }}
-              metadataCache={metadataCache}
-            />
-          </div>
-        </div>
+        {inspectorNode}
       </UiSlot>
     </section>
   )

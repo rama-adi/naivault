@@ -51,17 +51,28 @@ function shouldAnimateGridReflow(): boolean {
   return !window.matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
-function collectVisibleTileRects(element: HTMLElement): Map<string, DOMRect> {
-  const rects = new Map<string, DOMRect>()
-  for (const tile of element.querySelectorAll<HTMLElement>('[data-image-id]')) {
-    const imageId = tile.dataset.imageId
-    if (imageId) rects.set(imageId, tile.getBoundingClientRect())
-  }
-  return rects
+interface TilePosition {
+  left: number
+  top: number
 }
 
-function visibleTileSignature(rects: Map<string, DOMRect>): string {
-  return Array.from(rects.keys()).join('\n')
+/** A snapshot of rendered tile positions in scroll-content space, so scrolling never stales it. */
+interface TileSnapshot {
+  positions: Map<string, TilePosition>
+  signature: string
+  scrollTop: number
+}
+
+function collectVisibleTilePositions(element: HTMLElement): TileSnapshot {
+  const positions = new Map<string, TilePosition>()
+  const scrollTop = element.scrollTop
+  for (const tile of element.querySelectorAll<HTMLElement>('[data-image-id]')) {
+    const imageId = tile.dataset.imageId
+    if (!imageId) continue
+    const rect = tile.getBoundingClientRect()
+    positions.set(imageId, { left: rect.left, top: rect.top + scrollTop })
+  }
+  return { positions, signature: Array.from(positions.keys()).join('\n'), scrollTop }
 }
 
 export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
@@ -74,7 +85,9 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
   loading,
   hasMore,
   onLoadMore,
+  onItemOpen,
   onBackgroundClick,
+  activeIndex,
   privacyMode,
   contextMenu
 }: {
@@ -87,16 +100,17 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
   loading: boolean
   hasMore: boolean
   onLoadMore: () => void
+  onItemOpen: (item: Thumbnail) => void
   onBackgroundClick: () => void
+  /** Index of the primary selection; the grid keeps it scrolled into view. */
+  activeIndex: number
   privacyMode: boolean
   contextMenu: React.JSX.Element
 }): React.JSX.Element {
   const parentRef = useRef<HTMLDivElement | null>(null)
   const lastColumnCountRef = useRef(4)
   const activeReflowAnimationsRef = useRef<Animation[]>([])
-  const lastVisibleTileRectsRef = useRef<Map<string, DOMRect> | null>(null)
-  const lastVisibleTileSignatureRef = useRef<string | null>(null)
-  const visibleRectFrameRef = useRef<number | null>(null)
+  const lastTileSnapshotRef = useRef<TileSnapshot | null>(null)
   const [gridMetrics, setGridMetrics] = useState({
     columnCount: 4,
     tileWidth: GRID_TILE_WIDTH,
@@ -114,31 +128,9 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
     if (remaining <= rowHeight * 4) onLoadMore()
   }, [hasMore, loading, onLoadMore, rowHeight])
 
-  const rememberVisibleTileRects = useCallback((): void => {
-    const element = parentRef.current
-    if (!element) return
-    const currentRects = collectVisibleTileRects(element)
-    lastVisibleTileRectsRef.current = currentRects
-    lastVisibleTileSignatureRef.current = visibleTileSignature(currentRects)
-  }, [])
-
-  const storeVisibleTileRects = useCallback((rects: Map<string, DOMRect>): void => {
-    lastVisibleTileRectsRef.current = rects
-    lastVisibleTileSignatureRef.current = visibleTileSignature(rects)
-  }, [])
-
-  const scheduleRememberVisibleTileRects = useCallback((): void => {
-    if (visibleRectFrameRef.current !== null) return
-    visibleRectFrameRef.current = window.requestAnimationFrame(() => {
-      visibleRectFrameRef.current = null
-      rememberVisibleTileRects()
-    })
-  }, [rememberVisibleTileRects])
-
-  const handleGridScroll = useCallback((): void => {
-    requestMoreIfNearEnd()
-    scheduleRememberVisibleTileRects()
-  }, [requestMoreIfNearEnd, scheduleRememberVisibleTileRects])
+  // Scrolling only checks whether to fetch more. Tile snapshots for the reflow animation are
+  // taken in content space when items or columns change, never per scroll frame.
+  const handleGridScroll = requestMoreIfNearEnd
 
   const handleGridPointerDown = useCallback(
     (event: PointerEvent<HTMLDivElement>): void => {
@@ -155,7 +147,7 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
   }, [])
 
   const animateVisibleReflow = useCallback(
-    (beforeRects: Map<string, DOMRect>, animateNewTiles = false): void => {
+    (before: TileSnapshot, after: TileSnapshot, animateNewTiles = false): void => {
       const element = parentRef.current
       if (!element) return
       cancelReflowAnimations()
@@ -163,8 +155,9 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
       for (const tile of element.querySelectorAll<HTMLElement>('[data-image-id]')) {
         if (!(tile.animate instanceof Function)) continue
         const imageId = tile.dataset.imageId
-        const beforeRect = imageId ? beforeRects.get(imageId) : undefined
-        if (!beforeRect) {
+        const beforePosition = imageId ? before.positions.get(imageId) : undefined
+        const afterPosition = imageId ? after.positions.get(imageId) : undefined
+        if (!beforePosition || !afterPosition) {
           if (animateNewTiles) {
             animations.push(
               tile.animate(
@@ -181,9 +174,8 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
           }
           continue
         }
-        const afterRect = tile.getBoundingClientRect()
-        const deltaX = beforeRect.left - afterRect.left
-        const deltaY = beforeRect.top - afterRect.top
+        const deltaX = beforePosition.left - afterPosition.left
+        const deltaY = beforePosition.top - afterPosition.top
         if (Math.abs(deltaX) < 0.5 && Math.abs(deltaY) < 0.5) continue
         animations.push(
           tile.animate(
@@ -204,16 +196,6 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
   )
 
   useEffect(() => cancelReflowAnimations, [cancelReflowAnimations])
-
-  useEffect(
-    () => () => {
-      if (visibleRectFrameRef.current !== null) {
-        window.cancelAnimationFrame(visibleRectFrameRef.current)
-        visibleRectFrameRef.current = null
-      }
-    },
-    []
-  )
 
   useLayoutEffect(() => {
     const element = parentRef.current
@@ -259,14 +241,15 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
       ) {
         return
       }
-      const beforeRects =
+      const before =
         currentMetrics.columnCount !== nextMetrics.columnCount && shouldAnimateGridReflow()
-          ? collectVisibleTileRects(element)
+          ? collectVisibleTilePositions(element)
           : null
       flushSync(() => commitGridMetrics(nextMetrics))
-      if (beforeRects) {
-        storeVisibleTileRects(collectVisibleTileRects(element))
-        animateVisibleReflow(beforeRects)
+      if (before) {
+        const after = collectVisibleTilePositions(element)
+        lastTileSnapshotRef.current = after
+        animateVisibleReflow(before, after)
       }
     }
 
@@ -274,7 +257,7 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
     const observer = new ResizeObserver(applyColumnsBeforePaint)
     observer.observe(element)
     return () => observer.disconnect()
-  }, [animateVisibleReflow, onColumnCountChange, storeVisibleTileRects])
+  }, [animateVisibleReflow, onColumnCountChange])
 
   // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative instance methods that React Compiler cannot memoize.
   const rowVirtualizer = useVirtualizer({
@@ -326,22 +309,28 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
   useLayoutEffect(() => {
     const element = parentRef.current
     if (!element) return
-    const currentRects = collectVisibleTileRects(element)
-    const currentSignature = visibleTileSignature(currentRects)
-    const previousRects = lastVisibleTileRectsRef.current
-    const previousSignature = lastVisibleTileSignatureRef.current
+    const current = collectVisibleTilePositions(element)
+    const previous = lastTileSnapshotRef.current
 
-    if (
-      previousRects &&
-      previousSignature !== null &&
-      previousSignature !== currentSignature &&
-      shouldAnimateGridReflow()
-    ) {
-      animateVisibleReflow(previousRects, true)
+    if (previous && previous.signature !== current.signature && shouldAnimateGridReflow()) {
+      // Tiles that only scrolled into view since the last snapshot are not "new" items.
+      const scrolled = Math.abs(previous.scrollTop - current.scrollTop) > 1
+      animateVisibleReflow(previous, current, !scrolled)
     }
 
-    storeVisibleTileRects(currentRects)
-  }, [animateVisibleReflow, columnCount, items, storeVisibleTileRects])
+    lastTileSnapshotRef.current = current
+  }, [animateVisibleReflow, columnCount, items])
+
+  // Keep the primary selection visible: keyboard moves, returning from the viewer, and
+  // refreshes that re-sort the list all land with the selected tile on screen.
+  const hasRevealedRef = useRef(false)
+  useLayoutEffect(() => {
+    if (activeIndex < 0) return
+    const rowIndex = Math.floor(activeIndex / columnCount)
+    if (rowIndex >= rowCount) return
+    rowVirtualizer.scrollToIndex(rowIndex, { align: hasRevealedRef.current ? 'auto' : 'center' })
+    hasRevealedRef.current = true
+  }, [activeIndex, columnCount, rowCount, rowVirtualizer])
 
   return (
     <ContextMenu>
@@ -350,7 +339,7 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
           ref={parentRef}
           role="grid"
           aria-label="Virtualized thumbnail grid"
-          className="min-h-0 flex-1 overflow-auto rounded-sm border bg-background"
+          className="min-h-0 flex-1 overflow-auto rounded-item border bg-background"
           data-testid="virtual-thumbnail-grid"
           onScroll={handleGridScroll}
           onPointerDown={handleGridPointerDown}
@@ -390,6 +379,7 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
                       item={item}
                       selected={selectedIds.has(item.imageId)}
                       onClick={onItemClick}
+                      onDoubleClick={onItemOpen}
                       onContextMenu={onItemContextMenu}
                       width={tileWidth}
                       height={tileHeight}
@@ -407,11 +397,17 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
   )
 })
 
+/** Flags a decoded image so CSS can fade it in; no React state per tile. */
+function markImageLoaded(event: React.SyntheticEvent<HTMLImageElement>): void {
+  event.currentTarget.dataset.loaded = ''
+}
+
 const ThumbnailTile = memo(function ThumbnailTile({
   sessionId,
   item,
   selected,
   onClick,
+  onDoubleClick,
   onContextMenu,
   width,
   height,
@@ -421,6 +417,7 @@ const ThumbnailTile = memo(function ThumbnailTile({
   item: Thumbnail
   selected: boolean
   onClick: (event: MouseEvent<HTMLButtonElement>, item: Thumbnail) => void
+  onDoubleClick: (item: Thumbnail) => void
   onContextMenu: (item: Thumbnail) => void
   width: number
   height: number
@@ -433,25 +430,34 @@ const ThumbnailTile = memo(function ThumbnailTile({
       aria-selected={selected}
       aria-label={privacyMode ? 'Hidden image' : thumbnailLabel(item)}
       className={cn(
-        'group flex min-w-0 flex-col gap-2 rounded-sm border bg-card p-2 text-left text-card-foreground transition hover:bg-accent focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50',
+        'group flex min-w-0 flex-col gap-2 rounded-lg border bg-card p-2 text-left text-card-foreground transition-[background-color,border-color,box-shadow,transform] duration-200 ease-soft hover:-translate-y-px hover:bg-accent hover:shadow-[0_6px_16px_-8px_rgb(0_0_0/0.55)] focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50 active:translate-y-0 active:scale-[0.99]',
         selected && 'border-primary ring-2 ring-ring/40'
       )}
       onClick={(event) => onClick(event, item)}
+      onDoubleClick={(event) => {
+        if (event.metaKey || event.ctrlKey || event.shiftKey) return
+        onDoubleClick(item)
+      }}
       onContextMenu={() => onContextMenu(item)}
       style={{ width, height }}
       data-image-id={item.imageId}
       data-app-shortcuts="allow"
       data-testid="thumbnail-tile"
     >
-      <span className="relative aspect-square w-full overflow-hidden rounded-md bg-muted">
+      <span className="relative aspect-square w-full overflow-hidden rounded-sm bg-muted">
         <img
           src={thumbnailSourceUrl(sessionId, item)}
           alt=""
-          className={cn('size-full object-cover', privacyMode && PRIVATE_THUMBNAIL_IMAGE_CLASS)}
+          className={cn(
+            'size-full object-cover transition-transform duration-300 ease-soft group-hover:scale-[1.02]',
+            privacyMode && PRIVATE_THUMBNAIL_IMAGE_CLASS
+          )}
           loading="lazy"
           decoding="async"
           fetchPriority="low"
           draggable={false}
+          data-fade=""
+          onLoad={markImageLoaded}
         />
         {privacyMode && <PrivacyImageNoise />}
       </span>
@@ -477,7 +483,7 @@ export function FullImageGallery({
   onNext,
   onSelect,
   onHover,
-  onBackgroundClick,
+  activeIndex,
   privacyMode
 }: {
   sessionId: string
@@ -491,7 +497,7 @@ export function FullImageGallery({
   onNext: () => void
   onSelect: (item: Thumbnail) => void
   onHover: (item: Thumbnail) => void
-  onBackgroundClick: () => void
+  activeIndex: number
   privacyMode: boolean
 }): React.JSX.Element {
   const fullImageMatchesSelection = status === 'ready' && fullImageSource?.imageId === item.imageId
@@ -528,28 +534,16 @@ export function FullImageGallery({
     activeDisplay && frontReadyImageId !== activeDisplay.imageId ? displayStack.previous : null
   const showThumbnailFallback = !waitingDisplay && !activeDisplay && status !== 'error'
   const showLoadingOverlay = status === 'loading' && !activeDisplay
-  const handleStagePointerDown = useCallback(
-    (event: PointerEvent<HTMLDivElement>): void => {
-      if (!(event.target instanceof Element)) return
-      if (event.target.closest('button')) return
-      onBackgroundClick()
-    },
-    [onBackgroundClick]
-  )
-
   return (
     <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)_auto] gap-3">
-      <div
-        className="relative flex min-h-0 items-center justify-center overflow-hidden rounded-sm border bg-muted/40"
-        onPointerDown={handleStagePointerDown}
-      >
+      <div className="relative flex min-h-0 items-center justify-center overflow-hidden rounded-item border bg-muted/40">
         <Button
           variant="outline"
           size="icon"
           className="absolute left-3 z-20"
           onClick={onPrevious}
           aria-label="Previous image"
-          data-app-shortcuts="ignore"
+          data-app-shortcuts="arrows"
         >
           <ChevronLeftIcon />
         </Button>
@@ -637,7 +631,7 @@ export function FullImageGallery({
           className="absolute right-3 z-20"
           onClick={onNext}
           aria-label="Next image"
-          data-app-shortcuts="ignore"
+          data-app-shortcuts="arrows"
         >
           <ChevronRightIcon />
         </Button>
@@ -648,6 +642,7 @@ export function FullImageGallery({
         selectedIds={selectedIds}
         onSelect={onSelect}
         onHover={onHover}
+        activeIndex={activeIndex}
         privacyMode={privacyMode}
       />
     </div>
@@ -660,6 +655,7 @@ const GalleryStrip = memo(function GalleryStrip({
   selectedIds,
   onSelect,
   onHover,
+  activeIndex,
   privacyMode
 }: {
   sessionId: string
@@ -667,6 +663,7 @@ const GalleryStrip = memo(function GalleryStrip({
   selectedIds: Set<string>
   onSelect: (item: Thumbnail) => void
   onHover: (item: Thumbnail) => void
+  activeIndex: number
   privacyMode: boolean
 }): React.JSX.Element {
   const parentRef = useRef<HTMLDivElement | null>(null)
@@ -680,10 +677,15 @@ const GalleryStrip = memo(function GalleryStrip({
     initialRect: { width: 800, height: 120 }
   })
 
+  useLayoutEffect(() => {
+    if (activeIndex < 0 || activeIndex >= items.length) return
+    columnVirtualizer.scrollToIndex(activeIndex, { align: 'auto' })
+  }, [activeIndex, columnVirtualizer, items.length])
+
   return (
     <div
       ref={parentRef}
-      className="overflow-x-auto rounded-sm border p-3"
+      className="overflow-x-auto rounded-item border p-3"
       aria-label="Gallery strip"
     >
       <div
@@ -717,7 +719,7 @@ const GalleryStrip = memo(function GalleryStrip({
               )}
               onClick={() => onSelect(stripItem)}
               onMouseEnter={() => onHover(stripItem)}
-              data-app-shortcuts="ignore"
+              data-app-shortcuts="arrows"
             >
               <img
                 src={thumbnailSourceUrl(sessionId, stripItem)}
@@ -730,6 +732,8 @@ const GalleryStrip = memo(function GalleryStrip({
                 decoding="async"
                 fetchPriority="low"
                 draggable={false}
+                data-fade=""
+                onLoad={markImageLoaded}
               />
               {privacyMode && <PrivacyImageNoise />}
             </button>
@@ -743,7 +747,7 @@ const GalleryStrip = memo(function GalleryStrip({
 export function GalleryLoading(): React.JSX.Element {
   return (
     <div
-      className="grid min-h-0 flex-1 grid-cols-1 gap-x-3 gap-y-5 overflow-hidden rounded-sm border bg-background p-3 sm:grid-cols-2 xl:grid-cols-3"
+      className="grid min-h-0 flex-1 grid-cols-1 gap-x-3 gap-y-5 overflow-hidden rounded-item border bg-background p-3 sm:grid-cols-2 xl:grid-cols-3"
       data-testid="gallery-loading-grid"
       role="status"
       aria-label="Loading thumbnail gallery"
@@ -768,7 +772,7 @@ export function PrivacyImageNoise({ className }: { className?: string }): React.
     <span
       aria-hidden
       className={cn(
-        'pointer-events-none absolute inset-0 bg-background/25 opacity-95 mix-blend-overlay backdrop-blur-[2px]',
+        'pointer-events-none absolute inset-0 bg-background/25 opacity-95',
         '[background-image:radial-gradient(circle_at_15%_20%,rgba(255,255,255,0.36)_0_1px,transparent_1.3px),radial-gradient(circle_at_70%_65%,rgba(0,0,0,0.28)_0_1px,transparent_1.4px),linear-gradient(135deg,rgba(255,255,255,0.16),rgba(0,0,0,0.18))]',
         '[background-size:7px_7px,11px_11px,100%_100%]',
         className

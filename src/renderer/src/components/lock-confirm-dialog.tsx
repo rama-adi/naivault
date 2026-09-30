@@ -17,10 +17,19 @@ import {
 
 export function LockConfirmDialog({
   trigger,
-  triggerAriaLabel
+  triggerAriaLabel,
+  title = 'Lock this vault?',
+  description = 'Locks the vault and returns to the splash screen. All loaded images and categories will be cleared.',
+  confirmLabel = 'Lock Vault',
+  onConfirm
 }: {
   trigger: ReactNode
   triggerAriaLabel?: string
+  title?: string
+  description?: string
+  confirmLabel?: string
+  /** Defaults to locking the active vault. */
+  onConfirm?: () => Promise<void>
 }): React.JSX.Element {
   const { lockVault } = useVaultSession()
   const navigate = useNavigate()
@@ -32,7 +41,7 @@ export function LockConfirmDialog({
     setBusy(true)
     setError(null)
     try {
-      await lockVault()
+      await (onConfirm ?? lockVault)()
       setOpen(false)
       navigate('/', { replace: true })
     } catch (nextError) {
@@ -50,11 +59,8 @@ export function LockConfirmDialog({
       </AlertDialogTrigger>
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>Lock this vault?</AlertDialogTitle>
-          <AlertDialogDescription>
-            Locks the vault and returns to the splash screen. All loaded images and categories will
-            be cleared.
-          </AlertDialogDescription>
+          <AlertDialogTitle>{title}</AlertDialogTitle>
+          <AlertDialogDescription>{description}</AlertDialogDescription>
         </AlertDialogHeader>
         {error && <p className="text-sm text-destructive">{error}</p>}
         <AlertDialogFooter>
@@ -68,7 +74,7 @@ export function LockConfirmDialog({
             }}
           >
             <LockIcon data-icon="inline-start" />
-            {busy ? 'Locking...' : 'Lock Vault'}
+            {busy ? 'Locking...' : confirmLabel}
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>

@@ -1,8 +1,7 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 import { InfoIcon, Loader2Icon, PlusIcon, XIcon } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useState } from 'react'
 import type { Category, NovelAIMetadata, Thumbnail } from '../../../../shared'
-import { assignCachedCategory } from '../../stores/gallery-cache'
 import { formatDate, relativeTime } from './utils'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
@@ -16,24 +15,32 @@ import {
 import { Separator } from '../../components/ui/separator'
 import { Skeleton } from '../../components/ui/skeleton'
 
-export function InspectorPanel({
+export const InspectorPanel = memo(function InspectorPanel({
   sessionId,
   item,
+  selectedCount,
   categories,
   privacyMode,
   onClose,
-  onAssigned,
+  onAssign,
   metadataCache
 }: {
   sessionId: string
   item: Thumbnail | null
+  /** Assign applies to the whole selection, which may be larger than the inspected item. */
+  selectedCount: number
   categories: Category[]
   privacyMode: boolean
   onClose: () => void
-  onAssigned: () => Promise<void>
+  onAssign: (categoryId: string) => Promise<void>
   metadataCache: Map<string, NovelAIMetadata | null>
 }): React.JSX.Element {
-  const [metadata, setMetadata] = useState<NovelAIMetadata | null>(null)
+  // Keyed by image so a slow load never shows the previous image's prompt under the new one.
+  const [loadedMetadata, setLoadedMetadata] = useState<{
+    imageId: string
+    metadata: NovelAIMetadata | null
+  } | null>(null)
+  const metadata = item && loadedMetadata?.imageId === item.imageId ? loadedMetadata.metadata : null
   const [metadataStatus, setMetadataStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>(
     'idle'
   )
@@ -41,55 +48,54 @@ export function InspectorPanel({
 
   useEffect(() => {
     if (!item) {
-      setMetadata(null)
+      setLoadedMetadata(null)
       setMetadataStatus('idle')
       return
     }
-    if (metadataCache.has(item.imageId)) {
-      setMetadata(metadataCache.get(item.imageId) ?? null)
+    const imageId = item.imageId
+    if (metadataCache.has(imageId)) {
+      setLoadedMetadata({ imageId, metadata: metadataCache.get(imageId) ?? null })
       setMetadataStatus('ready')
       return
     }
     let cancelled = false
     setMetadataStatus('loading')
     window.naivault
-      .loadImageMetadata({ sessionId, imageId: item.imageId })
+      .loadImageMetadata({ sessionId, imageId })
       .then((nextMetadata) => {
         if (cancelled) return
-        metadataCache.set(item.imageId, nextMetadata)
-        setMetadata(nextMetadata)
+        metadataCache.set(imageId, nextMetadata)
+        setLoadedMetadata({ imageId, metadata: nextMetadata })
         setMetadataStatus('ready')
       })
       .catch(() => {
         if (cancelled) return
-        setMetadata(null)
+        setLoadedMetadata({ imageId, metadata: null })
         setMetadataStatus('error')
       })
     return () => {
       cancelled = true
     }
-  }, [item, metadataCache, sessionId])
+    // Only a different image (not a refreshed copy of the same one) needs a new load.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [item?.imageId, metadataCache, sessionId])
 
   const captionFallback = useMemo(() => (item ? captionsToMetadata(item) : null), [item])
   const displayMetadata = metadata ?? captionFallback
   const showLoadingSkeleton = metadataStatus === 'loading' && !displayMetadata
   const showEmptyState = metadataStatus !== 'loading' && !displayMetadata
 
-  const assigned = new Set(item?.categories.map((category) => category.id) ?? [])
+  const multiSelection = selectedCount > 1
+  const assigned = new Set(
+    multiSelection ? [] : (item?.categories.map((category) => category.id) ?? [])
+  )
   const availableCategories = categories.filter((category) => !assigned.has(category.id))
 
-  const assignSingle = async (categoryId: string): Promise<void> => {
-    if (!item) return
+  const assign = async (categoryId: string): Promise<void> => {
     setAssigningCategoryId(categoryId)
     try {
-      await window.naivault.assignCategory({
-        sessionId,
-        imageId: item.imageId,
-        categoryId
-      })
-      const category = categories.find((candidate) => candidate.id === categoryId)
-      if (category) assignCachedCategory(sessionId, [item.imageId], category)
-      await onAssigned()
+      // The gallery's assign reports success and failure itself.
+      await onAssign(categoryId)
     } finally {
       setAssigningCategoryId(null)
     }
@@ -141,7 +147,9 @@ export function InspectorPanel({
               ))}
             </div>
             <Separator className="my-2 bg-sidebar-border" />
-            <p className="text-xs font-medium text-sidebar-foreground/70">Assign</p>
+            <p className="text-xs font-medium text-sidebar-foreground/70">
+              {multiSelection ? `Assign ${selectedCount} selected` : 'Assign'}
+            </p>
             {availableCategories.length === 0 ? (
               <p className="text-xs text-sidebar-foreground/70">All categories are assigned.</p>
             ) : (
@@ -155,7 +163,7 @@ export function InspectorPanel({
                       size="sm"
                       className="justify-start"
                       disabled={Boolean(assigningCategoryId)}
-                      onClick={() => void assignSingle(category.id)}
+                      onClick={() => void assign(category.id)}
                     >
                       {busy ? (
                         <Loader2Icon className="animate-spin" data-icon="inline-start" />
@@ -244,7 +252,7 @@ export function InspectorPanel({
       )}
     </aside>
   )
-}
+})
 
 function InspectorCard({
   title,

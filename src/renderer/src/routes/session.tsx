@@ -188,11 +188,13 @@ const useSessionStore = create<SessionStore>((set, get) => {
       } catch (error) {
         if (get().session?.id !== session.id) return
         // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
-        set({
-          categories: [],
-          categoriesStatus: 'error',
-          categoriesError: errorMessage(error as CaughtError)
-        })
+        const message = errorMessage(error as CaughtError)
+        // A failed background reload keeps the last good list instead of blanking the sidebar.
+        if (get().categories.length > 0) {
+          set({ categoriesStatus: 'ready', categoriesError: message })
+          return
+        }
+        set({ categories: [], categoriesStatus: 'error', categoriesError: message })
       }
     },
     resetSessionStore(): void {

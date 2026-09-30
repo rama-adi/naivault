@@ -3,7 +3,7 @@ import { create } from 'zustand'
 
 import { cn } from '../lib/utils'
 
-export type UiSlotName = 'navigationToolbar' | 'inspector'
+export type UiSlotName = 'navigationToolbar' | 'inspector' | 'detailSidebar'
 
 export interface UiSlotItemOptions {
   id?: string
@@ -21,6 +21,7 @@ interface UiSlotItemRegistration {
 interface UiSlotOutlets {
   navigationToolbar: UiSlotItemRegistration[]
   inspector: UiSlotItemRegistration[]
+  detailSidebar: UiSlotItemRegistration[]
 }
 
 interface UiSlotsStore {
@@ -33,7 +34,8 @@ interface UiSlotsStore {
 
 const emptyOutlets = (): UiSlotOutlets => ({
   navigationToolbar: [],
-  inspector: []
+  inspector: [],
+  detailSidebar: []
 })
 
 const useUiSlotsStore = create<UiSlotsStore>((set, get) => ({
@@ -45,7 +47,7 @@ const useUiSlotsStore = create<UiSlotsStore>((set, get) => ({
       const slotItems = new Map(slots.get(slot))
       slotItems.set(item.id, item)
       slots.set(slot, slotItems)
-      return { slots, outlets: buildOutlets(slots) }
+      return { slots, outlets: rebuildOutlet(state.outlets, slots, slot) }
     })
 
     return () => {
@@ -63,7 +65,7 @@ const useUiSlotsStore = create<UiSlotsStore>((set, get) => ({
         } else {
           slots.set(slot, slotItems)
         }
-        return { slots, outlets: buildOutlets(slots) }
+        return { slots, outlets: rebuildOutlet(state.outlets, slots, slot) }
       })
     }
   },
@@ -77,7 +79,7 @@ const useUiSlotsStore = create<UiSlotsStore>((set, get) => ({
       const slotItems = new Map(currentSlotItems)
       slotItems.set(item.id, item)
       slots.set(slot, slotItems)
-      return { slots, outlets: buildOutlets(slots) }
+      return { slots, outlets: rebuildOutlet(state.outlets, slots, slot) }
     })
   },
   resetSlots(): void {
@@ -90,7 +92,6 @@ let nextSlotItemId = 0
 let nextSlotItemSequence = 0
 
 export function UiSlotsProvider({ children }: { children: ReactNode }): React.JSX.Element {
-  useUiSlotsStore((state) => state.slots)
   useEffect(() => useUiSlotsStore.getState().resetSlots, [])
   return <>{children}</>
 }
@@ -168,11 +169,13 @@ function SlotItem({ children }: { children: ReactNode }): React.JSX.Element {
   return <>{children}</>
 }
 
-function buildOutlets(slots: Map<UiSlotName, Map<string, UiSlotItemRegistration>>): UiSlotOutlets {
-  return {
-    navigationToolbar: sortedItemsForSlot(slots, 'navigationToolbar'),
-    inspector: sortedItemsForSlot(slots, 'inspector')
-  }
+/** Only the changed slot gets a new array, so outlets for other slots do not re-render. */
+function rebuildOutlet(
+  outlets: UiSlotOutlets,
+  slots: Map<UiSlotName, Map<string, UiSlotItemRegistration>>,
+  name: UiSlotName
+): UiSlotOutlets {
+  return { ...outlets, [name]: sortedItemsForSlot(slots, name) }
 }
 
 function sortedItemsForSlot(

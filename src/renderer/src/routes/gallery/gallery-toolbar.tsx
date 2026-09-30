@@ -13,7 +13,7 @@ import {
   Trash2Icon,
   XIcon
 } from 'lucide-react'
-import { useEffect, useState, type ReactNode } from 'react'
+import { memo, useEffect, useState, type ReactNode } from 'react'
 import type { Category, GalleryFilters } from '../../../../shared'
 import { PrivacyText } from '../../components/privacy-text'
 import { defaultGalleryFilters } from '../../stores/gallery-cache'
@@ -77,6 +77,7 @@ export function GalleryToolbar({
   title,
   privacyTitle,
   titleBadge,
+  showTitle = false,
   search,
   setSearch,
   selectedCount,
@@ -94,6 +95,7 @@ export function GalleryToolbar({
   title: string
   privacyTitle: boolean
   titleBadge?: ReactNode
+  showTitle?: boolean
   search: string
   setSearch: (search: string) => void
   selectedCount: number
@@ -139,30 +141,39 @@ export function GalleryToolbar({
     <div className="flex flex-col gap-2" data-app-shortcuts="ignore">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <h1 className="truncate text-xl font-semibold">
-              <PrivacyText hidden={privacyMode && privacyTitle}>{title}</PrivacyText>
-            </h1>
-            {titleBadge}
-          </div>
+          {/* The shell sidebar carries the page title; embedded galleries (a tag's images)
+              name their own subject here. */}
+          {showTitle && (
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="truncate text-xl font-semibold">
+                <PrivacyText hidden={privacyMode && privacyTitle}>{title}</PrivacyText>
+              </h2>
+              {titleBadge}
+            </div>
+          )}
           <div className="flex h-7 flex-wrap items-center gap-2 text-sm text-muted-foreground">
-            <span>{loadedCount} loaded</span>
-            <span>{totalCount} total</span>
-            <Badge
-              variant={selectedCount > 0 ? 'default' : 'secondary'}
-              className="h-[26px] px-2.5 text-sm"
-            >
-              {selectedCount} selected
-            </Badge>
+            <span className="tabular-nums">
+              {loadedCount < totalCount
+                ? `${loadedCount} of ${totalCount} loaded`
+                : `${totalCount} ${totalCount === 1 ? 'item' : 'items'}`}
+            </span>
+            {selectedCount > 0 && (
+              <Badge
+                variant="secondary"
+                className="h-[26px] px-2.5 text-sm tabular-nums animate-in fade-in-0 zoom-in-90 duration-200"
+              >
+                {selectedCount} selected
+              </Badge>
+            )}
           </div>
         </div>
-        <div className="flex min-w-0 flex-wrap items-center gap-2 [&_[data-slot=button]]:h-[30px] [&_[data-slot=button]]:rounded-sm">
+        <div className="flex min-w-0 flex-wrap items-center gap-2 [&_[data-slot=button]]:h-[30px] [&_[data-slot=button]]:rounded-item">
           <div className="relative min-w-76">
             <SearchIcon className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input
               value={searchDraft}
               onChange={(event) => setSearchDraft(event.target.value)}
-              className="h-[30px] rounded-sm pl-8 text-sm"
+              className="h-[30px] rounded-item pl-8 text-sm"
               placeholder="Search captions"
               aria-label="Search captions"
             />
@@ -363,7 +374,7 @@ function FilterField({
   )
 }
 
-export function GalleryHeaderControls({
+export const GalleryHeaderControls = memo(function GalleryHeaderControls({
   mode,
   setMode,
   privacyMode,
@@ -384,7 +395,7 @@ export function GalleryHeaderControls({
   return (
     <UiSlot name="navigationToolbar" id="gallery-header-controls">
       <div
-        className="contents [&_[data-slot=button]]:h-[34px] [&_[data-slot=button]]:rounded-sm [&_[data-slot=toggle-group]]:h-[34px] [&_[data-slot=toggle-group-item]]:h-[34px]"
+        className="contents [&_[data-slot=button]]:h-[34px] [&_[data-slot=button]]:rounded-item [&_[data-slot=toggle-group]]:h-[34px] [&_[data-slot=toggle-group-item]]:h-[34px]"
         data-app-shortcuts="ignore"
       >
         <ToggleGroup
@@ -398,7 +409,7 @@ export function GalleryHeaderControls({
           variant="outline"
           size="sm"
           aria-label="Gallery mode"
-          className="h-[34px] overflow-hidden rounded-sm"
+          className="h-[34px] overflow-hidden rounded-item"
         >
           <ToggleGroupItem value="grid" aria-label="Grid mode">
             <Grid2X2Icon data-icon="inline-start" />
@@ -452,7 +463,7 @@ export function GalleryHeaderControls({
       </div>
     </UiSlot>
   )
-}
+})
 
 function countActiveFilters(filters: GalleryFilters): number {
   let count = 0

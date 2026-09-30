@@ -2,6 +2,7 @@ import { AlertTriangleIcon, Loader2Icon, LockIcon, NetworkIcon } from 'lucide-re
 import { useEffect, useState } from 'react'
 import type { RemoteAccess, VaultServerInfo, VaultSession } from '../../../shared'
 import { errorMessage, type CaughtError } from '../lib/session-utils'
+import { LockConfirmDialog } from './lock-confirm-dialog'
 import { Alert, AlertDescription } from './ui/alert'
 import { Button } from './ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card'
@@ -181,10 +182,18 @@ export function ServerAccessCard({
                 </FieldContent>
               </Field>
               <div className="flex flex-wrap items-center gap-3 pt-2">
-                <Button variant="destructive" disabled={busy} onClick={() => void onLock()}>
-                  <LockIcon data-icon="inline-start" />
-                  Lock this app
-                </Button>
+                <LockConfirmDialog
+                  title="Lock this app?"
+                  description="Locks this app and closes vault access for other devices until you unlock it again."
+                  confirmLabel="Lock this app"
+                  onConfirm={onLock}
+                  trigger={
+                    <Button variant="destructive" disabled={busy}>
+                      <LockIcon data-icon="inline-start" />
+                      Lock this app
+                    </Button>
+                  }
+                />
                 <FieldDescription>
                   Locks this app and closes vault access for other devices until you unlock.
                 </FieldDescription>

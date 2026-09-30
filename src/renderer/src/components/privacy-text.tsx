@@ -20,6 +20,8 @@ export function PrivacyText({
         className
       )}
       aria-hidden={hidden ? true : undefined}
+      // Always truncated, so expose the full text on hover (never when redacted).
+      title={!hidden && typeof children === 'string' ? children : undefined}
     >
       {displayChildren}
     </span>

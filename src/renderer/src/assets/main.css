@@ -6,7 +6,8 @@
 @import '@fontsource/source-sans-pro/latin-600.css';
 @import '@fontsource/source-sans-pro/latin-700.css';
 @import '@fontsource/source-sans-pro/latin-900.css';
-@import './base.css';
+/* Layered so utilities (mx-auto, mt-auto, …) can override its margin reset. */
+@import './base.css' layer(base);
 
 @font-face {
   font-family: 'Neco-Variable';
@@ -48,6 +49,12 @@
   --radius-2xl: calc(var(--radius) * 1.8);
   --radius-3xl: calc(var(--radius) * 2.2);
   --radius-4xl: calc(var(--radius) * 2.6);
+  /* Shell surfaces: the inset content panel and the navigation items around it. */
+  --radius-panel: calc(var(--radius) * 1.4);
+  --radius-item: calc(var(--radius) * 0.8);
+  /* Micro-interactions share one soft deceleration so motion reads as one system;
+     `ease-soft` drives both transitions and tw-animate enter/exit animations. */
+  --ease-soft: cubic-bezier(0.22, 1, 0.36, 1);
   --font-weight-light: 300;
   --font-weight-normal: 400;
   --font-weight-medium: 600;
@@ -69,7 +76,7 @@
   color-scheme: dark;
   --app-font-display: 'Neco-Variable', 'Neco-Bold', Georgia, serif;
   --app-font-sans: 'Source Sans Pro', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-  --radius: 0.125rem;
+  --radius: 0.625rem;
   --background: #13152c;
   --foreground: #f8f7ff;
   --card: #101224;
@@ -201,8 +208,17 @@
   [data-slot='context-menu-content'],
   [data-slot='select-content'] {
     border: 1px solid var(--border);
-    border-radius: var(--radius);
+    border-radius: var(--radius-lg);
     box-shadow: inset 0 1px 0 color-mix(in srgb, #ffffff 5%, transparent);
+  }
+
+  [data-slot='card'] {
+    border-radius: var(--radius-xl);
+  }
+
+  [data-slot='dialog-content'],
+  [data-slot='alert-dialog-content'] {
+    border-radius: var(--radius-2xl);
   }
 
   [data-slot='card'] {
@@ -221,6 +237,16 @@
 }
 
 @layer utilities {
+  /* Thumbnails fade in once decoded instead of popping in row by row. */
+  img[data-fade] {
+    opacity: 0;
+    transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  img[data-fade][data-loaded] {
+    opacity: 1;
+  }
+
   h1,
   h1[class] {
     font-family: var(--app-font-display);
@@ -272,5 +298,16 @@
   .app-drag-region [role='link'],
   .app-no-drag {
     -webkit-app-region: no-drag;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }

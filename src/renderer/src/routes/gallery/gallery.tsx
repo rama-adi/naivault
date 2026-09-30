@@ -38,6 +38,8 @@ export function CategoryGalleryPage(): React.JSX.Element {
 
   return (
     <GalleryView
+      // A different category is a different gallery: fresh scroll, mode and selection.
+      key={categoryId}
       title={category?.title ?? 'Category'}
       sessionId={session.id}
       categoryId={categoryId}

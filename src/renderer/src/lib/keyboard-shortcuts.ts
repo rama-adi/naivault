@@ -16,6 +16,8 @@ const EDITABLE_INPUT_TYPES = new Set([
 
 const APP_SHORTCUT_IGNORE_SELECTOR = [
   '[data-app-shortcuts="ignore"]',
+  '[data-app-shortcuts="arrows"]',
+  '[role="alertdialog"]',
   '[role="combobox"]',
   '[role="dialog"]',
   '[role="listbox"]',
@@ -38,9 +40,14 @@ export function isEditableKeyboardTarget(target: EventTarget | null): boolean {
   return false
 }
 
-export function shouldIgnoreAppShortcutTarget(target: EventTarget | null): boolean {
+/**
+ * `data-app-shortcuts="arrows"` marks controls (viewer chevrons, strip thumbnails) that keep
+ * their own Enter/Space activation but should not swallow arrow-key navigation once clicked.
+ */
+export function shouldIgnoreAppShortcutTarget(target: EventTarget | null, key?: string): boolean {
   if (!(target instanceof Element)) return false
   if (isEditableKeyboardTarget(target)) return true
   if (target.closest('[data-app-shortcuts="allow"]')) return false
+  if (key?.startsWith('Arrow') && target.closest('[data-app-shortcuts="arrows"]')) return false
   return Boolean(target.closest(APP_SHORTCUT_IGNORE_SELECTOR))
 }

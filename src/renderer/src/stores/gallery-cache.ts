@@ -109,6 +109,17 @@ export function useGalleryCache(sessionId: string): GalleryCacheSnapshot {
   )
 }
 
+const noItems: Thumbnail[] = []
+
+/**
+ * Subscribes to the loaded items only. Unlike {@link useGalleryCache} this does not
+ * re-render on loading/search/filter publishes, which matters for always-mounted UI
+ * such as the sidebar counts.
+ */
+export function useGalleryItems(sessionId: string): Thumbnail[] {
+  return useGalleryStore((state) => (state.sessionId === sessionId ? state.items : noItems))
+}
+
 export function useGalleryFilters(): GalleryFilters {
   return useGalleryStore((state) => state.filters)
 }
@@ -227,29 +238,39 @@ export function ensureGalleryCache(
         includeThumbnailBytes: false
       })
 
+  // A forced reload of a populated cache revalidates in the background: the current
+  // items stay on screen (keeping scroll position and selection) and the fresh result
+  // replaces them in one publish. Clearing first would unmount the grid on every edit.
+  const mode: HydrationMode = !options.force
+    ? 'append'
+    : state.items.length > 0 && sameRouteRequest(state.request, request)
+      ? 'revalidate'
+      : 'replace'
+
   useGalleryStore.setState((current) => {
-    const next = options.force
-      ? {
-          ...current,
-          items: [],
-          byId: new Map(),
-          visibleImageIds: [],
-          total: null,
-          nextOffset: null,
-          complete: false
-        }
-      : current
+    const next =
+      mode === 'replace'
+        ? {
+            ...current,
+            items: [],
+            byId: new Map(),
+            visibleImageIds: [],
+            total: null,
+            nextOffset: null,
+            complete: false
+          }
+        : current
     return publish({
       ...next,
       request,
-      loading: true,
+      // A background revalidation keeps whatever progress indicator was already showing.
+      loading: mode === 'revalidate' ? current.loading : true,
       error: null
     })
   })
 
-  const replace = Boolean(options.force)
-  const offset = replace ? 0 : (state.nextOffset ?? state.items.length)
-  const promise = hydrateThumbnailCache(requestId, { sessionId, ...request, offset }, replace)
+  const offset = mode === 'append' ? (state.nextOffset ?? state.items.length) : 0
+  const promise = hydrateThumbnailCache(requestId, { sessionId, ...request, offset }, mode)
   control.promise = promise
   return promise
 }
@@ -283,21 +304,10 @@ export function clearGalleryCache(sessionId?: string): void {
 
 export function pauseGalleryCacheHydration(sessionId: string): () => void {
   if (useGalleryStore.getState().sessionId !== sessionId) configureGallerySession(sessionId)
-  const state = useGalleryStore.getState()
-  const control = state.control
+  // Pausing holds the running hydration loop at its next page boundary instead of
+  // abandoning it; abandoning left partially loaded caches stuck until a scroll to the end.
+  const control = useGalleryStore.getState().control
   control.hydrationPauseCount += 1
-  control.requestId += 1
-  control.promise = null
-  resumeHydrationWaiters(control)
-  useGalleryStore.setState((current) =>
-    current.sessionId === sessionId
-      ? publish({
-          ...current,
-          loading: false,
-          error: null
-        })
-      : current
-  )
 
   let released = false
   return () => {
@@ -376,14 +386,17 @@ export function assignCachedCategory(
   )
 }
 
+type HydrationMode = 'append' | 'replace' | 'revalidate'
+
 async function hydrateThumbnailCache(
   requestId: number,
   request: ThumbnailPageRequest,
-  replace: boolean
+  mode: HydrationMode
 ): Promise<void> {
+  if (mode === 'revalidate') return revalidateThumbnailCache(requestId, request)
   try {
     let offset = request.offset ?? 0
-    let replaceNextPage = replace
+    let replaceNextPage = mode === 'replace'
 
     while (useGalleryStore.getState().control.requestId === requestId) {
       await waitForHydrationResume(requestId)
@@ -461,6 +474,136 @@ async function hydrateThumbnailCache(
   }
 }
 
+/**
+ * Re-reads every page of the active route into a private buffer, then swaps it in
+ * with a single publish. Superseded requests (a newer refresh, a route change, a
+ * lock) drop their buffer without touching the store.
+ */
+async function revalidateThumbnailCache(
+  requestId: number,
+  request: ThumbnailPageRequest
+): Promise<void> {
+  const isCurrent = (): boolean => useGalleryStore.getState().control.requestId === requestId
+  try {
+    let items: Thumbnail[] = []
+    let byId = new Map<string, Thumbnail>()
+    let total: number | null = null
+    let offset: number | null = 0
+
+    while (offset !== null) {
+      await waitForHydrationResume(requestId)
+      if (!isCurrent()) return
+      const page = await window.naivault.loadThumbnailPage({
+        sessionId: request.sessionId,
+        limit: request.limit || HYDRATE_PAGE_SIZE,
+        offset,
+        includeThumbnailBytes: request.includeThumbnailBytes,
+        categoryId: request.categoryId,
+        imageIds: request.imageIds,
+        filters: request.filters
+      })
+      if (!isCurrent()) return
+      const merged = mergeItems(items, byId, page)
+      items = merged.items
+      byId = merged.byId
+      total = page.total ?? total
+      offset = resolveNextOffset(page)
+    }
+
+    useGalleryStore.setState((current) => {
+      current.control.promise = null
+      return publish({
+        ...current,
+        items: preserveUnchangedItems(current.byId, items, byId),
+        byId,
+        visibleImageIds: filterThumbnails(
+          items,
+          current.filters,
+          current.search,
+          current.routeFilter
+        ),
+        total: total ?? items.length,
+        nextOffset: null,
+        complete: true,
+        loading: false,
+        error: null
+      })
+    })
+  } catch (error) {
+    if (!isCurrent()) return
+    // Keep showing the last good items; the next change or reload retries.
+    useGalleryStore.setState((current) => {
+      current.control.promise = null
+      return publish({ ...current, loading: false })
+    })
+    console.warn('Gallery refresh failed', error)
+  }
+}
+
+/**
+ * Keeps object identity for items whose content did not change across a refresh so
+ * memoized tiles and derived lists do not re-render for untouched images.
+ */
+function preserveUnchangedItems(
+  previousById: Map<string, Thumbnail>,
+  items: Thumbnail[],
+  byId: Map<string, Thumbnail>
+): Thumbnail[] {
+  if (previousById.size === 0) return items
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index]
+    const previous = previousById.get(item.imageId)
+    if (previous && previous !== item && sameThumbnail(previous, item)) {
+      items[index] = previous
+      byId.set(item.imageId, previous)
+    }
+  }
+  return items
+}
+
+function sameThumbnail(a: Thumbnail, b: Thumbnail): boolean {
+  if (
+    a.id !== b.id ||
+    a.createdAt !== b.createdAt ||
+    a.primaryCaption !== b.primaryCaption ||
+    a.searchText !== b.searchText ||
+    a.width !== b.width ||
+    a.height !== b.height ||
+    a.mimeType !== b.mimeType ||
+    a.thumbnail.byteLength !== b.thumbnail.byteLength ||
+    a.categories.length !== b.categories.length ||
+    a.captions.length !== b.captions.length
+  ) {
+    return false
+  }
+  for (let index = 0; index < a.categories.length; index += 1) {
+    if (
+      a.categories[index].id !== b.categories[index].id ||
+      a.categories[index].title !== b.categories[index].title
+    ) {
+      return false
+    }
+  }
+  for (let index = 0; index < a.captions.length; index += 1) {
+    const left = a.captions[index]
+    const right = b.captions[index]
+    if (left.type !== right.type || left.text !== right.text) return false
+  }
+  return true
+}
+
+function sameRouteRequest(
+  current: GalleryStoreState['request'],
+  next: NonNullable<GalleryStoreState['request']>
+): boolean {
+  if (!current) return true
+  return (
+    current.categoryId === next.categoryId &&
+    (current.imageIds ?? null) === (next.imageIds ?? null) &&
+    current.includeThumbnailBytes === next.includeThumbnailBytes
+  )
+}
+
 interface MergedGalleryItems {
   items: Thumbnail[]
   byId: Map<string, Thumbnail>
@@ -479,6 +622,16 @@ function mergeItems(
 
   const next = page.offset === 0 ? [] : [...current]
   const nextById = page.offset === 0 ? new Map<string, Thumbnail>() : new Map(byId)
+
+  // Pages normally only add new images; index the loaded items only when one repeats.
+  if (!page.items.some((item) => nextById.has(item.imageId))) {
+    for (const item of page.items) {
+      nextById.set(item.imageId, item)
+      next.push(item)
+    }
+    return { items: next, byId: nextById }
+  }
+
   const indexById = new Map<string, number>()
   for (let index = 0; index < next.length; index += 1) {
     indexById.set(next[index].imageId, index)
@@ -631,10 +784,7 @@ function matchesCompiled(item: Thumbnail, compiled: CompiledFilter): boolean {
       return false
     }
   }
-  if (
-    compiled.minimumCreatedAt !== null &&
-    new Date(item.createdAt).getTime() < compiled.minimumCreatedAt
-  ) {
+  if (compiled.minimumCreatedAt !== null && createdAtMs(item) < compiled.minimumCreatedAt) {
     return false
   }
   const categoryCount = item.categories.length
@@ -665,8 +815,17 @@ function filterThumbnails(
   for (const item of items) {
     if (matchesCompiled(item, compiled)) matched.push(item)
   }
-  matched.sort((a, b) => compareThumbnails(a, b, filters.sort))
+  const compare = (a: Thumbnail, b: Thumbnail): number => compareThumbnails(a, b, filters.sort)
+  // The vault returns newest-first, so the default order is usually already sorted.
+  if (!isSorted(matched, compare)) matched.sort(compare)
   return matched.map((item) => item.imageId)
+}
+
+function isSorted(items: Thumbnail[], compare: (a: Thumbnail, b: Thumbnail) => number): boolean {
+  for (let index = 1; index < items.length; index += 1) {
+    if (compare(items[index - 1], items[index]) > 0) return false
+  }
+  return true
 }
 
 function appendMatchingIds(
@@ -699,13 +858,25 @@ function thumbnailMatchesQuery(item: Thumbnail, query: string): boolean {
   return false
 }
 
+const captionCollator = new Intl.Collator()
+const createdAtMsCache = new WeakMap<Thumbnail, number>()
+
+function createdAtMs(item: Thumbnail): number {
+  let value = createdAtMsCache.get(item)
+  if (value === undefined) {
+    value = new Date(item.createdAt).getTime()
+    createdAtMsCache.set(item, value)
+  }
+  return value
+}
+
 function compareThumbnails(a: Thumbnail, b: Thumbnail, sort: GalleryFilters['sort']): number {
-  if (sort === 'oldest') return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+  if (sort === 'oldest') return createdAtMs(a) - createdAtMs(b)
   if (sort === 'caption_asc')
-    return (primaryCaption(a) ?? '').localeCompare(primaryCaption(b) ?? '')
+    return captionCollator.compare(primaryCaption(a) ?? '', primaryCaption(b) ?? '')
   if (sort === 'caption_desc')
-    return (primaryCaption(b) ?? '').localeCompare(primaryCaption(a) ?? '')
-  return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    return captionCollator.compare(primaryCaption(b) ?? '', primaryCaption(a) ?? '')
+  return createdAtMs(b) - createdAtMs(a)
 }
 
 function createdWithinCutoff(createdWithin: GalleryFilters['createdWithin']): number | null {

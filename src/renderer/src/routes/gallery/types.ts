@@ -14,6 +14,8 @@ export interface FullImageSource {
 export interface GalleryViewProps {
   title: string
   titleBadge?: ReactNode
+  /** Show the title above the toolbar. Routed galleries leave it to the shell sidebar. */
+  showTitle?: boolean
   sessionId: string
   categoryId?: string
   imageIds?: string[]

@@ -265,7 +265,11 @@ export function LockedSplash(): React.JSX.Element {
                 icon={NetworkIcon}
                 title="Connect to Server"
                 description="Browse a vault shared by another NaiVault app."
-                onClick={() => setRemoteOpen(true)}
+                onClick={() => {
+                  // A fresh connect starts empty; only a recent-server click prefills the host.
+                  setRemoteHost('')
+                  setRemoteOpen(true)
+                }}
                 disabled={pendingRecentPath !== null}
               />
             </div>
@@ -274,7 +278,11 @@ export function LockedSplash(): React.JSX.Element {
                 icon={LockKeyholeIcon}
                 title="Unlock Hosted Vault"
                 description="Unlock this app's hosted vault without stopping the server."
-                onClick={() => setHostedUnlockOpen(true)}
+                onClick={() => {
+                  setHostedPassword('')
+                  setHostedError(null)
+                  setHostedUnlockOpen(true)
+                }}
                 disabled={pendingRecentPath !== null}
               />
             )}
@@ -379,12 +387,12 @@ export function LockedSplash(): React.JSX.Element {
 
 function LockedPageChrome({ children }: { children: React.ReactNode }): React.JSX.Element {
   return (
-    <div className="flex h-svh min-w-0 flex-col overflow-hidden bg-background">
-      <header
-        aria-hidden
-        className="app-drag-region h-12 shrink-0 border-b border-sidebar-border bg-sidebar"
-      />
-      {children}
+    <div className="flex h-svh min-w-0 flex-col overflow-hidden bg-sidebar">
+      <header aria-hidden className="app-drag-region h-12 shrink-0" />
+      {/* Same inset rounded panel as the unlocked shell, so unlocking does not jump. */}
+      <div className="mx-2 mb-2 flex min-h-0 flex-1 flex-col overflow-hidden rounded-panel border border-sidebar-border/80 bg-background">
+        {children}
+      </div>
     </div>
   )
 }
@@ -794,7 +802,8 @@ function OpenVaultDialog({
     }
   }
 
-  const canSubmit = vaultPath.trim().length > 0 && (!requirePassword || password.trim().length > 0)
+  // A blank path is valid: it opens the default Documents vault, as the help text says.
+  const canSubmit = !requirePassword || password.trim().length > 0
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>

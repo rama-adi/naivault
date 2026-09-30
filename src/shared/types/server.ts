@@ -42,6 +42,31 @@ export interface UpdateVaultServerAccessRequest {
 export interface ConnectRemoteVaultRequest {
   host: string
   password?: string
+  /** Make the connected vault the active one (default true). Connecting to an already-open endpoint returns that session. */
+  activate?: boolean
+  /** Labels from a LAN scan, used when the server's `/v1/info` does not report its own. */
+  displayName?: string
+  computerName?: string
+}
+
+/** Checks a remote vault's password without opening a session. */
+export interface VerifyRemoteVaultRequest {
+  host: string
+  password?: string
+}
+
+/** Rejects with `wrong_password`, `unreachable_host`, etc. when verification fails. */
+export interface VerifyRemoteVaultResponse {
+  endpoint: string
+  authRequired: boolean
+  mode: 'read' | 'write'
+  fileName?: string
+  computerName?: string
+}
+
+export interface GetVaultServerRequest {
+  /** Defaults to the active vault. */
+  sessionId?: string
 }
 
 export interface ConnectRemoteVaultResponse {
@@ -76,5 +101,7 @@ export interface LockVaultServerRequest {
 }
 
 export interface UnlockVaultServerRequest {
+  /** The locked hosted vault to unlock; defaults to the only locked one. */
+  sessionId?: string
   password?: string
 }

@@ -39,7 +39,10 @@ import type {
   CheckVaultPathsExistRequest,
   CheckVaultPathsExistResponse,
   OpenVaultRequest,
+  OpenVaultsChangedEvent,
+  OpenVaultsState,
   SelectVaultPathResponse,
+  SetActiveVaultRequest,
   VaultSession
 } from './vault'
 import type {
@@ -84,23 +87,33 @@ import type {
 import type {
   ConnectRemoteVaultRequest,
   DiscoveredRemoteVault,
+  GetVaultServerRequest,
   LockVaultServerRequest,
   ScanRemoteVaultsRequest,
   StartVaultServerRequest,
   StopVaultServerRequest,
   UnlockVaultServerRequest,
   UpdateVaultServerAccessRequest,
-  VaultServerInfo
+  VaultServerInfo,
+  VerifyRemoteVaultRequest,
+  VerifyRemoteVaultResponse
 } from './server'
 
 export interface NaiVaultApi {
   createVault(request: CreateVaultRequest): Promise<VaultSession>
   openVault(request: OpenVaultRequest): Promise<VaultSession>
   closeVault(request?: CloseVaultRequest): Promise<CloseVaultResponse>
+  /** Closes every open vault, including locked hosted ones. */
+  closeAllVaults(): Promise<CloseVaultResponse>
+  /** The active vault, or null when no unlocked vault is open. */
   getSession(): Promise<VaultSession | null>
+  listOpenVaults(): Promise<OpenVaultsState>
+  setActiveVault(request: SetActiveVaultRequest): Promise<OpenVaultsState>
+  onOpenVaultsChanged(listener: (event: OpenVaultsChangedEvent) => void): () => void
   connectRemoteVault(request: ConnectRemoteVaultRequest): Promise<VaultSession>
+  verifyRemoteVault(request: VerifyRemoteVaultRequest): Promise<VerifyRemoteVaultResponse>
   scanRemoteVaults(request?: ScanRemoteVaultsRequest): Promise<DiscoveredRemoteVault[]>
-  getVaultServer(): Promise<VaultServerInfo>
+  getVaultServer(request?: GetVaultServerRequest): Promise<VaultServerInfo>
   startVaultServer(request: StartVaultServerRequest): Promise<VaultServerInfo>
   stopVaultServer(request: StopVaultServerRequest): Promise<VaultServerInfo>
   updateVaultServerAccess(request: UpdateVaultServerAccessRequest): Promise<VaultServerInfo>

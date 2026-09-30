@@ -42,6 +42,12 @@ import {
   type NaiVaultApi,
   type NovelAIMetadata,
   type OpenVaultRequest,
+  type OpenVaultsChangedEvent,
+  type OpenVaultsState,
+  type SetActiveVaultRequest,
+  type GetVaultServerRequest,
+  type VerifyRemoteVaultRequest,
+  type VerifyRemoteVaultResponse,
   type RebuildTagsRequest,
   type RebuildTagsResponse,
   type SelectImportFileResponse,
@@ -94,12 +100,21 @@ export function createNaiVaultPreloadApi(
       call<VaultSession>(naivaultIpcChannels.openVault, request),
     closeVault: (request?: CloseVaultRequest) =>
       call<CloseVaultResponse>(naivaultIpcChannels.closeVault, request),
+    closeAllVaults: () => call<CloseVaultResponse>(naivaultIpcChannels.closeAllVaults),
     getSession: () => call<VaultSession | null>(naivaultIpcChannels.getSession),
+    listOpenVaults: () => call<OpenVaultsState>(naivaultIpcChannels.listOpenVaults),
+    setActiveVault: (request: SetActiveVaultRequest) =>
+      call<OpenVaultsState>(naivaultIpcChannels.setActiveVault, request),
+    onOpenVaultsChanged: (listener: (event: OpenVaultsChangedEvent) => void) =>
+      subscribe(naivaultIpcChannels.openVaultsChanged, listener),
     connectRemoteVault: (request: ConnectRemoteVaultRequest) =>
       call<VaultSession>(naivaultIpcChannels.connectRemoteVault, request),
+    verifyRemoteVault: (request: VerifyRemoteVaultRequest) =>
+      call<VerifyRemoteVaultResponse>(naivaultIpcChannels.verifyRemoteVault, request),
     scanRemoteVaults: (request?: ScanRemoteVaultsRequest) =>
       call<DiscoveredRemoteVault[]>(naivaultIpcChannels.scanRemoteVaults, request),
-    getVaultServer: () => call<VaultServerInfo>(naivaultIpcChannels.getVaultServer),
+    getVaultServer: (request?: GetVaultServerRequest) =>
+      call<VaultServerInfo>(naivaultIpcChannels.getVaultServer, request),
     startVaultServer: (request: StartVaultServerRequest) =>
       call<VaultServerInfo>(naivaultIpcChannels.startVaultServer, request),
     stopVaultServer: (request: StopVaultServerRequest) =>

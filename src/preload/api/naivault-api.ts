@@ -48,6 +48,10 @@ import {
   type SelectImportFilesResponse,
   type NovelAiConfig,
   type NovelAiDownload,
+  type NovelAiFileChooser,
+  type InsertNovelAiImagesRequest,
+  type InsertNovelAiImagesResponse,
+  type ResolveNovelAiFileChooserRequest,
   type SetNovelAiConfigRequest,
   type BulkIngestPreviewFilesRequest,
   type BulkIngestTrashSourcesRequest,
@@ -130,8 +134,14 @@ export function createNaiVaultPreloadApi(
       call<NovelAiConfig>(naivaultIpcChannels.getNovelAiConfig, sessionId),
     setNovelAiConfig: (request: SetNovelAiConfigRequest) =>
       call<NovelAiConfig>(naivaultIpcChannels.setNovelAiConfig, request),
+    insertNovelAiImages: (request: InsertNovelAiImagesRequest) =>
+      call<InsertNovelAiImagesResponse>(naivaultIpcChannels.insertNovelAiImages, request),
     onNovelAiDownload: (listener) =>
       subscribe(naivaultIpcChannels.novelAiDownloadUpdated, listener),
+    resolveNovelAiFileChooser: (request: ResolveNovelAiFileChooserRequest) =>
+      call<void>(naivaultIpcChannels.resolveNovelAiFileChooser, request),
+    onNovelAiFileChooser: (listener: (chooser: NovelAiFileChooser) => void) =>
+      subscribe(naivaultIpcChannels.novelAiFileChooserOpened, listener),
     migrateVaultSchema: (request: MigrateVaultSchemaRequest) =>
       call<MigrateVaultSchemaResponse>(naivaultIpcChannels.migrateVaultSchema, request),
     onMigrationProgress: (listener) =>

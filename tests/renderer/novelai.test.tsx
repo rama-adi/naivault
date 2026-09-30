@@ -1,10 +1,14 @@
 /* @vitest-environment jsdom */
-import { createFakeVault, renderApp } from './harness'
+import { createFakeVault, dummyImages, renderApp } from './harness'
 import { act, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { NovelAiDownload } from '../../src/shared'
-import { NOVELAI_PARTITION, NOVELAI_START_URL } from '../../src/shared'
-import { replaceNovelAiDownloads, setNovelAiTrayOpen } from '../../src/renderer/src/stores/novelai'
+import { NOVELAI_PAGE_URLS, NOVELAI_PARTITION, NOVELAI_START_URL } from '../../src/shared'
+import {
+  closeNovelAiPicker,
+  replaceNovelAiDownloads,
+  setNovelAiTrayOpen
+} from '../../src/renderer/src/stores/novelai'
 
 const categories = [
   { id: 'favorites', title: 'Favorites' },
@@ -16,7 +20,24 @@ beforeEach(() => {
   replaceNovelAiDownloads([])
   setNovelAiTrayOpen(true)
   setNovelAiTrayOpen(false)
+  closeNovelAiPicker()
 })
+
+// image-0 is newest. image-1 is a landscape, image-2 a favorite; each has its own tag.
+const pickerImages = dummyImages(4, (index) => ({
+  captions: [{ type: 'generic', text: `Prompt ${index}` }],
+  categoryIds: index === 1 ? ['landscapes'] : index === 2 ? ['favorites'] : []
+}))
+
+function pickerDialog(): HTMLElement {
+  return screen.getByRole('dialog')
+}
+
+function tiles(): string[] {
+  return within(pickerDialog())
+    .getAllByRole('option')
+    .map((tile) => tile.getAttribute('aria-label') ?? '')
+}
 
 function webviews(): HTMLElement[] {
   return Array.from(document.querySelectorAll<HTMLElement>('webview'))
@@ -278,5 +299,144 @@ describe('NovelAI capture settings', () => {
       'aria-pressed',
       'true'
     )
+  })
+})
+
+describe('NovelAI tools', () => {
+  it('switches between generation and inspect, keeping each page warm', async () => {
+    const { user } = renderApp('/novelai', { vault: createFakeVault({ categories }) })
+    await waitFor(() => expect(webviews()).toHaveLength(1))
+    const generation = webviews()[0]
+
+    await user.click(await screen.findByRole('radio', { name: 'Inspect' }))
+    await waitFor(() => expect(webviews()).toHaveLength(2))
+    const inspect = webviews().find((webview) => webview !== generation)
+    expect(inspect?.getAttribute('src')).toBe(NOVELAI_PAGE_URLS.inspect)
+    expect(generation.closest('[data-novelai-page]')).toHaveAttribute('inert')
+    expect(inspect?.closest('[data-novelai-page]')).not.toHaveAttribute('inert')
+
+    await user.click(screen.getByRole('radio', { name: 'Image generation' }))
+    expect(webviews()).toEqual([generation, inspect])
+    expect(generation.closest('[data-novelai-page]')).not.toHaveAttribute('inert')
+  })
+})
+
+describe('NovelAI vault image picker', () => {
+  it('inserts several images into generation, in the order they were picked', async () => {
+    const vault = createFakeVault({ categories, images: pickerImages })
+    const { user } = renderApp('/novelai', { vault })
+
+    await user.click(await screen.findByRole('button', { name: 'Insert from vault' }))
+    await waitFor(() => expect(tiles()).toHaveLength(4))
+    await user.click(within(pickerDialog()).getByRole('option', { name: 'Prompt 3' }))
+    await user.click(within(pickerDialog()).getByRole('option', { name: 'Prompt 1' }))
+    await user.click(within(pickerDialog()).getByRole('button', { name: 'Insert 2 images' }))
+
+    expect(vault.api.insertNovelAiImages).toHaveBeenCalledWith({
+      sessionId: expect.any(String),
+      page: 'image',
+      imageIds: ['image-3', 'image-1']
+    })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  })
+
+  it('narrows by category or by a searched tag', async () => {
+    const vault = createFakeVault({ categories, images: pickerImages })
+    const { user } = renderApp('/novelai', { vault })
+    await user.click(await screen.findByRole('button', { name: 'Insert from vault' }))
+    await waitFor(() => expect(tiles()).toHaveLength(4))
+    const sidebar = within(pickerDialog()).getByRole('navigation', { name: 'Browse images by' })
+
+    await user.click(within(sidebar).getByRole('button', { name: /Landscapes/ }))
+    expect(tiles()).toEqual(['Prompt 1'])
+    await user.click(within(sidebar).getByRole('button', { name: /Uncategorized/ }))
+    expect(tiles()).toEqual(['Prompt 0', 'Prompt 3'])
+
+    await user.type(within(sidebar).getByRole('searchbox', { name: 'Search categories' }), 'fav')
+    expect(within(sidebar).queryByRole('button', { name: /Landscapes/ })).toBeNull()
+
+    await user.click(within(sidebar).getByRole('radio', { name: 'Tags' }))
+    const search = within(sidebar).getByRole('searchbox', { name: 'Search tags' })
+    expect(search).toHaveValue('')
+    await user.type(search, 'prompt 2')
+    await user.click(await within(sidebar).findByRole('button', { name: /prompt 2/i }))
+    expect(tiles()).toEqual(['Prompt 2'])
+  })
+
+  it('picks a single image for inspect, and double-click picks at once', async () => {
+    const vault = createFakeVault({ categories, images: pickerImages })
+    const { user } = renderApp('/novelai', { vault })
+    await user.click(await screen.findByRole('radio', { name: 'Inspect' }))
+    await user.click(screen.getByRole('button', { name: 'Inspect an image from the vault' }))
+    await waitFor(() => expect(tiles()).toHaveLength(4))
+
+    const dialog = within(pickerDialog())
+    await user.click(dialog.getByRole('option', { name: 'Prompt 0' }))
+    await user.click(dialog.getByRole('option', { name: 'Prompt 2' }))
+    expect(dialog.getByRole('option', { name: 'Prompt 0' })).toHaveAttribute(
+      'aria-selected',
+      'false'
+    )
+    await user.dblClick(dialog.getByRole('option', { name: 'Prompt 3' }))
+
+    expect(vault.api.insertNovelAiImages).toHaveBeenCalledWith({
+      sessionId: expect.any(String),
+      page: 'inspect',
+      imageIds: ['image-3']
+    })
+  })
+
+  it('answers a NovelAI file chooser with a vault pick, the system dialog, or a cancel', async () => {
+    const vault = createFakeVault({ categories, images: pickerImages })
+    const { user } = renderApp('/novelai', { vault })
+    await waitFor(() => expect(webviews()).toHaveLength(1))
+
+    act(() => vault.emit.novelAiFileChooser({ id: 'chooser-1', multiple: false }))
+    expect(
+      await screen.findByRole('heading', { name: 'Choose from your vault' })
+    ).toBeInTheDocument()
+    await waitFor(() => expect(tiles()).toHaveLength(4))
+    await user.click(within(pickerDialog()).getByRole('option', { name: 'Prompt 1' }))
+    await user.click(within(pickerDialog()).getByRole('button', { name: 'Use' }))
+    expect(vault.api.resolveNovelAiFileChooser).toHaveBeenLastCalledWith({
+      sessionId: expect.any(String),
+      chooserId: 'chooser-1',
+      choice: { kind: 'vault', imageIds: ['image-1'] }
+    })
+
+    act(() => vault.emit.novelAiFileChooser({ id: 'chooser-2', multiple: true }))
+    await user.click(await screen.findByRole('button', { name: 'Browse your computer…' }))
+    expect(vault.api.resolveNovelAiFileChooser).toHaveBeenLastCalledWith({
+      sessionId: expect.any(String),
+      chooserId: 'chooser-2',
+      choice: { kind: 'system' }
+    })
+
+    act(() => vault.emit.novelAiFileChooser({ id: 'chooser-3', multiple: false }))
+    await screen.findByRole('heading', { name: 'Choose from your vault' })
+    await user.keyboard('{Escape}')
+    await waitFor(() =>
+      expect(vault.api.resolveNovelAiFileChooser).toHaveBeenLastCalledWith({
+        sessionId: expect.any(String),
+        chooserId: 'chooser-3',
+        choice: { kind: 'cancel' }
+      })
+    )
+    expect(vault.api.resolveNovelAiFileChooser).toHaveBeenCalledTimes(3)
+  })
+
+  it('reports a failed insert and stays usable', async () => {
+    const vault = createFakeVault({ categories, images: pickerImages })
+    vault.faults.failTimes('insertNovelAiImages', 1, { code: 'novelai_unavailable' })
+    const { user } = renderApp('/novelai', { vault })
+    await user.click(await screen.findByRole('button', { name: 'Insert from vault' }))
+    await waitFor(() => expect(tiles()).toHaveLength(4))
+    await user.dblClick(within(pickerDialog()).getByRole('option', { name: 'Prompt 0' }))
+
+    expect(await screen.findByText(/NovelAI is not ready for images yet/)).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Insert from vault' }))
+    expect(
+      await screen.findByRole('heading', { name: 'Insert into image generation' })
+    ).toBeInTheDocument()
   })
 })

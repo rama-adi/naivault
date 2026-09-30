@@ -284,6 +284,22 @@ export function ensureGalleryCache(
 }
 
 /**
+ * Hydrates every thumbnail in the vault (the All Items request), for UI outside the
+ * gallery routes such as image pickers. A cache scoped to a subset (a tag's image ids)
+ * is replaced; one that already covers the vault is reused as is.
+ */
+export function ensureAllGalleryItems(sessionId: string): Promise<void> {
+  const state = useGalleryStore.getState()
+  const scoped =
+    state.sessionId === sessionId &&
+    (state.request?.imageIds !== undefined || state.request?.categoryId !== undefined)
+  return ensureGalleryCache(sessionId, {
+    force: scoped,
+    request: { sessionId, limit: HYDRATE_PAGE_SIZE }
+  })
+}
+
+/**
  * Re-fetches the currently active gallery route after a vault mutation.
  * Incrementing the request id through `ensureGalleryCache(..., { force: true })`
  * makes any in-flight page from before the mutation unable to publish stale data.

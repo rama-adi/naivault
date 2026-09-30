@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto'
 import type {
   AssignCategoryRequest,
   AssignCategoryResponse,
+  FullImage,
+  FullImageRequest,
   InsertImageRequest,
   InsertImageResponse,
   NovelAiConfig,
@@ -18,6 +20,7 @@ export interface NovelAiVaultPort {
   loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage>
   insertImage(request: InsertImageRequest): Promise<InsertImageResponse>
   assignCategory(request: AssignCategoryRequest): Promise<AssignCategoryResponse>
+  loadFullImage(request: FullImageRequest): Promise<FullImage>
 }
 
 export interface ImportedImage {

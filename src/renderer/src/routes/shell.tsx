@@ -154,8 +154,9 @@ function ShellHeader(): React.JSX.Element {
               aria-expanded={open}
               disabled={hiddenByPage}
               className={cn(
-                'app-no-drag flex size-8 items-center justify-center rounded-item text-sidebar-foreground/70 transition-[background-color,color,opacity] duration-200 ease-soft hover:bg-sidebar-accent hover:text-sidebar-foreground',
-                hiddenByPage && 'pointer-events-none opacity-0'
+                'app-no-drag flex size-8 items-center justify-center overflow-hidden rounded-item text-sidebar-foreground/70 transition-[background-color,color,opacity,width] duration-200 ease-soft hover:bg-sidebar-accent hover:text-sidebar-foreground',
+                // Collapsed too, so a page's own top-bar switch sits where the toggle was.
+                hiddenByPage && 'pointer-events-none w-0 opacity-0'
               )}
             >
               <ToggleIcon className="size-4" />
@@ -166,6 +167,10 @@ function ShellHeader(): React.JSX.Element {
           </TooltipContent>
         </Tooltip>
       </div>
+      <UiSlotOutlet
+        name="navigationToolbarStart"
+        className="app-no-drag flex h-12 shrink-0 items-center gap-2"
+      />
       <div className="min-w-0 flex-1" />
       <UiSlotOutlet
         name="navigationToolbar"

@@ -14,6 +14,7 @@ import {
   type NovelAIMetadata,
   type NovelAiConfig,
   type NovelAiDownload,
+  type NovelAiFileChooser,
   type SessionLostEvent,
   type TagRebuildProgressEvent,
   type TagSummary,
@@ -25,8 +26,10 @@ import {
 } from '../../../src/shared'
 import {
   emitNovelAiDownloadToHub,
+  emitNovelAiFileChooserToHub,
   emitVaultChangedToHub,
   subscribeNovelAiDownload,
+  subscribeNovelAiFileChooser,
   subscribeVaultChanged
 } from './bridge'
 import {
@@ -144,6 +147,8 @@ export interface FakeVault {
     sessionLost(reason?: string): void
     /** Main pushed a NovelAI download update. */
     novelAiDownload(download: NovelAiDownload): void
+    /** A NovelAI page opened a file chooser. */
+    novelAiFileChooser(chooser: NovelAiFileChooser): void
   }
 }
 
@@ -544,6 +549,13 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
       novelAiConfig = { autoCategoryIds: [...request.config.autoCategoryIds] }
       return { autoCategoryIds: [...novelAiConfig.autoCategoryIds] }
     },
+    async insertNovelAiImages(request) {
+      requireSession(request.sessionId)
+      return { inserted: request.imageIds.length }
+    },
+    async resolveNovelAiFileChooser(request) {
+      requireSession(request.sessionId)
+    },
     async trashBulkIngestSources(request) {
       const trashed = request.filePaths.filter((path) => files.delete(path))
       trashedPaths.push(...trashed)
@@ -659,7 +671,10 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     listNovelAiDownloads: wrap('listNovelAiDownloads'),
     clearNovelAiDownloads: wrap('clearNovelAiDownloads'),
     getNovelAiConfig: wrap('getNovelAiConfig'),
-    setNovelAiConfig: wrap('setNovelAiConfig')
+    setNovelAiConfig: wrap('setNovelAiConfig'),
+    insertNovelAiImages: wrap('insertNovelAiImages'),
+    resolveNovelAiFileChooser: wrap('resolveNovelAiFileChooser'),
+    onNovelAiFileChooser: vi.fn<NaiVaultApi['onNovelAiFileChooser']>(subscribeNovelAiFileChooser)
   }
 
   return {
@@ -707,6 +722,7 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
         novelAiDownloads.set(download.id, download)
         emitNovelAiDownloadToHub(download)
       },
+      novelAiFileChooser: emitNovelAiFileChooserToHub,
       sessionLost(reason = 'native worker exited') {
         const lost = session
         if (!lost) return

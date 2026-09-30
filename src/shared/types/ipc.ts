@@ -53,7 +53,10 @@ export const naivaultIpcChannels = {
   clearNovelAiDownloads: 'naivault:novelai:clear-downloads',
   getNovelAiConfig: 'naivault:novelai:get-config',
   setNovelAiConfig: 'naivault:novelai:set-config',
-  novelAiDownloadUpdated: 'naivault:novelai:download-updated'
+  insertNovelAiImages: 'naivault:novelai:insert-images',
+  resolveNovelAiFileChooser: 'naivault:novelai:resolve-file-chooser',
+  novelAiDownloadUpdated: 'naivault:novelai:download-updated',
+  novelAiFileChooserOpened: 'naivault:novelai:file-chooser-opened'
 } as const
 
 /** Pushed to subscribed renderers whenever the active vault mutates. */

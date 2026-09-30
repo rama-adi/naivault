@@ -1,7 +1,16 @@
-import type { NovelAiConfig, NovelAiDownload, VaultSession } from '../../../shared/types'
+import type {
+  NovelAiConfig,
+  NovelAiDownload,
+  NovelAiFileChooser,
+  NovelAiFileChooserChoice,
+  NovelAiPage,
+  InsertNovelAiImagesResponse,
+  VaultSession
+} from '../../../shared/types'
 import { createNaiVaultError } from '../../../shared/errors'
 import type { NovelAiConfigStore } from './config-store'
 import { NovelAiDownloadManager } from './download-manager'
+import { NovelAiGuestBridge, type GuestFile, type NovelAiGuestPort } from './guest-bridge'
 import { createVaultImporter, type NovelAiVaultPort } from './vault-importer'
 
 /** What the IPC layer needs from the NovelAI integration. */
@@ -10,20 +19,39 @@ export interface NovelAiHost {
   clearDownloads(): NovelAiDownload[]
   getConfig(session: VaultSession): NovelAiConfig
   setConfig(session: VaultSession, config: NovelAiConfig): Promise<NovelAiConfig>
+  insertImages(
+    session: VaultSession,
+    page: NovelAiPage,
+    imageIds: string[]
+  ): Promise<InsertNovelAiImagesResponse>
+  resolveFileChooser(
+    session: VaultSession,
+    chooserId: string,
+    choice: NovelAiFileChooserChoice
+  ): Promise<void>
 }
+
+/** At most this much image data goes to the page per paste or pick. */
+export const GUEST_FILE_LIMITS = { maxFiles: 16, maxTotalBytes: 128 * 1024 * 1024 }
 
 /** Used when the app runs without the embed wired up (unit tests, headless callers). */
 export const inertNovelAiHost: NovelAiHost = {
   listDownloads: () => [],
   clearDownloads: () => [],
   getConfig: () => ({ autoCategoryIds: [] }),
-  setConfig: async (_session, config) => config
+  setConfig: async (_session, config) => config,
+  insertImages: async () => {
+    throw createNaiVaultError('novelai_unavailable')
+  },
+  resolveFileChooser: async () => undefined
 }
 
 export interface NovelAiControllerOptions {
   config: NovelAiConfigStore
   tempRoot: string
   emit: (download: NovelAiDownload) => void
+  emitFileChooser: (chooser: NovelAiFileChooser) => void
+  chooseSystemFiles: (multiple: boolean) => Promise<string[]>
 }
 
 /**
@@ -32,6 +60,7 @@ export interface NovelAiControllerOptions {
  */
 export class NovelAiController implements NovelAiHost {
   readonly downloads: NovelAiDownloadManager
+  private readonly guests: NovelAiGuestBridge
   private vault: NovelAiVaultPort | null = null
 
   constructor(private readonly options: NovelAiControllerOptions) {
@@ -44,6 +73,14 @@ export class NovelAiController implements NovelAiHost {
       emit: options.emit,
       importer
     })
+    this.guests = new NovelAiGuestBridge({
+      emitFileChooser: options.emitFileChooser,
+      chooseSystemFiles: options.chooseSystemFiles
+    })
+  }
+
+  attachGuest(guest: NovelAiGuestPort): void {
+    this.guests.attach(guest)
   }
 
   bindVault(vault: NovelAiVaultPort): void {
@@ -65,6 +102,63 @@ export class NovelAiController implements NovelAiHost {
   setConfig(session: VaultSession, config: NovelAiConfig): Promise<NovelAiConfig> {
     return this.options.config.set(vaultKey(session), config)
   }
+
+  async insertImages(
+    session: VaultSession,
+    page: NovelAiPage,
+    imageIds: string[]
+  ): Promise<InsertNovelAiImagesResponse> {
+    // Inspect reads one image; generation takes several in one paste.
+    const files = await this.loadGuestFiles(
+      session,
+      page === 'image' ? imageIds : imageIds.slice(0, 1)
+    )
+    await this.guests.insert(page, files)
+    return { inserted: files.length }
+  }
+
+  resolveFileChooser(
+    session: VaultSession,
+    chooserId: string,
+    choice: NovelAiFileChooserChoice
+  ): Promise<void> {
+    return this.guests.resolveFileChooser(chooserId, choice, (imageIds) =>
+      this.loadGuestFiles(session, imageIds)
+    )
+  }
+
+  /** Full images with their NovelAI metadata re-attached, so the page can read prompts. */
+  private async loadGuestFiles(session: VaultSession, imageIds: string[]): Promise<GuestFile[]> {
+    if (!this.vault) throw createNaiVaultError('closed_session')
+    const ids = [...new Set(imageIds)]
+    if (ids.length === 0) return []
+    if (ids.length > GUEST_FILE_LIMITS.maxFiles) throw createNaiVaultError('novelai_too_large')
+    const files: GuestFile[] = []
+    let totalBytes = 0
+    for (const imageId of ids) {
+      const image = await this.vault.loadFullImage({
+        sessionId: session.id,
+        imageId,
+        includeMetadata: true
+      })
+      totalBytes += image.data.byteLength
+      if (totalBytes > GUEST_FILE_LIMITS.maxTotalBytes) {
+        throw createNaiVaultError('novelai_too_large')
+      }
+      files.push({
+        name: `${imageId}.${extensionFor(image.mimeType)}`,
+        type: image.mimeType,
+        data: image.data
+      })
+    }
+    return files
+  }
+}
+
+function extensionFor(mimeType: string): string {
+  if (mimeType === 'image/jpeg') return 'jpg'
+  if (mimeType === 'image/webp') return 'webp'
+  return 'png'
 }
 
 /** Category ids are vault-local, so settings are keyed by where the vault lives. */

@@ -23,7 +23,8 @@ import {
 import { hardenWebviewAttach } from '../../src/main/naivault/novelai/guest-policy'
 import {
   decideNovelAiNavigation,
-  isNovelAiDownloadUrl
+  isNovelAiDownloadUrl,
+  novelAiPageForUrl
 } from '../../src/main/naivault/novelai/navigation-policy'
 import {
   contentImageId,
@@ -56,6 +57,20 @@ describe('NovelAI navigation policy', () => {
     expect(decideNovelAiNavigation('javascript:alert(1)')).toBe('block')
     expect(decideNovelAiNavigation('file:///etc/passwd')).toBe('block')
     expect(decideNovelAiNavigation('not a url')).toBe('block')
+  })
+
+  it('keeps each guest on the tool it embeds once that is known', () => {
+    expect(decideNovelAiNavigation('https://novelai.net/inspect')).toBe('allow')
+    expect(decideNovelAiNavigation('https://novelai.net/inspect', 'inspect')).toBe('allow')
+    expect(decideNovelAiNavigation('https://novelai.net/image', 'inspect')).toBe('redirect-home')
+    expect(decideNovelAiNavigation('https://novelai.net/inspect', 'image')).toBe('redirect-home')
+    expect(decideNovelAiNavigation('https://novelai.net/login', 'inspect')).toBe('allow')
+    expect(decideNovelAiNavigation('https://novelai.net/inspector', 'inspect')).toBe(
+      'redirect-home'
+    )
+    expect(novelAiPageForUrl('https://novelai.net/inspect?x=1')).toBe('inspect')
+    expect(novelAiPageForUrl('https://novelai.net/login')).toBeNull()
+    expect(novelAiPageForUrl('https://novelai.net.evil.example/image')).toBeNull()
   })
 
   it('only claims downloads NovelAI itself produced', () => {
@@ -93,6 +108,9 @@ describe('webview attach gate', () => {
     expect(
       attach({ partition: 'persist:novelai', src: 'https://novelai.net/stories' }).prevented
     ).toBe(true)
+    expect(
+      attach({ partition: 'persist:novelai', src: 'https://novelai.net/inspect' }).prevented
+    ).toBe(false)
   })
 
   it('strips preload and forces an isolated, sandboxed guest', () => {

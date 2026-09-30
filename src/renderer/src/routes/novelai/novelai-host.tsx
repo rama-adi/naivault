@@ -1,7 +1,12 @@
 import { AlertCircleIcon, Loader2Icon, RefreshCwIcon } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { useMatch } from 'react-router-dom'
-import { NOVELAI_PARTITION, NOVELAI_START_URL } from '../../../../shared'
+import {
+  NOVELAI_PAGE_URLS,
+  NOVELAI_PAGES,
+  NOVELAI_PARTITION,
+  type NovelAiPage
+} from '../../../../shared'
 import { Button } from '../../components/ui/button'
 import {
   Empty,
@@ -12,7 +17,13 @@ import {
   EmptyTitle
 } from '../../components/ui/empty'
 import { cn } from '../../lib/utils'
-import { resetNovelAiVisited, useNovelAiVisited } from '../../stores/novelai'
+import {
+  resetNovelAiVisited,
+  useNovelAiFocusRequest,
+  useNovelAiPage,
+  useNovelAiVisited
+} from '../../stores/novelai'
+import { NovelAiPickerHost } from './novelai-picker'
 
 /** Parsed by Electron as comma-separated `key=true|false`; no spaces allowed. */
 const WEBVIEW_PREFERENCES = 'contextIsolation=true,sandbox=true,nodeIntegration=false'
@@ -36,19 +47,20 @@ interface WebviewLoadFailure extends Event {
 type GuestStatus = 'loading' | 'ready' | 'failed' | 'crashed'
 
 /**
- * Keeps the NovelAI page warm for the whole unlock. Mounted once by the shell (never by
- * the route, never reparented: moving a <webview> in the DOM reloads it) after the page
- * is first opened. When another route is showing it stays laid out behind the opaque
- * page instead of `display: none`, which Electron can leave blank after re-showing.
+ * Keeps each opened NovelAI tool warm for the whole unlock. Mounted once by the shell
+ * (never by the route, never reparented: moving a <webview> in the DOM reloads it) after
+ * the tool is first opened. Hidden tools and routes stay laid out behind the opaque page
+ * instead of `display: none`, which Electron can leave blank after re-showing.
  */
 export function NovelAiHost(): React.JSX.Element | null {
   const visited = useNovelAiVisited()
+  const current = useNovelAiPage()
   const active = Boolean(useMatch('/novelai'))
 
   // Locking unmounts the shell; the next unlock starts cold until the page is opened.
   useEffect(() => resetNovelAiVisited, [])
 
-  if (!visited) return null
+  if (visited.length === 0) return null
   return (
     <div
       className={cn(
@@ -59,14 +71,38 @@ export function NovelAiHost(): React.JSX.Element | null {
       inert={!active}
       data-testid="novelai-host"
     >
-      <NovelAiWebview active={active} />
+      {NOVELAI_PAGES.filter((page) => visited.includes(page)).map((page) => {
+        const showing = page === current
+        return (
+          <div
+            key={page}
+            className={cn(
+              'absolute inset-0 flex flex-col bg-background',
+              showing ? 'z-10' : 'z-0 pointer-events-none'
+            )}
+            aria-hidden={!showing}
+            inert={!showing}
+            data-novelai-page={page}
+          >
+            <NovelAiWebview page={page} active={active && showing} />
+          </div>
+        )
+      })}
+      <NovelAiPickerHost />
     </div>
   )
 }
 
-function NovelAiWebview({ active }: { active: boolean }): React.JSX.Element {
+function NovelAiWebview({
+  page,
+  active
+}: {
+  page: NovelAiPage
+  active: boolean
+}): React.JSX.Element {
   // Frozen at mount: a changing src attribute would navigate the guest on re-render.
-  const [src] = useState(NOVELAI_START_URL)
+  const [src] = useState(NOVELAI_PAGE_URLS[page])
+  const focusRequest = useNovelAiFocusRequest()
   const [generation, setGeneration] = useState(0)
   const [status, setStatus] = useState<GuestStatus>('loading')
   const [hasPainted, setHasPainted] = useState(false)
@@ -131,9 +167,10 @@ function NovelAiWebview({ active }: { active: boolean }): React.JSX.Element {
     }
   }, [generation])
 
+  // Also re-focus on request, e.g. after the image picker closes over the page.
   useEffect(() => {
     if (active && status === 'ready') webviewRef.current?.focus()
-  }, [active, status])
+  }, [active, focusRequest, status])
 
   const retry = (): void => {
     crashTimesRef.current = []

@@ -6,8 +6,11 @@ import {
   DownloadIcon,
   FileArchiveIcon,
   ImageIcon,
+  ImagePlusIcon,
   Loader2Icon,
+  ScanSearchIcon,
   Settings2Icon,
+  WandSparklesIcon,
   XCircleIcon
 } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useState } from 'react'
@@ -19,29 +22,36 @@ import { Button } from '../../components/ui/button'
 import { Checkbox } from '../../components/ui/checkbox'
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover'
 import { Progress } from '../../components/ui/progress'
+import { ToggleGroup, ToggleGroupItem } from '../../components/ui/toggle-group'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../../components/ui/tooltip'
 import { errorMessage, type CaughtError } from '../../lib/session-utils'
 import { cn } from '../../lib/utils'
 import {
   markNovelAiVisited,
+  openNovelAiPicker,
   replaceNovelAiDownloads,
+  setNovelAiPage,
   setNovelAiTrayOpen,
   useNovelAiDownloads,
+  useNovelAiPage,
   useNovelAiUnseenCount
 } from '../../stores/novelai'
 import { useVaultSession } from '../session'
 
 /**
- * The NovelAI image generator, full width. The page itself only claims the route and the
- * top bar; the warm <webview> is owned by the shell (NovelAiHost) and shown over it.
+ * NovelAI's image generator and inspector, full width. The page itself only claims the
+ * route and the top bar; the warm <webview>s are owned by the shell (NovelAiHost) and
+ * shown over it.
  */
 export function NovelAiPage(): React.JSX.Element {
   useHideDetailSidebar()
   useLayoutEffect(markNovelAiVisited, [])
 
+  const toolSwitch = useMemo(() => <ToolSwitch />, [])
   const toolbar = useMemo(
     () => (
       <div className="flex items-center gap-1" data-app-shortcuts="ignore">
+        <InsertFromVaultButton />
         <DownloadsTray />
         <CaptureSettings />
       </div>
@@ -51,11 +61,61 @@ export function NovelAiPage(): React.JSX.Element {
 
   return (
     <>
+      <UiSlot name="navigationToolbarStart" id="novelai-tool-switch">
+        {toolSwitch}
+      </UiSlot>
       <UiSlot name="navigationToolbar" id="novelai-toolbar">
         {toolbar}
       </UiSlot>
       <div className="h-full" aria-hidden />
     </>
+  )
+}
+
+function ToolSwitch(): React.JSX.Element {
+  const page = useNovelAiPage()
+  return (
+    <ToggleGroup
+      type="single"
+      value={page}
+      onValueChange={(value) => {
+        if (value === 'image' || value === 'inspect') setNovelAiPage(value)
+      }}
+      variant="outline"
+      size="sm"
+      aria-label="NovelAI tool"
+      className="h-[34px] overflow-hidden rounded-item [&_[data-slot=toggle-group-item]]:h-[34px]"
+      data-app-shortcuts="ignore"
+    >
+      <ToggleGroupItem value="image" aria-label="Image generation">
+        <WandSparklesIcon data-icon="inline-start" />
+        Generate
+      </ToggleGroupItem>
+      <ToggleGroupItem value="inspect" aria-label="Inspect">
+        <ScanSearchIcon data-icon="inline-start" />
+        Inspect
+      </ToggleGroupItem>
+    </ToggleGroup>
+  )
+}
+
+function InsertFromVaultButton(): React.JSX.Element {
+  const page = useNovelAiPage()
+  const label = page === 'inspect' ? 'Inspect an image from the vault' : 'Insert from vault'
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label={label}
+          onClick={() => openNovelAiPicker({ kind: 'insert', page })}
+        >
+          <ImagePlusIcon />
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent side="bottom">{label}</TooltipContent>
+    </Tooltip>
   )
 }
 

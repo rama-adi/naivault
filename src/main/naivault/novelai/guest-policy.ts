@@ -1,12 +1,12 @@
 import type { Event, Session, Shell, WebContents, WebPreferences } from 'electron'
-import { NOVELAI_PARTITION, NOVELAI_START_URL } from '../../../shared/types'
+import { NOVELAI_PAGE_URLS, NOVELAI_PARTITION, type NovelAiPage } from '../../../shared/types'
 import type { NovelAiDownloadManager } from './download-manager'
-import { decideNovelAiNavigation } from './navigation-policy'
+import { decideNovelAiNavigation, novelAiPageForUrl } from './navigation-policy'
 
 /**
  * Security boundary for the embedded NovelAI page, which is untrusted remote code. It
  * gets no preload, no Node, a sandbox, and one fixed partition; navigation is confined
- * to image generation and login. Patterns follow t3code's desktop browser preview.
+ * to the embedded tool and login. Patterns follow t3code's desktop browser preview.
  */
 
 /** Only NovelAI, in its own partition, may attach to the app window as a <webview>. */
@@ -35,27 +35,33 @@ export function applyNovelAiGuestPolicy(
   contents: WebContents,
   shell: Pick<Shell, 'openExternal'>
 ): void {
+  // The tool this guest embeds, learned from its first load (the webview's src).
+  let home: NovelAiPage | undefined
+  const goHome = (): void => void contents.loadURL(NOVELAI_PAGE_URLS[home ?? 'image'])
   const openExternally = (url: string): void => {
     void shell.openExternal(url).catch(() => undefined)
   }
   const guardNavigation = (event: Event, url: string): void => {
-    const decision = decideNovelAiNavigation(url)
+    const decision = decideNovelAiNavigation(url, home)
     if (decision === 'allow') return
     event.preventDefault()
     if (decision === 'open-external') openExternally(url)
-    if (decision === 'redirect-home') void contents.loadURL(NOVELAI_START_URL)
+    if (decision === 'redirect-home') goHome()
   }
+
+  contents.on('did-start-navigation', (details) => {
+    if (home === undefined && details.isMainFrame)
+      home = novelAiPageForUrl(details.url) ?? undefined
+  })
 
   contents.on('will-navigate', (event, url) => guardNavigation(event, url))
   contents.on('will-redirect', (event, url) => guardNavigation(event, url))
   // Client-side routing never fires will-navigate; bounce SPA moves out of /image too.
   contents.on('did-navigate-in-page', (_event, url, isMainFrame) => {
-    if (isMainFrame && decideNovelAiNavigation(url) === 'redirect-home') {
-      void contents.loadURL(NOVELAI_START_URL)
-    }
+    if (isMainFrame && decideNovelAiNavigation(url, home) === 'redirect-home') goHome()
   })
   contents.setWindowOpenHandler(({ url }) => {
-    if (decideNovelAiNavigation(url) === 'open-external') openExternally(url)
+    if (decideNovelAiNavigation(url, home) === 'open-external') openExternally(url)
     return { action: 'deny' }
   })
   // Guest reload shortcut stays inside the guest instead of reloading the vault app.

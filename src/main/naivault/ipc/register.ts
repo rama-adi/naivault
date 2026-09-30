@@ -65,6 +65,10 @@ import type {
   DiscoveredRemoteVault,
   NovelAiConfig,
   NovelAiDownload,
+  NovelAiFileChooserChoice,
+  InsertNovelAiImagesRequest,
+  InsertNovelAiImagesResponse,
+  ResolveNovelAiFileChooserRequest,
   SetNovelAiConfigRequest
 } from '../../../shared'
 import { naivaultIpcChannels } from '../../../shared'
@@ -397,6 +401,32 @@ export function registerNaiVaultIpcHandlers(
       [request]
     )
   )
+  ipcMain.handle(
+    naivaultIpcChannels.insertNovelAiImages,
+    (_event, request: InsertNovelAiImagesRequest) =>
+      asResult<[InsertNovelAiImagesRequest], InsertNovelAiImagesResponse>(
+        (payload) =>
+          novelai.insertImages(
+            activeSessionFor(payload?.sessionId),
+            payload?.page === 'inspect' ? 'inspect' : 'image',
+            parseIdList(payload?.imageIds)
+          ),
+        [request]
+      )
+  )
+  ipcMain.handle(
+    naivaultIpcChannels.resolveNovelAiFileChooser,
+    (_event, request: ResolveNovelAiFileChooserRequest) =>
+      asResult<[ResolveNovelAiFileChooserRequest], void>(
+        (payload) =>
+          novelai.resolveFileChooser(
+            activeSessionFor(payload?.sessionId),
+            isString(payload?.chooserId) ? payload.chooserId : '',
+            parseFileChooserChoice(payload?.choice)
+          ),
+        [request]
+      )
+  )
   ipcMain.handle(naivaultIpcChannels.watchVaultChanges, (event) => {
     service.watchVaultChanges(event.sender)
   })
@@ -409,11 +439,23 @@ export function registerNaiVaultIpcHandlers(
 
 /** Renderer payloads are untrusted: keep only well-formed category ids. */
 function parseNovelAiConfig(config: NovelAiConfig | undefined): NovelAiConfig {
-  const ids = Array.isArray(config?.autoCategoryIds) ? config.autoCategoryIds : []
-  // Structured clone keeps strings primitive, so the prototype identifies them exactly.
-  return {
-    autoCategoryIds: ids.filter(
-      (id): id is string => id !== null && Object.getPrototypeOf(id) === String.prototype
-    )
-  }
+  return { autoCategoryIds: parseIdList(config?.autoCategoryIds) }
+}
+
+function parseIdList(ids: string[] | undefined): string[] {
+  return Array.isArray(ids) ? ids.filter(isString) : []
+}
+
+/** Anything unrecognised is a cancel: the page must never receive files by accident. */
+function parseFileChooserChoice(
+  choice: NovelAiFileChooserChoice | undefined
+): NovelAiFileChooserChoice {
+  if (choice?.kind === 'system') return { kind: 'system' }
+  if (choice?.kind === 'vault') return { kind: 'vault', imageIds: parseIdList(choice.imageIds) }
+  return { kind: 'cancel' }
+}
+
+// Structured clone keeps strings primitive, so the prototype identifies them exactly.
+function isString(value: string | null | undefined): value is string {
+  return value !== null && value !== undefined && Object.getPrototypeOf(value) === String.prototype
 }

@@ -67,7 +67,15 @@ import type {
   MigrationProgressEvent
 } from './migration'
 import type { NovelAIMetadata } from './novelai'
-import type { NovelAiConfig, NovelAiDownload, SetNovelAiConfigRequest } from './novelai-embed'
+import type {
+  NovelAiConfig,
+  NovelAiDownload,
+  NovelAiFileChooser,
+  InsertNovelAiImagesRequest,
+  InsertNovelAiImagesResponse,
+  ResolveNovelAiFileChooserRequest,
+  SetNovelAiConfigRequest
+} from './novelai-embed'
 import type {
   RebuildTagsRequest,
   RebuildTagsResponse,
@@ -107,7 +115,12 @@ export interface NaiVaultApi {
   clearNovelAiDownloads(): Promise<NovelAiDownload[]>
   getNovelAiConfig(sessionId: string): Promise<NovelAiConfig>
   setNovelAiConfig(request: SetNovelAiConfigRequest): Promise<NovelAiConfig>
+  /** Hands vault images to an embedded NovelAI page, original bytes and metadata intact. */
+  insertNovelAiImages(request: InsertNovelAiImagesRequest): Promise<InsertNovelAiImagesResponse>
   onNovelAiDownload(listener: (download: NovelAiDownload) => void): () => void
+  /** Answers a file chooser the NovelAI page opened (see onNovelAiFileChooser). */
+  resolveNovelAiFileChooser(request: ResolveNovelAiFileChooserRequest): Promise<void>
+  onNovelAiFileChooser(listener: (chooser: NovelAiFileChooser) => void): () => void
   migrateVaultSchema(request: MigrateVaultSchemaRequest): Promise<MigrateVaultSchemaResponse>
   onMigrationProgress(listener: (event: MigrationProgressEvent) => void): () => void
   rebuildTags(request: RebuildTagsRequest): Promise<RebuildTagsResponse>

@@ -23,6 +23,7 @@ const nonEnvelopeChannels = new Set<ChannelName>([
   naivaultIpcChannels.vaultChanged,
   naivaultIpcChannels.sessionLost,
   naivaultIpcChannels.novelAiDownloadUpdated,
+  naivaultIpcChannels.novelAiFileChooserOpened,
   naivaultIpcChannels.watchVaultChanges,
   naivaultIpcChannels.unwatchVaultChanges,
   // Ignores its payload and creates a real temp folder; covered by import-support tests.

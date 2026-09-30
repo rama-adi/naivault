@@ -1,4 +1,13 @@
-import { app, shell, BrowserWindow, ipcMain, nativeTheme, protocol, session } from 'electron'
+import {
+  app,
+  dialog,
+  shell,
+  BrowserWindow,
+  ipcMain,
+  nativeTheme,
+  protocol,
+  session
+} from 'electron'
 import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
@@ -110,20 +119,32 @@ app.whenReady().then(async () => {
     isPackaged: app.isPackaged,
     env: process.env
   })
-  // Every <webview> guest is the NovelAI page; lock down where it can go and what it opens.
-  app.on('web-contents-created', (_event, contents) => {
-    if (contents.getType() === 'webview') applyNovelAiGuestPolicy(contents, shell)
-  })
+  const broadcast = <T>(channel: string, payload: T): void => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed()) window.webContents.send(channel, payload)
+    }
+  }
   const novelai = new NovelAiController({
     config: new NovelAiConfigStore(join(app.getPath('userData'), 'novelai.json')),
     tempRoot: join(app.getPath('temp'), 'naivault-novelai'),
-    emit: (download) => {
-      for (const window of BrowserWindow.getAllWindows()) {
-        if (!window.isDestroyed()) {
-          window.webContents.send(naivaultIpcChannels.novelAiDownloadUpdated, download)
-        }
-      }
+    emit: (download) => broadcast(naivaultIpcChannels.novelAiDownloadUpdated, download),
+    emitFileChooser: (chooser) => broadcast(naivaultIpcChannels.novelAiFileChooserOpened, chooser),
+    chooseSystemFiles: async (multiple) => {
+      const owner = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
+      const properties: ('openFile' | 'multiSelections')[] = multiple
+        ? ['openFile', 'multiSelections']
+        : ['openFile']
+      const result = owner
+        ? await dialog.showOpenDialog(owner, { properties })
+        : await dialog.showOpenDialog({ properties })
+      return result.canceled ? [] : result.filePaths
     }
+  })
+  // Every <webview> guest is the NovelAI page; lock down where it can go and what it opens.
+  app.on('web-contents-created', (_event, contents) => {
+    if (contents.getType() !== 'webview') return
+    applyNovelAiGuestPolicy(contents, shell)
+    novelai.attachGuest(contents)
   })
   const service = registerNaiVaultIpcHandlers(
     ipcMain,

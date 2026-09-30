@@ -3,6 +3,14 @@ export const NOVELAI_PARTITION = 'persist:novelai'
 export const NOVELAI_ORIGIN = 'https://novelai.net'
 export const NOVELAI_START_URL = `${NOVELAI_ORIGIN}/image`
 
+/** The NovelAI tools the app embeds, each in its own warm webview. */
+export type NovelAiPage = 'image' | 'inspect'
+export const NOVELAI_PAGES: readonly NovelAiPage[] = ['image', 'inspect']
+export const NOVELAI_PAGE_URLS = {
+  image: NOVELAI_START_URL,
+  inspect: `${NOVELAI_ORIGIN}/inspect`
+} satisfies Record<NovelAiPage, string>
+
 export type NovelAiDownloadKind = 'image' | 'archive'
 
 export type NovelAiDownloadState =
@@ -41,4 +49,36 @@ export interface NovelAiConfig {
 export interface SetNovelAiConfigRequest {
   sessionId: string
   config: NovelAiConfig
+}
+
+/**
+ * Vault images to hand to a NovelAI page: pasted into image generation (which then asks
+ * how to use them), or put into the inspect page's image input.
+ */
+export interface InsertNovelAiImagesRequest {
+  sessionId: string
+  page: NovelAiPage
+  imageIds: string[]
+}
+
+export interface InsertNovelAiImagesResponse {
+  inserted: number
+}
+
+/** A file chooser the NovelAI page opened; the vault app offers its image picker first. */
+export interface NovelAiFileChooser {
+  id: string
+  multiple: boolean
+}
+
+export type NovelAiFileChooserChoice =
+  | { kind: 'vault'; imageIds: string[] }
+  /** Fall back to the operating system's file dialog. */
+  | { kind: 'system' }
+  | { kind: 'cancel' }
+
+export interface ResolveNovelAiFileChooserRequest {
+  sessionId: string
+  chooserId: string
+  choice: NovelAiFileChooserChoice
 }

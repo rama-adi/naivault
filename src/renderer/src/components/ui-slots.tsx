@@ -3,7 +3,12 @@ import { create } from 'zustand'
 
 import { cn } from '../lib/utils'
 
-export type UiSlotName = 'navigationToolbar' | 'inspector' | 'detailSidebar'
+export type UiSlotName =
+  | 'navigationToolbar'
+  /** Left side of the top bar, for page-level switches. */
+  | 'navigationToolbarStart'
+  | 'inspector'
+  | 'detailSidebar'
 
 export interface UiSlotItemOptions {
   id?: string
@@ -20,6 +25,7 @@ interface UiSlotItemRegistration {
 /** The outlets exposed for every UI slot name, keyed by that name. */
 interface UiSlotOutlets {
   navigationToolbar: UiSlotItemRegistration[]
+  navigationToolbarStart: UiSlotItemRegistration[]
   inspector: UiSlotItemRegistration[]
   detailSidebar: UiSlotItemRegistration[]
 }
@@ -34,6 +40,7 @@ interface UiSlotsStore {
 
 const emptyOutlets = (): UiSlotOutlets => ({
   navigationToolbar: [],
+  navigationToolbarStart: [],
   inspector: [],
   detailSidebar: []
 })

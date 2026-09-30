@@ -99,7 +99,8 @@ const subscriptionMethods = new Set<keyof NaiVaultApi>([
   'onTagRebuildProgress',
   'onVaultChanged',
   'onSessionLost',
-  'onNovelAiDownload'
+  'onNovelAiDownload',
+  'onNovelAiFileChooser'
 ])
 
 describe('preload ↔ main contract', () => {

@@ -1,4 +1,4 @@
-import type { NovelAiDownload, VaultChangedEvent } from '../../../src/shared'
+import type { NovelAiDownload, NovelAiFileChooser, VaultChangedEvent } from '../../../src/shared'
 
 /**
  * The gallery cache subscribes to `window.naivault.onVaultChanged` once, when its module is
@@ -40,6 +40,22 @@ export function emitNovelAiDownloadToHub(download: NovelAiDownload): void {
   for (const listener of Array.from(novelAiDownloadListeners)) listener(download)
 }
 
+/** And for NovelAI file choosers, which the NovelAI store also subscribes to at load. */
+type NovelAiFileChooserListener = (chooser: NovelAiFileChooser) => void
+
+const novelAiFileChooserListeners = new Set<NovelAiFileChooserListener>()
+
+export function subscribeNovelAiFileChooser(listener: NovelAiFileChooserListener): () => void {
+  novelAiFileChooserListeners.add(listener)
+  return () => {
+    novelAiFileChooserListeners.delete(listener)
+  }
+}
+
+export function emitNovelAiFileChooserToHub(chooser: NovelAiFileChooser): void {
+  for (const listener of Array.from(novelAiFileChooserListeners)) listener(chooser)
+}
+
 // A placeholder so module-level subscribers find a bridge before the first test installs a fake.
 Object.defineProperty(window, 'naivault', {
   configurable: true,
@@ -47,6 +63,7 @@ Object.defineProperty(window, 'naivault', {
   value: {
     onVaultChanged: subscribeVaultChanged,
     onNovelAiDownload: subscribeNovelAiDownload,
+    onNovelAiFileChooser: subscribeNovelAiFileChooser,
     listNovelAiDownloads: async (): Promise<NovelAiDownload[]> => []
   }
 })

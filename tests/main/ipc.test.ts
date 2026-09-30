@@ -162,7 +162,8 @@ describe('NaiVault main IPC contract', () => {
         // Change and session-lost notifications are pushed from the session service, not invoked.
         channel !== naivaultIpcChannels.vaultChanged &&
         channel !== naivaultIpcChannels.sessionLost &&
-        channel !== naivaultIpcChannels.novelAiDownloadUpdated
+        channel !== naivaultIpcChannels.novelAiDownloadUpdated &&
+        channel !== naivaultIpcChannels.novelAiFileChooserOpened
     )
 
     expect([...handlers.keys()].sort()).toEqual(handledChannels.sort())

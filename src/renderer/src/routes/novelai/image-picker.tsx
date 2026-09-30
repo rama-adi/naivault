@@ -18,11 +18,7 @@ import { cn } from '../../lib/utils'
 import { ensureAllGalleryItems, useGalleryCache, useGalleryItems } from '../../stores/gallery-cache'
 import { usePrivacyMode } from '../../stores/privacy-mode'
 import { ensureTagsCache, useTagsCache } from '../../stores/tags-cache'
-import {
-  PRIVATE_THUMBNAIL_IMAGE_CLASS,
-  thumbnailLabel,
-  thumbnailSourceUrl
-} from '../gallery/utils'
+import { PRIVATE_THUMBNAIL_IMAGE_CLASS, thumbnailLabel, thumbnailSourceUrl } from '../gallery/utils'
 
 const TILE_MIN_SIZE = 128
 const TILE_GAP = 8
@@ -206,10 +202,6 @@ function PickerSidebar({
   const tags = useTagsCache(sessionId)
   const normalizedQuery = query.trim().toLowerCase()
 
-  useEffect(() => {
-    if (mode === 'tags') void ensureTagsCache(sessionId)
-  }, [mode, sessionId])
-
   const counts = useMemo(() => countByCategory(items), [items])
   const listedCategories = useMemo(
     () => categories.filter((category) => category.title.toLowerCase().includes(normalizedQuery)),
@@ -227,6 +219,8 @@ function PickerSidebar({
     if (next !== 'categories' && next !== 'tags') return
     setMode(next)
     setQuery('')
+    // Tags load on first use; the Categories list needs nothing beyond the session.
+    if (next === 'tags') void ensureTagsCache(sessionId)
   }
 
   return (

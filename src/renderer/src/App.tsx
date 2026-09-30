@@ -1,4 +1,5 @@
 import { HashRouter, Navigate, Route, Routes } from 'react-router-dom'
+import { NetworkVaultsDialogHost } from './components/network-vaults-dialog'
 import { ShortcutsHelpProvider } from './components/shortcuts-help'
 import { Toaster } from './components/ui/sonner'
 import { TooltipProvider } from './components/ui/tooltip'
@@ -50,6 +51,9 @@ function App(): React.JSX.Element {
               </Route>
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
+            {/* Outside the routes: opening the first network vault from the splash enters the
+                shell, and the dialog stays up to finish the others. */}
+            <NetworkVaultsDialogHost />
           </HashRouter>
         </SessionProvider>
       </ShortcutsHelpProvider>

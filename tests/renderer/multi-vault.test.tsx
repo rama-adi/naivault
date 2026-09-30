@@ -195,7 +195,9 @@ describe('multi-vault: closing and losing vaults', () => {
     await findGrid()
 
     await user.click(within(rail()).getByRole('button', { name: 'Lock vault' }))
-    const dialog = await screen.findByRole('alertdialog', { name: 'Lock this vault?' })
+    // With another vault open, the dialog names this one and says the other stays open.
+    const dialog = await screen.findByRole('alertdialog', { name: 'Lock main.naivl?' })
+    expect(dialog).toHaveTextContent('Your other open vault stays open.')
     await user.click(within(dialog).getByRole('button', { name: 'Lock Vault' }))
 
     expect(api.closeVault).toHaveBeenCalledWith({ sessionId: MAIN })

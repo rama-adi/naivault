@@ -171,7 +171,7 @@ describe('splash: open vault', () => {
 })
 
 describe('splash: remote and hosted vaults', () => {
-  it('starts "Connect to Server" empty even after a recent server prefilled it', async () => {
+  it('prefills the address from a recent server, and starts empty from "Connect to Server"', async () => {
     window.localStorage.setItem(
       'naivault.recentRemoteClients',
       JSON.stringify([{ host: 'http://192.168.1.20:45823', connectedAt: '2026-05-01' }])
@@ -179,37 +179,42 @@ describe('splash: remote and hosted vaults', () => {
     const { user } = renderApp('/', { vault: lockedVault() })
 
     await user.click(await screen.findByRole('button', { name: /192\.168\.1\.20/ }))
-    const prefilled = await screen.findByRole('dialog')
-    await waitFor(() =>
-      expect(within(prefilled).getByLabelText('Server address')).toHaveValue(
-        'http://192.168.1.20:45823'
-      )
-    )
+    const prefilled = await screen.findByRole('dialog', { name: 'Network vaults' })
+    const host = within(prefilled).getByLabelText('Server address')
+    expect(host).toHaveValue('http://192.168.1.20:45823')
+    expect(host).toHaveFocus()
     await user.keyboard('{Escape}')
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
 
     const fresh = await openDialog(user, /Connect to Server/)
-    await waitFor(() => expect(within(fresh).getByLabelText('Server address')).toHaveValue(''))
+    expect(within(fresh).queryByLabelText('Server address')).toBeNull()
+    await user.click(within(fresh).getByRole('button', { name: 'Enter address' }))
+    expect(within(fresh).getByLabelText('Server address')).toHaveValue('')
   })
 
-  it('keeps the connect dialog open with the error when the server is unreachable', async () => {
+  it('keeps the network dialog open with the error when an entered server is unreachable', async () => {
     const vault = lockedVault()
-    vault.faults.failTimes('connectRemoteVault', 1, { code: 'unreachable_host' })
+    vault.faults.failTimes('verifyRemoteVault', 1, { code: 'unreachable_host' })
     const { user, api } = renderApp('/', { vault })
     const dialog = await openDialog(user, /Connect to Server/)
 
+    await user.click(within(dialog).getByRole('button', { name: 'Enter address' }))
     await user.type(within(dialog).getByLabelText('Server address'), '  http://10.0.0.9:1  ')
-    await user.click(within(dialog).getByRole('button', { name: 'Connect' }))
+    await user.click(within(dialog).getByRole('button', { name: 'Add' }))
 
     expect(
       await within(dialog).findByText(naivaultErrorMessages.unreachable_host)
     ).toBeInTheDocument()
+    expect(api.verifyRemoteVault).toHaveBeenCalledWith({ host: 'http://10.0.0.9:1' })
+    expect(api.connectRemoteVault).not.toHaveBeenCalled()
+
+    await user.click(within(dialog).getByRole('button', { name: 'Add' }))
+    await user.click(await within(dialog).findByRole('button', { name: 'Open 1 vault' }))
+    await waitFor(() => expect(shellMounted()).toBe(true))
     expect(api.connectRemoteVault).toHaveBeenCalledWith({
       host: 'http://10.0.0.9:1',
-      password: undefined
+      activate: false
     })
-    await user.click(within(dialog).getByRole('button', { name: 'Connect' }))
-    await waitFor(() => expect(shellMounted()).toBe(true))
   })
 
   it('resets the hosted unlock password and error each time the dialog opens', async () => {
@@ -234,6 +239,44 @@ describe('splash: remote and hosted vaults', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Unlock' }))
     await waitFor(() => expect(shellMounted()).toBe(true))
     expect(api.unlockVaultServer).toHaveBeenLastCalledWith({ password: 'hunter2' })
+  })
+
+  it('shows one unlock card per locked hosted vault and unlocks the one picked', async () => {
+    const vault = createFakeVault({
+      session: null,
+      vaults: [
+        {
+          vaultPath: '/vaults/alpha.naivl',
+          sessionId: 'hosted-a',
+          displayName: 'Alpha',
+          locked: true
+        },
+        {
+          vaultPath: '/vaults/beta.naivl',
+          sessionId: 'hosted-b',
+          displayName: 'Beta',
+          locked: true
+        }
+      ]
+    })
+    const { user, api } = renderApp('/', { vault })
+
+    const cards = await screen.findAllByRole('button', { name: /Unlock Hosted Vault/ })
+    expect(cards.map((card) => card.textContent)).toEqual([
+      expect.stringContaining('Alpha'),
+      expect.stringContaining('Beta')
+    ])
+
+    await user.click(cards[1])
+    const dialog = await screen.findByRole('dialog', { name: 'Unlock Beta' })
+    await user.click(within(dialog).getByRole('button', { name: 'Unlock' }))
+
+    await waitFor(() => expect(shellMounted()).toBe(true))
+    expect(api.unlockVaultServer).toHaveBeenCalledWith({
+      sessionId: 'hosted-b',
+      password: undefined
+    })
+    expect(vault.state.activeSessionId).toBe('hosted-b')
   })
 
   it('offers the hosted unlock only while this app hosts a running server', async () => {

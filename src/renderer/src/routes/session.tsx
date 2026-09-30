@@ -14,7 +14,12 @@ import type {
   VaultLockMode,
   VaultSession
 } from '../../../shared'
-import { errorMessage, normalizeVaultPath, type CaughtError } from '../lib/session-utils'
+import {
+  errorMessage,
+  naivaultErrorCode,
+  normalizeVaultPath,
+  type CaughtError
+} from '../lib/session-utils'
 import { vaultLabel } from '../lib/vault-identity'
 import {
   clearVaultViews,
@@ -368,9 +373,18 @@ async function switchVault(sessionId: string): Promise<void> {
 
 async function closeVaultById(sessionId: string): Promise<void> {
   const epoch = broadcastEpoch
-  // Close first: if it fails the vault is still open in main, so the UI must stay on it and
-  // the caller must be able to show the error.
-  await window.naivault.closeVault({ sessionId })
+  try {
+    // Main resolves once the vault is removed. `closed_session` means it was not open any more
+    // (another window closed it), which is the outcome the caller asked for.
+    await window.naivault.closeVault({ sessionId })
+  } catch (error) {
+    // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+    if (naivaultErrorCode(error as CaughtError) !== 'closed_session') {
+      // The call itself failed (the bridge, not main's close): leave the UI on the vault and
+      // let the caller show the error; main's next broadcast corrects anything stale.
+      throw error
+    }
+  }
   await resyncOpenVaults(epoch, () => withoutSession(knownState(), sessionId))
 }
 

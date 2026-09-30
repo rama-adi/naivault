@@ -1,7 +1,8 @@
 import { AlertTriangleIcon, Loader2Icon, LockIcon, NetworkIcon } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { RemoteAccess, VaultServerInfo, VaultSession } from '../../../shared'
-import { errorMessage, type CaughtError } from '../lib/session-utils'
+import { errorMessage, otherVaultsStayOpen, type CaughtError } from '../lib/session-utils'
+import { useOpenVaults } from '../routes/session'
 import { LockConfirmDialog } from './lock-confirm-dialog'
 import { Alert, AlertDescription } from './ui/alert'
 import { Button } from './ui/button'
@@ -17,6 +18,8 @@ export function ServerAccessCard({
   onLock: () => Promise<void>
 }): React.JSX.Element | null {
   const [server, setServer] = useState<VaultServerInfo | null>(null)
+  const { sessions } = useOpenVaults()
+  const others = sessions.filter((open) => open.id !== session?.id).length
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -31,7 +34,7 @@ export function ServerAccessCard({
     }
     let cancelled = false
     window.naivault
-      .getVaultServer()
+      .getVaultServer({ sessionId: session.id })
       .then((info) => {
         if (!cancelled) setServer(info)
       })
@@ -184,7 +187,11 @@ export function ServerAccessCard({
               <div className="flex flex-wrap items-center gap-3 pt-2">
                 <LockConfirmDialog
                   title="Lock this app?"
-                  description="Locks this app and closes vault access for other devices until you unlock it again."
+                  description={
+                    others > 0
+                      ? `Locks this vault in this app and closes its access for other devices until you unlock it again. ${otherVaultsStayOpen(others)}`
+                      : 'Locks this app and closes vault access for other devices until you unlock it again.'
+                  }
                   confirmLabel="Lock this app"
                   onConfirm={onLock}
                   trigger={
@@ -195,7 +202,9 @@ export function ServerAccessCard({
                   }
                 />
                 <FieldDescription>
-                  Locks this app and closes vault access for other devices until you unlock.
+                  {others > 0
+                    ? 'Locks this vault here and closes its access for other devices until you unlock it. Your other open vaults stay open.'
+                    : 'Locks this app and closes vault access for other devices until you unlock.'}
                 </FieldDescription>
               </div>
             </FieldGroup>

@@ -51,3 +51,22 @@ export function shouldIgnoreAppShortcutTarget(target: EventTarget | null, key?: 
   if (key?.startsWith('Arrow') && target.closest('[data-app-shortcuts="arrows"]')) return false
   return Boolean(target.closest(APP_SHORTCUT_IGNORE_SELECTOR))
 }
+
+/** Platforms whose primary shortcut modifier is ⌘ rather than Ctrl. */
+function usesCommandKey(platform: string): boolean {
+  return platform === 'darwin'
+}
+
+/**
+ * A shortcut written with mac glyphs (`⌘ ⇧ [`) in the platform's own notation: unchanged on
+ * macOS, `Ctrl Shift [` elsewhere.
+ */
+export function formatShortcut(keys: string, platform: string): string {
+  if (usesCommandKey(platform)) return keys
+  return keys.replaceAll('⌘', 'Ctrl').replaceAll('⇧', 'Shift').replaceAll('⌫', 'Backspace')
+}
+
+/** The compact hint a menu row shows for `⌘<key>`, e.g. `⌘1` or `Ctrl+1`. */
+export function modifierShortcutHint(key: string, platform: string): string {
+  return usesCommandKey(platform) ? `⌘${key}` : `Ctrl+${key}`
+}

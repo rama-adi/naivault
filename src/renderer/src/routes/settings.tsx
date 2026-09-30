@@ -32,6 +32,7 @@ import {
   type CaughtError,
   formatDate,
   lockModeLabel,
+  lockVaultDescription,
   vaultName
 } from '../lib/session-utils'
 import { refreshGalleryCache } from '../stores/gallery-cache'
@@ -53,7 +54,8 @@ import { ServerAccessCard } from '../components/server-access-card'
 type TagRebuildPhase = 'idle' | 'rebuilding' | 'resyncing' | 'done' | 'error'
 
 export function SettingsPage(): React.JSX.Element {
-  const { session, reloadCategories, lockServer } = useVaultSession()
+  const { session, sessions, reloadCategories, lockServer } = useVaultSession()
+  const otherVaultsOpen = sessions.filter((open) => open.id !== session?.id).length
   const [privacyMode] = usePrivacyMode()
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [phase, setPhase] = useState<TagRebuildPhase>('idle')
@@ -170,10 +172,7 @@ export function SettingsPage(): React.JSX.Element {
         <Card>
           <CardHeader>
             <CardTitle>Lock Vault</CardTitle>
-            <CardDescription>
-              Locks the vault and returns to the splash screen. All loaded images and categories
-              will be cleared.
-            </CardDescription>
+            <CardDescription>{lockVaultDescription(otherVaultsOpen)}</CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
             <LockConfirmDialog

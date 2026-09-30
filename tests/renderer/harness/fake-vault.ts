@@ -95,6 +95,20 @@ export interface FakeVaultSeed {
   server?: Partial<VaultServerInfo>
   /** More vaults besides the primary one, for multi-vault tests. */
   vaults?: FakeVaultFile[]
+  /** Vault servers the LAN scan finds (and verify/connect answer for). */
+  lan?: FakeLanVault[]
+}
+
+/** A vault server on the fake LAN. */
+export interface FakeLanVault {
+  instanceId: string
+  addresses: string[]
+  computerName: string
+  fileName?: string
+  /** When set, verify and connect require exactly this password. */
+  password?: string
+  /** Addresses that never answer (`unreachable_host`), like a VPN or VM-bridge address. */
+  unreachable?: string[]
 }
 
 export const activeSession: VaultSession = {
@@ -494,6 +508,22 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     return { ...session }
   }
 
+  /** The LAN vault at `host`, after checking it answers and accepts `password`. */
+  const checkLanVault = (host: string, password: string | undefined): FakeLanVault | undefined => {
+    const endpoint = fakeEndpoint(host)
+    const lanVault = (seed.lan ?? []).find((candidate) =>
+      candidate.addresses.some((address) => fakeEndpoint(address) === endpoint)
+    )
+    if (!lanVault) return undefined
+    if (lanVault.unreachable?.some((address) => fakeEndpoint(address) === endpoint)) {
+      throw vaultError('unreachable_host')
+    }
+    if (lanVault.password !== undefined && password !== lanVault.password) {
+      throw vaultError(password ? 'wrong_password' : 'missing_password')
+    }
+    return lanVault
+  }
+
   const impl: Pick<NaiVaultApi, AsyncApiMethod> = {
     async createVault(request) {
       const data = vaultForPath(request.vaultPath)
@@ -555,6 +585,7 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
       return listState()
     },
     async connectRemoteVault(request) {
+      checkLanVault(request.host, request.password)
       const vaultPath = `remote://${request.host}`
       const data = vaultForPath(vaultPath, true)
       const session: VaultSession = {
@@ -570,17 +601,36 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
       return openData(data, session, request.activate)
     },
     async verifyRemoteVault(request) {
+      const endpoint = fakeEndpoint(request.host)
+      const lanVault = checkLanVault(request.host, request.password)
+      if (lanVault) {
+        return {
+          endpoint,
+          authRequired: lanVault.password !== undefined,
+          mode: 'read',
+          fileName: lanVault.fileName,
+          computerName: lanVault.computerName
+        }
+      }
       if (seed.vaultPassword !== undefined && request.password !== seed.vaultPassword) {
         throw vaultError(request.password ? 'wrong_password' : 'missing_password')
       }
       return {
-        endpoint: `http://${request.host}`,
+        endpoint,
         authRequired: seed.vaultPassword !== undefined,
         mode: 'read'
       }
     },
     async scanRemoteVaults() {
-      return []
+      return (seed.lan ?? []).map((lanVault) => ({
+        addresses: [...lanVault.addresses],
+        port: 45823,
+        instanceId: lanVault.instanceId,
+        authRequired: lanVault.password !== undefined,
+        computerName: lanVault.computerName,
+        fileName: lanVault.fileName,
+        protocolVersion: 1
+      }))
     },
     async getVaultServer() {
       return server
@@ -989,6 +1039,12 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
       openVaultsChanged: broadcast
     }
   }
+}
+
+/** `http://host:port` for a typed or announced address, the way main normalizes endpoints. */
+function fakeEndpoint(host: string): string {
+  const trimmed = host.trim().replace(/\/+$/, '')
+  return /^[a-z][a-z\d+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`
 }
 
 export function vaultError(code: NaiVaultErrorCode): NaiVaultApiError {

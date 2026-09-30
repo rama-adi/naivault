@@ -1,45 +1,39 @@
-import type { IpcRenderer, IpcRendererEvent } from 'electron'
+import type { IpcMain, IpcMainInvokeEvent, IpcRenderer, IpcRendererEvent } from 'electron'
 import { describe, expect, it, vi } from 'vitest'
+import { PlaceholderVaultBackend } from '../../src/main/naivault/backend'
+import { registerNaiVaultIpcHandlers } from '../../src/main/naivault/ipc'
+import { ScriptedDialogs } from '../../src/main/naivault/testing/scripted-dialogs'
 import { createNaiVaultPreloadApi } from '../../src/preload/api'
 import {
   NaiVaultApiError,
-  type CompressionProgressEvent,
-  type MigrationProgressEvent,
+  naivaultIpcChannels,
+  type NaiVaultApi,
   type NaiVaultResult,
-  type TagRebuildProgressEvent,
-  type VaultChangedEvent,
-  type VaultSession
+  type VaultChangedEvent
 } from '../../src/shared'
 
-interface RecordedSubscription<P> {
+type IpcHandleListener = Parameters<Pick<IpcMain, 'handle'>['handle']>[1]
+type ProgressPayload = VaultChangedEvent
+
+interface RecordedSubscription {
   channel: string
-  handler: (event: IpcRendererEvent, ...args: P[]) => void
-  deliver: (progress: P) => void
+  handler: (event: IpcRendererEvent, payload: ProgressPayload) => void
 }
 
-/**
- * A faithful fake for the exported `IpcEventSource` contract
- * (`Pick<IpcRenderer, 'on' | 'removeListener'>`): subscriptions are recorded so
- * tests can deliver progress payloads through the very handler Electron would
- * invoke, and unsubscribe identity can be asserted without module mocking.
- */
-class FakeProgressEvents<P> implements Pick<IpcRenderer, 'on' | 'removeListener'> {
-  readonly subscriptions: RecordedSubscription<P>[] = []
-  readonly removals: RecordedSubscription<P>[] = []
+/** Records subscriptions so tests can deliver payloads through the handler Electron would call. */
+class FakeEventSource implements Pick<IpcRenderer, 'on' | 'removeListener'> {
+  readonly subscriptions: RecordedSubscription[] = []
+  readonly removals: RecordedSubscription[] = []
 
-  on(channel: string, listener: (event: IpcRendererEvent, ...args: P[]) => void): this {
-    // SAFETY: every NaiVault progress handler ignores its IpcRendererEvent and
-    // reads only the payload argument delivered after it.
-    const emptyEvent = {} as IpcRendererEvent
-    this.subscriptions.push({
-      channel,
-      handler: listener,
-      deliver: (progress) => listener(emptyEvent, progress)
-    })
+  on(channel: string, listener: (event: IpcRendererEvent, payload: ProgressPayload) => void): this {
+    this.subscriptions.push({ channel, handler: listener })
     return this
   }
 
-  removeListener(channel: string, listener: (event: IpcRendererEvent, ...args: P[]) => void): this {
+  removeListener(
+    channel: string,
+    listener: (event: IpcRendererEvent, payload: ProgressPayload) => void
+  ): this {
     const recorded = this.subscriptions.find(
       (subscription) => subscription.channel === channel && subscription.handler === listener
     )
@@ -47,237 +41,157 @@ class FakeProgressEvents<P> implements Pick<IpcRenderer, 'on' | 'removeListener'
     this.removals.push(recorded)
     return this
   }
+
+  deliver(channel: string, payload: ProgressPayload): void {
+    // SAFETY: preload handlers ignore the IpcRendererEvent and read only the payload.
+    const emptyEvent = {} as IpcRendererEvent
+    for (const subscription of this.subscriptions) {
+      if (subscription.channel === channel) subscription.handler(emptyEvent, payload)
+    }
+  }
 }
 
-describe('NaiVault preload API contract', () => {
-  it('exposes typed methods that call IPC and unwrap successful results', async () => {
-    const session: VaultSession = {
-      id: 'session-1',
-      vaultPath: '/tmp/demo.naivl',
-      lockMode: 'open',
-      openedAt: '2026-05-16T00:00:00.000Z'
+/** The real main-process handlers, reachable through a preload-style `invoke`. */
+function loopbackInvoke() {
+  const handlers = new Map<string, IpcHandleListener>()
+  registerNaiVaultIpcHandlers(
+    { handle: (channel, listener) => void handlers.set(channel, listener) },
+    new PlaceholderVaultBackend(),
+    {
+      dialog: new ScriptedDialogs(() => undefined).dialog,
+      clipboard: { writeImage: vi.fn() },
+      // SAFETY: copyFullImage fails at the placeholder backend before nativeImage is used.
+      nativeImage: { createFromBuffer: vi.fn() } as never,
+      shell: { openPath: vi.fn(async () => ''), trashItem: vi.fn(async () => undefined) }
     }
-    const invoke = vi.fn(async (): Promise<NaiVaultResult<VaultSession>> => {
-      return { ok: true, value: session }
-    })
-    const api = createNaiVaultPreloadApi(invoke)
+  )
+  const missing: string[] = []
+  // SAFETY: handlers only read `event.sender.send`/`once`/`isDestroyed`.
+  const event: IpcMainInvokeEvent = {
+    sender: { send: vi.fn(), once: vi.fn(), isDestroyed: () => false }
+  } as never
+  // SAFETY: the loopback forwards exactly what IpcRenderer.invoke would send.
+  const invoke = (async (channel: string, ...args: never[]) => {
+    const handler = handlers.get(channel)
+    if (!handler) {
+      missing.push(channel)
+      throw new Error(`No handler registered for '${channel}'`)
+    }
+    return handler(event, ...args)
+  }) as IpcRenderer['invoke']
+  return { invoke, missing, handled: (channel) => handlers.has(channel) }
+}
 
-    await expect(api.openVault({ vaultPath: session.vaultPath })).resolves.toEqual(session)
-    expect(invoke).toHaveBeenCalledWith('naivault:vault:open', { vaultPath: session.vaultPath })
+/** Called for real these would create folders on disk; only their registration is checked. */
+const sideEffectMethods = new Map<keyof NaiVaultApi, string>([
+  ['createBulkIngestFolder', naivaultIpcChannels.createBulkIngestFolder]
+])
+
+const subscriptionMethods = new Set<keyof NaiVaultApi>([
+  'onCompressionProgress',
+  'onMigrationProgress',
+  'onTagRebuildProgress',
+  'onVaultChanged',
+  'onSessionLost'
+])
+
+describe('preload ↔ main contract', () => {
+  it('every preload method reaches a registered main handler and unwraps its envelope', async () => {
+    const { invoke, missing, handled } = loopbackInvoke()
+    const api = createNaiVaultPreloadApi(invoke, new FakeEventSource())
+    // SAFETY: Object.keys of the API object yields exactly its NaiVaultApi method names.
+    const methods = Object.keys(api) as Array<keyof NaiVaultApi>
+    const requestMethods = methods.filter(
+      (method) => !subscriptionMethods.has(method) && !sideEffectMethods.has(method)
+    )
+    expect(requestMethods.length).toBeGreaterThan(30)
+    for (const channel of sideEffectMethods.values()) expect(handled(channel), channel).toBe(true)
+
+    for (const method of requestMethods) {
+      // SAFETY: each method is called with a minimal request; only the
+      // transport contract is under test, not the request semantics.
+      const call = api[method] as (request?: { sessionId: string }) => Promise<void>
+      const outcome = await call({ sessionId: 'no-such-session' }).then(
+        () => 'resolved',
+        (error: Error) => (error instanceof NaiVaultApiError ? 'vault-error' : error.message)
+      )
+      expect(['resolved', 'vault-error'], `${method} → ${outcome}`).toContain(outcome)
+    }
+    expect(missing).toEqual([])
   })
 
-  it('passes binary store operations through IPC without base64 conversion', async () => {
-    const image = new Uint8Array([1, 2, 3])
-    const invoke = vi.fn(async (): Promise<NaiVaultResult<{ imageId: string }>> => {
-      return { ok: true, value: { imageId: 'image-1' } }
-    })
-    const api = createNaiVaultPreloadApi(invoke)
+  it('turns main-side failures into NaiVaultApiError with the stable code and message', async () => {
+    const { invoke } = loopbackInvoke()
+    const api = createNaiVaultPreloadApi(invoke, new FakeEventSource())
 
-    await expect(
-      api.insertImage({
-        sessionId: 'session-1',
-        metadataCommentJson: '{}',
-        imageType: 'image/png',
-        image,
-        thumbnail: image
+    await expect(api.loadCaptions('stale-session')).rejects.toMatchObject({
+      name: 'NaiVaultApiError',
+      code: 'closed_session',
+      message: 'This vault session has ended. Reopen the vault and try again.'
+    })
+    await expect(api.openVault({ vaultPath: '/tmp/x.naivl' })).rejects.toBeInstanceOf(
+      NaiVaultApiError
+    )
+  })
+
+  it('passes binary payloads through unchanged (no base64 round trip)', async () => {
+    const image = new Uint8Array([0, 255, 1, 254])
+    const invoke = vi.fn(
+      async (): Promise<NaiVaultResult<{ imageId: string }>> => ({
+        ok: true,
+        value: { imageId: 'image-1' }
       })
-    ).resolves.toEqual({ imageId: 'image-1' })
-    expect(invoke).toHaveBeenCalledWith('naivault:image:insert', {
+    )
+    const api = createNaiVaultPreloadApi(invoke, new FakeEventSource())
+    await api.insertImage({
       sessionId: 'session-1',
       metadataCommentJson: '{}',
       imageType: 'image/png',
       image,
       thumbnail: image
     })
-  })
-
-  it('exposes import and bulk ingest IPC calls', async () => {
-    const invoke = vi.fn(async (): Promise<NaiVaultResult<unknown>> => {
-      return { ok: true, value: { filePath: null } }
-    })
-    const api = createNaiVaultPreloadApi(invoke)
-
-    await expect(api.selectImportFile()).resolves.toEqual({ filePath: null })
-    await api.selectCreateVaultPath()
-    await api.selectOpenVaultPath()
-    await api.createBulkIngestFolder()
-    await api.copyFullImage({ sessionId: 'session-1', imageId: 'image-1' })
-    await api.rebuildTags({ sessionId: 'session-1' })
-    await api.openBulkIngestFolder({ folderPath: '/tmp/naivault-bulk-demo' })
-    await api.scanBulkIngestFolder({ folderPath: '/tmp/naivault-bulk-demo' })
-    await api.cleanupBulkIngestFolder({ folderPath: '/tmp/naivault-bulk-demo' })
-
-    expect(invoke).toHaveBeenCalledWith('naivault:import:select-file')
-    expect(invoke).toHaveBeenCalledWith('naivault:vault:select-create-path')
-    expect(invoke).toHaveBeenCalledWith('naivault:vault:select-open-path')
-    expect(invoke).toHaveBeenCalledWith('naivault:bulk:create-folder')
-    expect(invoke).toHaveBeenCalledWith('naivault:image:copy-full', {
-      sessionId: 'session-1',
-      imageId: 'image-1'
-    })
-    expect(invoke).toHaveBeenCalledWith('naivault:tags:rebuild', { sessionId: 'session-1' })
-    expect(invoke).toHaveBeenCalledWith('naivault:bulk:open-folder', {
-      folderPath: '/tmp/naivault-bulk-demo'
-    })
-    expect(invoke).toHaveBeenCalledWith('naivault:bulk:scan-folder', {
-      folderPath: '/tmp/naivault-bulk-demo'
-    })
-    expect(invoke).toHaveBeenCalledWith('naivault:bulk:cleanup-folder', {
-      folderPath: '/tmp/naivault-bulk-demo'
-    })
-  })
-
-  it('subscribes to migration progress events and returns an unsubscribe handler', () => {
-    const invoke = vi.fn(async (): Promise<NaiVaultResult<unknown>> => ({ ok: true, value: null }))
-    const source = new FakeProgressEvents<MigrationProgressEvent>()
-    const api = createNaiVaultPreloadApi(invoke, source)
-    const listener = vi.fn()
-
-    const unsubscribe = api.onMigrationProgress(listener)
-
-    expect(source.subscriptions).toHaveLength(1)
-    const subscription = source.subscriptions[0]
-    expect(subscription?.channel).toBe('naivault:vault:migrate-schema:progress')
-    subscription?.deliver({
-      sessionId: 'session-1',
-      state: 'running',
-      workId: 'backfill_metadata',
-      label: 'Migrating image metadata',
-      progress: 25,
-      completedWorkIds: []
-    })
-    expect(listener).toHaveBeenCalledWith({
-      sessionId: 'session-1',
-      state: 'running',
-      workId: 'backfill_metadata',
-      label: 'Migrating image metadata',
-      progress: 25,
-      completedWorkIds: []
-    })
-
-    unsubscribe()
-    expect(source.removals).toEqual([subscription])
-  })
-
-  it('calls compression IPC and subscribes to compression progress', () => {
-    const invoke = vi.fn(
-      async (): Promise<NaiVaultResult<unknown>> => ({
-        ok: true,
-        value: {
-          algorithm: 'zstd-max',
-          originalVaultSize: 100,
-          currentVaultSize: 60,
-          originalPayloadBytes: 80,
-          storedPayloadBytes: 40,
-          processed: 2,
-          remaining: 0,
-          total: 2,
-          finalized: true
-        }
-      })
+    expect(invoke).toHaveBeenCalledWith(
+      naivaultIpcChannels.insertImage,
+      expect.objectContaining({ image, thumbnail: image })
     )
-    const source = new FakeProgressEvents<CompressionProgressEvent>()
-    const api = createNaiVaultPreloadApi(invoke, source)
-    const listener = vi.fn()
+  })
+})
 
-    void api.getVaultCompression({ sessionId: 'session-1' })
-    void api.compressVault({ sessionId: 'session-1', algorithm: 'zstd-max' })
-    const unsubscribe = api.onCompressionProgress(listener)
+describe('preload event subscriptions', () => {
+  it.each([
+    ['onCompressionProgress', naivaultIpcChannels.compressVaultProgress],
+    ['onMigrationProgress', naivaultIpcChannels.migrateVaultSchemaProgress],
+    ['onTagRebuildProgress', naivaultIpcChannels.rebuildTagsProgress]
+  ] as const)(
+    '%s listens where main sends and unsubscribes the same handler',
+    (method, channel) => {
+      const source = new FakeEventSource()
+      const api = createNaiVaultPreloadApi(vi.fn(), source)
+      const listener = vi.fn()
 
-    expect(invoke).toHaveBeenCalledWith('naivault:vault:compression:get', {
-      sessionId: 'session-1'
-    })
-    expect(invoke).toHaveBeenCalledWith('naivault:vault:compression:run', {
-      sessionId: 'session-1',
-      algorithm: 'zstd-max'
-    })
-    expect(source.subscriptions).toHaveLength(1)
-    const subscription = source.subscriptions[0]
-    expect(subscription?.channel).toBe('naivault:vault:compression:progress')
-    const progressEvent: CompressionProgressEvent = {
-      algorithm: 'zstd-max',
-      originalVaultSize: 100,
-      currentVaultSize: 60,
-      originalPayloadBytes: 80,
-      storedPayloadBytes: 40,
-      processed: 2,
-      remaining: 0,
-      total: 2,
-      finalized: false,
-      sessionId: 'session-1',
-      state: 'running',
-      phase: 'compressing',
-      progress: 50,
-      detail: 'Compressing the first image batch · 2s in this step'
+      const unsubscribe = api[method](listener)
+      source.deliver(channel, { sessionId: 'session-1' })
+      expect(listener).toHaveBeenCalledWith({ sessionId: 'session-1' })
+
+      unsubscribe()
+      expect(source.removals).toEqual(source.subscriptions)
     }
-    subscription?.deliver(progressEvent)
-    expect(listener).toHaveBeenCalledWith(progressEvent)
+  )
 
-    unsubscribe()
-    expect(source.removals).toEqual([subscription])
-  })
-
-  it('subscribes to tag rebuild progress events and returns an unsubscribe handler', () => {
-    const invoke = vi.fn(async (): Promise<NaiVaultResult<unknown>> => ({ ok: true, value: null }))
-    const source = new FakeProgressEvents<TagRebuildProgressEvent>()
-    const api = createNaiVaultPreloadApi(invoke, source)
-    const listener = vi.fn()
-
-    const unsubscribe = api.onTagRebuildProgress(listener)
-
-    expect(source.subscriptions).toHaveLength(1)
-    const subscription = source.subscriptions[0]
-    expect(subscription?.channel).toBe('naivault:tags:rebuild:progress')
-    subscription?.deliver({
-      sessionId: 'session-1',
-      phase: 'rebuilding',
-      current: 2,
-      total: 8
-    })
-    expect(listener).toHaveBeenCalledWith({
-      sessionId: 'session-1',
-      phase: 'rebuilding',
-      current: 2,
-      total: 8
-    })
-
-    unsubscribe()
-    expect(source.removals).toEqual([subscription])
-  })
-
-  it('registers change events before starting the pump and unregisters on cleanup', () => {
-    const source = new FakeProgressEvents<VaultChangedEvent>()
+  it('registers change events before starting the pump so the first push is not lost', () => {
+    const source = new FakeEventSource()
     const listener = vi.fn()
     const invoke = vi.fn(async (channel: string) => {
-      if (channel === 'naivault:vault:changed:watch') {
-        source.subscriptions[0]?.deliver({ sessionId: 'session-1' })
+      if (channel === naivaultIpcChannels.watchVaultChanges) {
+        source.deliver(naivaultIpcChannels.vaultChanged, { sessionId: 'session-1' })
       }
       return { ok: true, value: undefined }
     })
     const unsubscribe = createNaiVaultPreloadApi(invoke, source).onVaultChanged(listener)
     expect(listener).toHaveBeenCalledWith({ sessionId: 'session-1' })
+
     unsubscribe()
     expect(source.removals).toEqual(source.subscriptions)
-    expect(invoke).toHaveBeenLastCalledWith('naivault:vault:changed:unwatch')
-  })
-
-  it('throws NaiVaultApiError with normalized error details for failed results', async () => {
-    const invoke = vi.fn(async (): Promise<NaiVaultResult<never>> => {
-      return {
-        ok: false,
-        error: {
-          code: 'closed_session',
-          message: 'This vault session has ended. Reopen the vault and try again.'
-        }
-      }
-    })
-    const api = createNaiVaultPreloadApi(invoke)
-
-    await expect(api.loadCaptions('session-1')).rejects.toMatchObject({
-      name: 'NaiVaultApiError',
-      code: 'closed_session',
-      message: 'This vault session has ended. Reopen the vault and try again.'
-    })
-    await expect(api.loadCaptions('session-1')).rejects.toBeInstanceOf(NaiVaultApiError)
+    expect(invoke).toHaveBeenLastCalledWith(naivaultIpcChannels.unwatchVaultChanges)
   })
 })

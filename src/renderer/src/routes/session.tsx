@@ -1,5 +1,6 @@
 /* eslint-disable react-refresh/only-export-components */
 import { ReactNode, useEffect } from 'react'
+import { toast } from 'sonner'
 import { create } from 'zustand'
 import type {
   Category,
@@ -45,12 +46,14 @@ interface SessionActions {
   reloadCategories: () => Promise<void>
   restoreSession: (shouldApply?: () => boolean) => Promise<void>
   resetSessionStore: () => void
+  /** The main process reported the open vault died (engine crash); drop to the splash. */
+  handleSessionLost: (sessionId: string) => void
 }
 
 interface SessionStore extends SessionState, SessionActions {}
 
 export interface SessionContextValue
-  extends SessionState, Omit<SessionActions, 'resetSessionStore'> {}
+  extends SessionState, Omit<SessionActions, 'resetSessionStore' | 'handleSessionLost'> {}
 
 const initialSessionState = (): SessionState => ({
   status: 'checking',
@@ -199,6 +202,14 @@ const useSessionStore = create<SessionStore>((set, get) => {
     },
     resetSessionStore(): void {
       set(initialSessionState())
+    },
+    handleSessionLost(sessionId): void {
+      if (get().session?.id !== sessionId) return
+      clearSensitiveState()
+      set({ status: 'locked' })
+      toast.error('The vault engine stopped unexpectedly, so the vault was closed.', {
+        description: 'Reopen it to continue. Changes that finished saving are kept.'
+      })
     }
   }
 })
@@ -208,6 +219,12 @@ export function SessionProvider({ children }: { children: ReactNode }): React.JS
   const session = useSessionStore((state) => state.session)
   const restoreSession = useSessionStore((state) => state.restoreSession)
   const reloadCategories = useSessionStore((state) => state.reloadCategories)
+
+  useEffect(() => {
+    const subscribe = window.naivault?.onSessionLost
+    if (!(subscribe instanceof Function)) return undefined
+    return subscribe(({ sessionId }) => useSessionStore.getState().handleSessionLost(sessionId))
+  }, [])
 
   useEffect(() => {
     let cancelled = false

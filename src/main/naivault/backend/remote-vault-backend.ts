@@ -544,6 +544,8 @@ async function retryDelay(baseMs: number, attempt: number, headers?: Headers): P
 }
 
 export function normalizeRemoteEndpoint(host: string): string {
+  // IPC payloads are untrusted: a missing host must not become `http://undefined`.
+  if (!host?.trim()) throw createNaiVaultError('invalid_vault', 'Server address is required')
   const withScheme = /^[a-z][a-z\d+.-]*:\/\//i.test(host) ? host : `http://${host}`
   const url = new URL(withScheme)
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {

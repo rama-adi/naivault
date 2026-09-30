@@ -1,5 +1,5 @@
 import type { NaiVaultResult } from '../errors'
-import type { VaultChangedEvent } from './ipc'
+import type { SessionLostEvent, VaultChangedEvent } from './ipc'
 import type {
   AssignCategoryRequest,
   AssignCategoryResponse,
@@ -101,6 +101,7 @@ export interface NaiVaultApi {
   compressVault(request: CompressVaultRequest): Promise<CompressVaultResponse>
   onCompressionProgress(listener: (event: CompressionProgressEvent) => void): () => void
   onVaultChanged(listener: (event: VaultChangedEvent) => void): () => void
+  onSessionLost(listener: (event: SessionLostEvent) => void): () => void
   migrateVaultSchema(request: MigrateVaultSchemaRequest): Promise<MigrateVaultSchemaResponse>
   onMigrationProgress(listener: (event: MigrationProgressEvent) => void): () => void
   rebuildTags(request: RebuildTagsRequest): Promise<RebuildTagsResponse>
@@ -123,13 +124,13 @@ export interface NaiVaultApi {
   selectImportFile(): Promise<SelectImportFileResponse>
   previewImport(request: ImportPreviewRequest): Promise<ImportPreview>
   importImageFile(request: ImportImageFileRequest): Promise<ImportImageFileResponse>
-  createBulkIngestFolder(): Promise<BulkIngestFolder>
   selectImportFiles(): Promise<SelectImportFilesResponse>
   selectBulkIngestFolder(): Promise<BulkIngestFolder | null>
   previewBulkIngestFiles(request: BulkIngestPreviewFilesRequest): Promise<BulkIngestScanResponse>
   trashBulkIngestSources(
     request: BulkIngestTrashSourcesRequest
   ): Promise<BulkIngestTrashSourcesResponse>
+  createBulkIngestFolder(): Promise<BulkIngestFolder>
   openBulkIngestFolder(request: BulkIngestFolderRequest): Promise<void>
   scanBulkIngestFolder(request: BulkIngestScanRequest): Promise<BulkIngestScanResponse>
   cleanupBulkIngestFolder(request: BulkIngestFolderRequest): Promise<BulkIngestCleanupResponse>

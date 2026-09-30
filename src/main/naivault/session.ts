@@ -2,7 +2,7 @@ import { createNaiVaultError } from '../../shared/errors'
 import { orderByReachability, rankLanAddresses } from './lan-addresses'
 import type { WebContents } from 'electron'
 import { naivaultIpcChannels } from '../../shared/types'
-import type { VaultChangedEvent } from '../../shared/types'
+import type { SessionLostEvent, VaultChangedEvent } from '../../shared/types'
 import type {
   Caption,
   Category,
@@ -66,9 +66,33 @@ export class NaiVaultSessionService {
   /** Renderers that asked to hear about vault mutations. */
   private changeTargets = new Set<WebContents>()
   private changePump: { sessionId: string; stopped: boolean } | null = null
+  /**
+   * Tail of the session lifecycle queue. Create/open/close/connect all swap the
+   * one active vault on a single native worker, so overlapping calls (a double
+   * click, a recent-vault click racing the open dialog) must not interleave.
+   */
+  private lifecycleTail: Promise<void> = Promise.resolve()
 
   constructor(private readonly localBackend: VaultBackend) {
     this.backend = localBackend
+    localBackend.onSessionLost?.((reason) => this.handleLocalSessionLost(reason))
+  }
+
+  /**
+   * The local vault died without a lock (engine crash). Forget the session so
+   * getSession stops reporting it, and tell renderers to return to the splash
+   * instead of failing every later action with "session ended".
+   */
+  private handleLocalSessionLost(reason: string): void {
+    const session = this.activeSession
+    if (!session || this.backend !== this.localBackend) return
+    this.activeSession = null
+    if (this.changePump) this.changePump.stopped = true
+    const event: SessionLostEvent = { sessionId: session.id, reason }
+    for (const target of this.changeTargets) {
+      if (target.isDestroyed()) continue
+      target.send(naivaultIpcChannels.sessionLost, event)
+    }
   }
 
   /**
@@ -129,7 +153,20 @@ export class NaiVaultSessionService {
     })()
   }
 
-  async createVault(request: CreateVaultRequest): Promise<VaultSession> {
+  private runLifecycle<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.lifecycleTail.then(operation)
+    this.lifecycleTail = result.then(
+      () => undefined,
+      () => undefined
+    )
+    return result
+  }
+
+  createVault(request: CreateVaultRequest): Promise<VaultSession> {
+    return this.runLifecycle(() => this.performCreateVault(request))
+  }
+
+  private async performCreateVault(request: CreateVaultRequest): Promise<VaultSession> {
     await this.useLocalBackend()
     const session = await this.backend.createVault(request)
     this.activeSession = session
@@ -138,7 +175,11 @@ export class NaiVaultSessionService {
     return session
   }
 
-  async openVault(request: OpenVaultRequest): Promise<VaultSession> {
+  openVault(request: OpenVaultRequest): Promise<VaultSession> {
+    return this.runLifecycle(() => this.performOpenVault(request))
+  }
+
+  private async performOpenVault(request: OpenVaultRequest): Promise<VaultSession> {
     await this.useLocalBackend()
     const session = await this.backend.openVault(request)
     this.activeSession = session
@@ -147,8 +188,13 @@ export class NaiVaultSessionService {
     return session
   }
 
-  async closeVault(request: CloseVaultRequest = {}): Promise<CloseVaultResponse> {
-    const session = this.requireActiveSession(request.sessionId)
+  closeVault(request: CloseVaultRequest = {}): Promise<CloseVaultResponse> {
+    return this.runLifecycle(() => this.performCloseVault(request))
+  }
+
+  private async performCloseVault(request: CloseVaultRequest): Promise<CloseVaultResponse> {
+    // Closing is the one request that may omit its session: "close whatever is open".
+    const session = this.requireActiveSession(request.sessionId ?? this.activeSession?.id)
     await this.backend.closeVault(session)
     this.backend = this.localBackend
     this.activeSession = null
@@ -196,7 +242,13 @@ export class NaiVaultSessionService {
     return this.uiLocked ? null : this.activeSession
   }
 
-  async connectRemoteVault(request: ConnectRemoteVaultRequest): Promise<VaultSession> {
+  connectRemoteVault(request: ConnectRemoteVaultRequest): Promise<VaultSession> {
+    return this.runLifecycle(() => this.performConnectRemoteVault(request))
+  }
+
+  private async performConnectRemoteVault(
+    request: ConnectRemoteVaultRequest
+  ): Promise<VaultSession> {
     if (this.activeSession) await this.backend.closeVault(this.activeSession)
     const endpoint = normalizeRemoteEndpoint(request.host)
     const remote = new RemoteVaultBackend(endpoint)
@@ -358,9 +410,12 @@ export class NaiVaultSessionService {
     }
   }
 
-  private requireActiveSession(sessionId?: string): VaultSession {
-    if (!this.activeSession) throw createNaiVaultError('closed_session')
-    if (sessionId && sessionId !== this.activeSession.id)
+  /**
+   * Session-scoped requests must name the active session exactly. A missing or
+   * stale id is rejected rather than applied to whatever vault is open now.
+   */
+  private requireActiveSession(sessionId: string | undefined): VaultSession {
+    if (!this.activeSession || sessionId !== this.activeSession.id)
       throw createNaiVaultError('closed_session')
     return this.activeSession
   }

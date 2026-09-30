@@ -3,7 +3,12 @@ import { stat } from 'node:fs/promises'
 import { basename } from 'node:path'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { runMaintenanceWorker } from './maintenance-worker'
-import { createNaiVaultError, type NaiVaultErrorCode } from '../../../shared/errors'
+import {
+  createNaiVaultError,
+  isNaiVaultError,
+  type NaiVaultError,
+  type NaiVaultErrorCode
+} from '../../../shared/errors'
 import { stripNovelAiMetadataFromPng } from '../import-support'
 import { nativeModuleCandidates } from '../native-module'
 import type {
@@ -282,7 +287,24 @@ function compressionWorkerSource(): string {
   `)
 }
 
+/** Builds the store worker RPC client; receives the callback to run when the worker dies. */
+export type NativeStoreWorkerFactory = (
+  onFailure: (error: Error) => void
+) => NativeStoreWorkerClient
+
+export interface NativeVaultBackendOptions {
+  /**
+   * Dependency injection seam for the store worker. Production uses the real
+   * client; the e2e harness supplies one that can inject faults and crashes.
+   */
+  createWorkerClient?: NativeStoreWorkerFactory
+}
+
+const createLiveWorkerClient: NativeStoreWorkerFactory = (onFailure) =>
+  new NativeStoreWorkerClient(onFailure)
+
 export class NativeVaultBackend implements VaultBackend {
+  private readonly createWorkerClient: NativeStoreWorkerFactory
   private nativeOpen = false
   private nativeWorker: NativeStoreWorkerClient | null = null
   private vaultPath: string | null = null
@@ -294,6 +316,17 @@ export class NativeVaultBackend implements VaultBackend {
   private serverAccess: Pick<VaultServerInfo, 'defaultAccess' | 'itemRules'> = {
     defaultAccess: 'read',
     itemRules: []
+  }
+
+  private readonly sessionLostListeners = new Set<(reason: string) => void>()
+
+  constructor(options: NativeVaultBackendOptions = {}) {
+    this.createWorkerClient = options.createWorkerClient ?? createLiveWorkerClient
+  }
+
+  onSessionLost(listener: (reason: string) => void): () => void {
+    this.sessionLostListeners.add(listener)
+    return () => this.sessionLostListeners.delete(listener)
   }
 
   async createVault(request: CreateVaultRequest): Promise<VaultSession> {
@@ -326,8 +359,9 @@ export class NativeVaultBackend implements VaultBackend {
       return session
     } catch (error) {
       // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix.
-      throw mapNativeError(error as NativeStoreError)
+      // code travels on `code` or as a `<code>:` message prefix; local guards
+      // throw NaiVault envelopes.
+      throw mapNativeError(error as NativeStoreError | NaiVaultError)
     }
   }
 
@@ -355,8 +389,9 @@ export class NativeVaultBackend implements VaultBackend {
       return session
     } catch (error) {
       // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix.
-      throw mapNativeError(error as NativeStoreError)
+      // code travels on `code` or as a `<code>:` message prefix; local guards
+      // throw NaiVault envelopes.
+      throw mapNativeError(error as NativeStoreError | NaiVaultError)
     }
   }
 
@@ -382,8 +417,9 @@ export class NativeVaultBackend implements VaultBackend {
       }
     } catch (error) {
       // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix.
-      throw mapNativeError(error as NativeStoreError)
+      // code travels on `code` or as a `<code>:` message prefix; local guards
+      // throw NaiVault envelopes.
+      throw mapNativeError(error as NativeStoreError | NaiVaultError)
     }
   }
 
@@ -543,8 +579,9 @@ export class NativeVaultBackend implements VaultBackend {
         }
       }
       // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix.
-      throw mapNativeError(error as NativeStoreError)
+      // code travels on `code` or as a `<code>:` message prefix; local guards
+      // throw NaiVault envelopes.
+      throw mapNativeError(error as NativeStoreError | NaiVaultError)
     }
   }
 
@@ -675,8 +712,9 @@ export class NativeVaultBackend implements VaultBackend {
         }
       }
       // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix.
-      throw mapNativeError(error as NativeStoreError)
+      // code travels on `code` or as a `<code>:` message prefix; local guards
+      // throw NaiVault envelopes.
+      throw mapNativeError(error as NativeStoreError | NaiVaultError)
     }
   }
 
@@ -744,8 +782,9 @@ export class NativeVaultBackend implements VaultBackend {
         }
       }
       // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix.
-      throw mapNativeError(error as NativeStoreError)
+      // code travels on `code` or as a `<code>:` message prefix; local guards
+      // throw NaiVault envelopes.
+      throw mapNativeError(error as NativeStoreError | NaiVaultError)
     }
   }
 
@@ -756,8 +795,9 @@ export class NativeVaultBackend implements VaultBackend {
       return this.localReader().loadThumbnailPage(request)
     } catch (error) {
       // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix.
-      throw mapNativeError(error as NativeStoreError)
+      // code travels on `code` or as a `<code>:` message prefix; local guards
+      // throw NaiVault envelopes.
+      throw mapNativeError(error as NativeStoreError | NaiVaultError)
     }
   }
 
@@ -776,8 +816,9 @@ export class NativeVaultBackend implements VaultBackend {
       return this.localReader().loadCaptions()
     } catch (error) {
       // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix.
-      throw mapNativeError(error as NativeStoreError)
+      // code travels on `code` or as a `<code>:` message prefix; local guards
+      // throw NaiVault envelopes.
+      throw mapNativeError(error as NativeStoreError | NaiVaultError)
     }
   }
 
@@ -788,8 +829,9 @@ export class NativeVaultBackend implements VaultBackend {
       return this.localReader().loadTagSummaries()
     } catch (error) {
       // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix.
-      throw mapNativeError(error as NativeStoreError)
+      // code travels on `code` or as a `<code>:` message prefix; local guards
+      // throw NaiVault envelopes.
+      throw mapNativeError(error as NativeStoreError | NaiVaultError)
     }
   }
 
@@ -800,8 +842,9 @@ export class NativeVaultBackend implements VaultBackend {
       return this.localReader().loadCategories()
     } catch (error) {
       // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix.
-      throw mapNativeError(error as NativeStoreError)
+      // code travels on `code` or as a `<code>:` message prefix; local guards
+      // throw NaiVault envelopes.
+      throw mapNativeError(error as NativeStoreError | NaiVaultError)
     }
   }
 
@@ -812,8 +855,9 @@ export class NativeVaultBackend implements VaultBackend {
       return this.localReader().loadFullImage(request)
     } catch (error) {
       // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix.
-      throw mapNativeError(error as NativeStoreError)
+      // code travels on `code` or as a `<code>:` message prefix; local guards
+      // throw NaiVault envelopes.
+      throw mapNativeError(error as NativeStoreError | NaiVaultError)
     }
   }
 
@@ -824,8 +868,9 @@ export class NativeVaultBackend implements VaultBackend {
       return this.localReader().loadImageMetadata(request)
     } catch (error) {
       // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix.
-      throw mapNativeError(error as NativeStoreError)
+      // code travels on `code` or as a `<code>:` message prefix; local guards
+      // throw NaiVault envelopes.
+      throw mapNativeError(error as NativeStoreError | NaiVaultError)
     }
   }
 
@@ -853,8 +898,9 @@ export class NativeVaultBackend implements VaultBackend {
       return { imageId }
     } catch (error) {
       // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix.
-      throw mapNativeError(error as NativeStoreError)
+      // code travels on `code` or as a `<code>:` message prefix; local guards
+      // throw NaiVault envelopes.
+      throw mapNativeError(error as NativeStoreError | NaiVaultError)
     }
   }
 
@@ -866,8 +912,9 @@ export class NativeVaultBackend implements VaultBackend {
       return { deleted }
     } catch (error) {
       // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix.
-      throw mapNativeError(error as NativeStoreError)
+      // code travels on `code` or as a `<code>:` message prefix; local guards
+      // throw NaiVault envelopes.
+      throw mapNativeError(error as NativeStoreError | NaiVaultError)
     }
   }
 
@@ -878,8 +925,9 @@ export class NativeVaultBackend implements VaultBackend {
       return { categoryId: await this.worker().call('addCategory', request.title) }
     } catch (error) {
       // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix.
-      throw mapNativeError(error as NativeStoreError)
+      // code travels on `code` or as a `<code>:` message prefix; local guards
+      // throw NaiVault envelopes.
+      throw mapNativeError(error as NativeStoreError | NaiVaultError)
     }
   }
 
@@ -891,8 +939,9 @@ export class NativeVaultBackend implements VaultBackend {
       return { deleted }
     } catch (error) {
       // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix.
-      throw mapNativeError(error as NativeStoreError)
+      // code travels on `code` or as a `<code>:` message prefix; local guards
+      // throw NaiVault envelopes.
+      throw mapNativeError(error as NativeStoreError | NaiVaultError)
     }
   }
 
@@ -904,8 +953,9 @@ export class NativeVaultBackend implements VaultBackend {
       return { assigned: true }
     } catch (error) {
       // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix.
-      throw mapNativeError(error as NativeStoreError)
+      // code travels on `code` or as a `<code>:` message prefix; local guards
+      // throw NaiVault envelopes.
+      throw mapNativeError(error as NativeStoreError | NaiVaultError)
     }
   }
 
@@ -974,12 +1024,15 @@ export class NativeVaultBackend implements VaultBackend {
   }
 
   private worker(): NativeStoreWorkerClient {
-    this.nativeWorker ??= new NativeStoreWorkerClient(() => {
+    this.nativeWorker ??= this.createWorkerClient((error) => {
       // A worker crash invalidates its SQLite handle. Clear the main-side view of
       // the session so a later open creates a fresh worker instead of issuing RPCs
       // against an empty replacement worker.
+      const hadOpenVault = this.nativeOpen
       this.nativeOpen = false
       this.nativeWorker = null
+      if (!hadOpenVault) return
+      for (const listener of this.sessionLostListeners) listener(error.message)
     })
     return this.nativeWorker
   }
@@ -1085,7 +1138,12 @@ interface NativeStoreError extends Error {
   code?: string
 }
 
-function mapNativeError(error: NativeStoreError): ReturnType<typeof createNaiVaultError> {
+function mapNativeError(error: NativeStoreError | NaiVaultError): NaiVaultError {
+  // Guards such as requireNativeOpen throw ready-made NaiVault envelopes inside
+  // the same try blocks as worker RPCs; keep their code instead of collapsing it
+  // into native_failure. Error instances (worker/addon failures) are re-mapped
+  // below so their raw native message never replaces the user-facing one.
+  if (!(error instanceof Error) && isNaiVaultError(error)) return error
   if (isNativeCode(error, 'closed_session')) return createNaiVaultError('closed_session', error)
   if (isNativeCode(error, 'missing_password')) return createNaiVaultError('missing_password', error)
   if (isNativeCode(error, 'unexpected_password')) {

@@ -39,8 +39,16 @@ export interface NativeStoreWorkerOperations {
   scanLanVaults: [number | undefined, NativeVaultScanResult[]]
 }
 
-type OperationResult<Operation extends keyof NativeStoreWorkerOperations> =
+export type NativeStoreWorkerOperation = keyof NativeStoreWorkerOperations
+
+export type NativeStoreWorkerArgs<Operation extends NativeStoreWorkerOperation> =
+  NativeStoreWorkerOperations[Operation] extends [...infer Args, unknown] ? Args : never
+
+export type NativeStoreWorkerResult<Operation extends NativeStoreWorkerOperation> =
   NativeStoreWorkerOperations[Operation] extends [...unknown[], infer Result] ? Result : never
+
+type OperationResult<Operation extends NativeStoreWorkerOperation> =
+  NativeStoreWorkerResult<Operation>
 
 type NativeStoreWorkerReply = OperationResult<keyof NativeStoreWorkerOperations>
 
@@ -99,9 +107,9 @@ export class NativeStoreWorkerClient {
     return this.worker ?? this.startWorker()
   }
 
-  call<Operation extends keyof NativeStoreWorkerOperations>(
+  call<Operation extends NativeStoreWorkerOperation>(
     operation: Operation,
-    ...args: NativeStoreWorkerOperations[Operation] extends [...infer Args, unknown] ? Args : never
+    ...args: NativeStoreWorkerArgs<Operation>
   ): Promise<OperationResult<Operation>> {
     const id = this.nextId++
     const reply = new Promise<NativeStoreWorkerReply>((resolve, reject) => {
@@ -112,6 +120,15 @@ export class NativeStoreWorkerClient {
     // the result type declared for that operation in NativeStoreWorkerOperations;
     // the wider reply union only exists because all operations share one channel.
     return reply as Promise<OperationResult<Operation>>
+  }
+
+  /**
+   * Stops the worker thread immediately. In-flight calls reject and the owner's
+   * failure callback runs exactly as for a crash, so callers observe the same
+   * recovery path; the next call starts a fresh worker.
+   */
+  async terminate(): Promise<void> {
+    await this.worker?.terminate()
   }
 
   private handleResponse(response: Response): void {

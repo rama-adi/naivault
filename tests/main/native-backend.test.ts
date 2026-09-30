@@ -349,7 +349,7 @@ describe('NativeVaultBackend temp vault slice', () => {
     await expect(close).resolves.toBeUndefined()
     await expect(
       backend.loadThumbnailPage({ sessionId: session.id, limit: 1 })
-    ).rejects.toMatchObject({ code: 'native_failure' })
+    ).rejects.toMatchObject({ code: 'closed_session' })
   })
 
   it('filters tag details and sorts across the full native result set before pagination', async () => {

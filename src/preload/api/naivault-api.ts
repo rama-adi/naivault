@@ -118,6 +118,9 @@ export function createNaiVaultPreloadApi(
         void invoke(naivaultIpcChannels.unwatchVaultChanges)
       }
     },
+    // Delivered to renderers subscribed through onVaultChanged, which the gallery
+    // cache does for the app's lifetime.
+    onSessionLost: (listener) => subscribe(naivaultIpcChannels.sessionLost, listener),
     migrateVaultSchema: (request: MigrateVaultSchemaRequest) =>
       call<MigrateVaultSchemaResponse>(naivaultIpcChannels.migrateVaultSchema, request),
     onMigrationProgress: (listener) =>

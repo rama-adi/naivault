@@ -83,6 +83,8 @@ export interface VaultBackend {
    * remote sessions); callers must tolerate its absence.
    */
   waitForChanges?(since?: number, timeoutMs?: number): Promise<{ changed: boolean; cursor: number }>
+  /** Notifies when an open vault dies underneath the session (native worker crash). */
+  onSessionLost?(listener: (reason: string) => void): () => void
 }
 
 export interface NativeMigrationBatch {

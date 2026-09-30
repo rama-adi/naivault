@@ -2,7 +2,7 @@ import { app, shell, BrowserWindow, ipcMain, nativeTheme, protocol } from 'elect
 import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
-import { NativeVaultBackend } from './naivault/backend'
+import { createMainDependencies } from './composition'
 import { registerNaiVaultIpcHandlers } from './naivault/ipc'
 import {
   FULL_IMAGE_PROTOCOL,
@@ -77,7 +77,7 @@ function createWindow(): void {
 // hook below uses it to release vault ports deterministically.
 let sessionService: ReturnType<typeof registerNaiVaultIpcHandlers> | undefined
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   // Set app user model id for windows
   electronApp.setAppUserModelId('com.electron')
 
@@ -94,7 +94,15 @@ app.whenReady().then(() => {
     const window = BrowserWindow.fromWebContents(event.sender)
     return window?.isFullScreen() ?? false
   })
-  const service = registerNaiVaultIpcHandlers(ipcMain, new NativeVaultBackend())
+  const dependencies = await createMainDependencies({
+    isPackaged: app.isPackaged,
+    env: process.env
+  })
+  const service = registerNaiVaultIpcHandlers(
+    ipcMain,
+    dependencies.backend,
+    dependencies.nativeApis
+  )
   sessionService = service
   registerFullImageProtocol(service)
 

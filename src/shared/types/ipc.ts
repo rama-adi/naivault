@@ -47,10 +47,17 @@ export const naivaultIpcChannels = {
   dropFilesToBulkIngestFolder: 'naivault:bulk:drop-files',
   watchVaultChanges: 'naivault:vault:changed:watch',
   unwatchVaultChanges: 'naivault:vault:changed:unwatch',
-  vaultChanged: 'naivault:vault:changed'
+  vaultChanged: 'naivault:vault:changed',
+  sessionLost: 'naivault:session:lost'
 } as const
 
 /** Pushed to subscribed renderers whenever the active vault mutates. */
 export interface VaultChangedEvent {
   sessionId: string
+}
+
+/** The active vault became unusable without the user locking it (e.g. the engine crashed). */
+export interface SessionLostEvent {
+  sessionId: string
+  reason: string
 }

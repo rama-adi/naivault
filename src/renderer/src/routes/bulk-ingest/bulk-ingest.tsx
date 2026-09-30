@@ -251,13 +251,15 @@ export function BulkIngestPage(): React.JSX.Element {
             sessionId: session.id,
             filePath: row.filePath
           })
-          for (const category of categoriesToAssign) {
-            await window.naivault.assignCategory({
-              sessionId: session.id,
-              imageId: response.imageId,
-              categoryId: category.id
-            })
-          }
+          await Promise.all(
+            categoriesToAssign.map((category) =>
+              window.naivault.assignCategory({
+                sessionId: session.id,
+                imageId: response.imageId,
+                categoryId: category.id
+              })
+            )
+          )
           importedPaths.push(row.filePath)
         } catch (importError) {
           // One unreadable file must not strand the rest of the batch.

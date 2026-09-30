@@ -447,7 +447,7 @@ const BulkRow = memo(function BulkRow({
   disabled,
   onToggleRow,
   onRemoveRow,
-  style
+  offset
 }: {
   row: BulkIngestScanRow
   excluded: boolean
@@ -456,14 +456,15 @@ const BulkRow = memo(function BulkRow({
   disabled: boolean
   onToggleRow: (row: BulkIngestScanRow, excluded: boolean) => void
   onRemoveRow: (row: BulkIngestScanRow) => void
-  style: React.CSSProperties
+  /** Virtual row position; a number keeps memo effective where a style object would not. */
+  offset: number
 }): React.JSX.Element {
   const importable = row.canImport && !excluded
   const detail = error ?? row.metadata?.prompt ?? row.error ?? 'No prompt preview'
   return (
     <div
       role="row"
-      style={style}
+      style={{ height: ROW_HEIGHT, transform: `translateY(${offset}px)` }}
       data-state={importable ? 'selected' : undefined}
       className={cn(
         'absolute left-0 top-0 flex w-full items-center gap-3 border-b px-3 transition-colors duration-150 last:border-b-0 hover:bg-muted/50',
@@ -562,7 +563,7 @@ export function BulkRowList({
               disabled={disabled}
               onToggleRow={onToggleRow}
               onRemoveRow={onRemoveRow}
-              style={{ height: ROW_HEIGHT, transform: `translateY(${virtualRow.start}px)` }}
+              offset={virtualRow.start}
             />
           )
         })}

@@ -175,32 +175,52 @@ impl VaultStore {
     }
 
     fn delete_image_rows(&self, image_id: &str) -> Result<bool, StoreError> {
+        const CAPTION_TABLES: [(&str, &str); 2] = [
+            ("v2_captions", "v2_image_captions"),
+            ("captions", "image_captions"),
+        ];
         self.ensure_tag_rebuild_not_active()?;
+        let tx = self.conn.unchecked_transaction()?;
+        // Only this image's captions can become orphans. Collect them before
+        // unlinking instead of sweeping every caption against every link.
+        let mut linked_captions = Vec::with_capacity(CAPTION_TABLES.len());
+        for (_, image_captions_table) in CAPTION_TABLES {
+            let mut stmt = self.conn.prepare_cached(&format!(
+                "SELECT DISTINCT caption_id FROM {image_captions_table} WHERE image_id = ?1"
+            ))?;
+            let ids = stmt
+                .query_map(params![image_id], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            linked_captions.push(ids);
+        }
         // Imported v1 vaults may predate foreign-key cascades. Remove their
         // links explicitly before deleting the image.
         for table in ["category_images", "v2_image_captions", "image_captions"] {
-            self.conn.execute(
-                &format!("DELETE FROM {table} WHERE image_id = ?1"),
-                params![image_id],
-            )?;
+            self.conn
+                .prepare_cached(&format!("DELETE FROM {table} WHERE image_id = ?1"))?
+                .execute(params![image_id])?;
         }
         let deleted_images = self
             .conn
             .execute("DELETE FROM images WHERE id = ?1", params![image_id])?;
         if deleted_images == 0 {
+            tx.commit()?;
             return Ok(false);
         }
 
-        self.conn.execute(
-            "DELETE FROM v2_captions
-             WHERE id NOT IN (SELECT DISTINCT caption_id FROM v2_image_captions)",
-            [],
-        )?;
-        self.conn.execute(
-            "DELETE FROM captions
-             WHERE id NOT IN (SELECT DISTINCT caption_id FROM image_captions)",
-            [],
-        )?;
+        for ((captions_table, image_captions_table), caption_ids) in
+            CAPTION_TABLES.into_iter().zip(linked_captions)
+        {
+            let mut stmt = self.conn.prepare_cached(&format!(
+                "DELETE FROM {captions_table}
+                 WHERE id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM {image_captions_table} WHERE caption_id = ?1)"
+            ))?;
+            for caption_id in caption_ids {
+                stmt.execute(params![caption_id])?;
+            }
+        }
+        tx.commit()?;
         Ok(true)
     }
 }

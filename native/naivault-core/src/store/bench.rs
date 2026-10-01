@@ -6,7 +6,9 @@
 //!
 //! Builds a file-backed 2000-image vault with NovelAI-shaped metadata, then
 //! prints cold (first call) and median timings of the server's hot methods.
-//! `STORE_BENCH_IMAGES` and `STORE_BENCH_RUNS` override the defaults.
+//! `STORE_BENCH_IMAGES` and `STORE_BENCH_RUNS` override the defaults, and
+//! `STORE_BENCH_PRAGMAS` runs extra SQL on each connection (e.g.
+//! `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;`).
 
 use super::*;
 use rand::rngs::StdRng;
@@ -122,9 +124,19 @@ fn time_op(name: &str, runs: usize, mut op: impl FnMut()) -> Timing {
     }
 }
 
-fn open_store(path: &std::path::Path, lock_mode: LockMode) -> VaultStore {
+/// Opens the file the way the app does (`configure_connection`), plus any
+/// extra `STORE_BENCH_PRAGMAS` for experiments such as WAL.
+fn open_connection(path: &std::path::Path) -> Connection {
     let conn = Connection::open(path).expect("open vault file");
     crate::connection::configure_connection(&conn).expect("configure connection");
+    if let Ok(pragmas) = std::env::var("STORE_BENCH_PRAGMAS") {
+        conn.execute_batch(&pragmas).expect("bench pragmas");
+    }
+    conn
+}
+
+fn open_store(path: &std::path::Path, lock_mode: LockMode) -> VaultStore {
+    let conn = open_connection(path);
     match lock_mode {
         LockMode::Open => VaultStore::create(conn, lock_mode, None).expect("create open vault"),
         // Cheap KDF: unlock cost is paid once per session and is not under test.
@@ -222,10 +234,8 @@ fn run_bench(lock_mode: LockMode) {
     // Reopen so the first timed call of each method starts cold, like a
     // freshly unlocked session.
     drop(store);
-    let conn = Connection::open(&path).expect("reopen vault file");
-    crate::connection::configure_connection(&conn).expect("configure connection");
     let store = VaultStore::unlock(
-        conn,
+        open_connection(&path),
         (lock_mode == LockMode::MasterPassword).then_some("bench password"),
     )
     .expect("unlock vault");

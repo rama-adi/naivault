@@ -1726,3 +1726,42 @@ fn link_index_reads_match_sql_through_mutations() {
     while !store.rebuild_tags_batch(7).expect("rebuild").finalized {}
     assert_reads_match_sql(&store);
 }
+
+#[test]
+fn deleting_image_removes_only_its_orphaned_captions() {
+    let store =
+        VaultStore::create(Connection::open_in_memory().unwrap(), LockMode::Open, None).unwrap();
+    for (id, prompt) in [("keep", "shared, kept"), ("drop", "shared, unique")] {
+        store
+            .insert_image(ImageInput {
+                id: Some(id),
+                metadata_comment_json: &metadata_with_prompt(prompt),
+                image_type: "png",
+                image_bytes: b"image",
+                thumbnail_bytes: b"thumb",
+                created_at: None,
+            })
+            .unwrap();
+    }
+    let caption_exists = |text: &str| -> bool {
+        store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM v2_captions WHERE lookup_hash = ?1",
+                params![store.caption_lookup_hash(text, "generic")],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+            > 0
+    };
+    assert!(caption_exists("unique"));
+
+    assert!(store.delete_image("drop").unwrap());
+    assert!(!caption_exists("unique"));
+    assert!(caption_exists("shared"));
+    assert!(caption_exists("kept"));
+    let tags = store.load_tag_summaries().unwrap();
+    let texts = tags.iter().map(|tag| tag.text.as_str()).collect::<Vec<_>>();
+    assert_eq!(texts.len(), 2);
+    assert!(texts.contains(&"shared") && texts.contains(&"kept"));
+}

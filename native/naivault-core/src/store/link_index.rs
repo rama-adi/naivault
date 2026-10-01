@@ -211,11 +211,15 @@ impl LinkIndex {
         Ok(slot)
     }
 
-    /// Re-reads one image's links after this connection changed them.
-    pub(super) fn refresh_image(&mut self, store: &VaultStore, image_id: &str) -> Result<(), StoreError> {
+    /// Re-reads one image's caption and category links after this
+    /// connection changed them.
+    pub(super) fn refresh_image(
+        &mut self,
+        store: &VaultStore,
+        image_id: &str,
+    ) -> Result<(), StoreError> {
         let (captions_table, image_captions_table) = store.caption_read_tables()?;
-        let mut links = ImageLinks::default();
-
+        let mut captions = Vec::new();
         let mut stmt = store.conn.prepare_cached(&format!(
             "SELECT c.rowid, c.id, c.text, c.type, c.created_at
              FROM {image_captions_table} ic
@@ -224,11 +228,21 @@ impl LinkIndex {
         ))?;
         let mut rows = stmt.query(params![image_id])?;
         while let Some(row) = rows.next()? {
-            links.captions.push(self.push_caption(store, row)?);
+            captions.push(self.push_caption(store, row)?);
         }
         drop(rows);
         drop(stmt);
+        self.images.entry(image_id.to_owned()).or_default().captions = captions;
+        self.refresh_image_categories(store, image_id)
+    }
 
+    /// Re-reads one image's category links after this connection changed them.
+    pub(super) fn refresh_image_categories(
+        &mut self,
+        store: &VaultStore,
+        image_id: &str,
+    ) -> Result<(), StoreError> {
+        let mut categories = Vec::new();
         let mut stmt = store.conn.prepare_cached(
             "SELECT cat.rowid, cat.id, cat.title, cat.created_at
              FROM category_images ci
@@ -237,16 +251,17 @@ impl LinkIndex {
         )?;
         let mut rows = stmt.query(params![image_id])?;
         while let Some(row) = rows.next()? {
-            links.categories.push(self.push_category(store, row)?);
+            categories.push(self.push_category(store, row)?);
         }
         drop(rows);
         drop(stmt);
 
+        let links = self.images.entry(image_id.to_owned()).or_default();
+        links.categories = categories;
         if links.captions.is_empty() && links.categories.is_empty() {
             self.images.remove(image_id);
         } else {
             links.sort(&self.captions, &self.categories);
-            self.images.insert(image_id.to_owned(), links);
         }
         Ok(())
     }

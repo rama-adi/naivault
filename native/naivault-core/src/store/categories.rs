@@ -15,7 +15,7 @@ impl VaultStore {
                 )?;
                 Ok(())
             },
-            |index, store, _| index.refresh_image(store, image_id),
+            |index, store, _| index.refresh_image_categories(store, image_id),
         )
     }
 

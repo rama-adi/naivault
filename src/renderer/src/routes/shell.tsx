@@ -203,7 +203,7 @@ function IconRail(): React.JSX.Element {
       <RailLink to="/novelai" label="NovelAI" icon={WandSparklesIcon} />
       <div className="mt-auto flex flex-col items-center gap-1">
         {session?.needsMigration && (
-          <RailLink to="/migration" label="Upgrade metadata" icon={ArrowUpCircleIcon} />
+          <RailLink to="/migration" label="Upgrade vault" icon={ArrowUpCircleIcon} />
         )}
         <RailLink to="/settings" label="Vault Settings" icon={SettingsIcon} />
         <LockConfirmDialog

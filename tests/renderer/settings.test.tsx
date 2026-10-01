@@ -177,8 +177,9 @@ describe('schema migration', () => {
     await user.click(
       within(await screen.findByRole('dialog')).getByRole('button', { name: 'Unlock Vault' })
     )
-    await user.click(await screen.findByRole('link', { name: 'Upgrade metadata' }))
-    await user.click(await screen.findByRole('button', { name: 'Migrate to v2' }))
+    await user.click(await screen.findByRole('link', { name: 'Upgrade vault' }))
+    expect(screen.getByRole('checkbox', { name: 'Keep v1 compatibility' })).not.toBeChecked()
+    await user.click(await screen.findByRole('button', { name: 'Upgrade vault' }))
     const dialog = await screen.findByRole('alertdialog', { name: 'Start vault migration?' })
     expect(api.migrateVaultSchema).not.toHaveBeenCalled()
     await user.click(within(dialog).getByRole('button', { name: 'Start migration' }))
@@ -189,7 +190,7 @@ describe('schema migration', () => {
       sessionId: activeSession.id,
       state: 'running',
       workId: 'backfill_metadata',
-      label: 'Migrating image metadata',
+      label: 'Upgrading vault storage',
       detail: '128 of 256 images migrated',
       progress: 50,
       completedWorkIds: ['prepare', 'open_worker']
@@ -200,6 +201,38 @@ describe('schema migration', () => {
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Migration complete' })).toBeDisabled()
     )
-    expect(screen.queryByRole('link', { name: 'Upgrade metadata' })).toBeNull()
+    expect(screen.queryByRole('link', { name: 'Upgrade vault' })).toBeNull()
+  })
+
+  it('offers no v1 compatibility option for a schema 2 vault without v1 data', async () => {
+    const vault = createFakeVault({ session: null, images: dummyImages(1) })
+    vault.api.openVault.mockResolvedValueOnce({
+      ...activeSession,
+      schemaVersion: 2,
+      backcompatTarget: null,
+      needsMigration: true
+    })
+    const migration = vault.faults.hold('migrateVaultSchema')
+    const { user } = renderApp('/', { vault })
+
+    await user.click(await screen.findByRole('button', { name: /Open Existing Vault/ }))
+    await user.click(
+      within(await screen.findByRole('dialog')).getByRole('button', { name: 'Unlock Vault' })
+    )
+    await user.click(await screen.findByRole('link', { name: 'Upgrade vault' }))
+    await user.click(await screen.findByRole('button', { name: 'Upgrade vault' }))
+    expect(screen.queryByRole('checkbox', { name: 'Keep v1 compatibility' })).toBeNull()
+    await user.click(
+      within(await screen.findByRole('alertdialog')).getByRole('button', {
+        name: 'Start migration'
+      })
+    )
+
+    const call = await migration.next()
+    expect(call.args[0]).toEqual({ sessionId: activeSession.id, backcompatTarget: null })
+    call.release()
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Migration complete' })).toBeDisabled()
+    )
   })
 })

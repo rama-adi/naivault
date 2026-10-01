@@ -667,7 +667,7 @@ export class NativeVaultBackend implements VaultBackend {
           latestMigrationProgress = progress
           emit(
             'backfill_metadata',
-            'Migrating image metadata',
+            'Upgrading vault storage',
             progress,
             `${message.processed.toLocaleString()} of ${message.total.toLocaleString()} images migrated`,
             message.finalized ? 'completed' : 'running'
@@ -675,12 +675,10 @@ export class NativeVaultBackend implements VaultBackend {
           if (message.finalized) {
             emit(
               'compatibility',
-              backcompatTarget === null
-                ? 'Discarded legacy v1 metadata'
-                : 'Preserved v1 compatibility data',
+              backcompatTarget === null ? 'Compacted the vault' : 'Kept v1 compatibility data',
               100,
               backcompatTarget === null
-                ? 'Legacy v1 caption data was cleared and the vault was compacted.'
+                ? 'No legacy v1 caption data is kept, and the vault was compacted.'
                 : 'Legacy v1 caption data is still maintained for older builds.',
               'completed'
             )

@@ -464,10 +464,11 @@ impl VaultStore {
 
     pub fn load_captions(&self) -> Result<Vec<CaptionRecord>, StoreError> {
         self.with_link_index(|index| {
+            // ~one record per link (120k for 2000 images): copy them in parallel.
             Ok(index
                 .linked_captions()
-                .into_iter()
-                .flat_map(|(caption, image_ids)| {
+                .into_par_iter()
+                .flat_map_iter(|(caption, image_ids)| {
                     image_ids
                         .into_iter()
                         .map(move |image_id| LinkIndex::caption_record(caption, image_id))

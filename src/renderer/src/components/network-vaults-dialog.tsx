@@ -196,17 +196,15 @@ function NetworkVaultsPanel({
   }
 
   /**
-   * Checks a row's password, or pairs this device with the host's code. Main keeps the device
-   * key it gets, so opening the vault afterwards (now or any later time) needs no code.
+   * Checks a row's password. A pairing code instead pairs this device and opens the vault in
+   * one step; main keeps the device key, so later opens need no code.
    */
   async function checkLogin(row: NetworkVaultRow, advanceFocus: boolean): Promise<void> {
     if (row.check.kind === 'checking' || !loginComplete(row)) return
+    if (row.pairing) return pairAndOpen(row)
     updateRow(row.key, (current) => ({ ...current, check: { kind: 'checking' } }))
     try {
-      const verified = await verifyRemoteVault(
-        row.addresses,
-        row.pairing ? { pairingCode: row.code } : { password: row.password }
-      )
+      const verified = await verifyRemoteVault(row.addresses, { password: row.password })
       const next = advanceFocus ? nextUnverifiedRow(ordered, row.key, isOpen) : undefined
       flushSync(() =>
         updateRow(row.key, (current) => ({
@@ -233,6 +231,67 @@ function NetworkVaultsPanel({
       input?.focus()
       input?.select()
     }
+  }
+
+  /**
+   * Connects with the host's code, which pairs this device on the way. The dialog closes once
+   * every other picked vault is open too; otherwise focus moves to what still needs the user.
+   */
+  async function pairAndOpen(row: NetworkVaultRow): Promise<void> {
+    updateRow(row.key, (current) => ({
+      ...current,
+      check: { kind: 'checking' },
+      connect: { kind: 'connecting' }
+    }))
+    let session: VaultSession
+    try {
+      session = await tryEachAddress(row.addresses, (host) =>
+        connectRemote({
+          host,
+          activate: false,
+          pairingCode: row.code,
+          displayName: row.fileName,
+          computerName: row.computerName || undefined
+        })
+      )
+    } catch (caught) {
+      // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
+      const check = loginCheckFailure(caught as CaughtError)
+      flushSync(() =>
+        updateRow(row.key, (current) => ({ ...current, check, connect: { kind: 'idle' } }))
+      )
+      const input = loginInputs.current.get(row.key)
+      input?.focus()
+      input?.select()
+      return
+    }
+    const endpoint = session.remoteHost ?? row.addresses[0] ?? ''
+    flushSync(() =>
+      updateRow(row.key, (current) => ({
+        ...current,
+        selected: true,
+        code: '',
+        fileName: current.fileName ?? session.displayName,
+        computerName: current.computerName || session.remoteComputerName || '',
+        check: { kind: 'verified', endpoint },
+        connect: { kind: 'opened', sessionId: session.id }
+      }))
+    )
+    try {
+      await switchVault(session.id)
+    } catch {
+      // It opened; main keeps whichever vault it activated. Nothing to show here.
+    }
+    const waiting = ordered.filter(
+      (other) =>
+        other.key !== row.key && other.selected && other.connect.kind !== 'opened' && !isOpen(other)
+    )
+    if (waiting.length === 0) {
+      onDone()
+      return
+    }
+    const next = nextUnverifiedRow(ordered, row.key, isOpen)
+    ;(next ? loginInputs.current.get(next.key) : openButton.current)?.focus()
   }
 
   function toggleRow(row: NetworkVaultRow, selected: boolean): void {
@@ -516,7 +575,7 @@ function rowView(row: NetworkVaultRow, alreadyOpen: boolean): RowView {
   }
 }
 
-/** "Password correct" or "Paired" once checked, and why opening this vault failed. */
+/** "Password correct" once checked, and why opening this vault failed. A code opens at once. */
 function RowNotes({
   row,
   showVerified
@@ -529,7 +588,7 @@ function RowNotes({
       {showVerified && (
         <p className="flex items-center gap-1.5 pl-7 text-xs text-secondary">
           <CheckCircle2Icon aria-hidden className="size-3.5" />
-          {row.pairing ? 'Paired with this device' : 'Password correct'}
+          Password correct
         </p>
       )}
       {row.connect.kind === 'failed' && (
@@ -645,7 +704,7 @@ function RowLoginField({
           type="button"
           variant="outline"
           size="icon"
-          aria-label={row.pairing ? 'Check code' : 'Check password'}
+          aria-label={row.pairing ? 'Pair and open' : 'Check password'}
           disabled={busy || !complete}
           onClick={() => (checking ? undefined : onCheck(false))}
         >

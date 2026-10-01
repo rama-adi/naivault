@@ -70,7 +70,7 @@ What the envelope costs, and what paid for it:
   - A store write to a read-only vault answers 409 `read_only_vault` inside the envelope.
 - **Threat model:** in open mode, an active man-in-the-middle can impersonate the vault. In password and pairing modes it cannot read the vault. zstd inside the envelope leaks compressed lengths; a client that can both write captions and watch another client's traffic could in theory probe them. Accepted for a LAN app.
 - **Device credentials** live in the main process, in `userData/remote-devices.json`, encrypted with Electron `safeStorage` and keyed by vaultId. If `safeStorage` is unavailable they are kept in memory only. They are never in the renderer's recents.
-- **Pairing in the connect dialog:** the code is checked with a verify (which pairs the device and stores its key), then Open connects with the device key, the same way the password flow works.
+- **Pairing in the connect dialog is one step:** entering the code connects with it, which pairs the device (main stores its key) and opens the vault. The dialog closes unless another picked vault still needs its password.
 
 ## Where things are
 

@@ -8,7 +8,9 @@
 //! prints cold (first call) and median timings of the server's hot methods.
 //! `STORE_BENCH_IMAGES` and `STORE_BENCH_RUNS` override the defaults, and
 //! `STORE_BENCH_PRAGMAS` runs extra SQL on each connection (e.g.
-//! `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;`).
+//! `PRAGMA mmap_size=0; PRAGMA cache_size=-2000;`), and `STORE_BENCH_REMOTE=1`
+//! treats the vault as being on a network filesystem (rollback journal
+//! instead of WAL).
 
 use super::*;
 use rand::rngs::StdRng;
@@ -189,6 +191,9 @@ fn run_bench(lock_mode: LockMode) {
     let runs = env_usize("STORE_BENCH_RUNS", 7);
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("bench.naivl");
+    if std::env::var("STORE_BENCH_REMOTE").is_ok_and(|value| value == "1") {
+        journal::FORCE_LOCAL_FILESYSTEM.with(|cell| cell.set(Some(false)));
+    }
     let store = open_store(&path, lock_mode);
     let mut rng = StdRng::seed_from_u64(0x5eed);
     let vocab = vocabulary();
@@ -420,10 +425,14 @@ fn run_bench(lock_mode: LockMode) {
         }
     }));
 
-    let file_mb = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as f64 / 1e6;
+    let file_len = |path: &std::path::Path| std::fs::metadata(path).map_or(0, |m| m.len());
+    let mut wal_path = path.as_os_str().to_owned();
+    wal_path.push("-wal");
+    let file_mb = (file_len(&path) + file_len(std::path::Path::new(&wal_path))) as f64 / 1e6;
     println!(
-        "\n== store_bench: {} vault, {image_count} images, {runs} runs, {file_mb:.0} MB ==",
-        lock_mode.as_str()
+        "\n== store_bench: {} vault, {image_count} images, {runs} runs, {file_mb:.0} MB, journal {:?} ==",
+        lock_mode.as_str(),
+        store.journal_mode
     );
     println!(
         "setup insert: {insert_ms:.0} ms total, {:.2} ms/image",
@@ -436,6 +445,7 @@ fn run_bench(lock_mode: LockMode) {
             timing.name, timing.cold_ms, timing.median_ms
         );
     }
+    journal::FORCE_LOCAL_FILESYSTEM.with(|cell| cell.set(None));
 }
 
 #[test]

@@ -282,6 +282,9 @@ impl VaultStore {
             // VACUUM may renumber caption rowids, which order the link index.
             self.invalidate_link_index();
             self.conn.execute_batch("VACUUM")?;
+            // In WAL mode VACUUM's output sits in the WAL until checkpointed;
+            // fold it into the main file so its size is the compacted size.
+            journal::checkpoint_truncate(&self.conn);
         }
         Ok(CompressionBatch {
             processed: total.saturating_sub(remaining).max(0) as u32,

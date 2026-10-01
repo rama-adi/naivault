@@ -161,3 +161,83 @@ fn interrupted_writer_child() {
         std::thread::sleep(Duration::from_secs(1));
     }
 }
+
+fn wal_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push("-wal");
+    name.into()
+}
+
+#[test]
+fn killed_wal_session_keeps_committed_writes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("wal-crash.naivl");
+    let ready = directory.path().join("ready");
+    let conn = Connection::open(&path).unwrap();
+    configure_connection(&conn).unwrap();
+    drop(VaultStore::create(conn, LockMode::Open, None).unwrap());
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "wal_session_child", "--nocapture"])
+        .env("NAIVAULT_WAL_TEST_PATH", &path)
+        .env("NAIVAULT_WAL_TEST_READY", &ready)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !ready.exists() && Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("session exited before being killed: {status}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ready.exists(), "session must commit before being killed");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // The kill skipped the clean close, so the commit is only in the WAL.
+    assert!(std::fs::metadata(wal_path(&path)).unwrap().len() > 0);
+
+    let conn = Connection::open(&path).unwrap();
+    configure_connection(&conn).unwrap();
+    let store = VaultStore::unlock(conn, None).unwrap();
+    assert_eq!(
+        store.load_full_image_bytes("committed").unwrap().1,
+        vec![7; 256 * 1024]
+    );
+    drop(store);
+    assert!(!wal_path(&path).exists(), "a clean close removes the WAL");
+    let conn = Connection::open(&path).unwrap();
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    let integrity: String = conn
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+}
+
+#[test]
+fn wal_session_child() {
+    let Some(path) = std::env::var_os("NAIVAULT_WAL_TEST_PATH") else {
+        return;
+    };
+    let ready = std::env::var_os("NAIVAULT_WAL_TEST_READY").unwrap();
+    let conn = Connection::open(&path).unwrap();
+    configure_connection(&conn).unwrap();
+    let store = VaultStore::unlock(conn, None).unwrap();
+    store
+        .insert_image(ImageInput {
+            id: Some("committed"),
+            metadata_comment_json: r#"{"prompt":"wal crash test"}"#,
+            image_type: "image/png",
+            image_bytes: &[7; 256 * 1024],
+            thumbnail_bytes: b"thumbnail",
+            created_at: Some(1),
+        })
+        .unwrap();
+    std::fs::write(ready, b"ready").unwrap();
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}

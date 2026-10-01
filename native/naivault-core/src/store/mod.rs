@@ -66,6 +66,15 @@ pub struct VaultStore {
     cipher: crypto_helpers::VaultCipher,
     /// Lazily built plaintext caption/category links; see `link_index`.
     link_index: std::cell::RefCell<Option<link_index::LinkIndex>>,
+    journal_mode: journal::JournalMode,
+}
+
+impl Drop for VaultStore {
+    fn drop(&mut self) {
+        if self.journal_mode == journal::JournalMode::Wal {
+            journal::close_cleanly(&self.conn);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -199,6 +208,7 @@ mod categories;
 mod compression;
 mod crypto_helpers;
 mod images;
+mod journal;
 mod link_index;
 mod migration;
 mod queries;

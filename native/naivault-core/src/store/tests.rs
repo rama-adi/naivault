@@ -852,7 +852,8 @@ fn wraps_and_unlocks_master_password_vault_key() {
         })
         .expect("insert image");
 
-    let conn = store.conn;
+    let mut store = store;
+    let conn = std::mem::replace(&mut store.conn, Connection::open_in_memory().unwrap());
     let reopened = VaultStore::unlock(conn, Some("correct horse battery staple")).expect("unlock");
     let image_count: i64 = reopened
         .conn
@@ -1739,7 +1740,9 @@ fn link_index_reads_match_sql_through_mutations() {
     assert!(!store.delete_image("missing").expect("delete missing"));
     assert_reads_match_sql(&store);
 
-    // A commit from another connection is noticed through data_version.
+    // A commit from another connection is noticed through data_version,
+    // here under WAL (the mode a local vault runs in).
+    assert_eq!(store.journal_mode, journal::JournalMode::Wal);
     let other = Connection::open(&path).expect("second connection");
     other
         .execute(
@@ -1811,4 +1814,191 @@ fn deleting_image_removes_only_its_orphaned_captions() {
     let texts = tags.iter().map(|tag| tag.text.as_str()).collect::<Vec<_>>();
     assert_eq!(texts.len(), 2);
     assert!(texts.contains(&"shared") && texts.contains(&"kept"));
+}
+
+fn sidecar(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+fn file_journal_mode(path: &std::path::Path) -> String {
+    Connection::open(path)
+        .unwrap()
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap()
+}
+
+fn insert_plain_image(store: &VaultStore, id: &str) {
+    store
+        .insert_image(ImageInput {
+            id: Some(id),
+            metadata_comment_json: &metadata_with_prompt("cat, sky"),
+            image_type: "png",
+            image_bytes: b"image",
+            thumbnail_bytes: b"thumb",
+            created_at: Some(10),
+        })
+        .unwrap();
+}
+
+struct ForceLocality;
+
+impl ForceLocality {
+    fn set(local: Option<bool>) -> Self {
+        journal::FORCE_LOCAL_FILESYSTEM.with(|cell| cell.set(local));
+        Self
+    }
+}
+
+impl Drop for ForceLocality {
+    fn drop(&mut self) {
+        journal::FORCE_LOCAL_FILESYSTEM.with(|cell| cell.set(None));
+    }
+}
+
+#[test]
+fn local_vault_runs_in_wal_and_closes_to_one_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wal.naivl");
+    let store = VaultStore::create(Connection::open(&path).unwrap(), LockMode::Open, None).unwrap();
+    assert_eq!(store.journal_mode, journal::JournalMode::Wal);
+    let mode: String = store
+        .conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    let synchronous: i64 = store
+        .conn
+        .query_row("PRAGMA synchronous", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(synchronous, 1, "WAL runs with synchronous=NORMAL");
+    insert_plain_image(&store, "kept");
+    assert!(sidecar(&path, "-wal").exists());
+    drop(store);
+
+    assert!(!sidecar(&path, "-wal").exists());
+    assert!(!sidecar(&path, "-shm").exists());
+    assert_eq!(file_journal_mode(&path), "delete");
+
+    let store = VaultStore::unlock(Connection::open(&path).unwrap(), None).unwrap();
+    assert_eq!(store.load_thumbnails(10, 0).unwrap().items[0].id, "kept");
+    assert_eq!(
+        store.load_thumbnails(10, 0).unwrap().items[0].thumbnail,
+        b"thumb"
+    );
+}
+
+#[test]
+fn failed_unlock_still_leaves_one_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("failed.naivl");
+    drop(VaultStore::create(Connection::open(&path).unwrap(), LockMode::Open, None).unwrap());
+    assert!(VaultStore::unlock(Connection::open(&path).unwrap(), Some("pw")).is_err());
+    assert!(!sidecar(&path, "-wal").exists());
+    assert_eq!(file_journal_mode(&path), "delete");
+}
+
+#[test]
+fn network_vault_leaves_wal_mode_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("moved.naivl");
+    drop(VaultStore::create(Connection::open(&path).unwrap(), LockMode::Open, None).unwrap());
+    // A vault left in WAL mode, e.g. by a crash or an older build, then
+    // moved onto a network share.
+    let raw = Connection::open(&path).unwrap();
+    let mode: String = raw
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    drop(raw);
+    assert_eq!(file_journal_mode(&path), "wal");
+
+    let _remote = ForceLocality::set(Some(false));
+    let store = VaultStore::unlock(Connection::open(&path).unwrap(), None).unwrap();
+    assert_eq!(store.journal_mode, journal::JournalMode::Delete);
+    insert_plain_image(&store, "remote");
+    assert!(!sidecar(&path, "-wal").exists());
+    let mode: String = store
+        .conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    drop(store);
+    assert_eq!(file_journal_mode(&path), "delete");
+}
+
+#[test]
+fn crashed_wal_vault_recovers_committed_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("crash.naivl");
+    let store = VaultStore::create(Connection::open(&path).unwrap(), LockMode::Open, None).unwrap();
+    insert_plain_image(&store, "committed");
+    // What a crash leaves on disk: the main file plus its WAL, never
+    // checkpointed. Copy both while the store is still open.
+    let crashed = dir.path().join("copy.naivl");
+    std::fs::copy(&path, &crashed).unwrap();
+    std::fs::copy(sidecar(&path, "-wal"), sidecar(&crashed, "-wal")).unwrap();
+    drop(store);
+
+    // Without its WAL the main file does not hold the committed row yet, so
+    // the copy really depends on WAL recovery.
+    let bare = dir.path().join("bare.naivl");
+    std::fs::copy(&crashed, &bare).unwrap();
+    let bare_rows: i64 = Connection::open(&bare)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM images", [], |row| row.get(0))
+        .unwrap_or(0);
+    assert_eq!(bare_rows, 0);
+
+    let store = VaultStore::unlock(Connection::open(&crashed).unwrap(), None).unwrap();
+    let page = store.load_thumbnails(10, 0).unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, "committed");
+    drop(store);
+    assert!(!sidecar(&crashed, "-wal").exists());
+    assert!(!sidecar(&crashed, "-shm").exists());
+    assert_eq!(file_journal_mode(&crashed), "delete");
+}
+
+#[test]
+fn compaction_checkpoints_before_reporting() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("compact.naivl");
+    let store = VaultStore::create(Connection::open(&path).unwrap(), LockMode::Open, None).unwrap();
+    for idx in 0..8 {
+        store
+            .insert_image(ImageInput {
+                id: Some(&format!("img-{idx}")),
+                metadata_comment_json: &metadata_with_prompt("cat, sky"),
+                image_type: "png",
+                image_bytes: &vec![idx as u8; 64 * 1024],
+                thumbnail_bytes: &vec![idx as u8; 8 * 1024],
+                created_at: Some(10 + idx),
+            })
+            .unwrap();
+    }
+    let batch = store
+        .compress_vault_batch("zstd", None, 64, TEST_QUEUE_BUDGET)
+        .unwrap();
+    assert!(batch.finalized);
+    // Still open: the compacted database is entirely in the main file.
+    assert_eq!(
+        std::fs::metadata(sidecar(&path, "-wal")).map_or(0, |m| m.len()),
+        0
+    );
+    let main_bytes = std::fs::metadata(&path).unwrap().len();
+    let (page_count, page_size): (u64, u64) = store
+        .conn
+        .query_row(
+            "SELECT * FROM pragma_page_count, pragma_page_size",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(main_bytes, page_count * page_size);
+    assert!(
+        main_bytes < 8 * 64 * 1024,
+        "zstd compacted the repetitive payloads"
+    );
 }

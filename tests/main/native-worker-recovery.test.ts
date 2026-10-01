@@ -183,5 +183,8 @@ describe('session lifecycle ordering', () => {
     await expect(close).resolves.toEqual({ closed: true })
     expect(service.getSession()).toBeNull()
     expect(service.listOpenVaults().sessions).toEqual([])
+    // closeVault releases the engine in the background; its clean-close
+    // checkpoint touches the -wal/-journal files, so wait before cleanup.
+    await service.closeAllVaults()
   })
 })

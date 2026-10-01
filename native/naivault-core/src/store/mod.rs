@@ -63,6 +63,9 @@ impl Default for KdfParams {
 pub struct VaultStore {
     conn: Connection,
     vault_key: [u8; VAULT_KEY_LEN],
+    cipher: crypto_helpers::VaultCipher,
+    /// Lazily built plaintext caption/category links; see `link_index`.
+    link_index: std::cell::RefCell<Option<link_index::LinkIndex>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -189,11 +192,14 @@ const IN_QUERY_CHUNK_SIZE: usize = 300;
 const METADATA_COMPRESSION_LEVEL: i32 = 1;
 
 mod auth;
+#[cfg(test)]
+mod bench;
 mod captions;
 mod categories;
 mod compression;
 mod crypto_helpers;
 mod images;
+mod link_index;
 mod migration;
 mod queries;
 mod tag_rebuild;

@@ -1,3 +1,4 @@
+use super::crypto_helpers::VaultCipher;
 use super::*;
 use rayon::prelude::*;
 use std::cell::RefCell;
@@ -89,17 +90,12 @@ impl VaultStore {
         encode_payload(bytes, algorithm)
     }
 
-    pub(super) fn decode_payload(&self, bytes: &[u8], codec: i64) -> Result<Vec<u8>, StoreError> {
-        decode_payload(bytes, codec)
-    }
-
     pub(super) fn decrypt_payload(
         &self,
-        encrypted: &[u8],
+        encrypted: Vec<u8>,
         codec: i64,
     ) -> Result<Vec<u8>, StoreError> {
-        let encoded = self.decrypt_bytes(encrypted)?;
-        self.decode_payload(&encoded, codec)
+        decrypt_payload(&self.cipher, encrypted, codec)
     }
 
     pub fn compression_config(&self) -> Result<CompressionConfig, StoreError> {
@@ -215,7 +211,7 @@ impl VaultStore {
             .max()
             .unwrap_or(0);
         let worker_count = adaptive_worker_count(pool.current_num_threads(), largest_row);
-        let vault_key = self.vault_key;
+        let cipher = &self.cipher;
         for chunk in pending.chunks(worker_count) {
             let zstd_workers =
                 internal_zstd_workers(pool.current_num_threads(), chunk.len(), largest_row, target);
@@ -235,7 +231,7 @@ impl VaultStore {
                             _,
                         )| {
                             convert_payloads(
-                                &vault_key,
+                                cipher,
                                 encrypted_image,
                                 encrypted_thumbnail,
                                 *image_codec,
@@ -283,6 +279,8 @@ impl VaultStore {
         )?;
         let finalized = remaining == 0;
         if finalized {
+            // VACUUM may renumber caption rowids, which order the link index.
+            self.invalidate_link_index();
             self.conn.execute_batch("VACUUM")?;
         }
         Ok(CompressionBatch {
@@ -379,6 +377,21 @@ fn compress_with_cached_context(
     })
 }
 
+/// Decrypts a stored image/thumbnail payload in place and undoes its codec.
+pub(super) fn decrypt_payload(
+    cipher: &VaultCipher,
+    encrypted: Vec<u8>,
+    codec: i64,
+) -> Result<Vec<u8>, StoreError> {
+    let encoded = cipher.decrypt_owned(encrypted)?;
+    match CompressionAlgorithm::from_codec(codec)? {
+        CompressionAlgorithm::None => Ok(encoded),
+        CompressionAlgorithm::Zstd | CompressionAlgorithm::ZstdMax => {
+            decode_payload(&encoded, codec)
+        }
+    }
+}
+
 fn decode_payload(bytes: &[u8], codec: i64) -> Result<Vec<u8>, StoreError> {
     match CompressionAlgorithm::from_codec(codec)? {
         CompressionAlgorithm::None => Ok(bytes.to_vec()),
@@ -405,7 +418,7 @@ fn compress_payload(
 }
 
 fn convert_payloads(
-    vault_key: &[u8; VAULT_KEY_LEN],
+    cipher: &VaultCipher,
     encrypted_image: &[u8],
     encrypted_thumbnail: &[u8],
     image_codec: i64,
@@ -413,15 +426,10 @@ fn convert_payloads(
     target: CompressionAlgorithm,
     zstd_workers: u32,
 ) -> Result<ConvertedPayloads, StoreError> {
-    let (encrypted_image, image_original_size) = convert_payload(
-        vault_key,
-        encrypted_image,
-        image_codec,
-        target,
-        zstd_workers,
-    )?;
+    let (encrypted_image, image_original_size) =
+        convert_payload(cipher, encrypted_image, image_codec, target, zstd_workers)?;
     let (encrypted_thumbnail, thumbnail_original_size) =
-        convert_payload(vault_key, encrypted_thumbnail, thumbnail_codec, target, 0)?;
+        convert_payload(cipher, encrypted_thumbnail, thumbnail_codec, target, 0)?;
     Ok(ConvertedPayloads {
         encrypted_image,
         encrypted_thumbnail,
@@ -431,13 +439,13 @@ fn convert_payloads(
 }
 
 fn convert_payload(
-    vault_key: &[u8; VAULT_KEY_LEN],
+    cipher: &VaultCipher,
     encrypted: &[u8],
     codec: i64,
     target: CompressionAlgorithm,
     zstd_workers: u32,
 ) -> Result<(Vec<u8>, i64), StoreError> {
-    let encoded = decrypt_with_key(vault_key, encrypted)?;
+    let encoded = cipher.decrypt(encrypted)?;
     let plain = match CompressionAlgorithm::from_codec(codec)? {
         CompressionAlgorithm::None => encoded,
         CompressionAlgorithm::Zstd | CompressionAlgorithm::ZstdMax => {
@@ -457,5 +465,5 @@ fn convert_payload(
     } else {
         compress_payload(&plain, target, zstd_workers)?
     };
-    Ok((encrypt_with_key(vault_key, &target_payload)?, original_size))
+    Ok((cipher.encrypt(&target_payload)?, original_size))
 }

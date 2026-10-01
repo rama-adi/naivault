@@ -158,6 +158,7 @@ impl VaultStore {
     }
 
     fn finalize_tag_rebuild(&self, targets: RebuildTargets) -> Result<(), StoreError> {
+        self.invalidate_link_index();
         let tx = self.conn.unchecked_transaction()?;
         if targets.v1 {
             self.replace_tag_tables("captions", "image_captions", V1_CAPTIONS, V1_LINKS)?;

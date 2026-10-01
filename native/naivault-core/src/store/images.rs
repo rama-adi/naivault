@@ -24,7 +24,7 @@ impl VaultStore {
         let undesired_content = extract_undesired_content(&parsed);
         let char_payload = extract_chara_payload(&parsed);
         let legacy_backcompat =
-            self.schema_version()? < CURRENT_SCHEMA_VERSION || self.backcompat_target()? == Some(1);
+            self.schema_version()? < V2_SCHEMA_VERSION || self.backcompat_target()? == Some(1);
         let char_payload_json = serde_json::to_string(&char_payload)?;
 
         let encrypted_base =
@@ -41,24 +41,35 @@ impl VaultStore {
         let encrypted_thumbnail = self.encrypt_bytes(&encoded_thumbnail)?;
 
         let tx = self.conn.unchecked_transaction()?;
-        self.conn.execute(
-            "INSERT INTO images (
-                id, base_caption, charas_caption, type, image, thumbnail, created_at,
-                image_codec, thumbnail_codec, image_original_size, thumbnail_original_size
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10)",
-            params![
+        // The thumbnail goes to image_thumbnails; images.thumbnail stays empty.
+        self.conn
+            .prepare_cached(
+                "INSERT INTO images (
+                    id, base_caption, charas_caption, type, image, thumbnail, created_at,
+                    image_codec, thumbnail_codec, image_original_size, thumbnail_original_size
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, X'', ?6, ?7, ?7, ?8, NULL)",
+            )?
+            .execute(params![
                 image_id,
                 encrypted_base,
                 encrypted_chara,
                 input.image_type,
                 encrypted_image,
-                encrypted_thumbnail,
                 created_at,
                 compression.codec(),
                 input.image_bytes.len() as i64,
-                input.thumbnail_bytes.len() as i64
-            ],
-        )?;
+            ])?;
+        self.conn
+            .prepare_cached(
+                "INSERT INTO image_thumbnails (image_id, codec, original_size, thumbnail)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![
+                image_id,
+                compression.codec(),
+                input.thumbnail_bytes.len() as i64,
+                encrypted_thumbnail,
+            ])?;
         self.store_metadata_json(&image_id, input.metadata_comment_json)?;
 
         self.index_caption_links(&image_id, base_caption, "generic", None, legacy_backcompat)?;
@@ -140,16 +151,29 @@ impl VaultStore {
         let compression = self.configured_compression()?;
         let encoded_thumbnail = self.encode_payload(thumbnail_bytes, compression)?;
         let encrypted_thumbnail = self.encrypt_bytes(&encoded_thumbnail)?;
+        let tx = self.conn.unchecked_transaction()?;
         let updated = self.conn.execute(
-            "UPDATE images SET thumbnail = ?1, thumbnail_codec = ?2,
-                thumbnail_original_size = ?3 WHERE id = ?4",
+            "INSERT INTO image_thumbnails (image_id, codec, original_size, thumbnail)
+             SELECT id, ?2, ?3, ?4 FROM images WHERE id = ?1
+             ON CONFLICT (image_id) DO UPDATE SET
+                codec = excluded.codec,
+                original_size = excluded.original_size,
+                thumbnail = excluded.thumbnail",
             params![
-                encrypted_thumbnail,
+                image_id,
                 compression.codec(),
                 thumbnail_bytes.len() as i64,
-                image_id
+                encrypted_thumbnail
             ],
         )?;
+        // Drop a copy a schema 3 migration has not moved yet, so it cannot
+        // shadow this one.
+        self.conn.execute(
+            "UPDATE images SET thumbnail = X'', thumbnail_original_size = NULL
+             WHERE id = ?1 AND length(thumbnail) > 0",
+            params![image_id],
+        )?;
+        tx.commit()?;
         Ok(updated > 0)
     }
 
@@ -195,7 +219,12 @@ impl VaultStore {
         }
         // Imported v1 vaults may predate foreign-key cascades. Remove their
         // links explicitly before deleting the image.
-        for table in ["category_images", "v2_image_captions", "image_captions"] {
+        for table in [
+            "category_images",
+            "v2_image_captions",
+            "image_captions",
+            "image_thumbnails",
+        ] {
             self.conn
                 .prepare_cached(&format!("DELETE FROM {table} WHERE image_id = ?1"))?
                 .execute(params![image_id])?;

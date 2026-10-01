@@ -266,6 +266,53 @@ impl LinkIndex {
         Ok(())
     }
 
+    /// Approximate heap footprint in bytes: string and vector capacities plus
+    /// hash map buckets (key, value and one control byte each).
+    #[cfg(test)]
+    pub(super) fn approx_heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        fn map_bytes<V>(map: &HashMap<String, V>) -> usize {
+            map.capacity() * (size_of::<String>() + size_of::<V>() + 1)
+                + map.keys().map(String::capacity).sum::<usize>()
+        }
+        let captions = self.captions.capacity() * size_of::<IndexedCaption>()
+            + self
+                .captions
+                .iter()
+                .map(|c| {
+                    c.id.capacity()
+                        + c.text.capacity()
+                        + c.lower.capacity()
+                        + c.caption_type.capacity()
+                })
+                .sum::<usize>();
+        let categories = self.categories.capacity() * size_of::<IndexedCategory>()
+            + self
+                .categories
+                .iter()
+                .map(|c| c.id.capacity() + c.title.capacity() + c.lower.capacity())
+                .sum::<usize>();
+        let links = self
+            .images
+            .values()
+            .map(|links| {
+                (links.captions.capacity() + links.categories.capacity()) * size_of::<u32>()
+            })
+            .sum::<usize>();
+        captions
+            + categories
+            + links
+            + map_bytes(&self.caption_slots)
+            + map_bytes(&self.category_slots)
+            + map_bytes(&self.images)
+    }
+
+    #[cfg(test)]
+    pub(super) fn counts(&self) -> (usize, usize, usize) {
+        let links = self.images.values().map(|links| links.captions.len()).sum();
+        (self.captions.len(), self.images.len(), links)
+    }
+
     pub(super) fn forget_image(&mut self, image_id: &str) {
         self.images.remove(image_id);
     }

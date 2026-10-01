@@ -15,9 +15,9 @@ use crate::metadata::{
     extract_undesired_content, split_caption_tokens,
 };
 use crate::schema::{
-    CURRENT_SCHEMA_VERSION, get_meta, initialize_schema, read_backcompat_target, read_fixed_meta,
-    read_schema_version, read_u32_meta, set_meta, write_backcompat_target,
-    write_current_schema_version,
+    CURRENT_SCHEMA_VERSION, REDUNDANT_V2_INDEXES, V2_SCHEMA_VERSION, get_meta, initialize_schema,
+    read_backcompat_target, read_fixed_meta, read_schema_version, read_u32_meta, set_meta,
+    write_backcompat_target, write_current_schema_version,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -35,6 +35,7 @@ impl VaultStore {
         kdf: KdfParams,
     ) -> Result<[u8; VAULT_KEY_LEN], StoreError> {
         initialize_schema(conn)?;
+        migration::apply_v3_indexes(conn)?;
         let vault_key = new_vault_key();
 
         write_current_schema_version(conn)?;

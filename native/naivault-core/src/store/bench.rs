@@ -10,7 +10,8 @@
 //! `STORE_BENCH_PRAGMAS` runs extra SQL on each connection (e.g.
 //! `PRAGMA mmap_size=0; PRAGMA cache_size=-2000;`), and `STORE_BENCH_REMOTE=1`
 //! treats the vault as being on a network filesystem (rollback journal
-//! instead of WAL).
+//! instead of WAL). `STORE_BENCH_MIGRATION=0` skips the final schema 2 -> 3
+//! migration timing.
 
 use super::*;
 use rand::rngs::StdRng;
@@ -443,6 +444,29 @@ fn run_bench(lock_mode: LockMode) {
         println!(
             "{:<44} {:>10.2} {:>10.2}",
             timing.name, timing.cold_ms, timing.median_ms
+        );
+    }
+
+    if std::env::var("STORE_BENCH_MIGRATION").map_or(true, |value| value != "0") {
+        // The schema 2 -> 3 migration as the app runs it: batches of 256
+        // without v1 compatibility, which ends with a VACUUM.
+        super::tests::downgrade_to_v2_layout(&store.conn);
+        drop(store);
+        let store = VaultStore::unlock(
+            open_connection(&path),
+            (lock_mode == LockMode::MasterPassword).then_some("bench password"),
+        )
+        .expect("unlock v2 vault");
+        let start = Instant::now();
+        while !store
+            .migrate_to_v2_batch(None, 256)
+            .expect("migrate")
+            .finalized
+        {}
+        println!(
+            "migrate schema 2 -> 3, {} images: {:.0} ms",
+            store.count_images().expect("count"),
+            start.elapsed().as_secs_f64() * 1000.0
         );
     }
     journal::FORCE_LOCAL_FILESYSTEM.with(|cell| cell.set(None));

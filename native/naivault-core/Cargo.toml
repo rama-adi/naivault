@@ -32,6 +32,8 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+# Test-only: lets tests capture the SQL each store method runs.
+rusqlite = { workspace = true, features = ["trace"] }
 tempfile = "3"
 
 [lints.rust]

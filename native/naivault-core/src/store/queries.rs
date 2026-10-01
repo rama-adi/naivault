@@ -4,6 +4,27 @@ use super::*;
 use rayon::prelude::*;
 use rusqlite::types::Value;
 
+/// One gallery row. `payload` is `(codec, encrypted thumbnail)`, or `None`
+/// while the image has no `image_thumbnails` row.
+pub(super) struct ThumbnailRow {
+    id: String,
+    created_at: i64,
+    payload: Option<(i64, Vec<u8>)>,
+}
+
+/// Row shape: id, created_at, image_thumbnails.codec, image_thumbnails.thumbnail.
+fn thumbnail_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThumbnailRow> {
+    let codec: Option<i64> = row.get(2)?;
+    Ok(ThumbnailRow {
+        id: row.get(0)?,
+        created_at: row.get(1)?,
+        payload: match codec {
+            Some(codec) => Some((codec, row.get(3)?)),
+            None => None,
+        },
+    })
+}
+
 /// Builds a comma-separated `?,?,?` list for SQL `IN (...)` clauses.
 fn placeholders(count: usize) -> String {
     std::iter::repeat_n("?", count)
@@ -19,17 +40,6 @@ impl VaultStore {
         Ok(count)
     }
 
-    pub(super) fn count_pending_v2_metadata(&self) -> Result<i64, StoreError> {
-        let count = self.conn.query_row(
-            "SELECT COUNT(*)
-             FROM images
-             WHERE id NOT IN (SELECT image_id FROM v2_image_metadata)",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok(count)
-    }
-
     pub fn load_thumbnails(
         &self,
         limit: usize,
@@ -41,22 +51,21 @@ impl VaultStore {
             .query_row("SELECT COUNT(*) FROM images", [], |row| row.get(0))?;
         let total = total_i64.max(0) as usize;
 
-        let mut stmt = self.conn.prepare(
-            "SELECT id, thumbnail, created_at, thumbnail_codec
-             FROM images
-             ORDER BY created_at DESC, id DESC
+        // A paging subquery would spare the rows skipped by OFFSET their
+        // image_thumbnails lookup, but measured slower for 1000-row pages.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT i.id, i.created_at, t.codec, t.thumbnail
+             FROM images i
+             LEFT JOIN image_thumbnails t ON t.image_id = i.id
+             ORDER BY i.created_at DESC, i.id DESC
              LIMIT ?1 OFFSET ?2",
         )?;
-        let rows = stmt.query_map(params![limit as i64, offset as i64], |row| {
-            let id: String = row.get(0)?;
-            let thumbnail_encrypted: Vec<u8> = row.get(1)?;
-            let created_at: i64 = row.get(2)?;
-            let thumbnail_codec: i64 = row.get(3)?;
-            Ok((id, thumbnail_encrypted, created_at, thumbnail_codec))
-        })?;
-        let rows_out = rows.collect::<Result<Vec<_>, _>>()?;
+        let rows = stmt
+            .query_map(params![limit as i64, offset as i64], thumbnail_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
 
-        self.build_thumbnail_page(rows_out, total, offset)
+        self.build_thumbnail_page(rows, total, offset)
     }
 
     pub fn load_thumbnails_by_category_id(
@@ -75,24 +84,25 @@ impl VaultStore {
         )?;
         let total = total_i64.max(0) as usize;
 
-        let mut stmt = self.conn.prepare(
-            "SELECT i.id, i.thumbnail, i.created_at, i.thumbnail_codec
-             FROM images i
-             INNER JOIN category_images ci ON ci.image_id = i.id
+        let images = self.images_by_id()?;
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT i.id, i.created_at, t.codec, t.thumbnail
+             FROM category_images ci
+             INNER JOIN {images} ON i.id = ci.image_id
+             LEFT JOIN image_thumbnails t ON t.image_id = i.id
              WHERE ci.category_id = ?1
              ORDER BY i.created_at DESC, i.id DESC
-             LIMIT ?2 OFFSET ?3",
-        )?;
-        let rows = stmt.query_map(params![category_id, limit as i64, offset as i64], |row| {
-            let id: String = row.get(0)?;
-            let thumbnail_encrypted: Vec<u8> = row.get(1)?;
-            let created_at: i64 = row.get(2)?;
-            let thumbnail_codec: i64 = row.get(3)?;
-            Ok((id, thumbnail_encrypted, created_at, thumbnail_codec))
-        })?;
-        let rows_out = rows.collect::<Result<Vec<_>, _>>()?;
+             LIMIT ?2 OFFSET ?3"
+        ))?;
+        let rows = stmt
+            .query_map(
+                params![category_id, limit as i64, offset as i64],
+                thumbnail_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
 
-        self.build_thumbnail_page(rows_out, total, offset)
+        self.build_thumbnail_page(rows, total, offset)
     }
 
     pub fn load_thumbnail_summary(
@@ -130,7 +140,8 @@ impl VaultStore {
         }
 
         let marks = placeholders(page_ids.len());
-        let sql = format!("SELECT id, created_at FROM images WHERE id IN ({marks})");
+        let images = self.images_by_id()?;
+        let sql = format!("SELECT id, created_at FROM {images} WHERE id IN ({marks})");
         let mut stmt = self.conn.prepare(&sql)?;
         let mut created_by_id = stmt
             .query_map(
@@ -329,14 +340,15 @@ impl VaultStore {
         )?;
         let total = total_i64.max(0) as usize;
 
-        let mut stmt = self.conn.prepare(
+        let images = self.images_by_id()?;
+        let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT i.id, i.created_at
-             FROM images i
-             INNER JOIN category_images ci ON ci.image_id = i.id
+             FROM category_images ci
+             INNER JOIN {images} ON i.id = ci.image_id
              WHERE ci.category_id = ?1
              ORDER BY i.created_at DESC, i.id DESC
-             LIMIT ?2 OFFSET ?3",
-        )?;
+             LIMIT ?2 OFFSET ?3"
+        ))?;
         let rows = stmt.query_map(params![category_id, limit as i64, offset as i64], |row| {
             let id: String = row.get(0)?;
             let created_at: i64 = row.get(1)?;
@@ -399,36 +411,26 @@ impl VaultStore {
         }
 
         let marks = placeholders(page_ids.len());
+        let images = self.images_by_id()?;
         let sql = format!(
-            "SELECT id, thumbnail, created_at, thumbnail_codec
-             FROM images
-             WHERE id IN ({marks})"
+            "SELECT i.id, i.created_at, t.codec, t.thumbnail
+             FROM {images}
+             LEFT JOIN image_thumbnails t ON t.image_id = i.id
+             WHERE i.id IN ({marks})"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(
-            params_from_iter(page_ids.iter().map(|id| id.as_str())),
-            |row| {
-                let id: String = row.get(0)?;
-                let thumbnail_encrypted: Vec<u8> = row.get(1)?;
-                let created_at: i64 = row.get(2)?;
-                let thumbnail_codec: i64 = row.get(3)?;
-                Ok((id, thumbnail_encrypted, created_at, thumbnail_codec))
-            },
-        )?;
-
-        let mut rows_by_id = rows
-            .map(|row| {
-                row.map(|(id, thumbnail, created_at, codec)| (id, (thumbnail, created_at, codec)))
-            })
+        let mut rows_by_id = stmt
+            .query_map(
+                params_from_iter(page_ids.iter().map(|id| id.as_str())),
+                thumbnail_row,
+            )?
+            .map(|row| row.map(|row| (row.id.clone(), row)))
             .collect::<Result<HashMap<_, _>, _>>()?;
+        drop(stmt);
 
         let rows_out = page_ids
             .into_iter()
-            .filter_map(|id| {
-                rows_by_id
-                    .remove(&id)
-                    .map(|(thumbnail, created_at, codec)| (id, thumbnail, created_at, codec))
-            })
+            .filter_map(|id| rows_by_id.remove(&id))
             .collect::<Vec<_>>();
 
         self.build_thumbnail_page(rows_out, total, offset)
@@ -507,32 +509,55 @@ impl VaultStore {
         Ok((image_type, image_data, created_at))
     }
 
+    /// Fills in thumbnails still stored in `images.thumbnail`: rows a schema 3
+    /// migration has not reached yet, or rows written by an older build.
+    fn fill_legacy_thumbnails(&self, rows: &mut [ThumbnailRow]) -> Result<(), StoreError> {
+        for row in rows.iter_mut().filter(|row| row.payload.is_none()) {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT thumbnail_codec, thumbnail FROM images WHERE id = ?1")?;
+            row.payload = stmt
+                .query_row(params![row.id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn build_thumbnail_page(
         &self,
-        rows: Vec<(String, Vec<u8>, i64, i64)>,
+        mut rows: Vec<ThumbnailRow>,
         total: usize,
         offset: usize,
     ) -> Result<ThumbnailPage, StoreError> {
+        self.fill_legacy_thumbnails(&mut rows)?;
         // Decrypting thumbnails and copying ~60 captions per row is pure CPU
         // work on data already in memory, so spread it over the rayon pool.
         let cipher = &self.cipher;
         let items = self.with_link_index(|index| {
             rows.into_par_iter()
-                .map(|(id, thumbnail_encrypted, created_at, thumbnail_codec)| {
-                    Ok(ThumbnailRecord {
-                        thumbnail: decrypt_payload(cipher, thumbnail_encrypted, thumbnail_codec)?,
-                        created_at,
-                        captions: index
-                            .image_captions(&id)
-                            .map(|caption| LinkIndex::caption_record(caption, ""))
-                            .collect(),
-                        categories: index
-                            .image_categories(&id)
-                            .map(LinkIndex::category_record)
-                            .collect(),
-                        id,
-                    })
-                })
+                .map(
+                    |ThumbnailRow {
+                         id,
+                         created_at,
+                         payload,
+                     }| {
+                        let (codec, encrypted) =
+                            payload.ok_or(StoreError::InvalidMetadata("thumbnail missing"))?;
+                        Ok(ThumbnailRecord {
+                            thumbnail: decrypt_payload(cipher, encrypted, codec)?,
+                            created_at,
+                            captions: index
+                                .image_captions(&id)
+                                .map(|caption| LinkIndex::caption_record(caption, ""))
+                                .collect(),
+                            categories: index
+                                .image_categories(&id)
+                                .map(LinkIndex::category_record)
+                                .collect(),
+                            id,
+                        })
+                    },
+                )
                 .collect::<Result<Vec<_>, StoreError>>()
         })?;
 
@@ -604,8 +629,20 @@ impl VaultStore {
         })
     }
 
+    /// `images` for lookups by id that read only `id` and `created_at`. The
+    /// planner prefers the primary key index, whose table rows keep
+    /// `created_at` behind the image blob's ~24 overflow pages, so schema 3
+    /// vaults (which always have it) are pinned to the covering index.
+    pub(super) fn images_by_id(&self) -> Result<&'static str, StoreError> {
+        Ok(if self.schema_version()? >= CURRENT_SCHEMA_VERSION {
+            "images i INDEXED BY idx_images_id_created_at"
+        } else {
+            "images i"
+        })
+    }
+
     pub(super) fn caption_read_tables(&self) -> Result<(&'static str, &'static str), StoreError> {
-        if self.schema_version()? < CURRENT_SCHEMA_VERSION {
+        if self.schema_version()? < V2_SCHEMA_VERSION {
             Ok(("captions", "image_captions"))
         } else {
             Ok(("v2_captions", "v2_image_captions"))

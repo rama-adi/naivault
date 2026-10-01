@@ -63,6 +63,7 @@ impl Default for KdfParams {
 pub struct VaultStore {
     conn: Connection,
     vault_key: [u8; VAULT_KEY_LEN],
+    cipher: crypto_helpers::VaultCipher,
 }
 
 #[derive(Debug, Clone, Serialize)]

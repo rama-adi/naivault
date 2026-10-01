@@ -1473,3 +1473,22 @@ fn summary_page_by_ids_returns_only_those_images_in_request_order() {
         .expect("load absent id");
     assert!(absent.items.is_empty(), "an unknown id must not return other images");
 }
+
+#[test]
+fn vault_cipher_is_wire_compatible_with_crypto_module() {
+    let key = crate::crypto::new_vault_key();
+    let cipher = crypto_helpers::VaultCipher::new(&key).expect("cipher");
+    for plain in [&b""[..], b"long hair", &[7_u8; 20_000][..]] {
+        let legacy = crate::crypto::encrypt_with_key(&key, plain).expect("legacy encrypt");
+        assert_eq!(cipher.decrypt(&legacy).expect("decrypt legacy"), plain);
+        let sealed = cipher.encrypt(plain).expect("encrypt");
+        assert_eq!(
+            crate::crypto::decrypt_with_key(&key, &sealed).expect("legacy decrypt"),
+            plain
+        );
+        let mut tampered = sealed.clone();
+        *tampered.last_mut().expect("tag byte") ^= 1;
+        assert!(cipher.decrypt(&tampered).is_err());
+    }
+    assert!(cipher.decrypt(&[0_u8; 5]).is_err());
+}

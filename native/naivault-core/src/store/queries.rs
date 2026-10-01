@@ -553,7 +553,7 @@ impl VaultStore {
                 params![image_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )?;
-        let image_data = self.decrypt_payload(&encrypted_image, image_codec)?;
+        let image_data = self.decrypt_payload(encrypted_image, image_codec)?;
         Ok((image_type, image_data, created_at))
     }
 
@@ -572,7 +572,7 @@ impl VaultStore {
 
         let mut items = Vec::with_capacity(rows.len());
         for (id, thumbnail_encrypted, created_at, thumbnail_codec) in rows {
-            let thumbnail = self.decrypt_payload(&thumbnail_encrypted, thumbnail_codec)?;
+            let thumbnail = self.decrypt_payload(thumbnail_encrypted, thumbnail_codec)?;
             let captions = captions_by_image.remove(&id).unwrap_or_default();
             let categories = categories_by_image.remove(&id).unwrap_or_default();
             items.push(ThumbnailRecord {

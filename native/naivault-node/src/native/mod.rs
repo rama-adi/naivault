@@ -13,7 +13,6 @@ mod types;
 mod vault;
 
 pub(crate) use errors::*;
-pub(crate) use types::{native_category, page_caption};
 
 pub use thumbnail::{generate_thumbnail_payload, generate_thumbnail_payload_async};
 pub use types::*;

@@ -27,35 +27,13 @@ export declare class NativeVaultStore {
   cancelTagIndexRebuild(): boolean
   compressionConfig(): NativeCompressionConfig
   compressVaultBatch(algorithm: string, originalVaultSize: number | undefined | null, maxRows: number, queueByteBudget: number): NativeCompressionBatch
-  loadThumbnailPage(limit: number, offset: number, categoryId?: string | undefined | null): NativeThumbnailPage
-  loadThumbnailSummaryPage(limit: number, offset: number, categoryId?: string | undefined | null): NativeThumbnailSummaryPage
-  loadFilteredThumbnailSummaryPage(filter: NativeThumbnailFilter, limit: number, offset: number, categoryId?: string | undefined | null): NativeThumbnailSummaryPage
-  findImageIdsByCaption(captionType: string, normalizedText: string): Array<string>
-  loadImageCaptions(imageId: string): Array<NativeCaption>
-  loadThumbnailsByIds(imageIds: Array<string>, limit: number, offset: number): NativeThumbnailPage
   loadTagSummaries(): Array<NativeTagSummary>
-  loadCategories(): Array<NativeCategory>
-  loadFullImage(imageId: string): NativeFullImage
-  loadImageMetadata(imageId: string): string | null
 }
 
 export declare function generateThumbnailPayload(image: Buffer, width: number, height: number, maxEdge: number, maxBytes: number): Buffer
 
 /** Decode, resize, and encode on libuv's worker pool instead of the JS event loop. */
 export declare function generateThumbnailPayloadAsync(image: Buffer, width: number, height: number, maxEdge: number, maxBytes: number): Promise<Buffer>
-
-export interface NativeCaption {
-  id: string
-  imageId: string
-  text: string
-  captionType: string
-}
-
-export interface NativeCategory {
-  id: string
-  title: string
-  imageCount?: number
-}
 
 export interface NativeCompressionBatch {
   processed: number
@@ -71,12 +49,6 @@ export interface NativeCompressionConfig {
   originalVaultSize?: number
   originalPayloadBytes: number
   storedPayloadBytes: number
-}
-
-export interface NativeFullImage {
-  imageId: string
-  mimeType: string
-  data: Buffer
 }
 
 export interface NativeMigrationBatch {
@@ -143,43 +115,6 @@ export interface NativeTagSummary {
   captionType: string
   imageCount: number
   imageIds: Array<string>
-}
-
-export interface NativeThumbnail {
-  id: string
-  thumbnail: Buffer
-  createdAt: number
-  captions: Array<NativeCaption>
-  categories: Array<NativeCategory>
-}
-
-export interface NativeThumbnailFilter {
-  minCreatedAt?: number
-  sort?: string
-  categoryMode?: string
-  categoryIds?: Array<string>
-  captionType?: string
-  captionText?: string
-}
-
-export interface NativeThumbnailPage {
-  items: Array<NativeThumbnail>
-  total: number
-  nextOffset?: number
-}
-
-export interface NativeThumbnailSummary {
-  id: string
-  createdAt: number
-  primaryCaption?: string
-  searchText: string
-  categories: Array<NativeCategory>
-}
-
-export interface NativeThumbnailSummaryPage {
-  items: Array<NativeThumbnailSummary>
-  total: number
-  nextOffset?: number
 }
 
 /**

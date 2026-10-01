@@ -168,28 +168,33 @@ fn open_store(path: &std::path::Path, lock_mode: LockMode) -> VaultStore {
     })
 }
 
-fn all_thumbnail_pages(store: &VaultStore, page_size: usize) -> usize {
-    let mut offset = 0;
-    let mut seen = 0;
-    loop {
-        let page = store
-            .load_thumbnails(page_size, offset)
-            .expect("thumbnail page");
-        seen += page.items.len();
-        match page.next_offset {
-            Some(next) => offset = next,
-            None => return seen,
-        }
+fn newest_filter() -> ThumbnailSummaryFilter {
+    ThumbnailSummaryFilter {
+        min_created_at: None,
+        sort: ThumbnailSummarySort::Newest,
+        category_mode: ThumbnailSummaryCategoryMode::Any,
+        category_ids: Vec::new(),
+        caption_type: None,
+        caption_text: None,
+        search: None,
     }
 }
 
-fn all_summary_pages(store: &VaultStore, page_size: usize) -> usize {
+/// Pages through every summary; with `thumbnails`, also reads each row's
+/// thumbnail the way the server serves gallery tiles (one read per tile).
+fn all_summary_pages(store: &VaultStore, page_size: usize, thumbnails: bool) -> usize {
+    let filter = newest_filter();
     let mut offset = 0;
     let mut seen = 0;
     loop {
         let page = store
-            .load_thumbnail_summary(page_size, offset, None)
+            .load_filtered_thumbnail_summary(&filter, page_size, offset, None)
             .expect("summary page");
+        if thumbnails {
+            for item in &page.items {
+                store.load_thumbnail(&item.id).expect("thumbnail");
+            }
+        }
         seen += page.items.len();
         match page.next_offset {
             Some(next) => offset = next,
@@ -295,15 +300,7 @@ fn run_bench(lock_mode: LockMode) {
     };
 
     let mut timings = Vec::new();
-    timings.push(time_op("load_thumbnails first page (100)", runs, || {
-        store.load_thumbnails(100, 0).expect("page");
-    }));
-    timings.push(time_op("load_thumbnails all, pages of 100", runs, || {
-        assert_eq!(all_thumbnail_pages(&store, 100), image_count);
-    }));
-    timings.push(time_op("load_thumbnails all, pages of 1000", runs, || {
-        assert_eq!(all_thumbnail_pages(&store, 1000), image_count);
-    }));
+    let newest = newest_filter();
     timings.push(time_op("load_thumbnail x100 (one tile each)", runs, || {
         for id in &ids_100 {
             store.load_thumbnail(id).expect("thumbnail");
@@ -311,41 +308,26 @@ fn run_bench(lock_mode: LockMode) {
     }));
     timings.push(time_op("link index rebuild", runs, || {
         store.invalidate_link_index();
-        store.load_thumbnail_summary(1, 0, None).expect("summary");
-    }));
-    timings.push(time_op("load_thumbnails_by_ids (100)", runs, || {
         store
-            .load_thumbnails_by_ids(&ids_100, 100, 0)
-            .expect("by ids");
+            .load_filtered_thumbnail_summary(&newest, 1, 0, None)
+            .expect("summary");
     }));
-    timings.push(time_op(
-        "load_thumbnails_by_category_id (100)",
-        runs,
-        || {
-            store
-                .load_thumbnails_by_category_id(&category_ids[0], 100, 0)
-                .expect("by category");
-        },
-    ));
-    timings.push(time_op("load_thumbnail_summary (100)", runs, || {
-        store.load_thumbnail_summary(100, 0, None).expect("summary");
+    timings.push(time_op("summary (100)", runs, || {
+        store
+            .load_filtered_thumbnail_summary(&newest, 100, 0, None)
+            .expect("summary");
     }));
-    timings.push(time_op(
-        "load_thumbnail_summary all, pages of 1000",
-        runs,
-        || {
-            assert_eq!(all_summary_pages(&store, 1000), image_count);
-        },
-    ));
-    timings.push(time_op(
-        "load_thumbnail_summary by category (1000)",
-        runs,
-        || {
-            store
-                .load_thumbnail_summary(1000, 0, Some(&category_ids[0]))
-                .expect("summary by category");
-        },
-    ));
+    timings.push(time_op("summary all, pages of 1000", runs, || {
+        assert_eq!(all_summary_pages(&store, 1000, false), image_count);
+    }));
+    timings.push(time_op("summary + every thumbnail", runs, || {
+        assert_eq!(all_summary_pages(&store, 1000, true), image_count);
+    }));
+    timings.push(time_op("summary by category (1000)", runs, || {
+        store
+            .load_filtered_thumbnail_summary(&newest, 1000, 0, Some(&category_ids[0]))
+            .expect("summary by category");
+    }));
     timings.push(time_op(
         "load_thumbnail_summary_by_ids (1000)",
         runs,
@@ -420,8 +402,7 @@ fn run_bench(lock_mode: LockMode) {
         store
             .assign_image_to_category(image_id, category)
             .expect("assign");
-        assert_eq!(all_summary_pages(&store, 1000), image_count);
-        assert_eq!(all_thumbnail_pages(&store, 1000), image_count);
+        assert_eq!(all_summary_pages(&store, 1000, true), image_count);
     }));
     timings.push(time_op("assign_image_to_category x50", runs, || {
         for _ in 0..50 {

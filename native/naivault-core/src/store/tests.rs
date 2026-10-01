@@ -2,6 +2,34 @@ use super::*;
 
 const TEST_QUEUE_BUDGET: usize = 512 * 1024 * 1024;
 
+/// Every image (newest first), or one category's: the server's gallery path,
+/// a summary page and then one thumbnail read per tile.
+fn gallery_thumbnails(store: &VaultStore, category_id: Option<&str>) -> Vec<(String, Vec<u8>)> {
+    let filter = ThumbnailSummaryFilter {
+        min_created_at: None,
+        sort: ThumbnailSummarySort::Newest,
+        category_mode: ThumbnailSummaryCategoryMode::Any,
+        category_ids: Vec::new(),
+        caption_type: None,
+        caption_text: None,
+        search: None,
+    };
+    let page = store
+        .load_filtered_thumbnail_summary(&filter, 1000, 0, category_id)
+        .expect("summary page");
+    assert_eq!(page.total, page.items.len(), "one page holds every row");
+    page.items
+        .into_iter()
+        .map(|item| {
+            let thumbnail = store
+                .load_thumbnail(&item.id)
+                .expect("thumbnail read")
+                .expect("every image has a thumbnail");
+            (item.id, thumbnail)
+        })
+        .collect()
+}
+
 fn sample_metadata() -> String {
     serde_json::json!({
         "prompt": "unused fallback",
@@ -228,9 +256,9 @@ fn compression_is_batched_cumulative_and_roundtrips_exact_bytes() {
         .load_full_image_bytes("compressed-1")
         .expect("load compressed image");
     assert_eq!(loaded_image, image);
-    let page = store.load_thumbnails(10, 0).expect("load thumbnails");
-    assert_eq!(page.items.len(), 3);
-    assert!(page.items.iter().all(|item| item.thumbnail == thumbnail));
+    let thumbnails = gallery_thumbnails(&store, None);
+    assert_eq!(thumbnails.len(), 3);
+    assert!(thumbnails.iter().all(|(_, loaded)| *loaded == thumbnail));
 }
 
 fn insert_queue_test_images(store: &VaultStore, image_sizes: &[usize]) {
@@ -482,14 +510,7 @@ fn zstd_max_uses_distinct_codec_and_rewrites_existing_zstd_rows_exactly() {
         .load_full_image_bytes("zstd-to-max")
         .expect("load max image");
     assert_eq!(loaded_image, image);
-    assert_eq!(
-        store
-            .load_thumbnails(10, 0)
-            .expect("load max thumbnail")
-            .items[0]
-            .thumbnail,
-        thumbnail
-    );
+    assert_eq!(gallery_thumbnails(&store, None)[0].1, thumbnail);
 
     store
         .insert_image(ImageInput {
@@ -1019,12 +1040,9 @@ fn loads_thumbnails_filtered_by_category_id() {
         .assign_image_to_category(&image_b, &cat_b)
         .expect("assign image b");
 
-    let page = store
-        .load_thumbnails_by_category_id(&cat_a, 20, 0)
-        .expect("load thumbnails by category");
-    assert_eq!(page.total, 1);
-    assert_eq!(page.items.len(), 1);
-    assert_eq!(page.items[0].id, image_a);
+    let page = gallery_thumbnails(&store, Some(&cat_a));
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0], (image_a, b"thumb-a".to_vec()));
 }
 
 #[test]
@@ -1626,16 +1644,27 @@ fn sql_tag_summaries(store: &VaultStore) -> Vec<(String, String, Vec<String>)> {
 }
 
 fn assert_reads_match_sql(store: &VaultStore) {
-    let page = store.load_thumbnails(1000, 0).expect("thumbnails");
     let summaries = store
-        .load_thumbnail_summary(1000, 0, None)
+        .load_filtered_thumbnail_summary(
+            &ThumbnailSummaryFilter {
+                min_created_at: None,
+                sort: ThumbnailSummarySort::Newest,
+                category_mode: ThumbnailSummaryCategoryMode::Any,
+                category_ids: Vec::new(),
+                caption_type: None,
+                caption_text: None,
+                search: None,
+            },
+            1000,
+            0,
+            None,
+        )
         .expect("summaries");
-    assert_eq!(page.items.len(), summaries.items.len());
-    for (item, summary) in page.items.iter().zip(&summaries.items) {
-        assert_eq!(item.id, summary.id);
-        let expected = sql_image_captions(store, &item.id);
-        let actual = item
-            .captions
+    for summary in &summaries.items {
+        let expected = sql_image_captions(store, &summary.id);
+        let actual = store
+            .load_image_captions(&summary.id)
+            .expect("image captions")
             .iter()
             .map(|c| {
                 (
@@ -1646,33 +1675,20 @@ fn assert_reads_match_sql(store: &VaultStore) {
                 )
             })
             .collect::<Vec<_>>();
-        assert_eq!(actual, expected, "captions of {}", item.id);
-        let categories = sql_image_categories(store, &item.id);
-        let actual = item
-            .categories
-            .iter()
-            .map(|c| c.id.clone())
-            .collect::<Vec<_>>();
-        assert_eq!(actual, categories, "categories of {}", item.id);
+        assert_eq!(actual, expected, "captions of {}", summary.id);
+        let categories = sql_image_categories(store, &summary.id);
         let actual = summary
             .categories
             .iter()
             .map(|c| c.id.clone())
             .collect::<Vec<_>>();
-        assert_eq!(actual, categories, "summary categories of {}", item.id);
+        assert_eq!(actual, categories, "summary categories of {}", summary.id);
         let expected_primary = expected
             .iter()
             .find(|c| c.2 == "generic")
             .or(expected.first())
             .map(|c| c.1.clone());
         assert_eq!(summary.primary_caption, expected_primary);
-        assert_eq!(
-            store
-                .load_image_captions(&item.id)
-                .expect("image captions")
-                .len(),
-            expected.len()
-        );
     }
 
     let tags = store
@@ -1917,10 +1933,9 @@ fn local_vault_runs_in_wal_and_closes_to_one_file() {
     assert_eq!(file_journal_mode(&path), "delete");
 
     let store = VaultStore::unlock(Connection::open(&path).unwrap(), None).unwrap();
-    assert_eq!(store.load_thumbnails(10, 0).unwrap().items[0].id, "kept");
     assert_eq!(
-        store.load_thumbnails(10, 0).unwrap().items[0].thumbnail,
-        b"thumb"
+        gallery_thumbnails(&store, None),
+        [("kept".to_string(), b"thumb".to_vec())]
     );
 }
 
@@ -1987,9 +2002,9 @@ fn crashed_wal_vault_recovers_committed_writes() {
     assert_eq!(bare_rows, 0);
 
     let store = VaultStore::unlock(Connection::open(&crashed).unwrap(), None).unwrap();
-    let page = store.load_thumbnails(10, 0).unwrap();
-    assert_eq!(page.items.len(), 1);
-    assert_eq!(page.items[0].id, "committed");
+    let page = gallery_thumbnails(&store, None);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].0, "committed");
     drop(store);
     assert!(!sidecar(&crashed, "-wal").exists());
     assert!(!sidecar(&crashed, "-shm").exists());
@@ -2069,13 +2084,7 @@ fn index_exists(conn: &Connection, name: &str) -> bool {
 }
 
 fn thumbnails_by_id(store: &VaultStore) -> Vec<(String, Vec<u8>)> {
-    let mut items = store
-        .load_thumbnails(1000, 0)
-        .unwrap()
-        .items
-        .into_iter()
-        .map(|item| (item.id, item.thumbnail))
-        .collect::<Vec<_>>();
+    let mut items = gallery_thumbnails(store, None);
     items.sort();
     items
 }
@@ -2121,10 +2130,7 @@ fn v2_vault_migrates_thumbnails_out_of_images_in_resumable_batches() {
     assert!(store.needs_schema_migration().unwrap());
     // Reads fall back to images.thumbnail before the migration.
     assert_eq!(thumbnails_by_id(&store), expected);
-    let by_category = store
-        .load_thumbnails_by_category_id(&category, 10, 0)
-        .unwrap();
-    assert_eq!(by_category.items.len(), 4);
+    assert_eq!(gallery_thumbnails(&store, Some(&category)).len(), 4);
     let stats = store.compression_config().unwrap();
     assert_eq!(
         stats.original_payload_bytes,
@@ -2155,8 +2161,11 @@ fn v2_vault_migrates_thumbnails_out_of_images_in_resumable_batches() {
         .iter()
         .map(|(id, _)| id.clone())
         .collect::<Vec<_>>();
-    let by_ids = store.load_thumbnails_by_ids(&ids, 10, 0).unwrap();
+    let by_ids = store.load_thumbnail_summary_by_ids(&ids, 10, 0).unwrap();
     assert_eq!(by_ids.items.len(), 7);
+    for item in &by_ids.items {
+        assert!(store.load_thumbnail(&item.id).unwrap().is_some(), "{}", item.id);
+    }
     assert!(store.update_thumbnail("img-6", b"replaced").unwrap());
     assert!(store.delete_image("img-5").unwrap());
     store
@@ -2382,13 +2391,9 @@ fn gallery_reads_never_touch_images_rows_and_always_use_an_index() {
     ];
 
     let statements = traced_sql(&mut store, |store| {
-        store.load_thumbnails(5, 3).unwrap();
-        store
-            .load_thumbnails_by_category_id(&category, 5, 1)
-            .unwrap();
-        store.load_thumbnails_by_ids(&ids, 5, 2).unwrap();
-        store.load_thumbnail_summary(5, 3, None).unwrap();
-        store.load_thumbnail_summary(5, 1, Some(&category)).unwrap();
+        for id in &ids[..3] {
+            store.load_thumbnail(id).unwrap();
+        }
         store.load_thumbnail_summary_by_ids(&ids, 5, 2).unwrap();
         store
             .load_filtered_thumbnail_summary(&caption_filter, 5, 0, Some(&category))

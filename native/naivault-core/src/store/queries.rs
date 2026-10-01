@@ -1,49 +1,6 @@
-use super::compression::decrypt_payload;
 use super::link_index::LinkIndex;
 use super::*;
-use rayon::prelude::*;
 use rusqlite::types::Value;
-
-/// One gallery row. `payload` is `(codec, encrypted thumbnail)`, or `None`
-/// while the image has no `image_thumbnails` row.
-pub(super) struct ThumbnailRow {
-    id: String,
-    created_at: i64,
-    payload: Option<(i64, Vec<u8>)>,
-}
-
-/// Row shape: id, created_at, image_thumbnails.codec, image_thumbnails.thumbnail.
-fn thumbnail_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThumbnailRow> {
-    let codec: Option<i64> = row.get(2)?;
-    Ok(ThumbnailRow {
-        id: row.get(0)?,
-        created_at: row.get(1)?,
-        payload: match codec {
-            Some(codec) => Some((codec, row.get(3)?)),
-            None => None,
-        },
-    })
-}
-
-/// Threads that build thumbnail pages. Four measured as fast as one per core
-/// (14 here) for 1000-row pages, and twice as fast as one thread; the server
-/// itself reads single thumbnails and never starts this pool.
-const THUMBNAIL_PAGE_THREADS: usize = 4;
-static THUMBNAIL_POOL: std::sync::OnceLock<Result<rayon::ThreadPool, ()>> =
-    std::sync::OnceLock::new();
-
-fn thumbnail_pool() -> Result<&'static rayon::ThreadPool, StoreError> {
-    THUMBNAIL_POOL
-        .get_or_init(|| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(THUMBNAIL_PAGE_THREADS)
-                .thread_name(|index| format!("naivault-thumbs-{index}"))
-                .build()
-                .map_err(|_| ())
-        })
-        .as_ref()
-        .map_err(|_| StoreError::Internal("thumbnail worker pool"))
-}
 
 /// Builds a comma-separated `?,?,?` list for SQL `IN (...)` clauses.
 fn placeholders(count: usize) -> String {
@@ -58,73 +15,6 @@ impl VaultStore {
             .conn
             .query_row("SELECT COUNT(*) FROM images", [], |row| row.get(0))?;
         Ok(count)
-    }
-
-    pub fn load_thumbnails(
-        &self,
-        limit: usize,
-        offset: usize,
-    ) -> Result<ThumbnailPage, StoreError> {
-        let limit = limit.clamp(1, MAX_THUMBNAIL_PAGE_SIZE);
-        let total_i64: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM images", [], |row| row.get(0))?;
-        let total = total_i64.max(0) as usize;
-
-        // One join in index order. Paging ids first and looking thumbnails up
-        // per row (as the category path does) measured ~25% slower for
-        // 1000-row pages, and so did a paging subquery.
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT i.id, i.created_at, t.codec, t.thumbnail
-             FROM images i
-             LEFT JOIN image_thumbnails t ON t.image_id = i.id
-             ORDER BY i.created_at DESC, i.id DESC
-             LIMIT ?1 OFFSET ?2",
-        )?;
-        let rows = stmt
-            .query_map(params![limit as i64, offset as i64], thumbnail_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
-
-        self.build_thumbnail_page(rows, total, offset)
-    }
-
-    pub fn load_thumbnails_by_category_id(
-        &self,
-        category_id: &str,
-        limit: usize,
-        offset: usize,
-    ) -> Result<ThumbnailPage, StoreError> {
-        let limit = limit.clamp(1, MAX_THUMBNAIL_PAGE_SIZE);
-        let total_i64: i64 = self.conn.query_row(
-            "SELECT COUNT(*)
-             FROM category_images
-             WHERE category_id = ?1",
-            params![category_id],
-            |row| row.get(0),
-        )?;
-        let total = total_i64.max(0) as usize;
-
-        // Page first, then fetch the page's thumbnails: a single join sorts
-        // whole rows, thumbnails included, in a temp b-tree.
-        let rows = self.category_page(category_id, limit, offset)?;
-        let rows = self.attach_thumbnails(rows)?;
-        self.build_thumbnail_page(rows, total, offset)
-    }
-
-    pub fn load_thumbnail_summary(
-        &self,
-        limit: usize,
-        offset: usize,
-        category_id: Option<&str>,
-    ) -> Result<ThumbnailSummaryPage, StoreError> {
-        let limit = limit.clamp(1, MAX_THUMBNAIL_PAGE_SIZE);
-        match category_id {
-            Some(category_id) => {
-                self.load_thumbnail_summary_by_category_id(category_id, limit, offset)
-            }
-            None => self.load_all_thumbnail_summary(limit, offset),
-        }
     }
 
     /// Summaries for exactly these images, in the order given (missing ids are skipped).
@@ -388,75 +278,6 @@ impl VaultStore {
         ))
     }
 
-    pub(super) fn load_all_thumbnail_summary(
-        &self,
-        limit: usize,
-        offset: usize,
-    ) -> Result<ThumbnailSummaryPage, StoreError> {
-        let total_i64: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM images", [], |row| row.get(0))?;
-        let total = total_i64.max(0) as usize;
-
-        let mut stmt = self.conn.prepare(
-            "SELECT id, created_at
-             FROM images
-             ORDER BY created_at DESC, id DESC
-             LIMIT ?1 OFFSET ?2",
-        )?;
-        let rows = stmt.query_map(params![limit as i64, offset as i64], |row| {
-            let id: String = row.get(0)?;
-            let created_at: i64 = row.get(1)?;
-            Ok((id, created_at))
-        })?;
-        let rows_out = rows.collect::<Result<Vec<_>, _>>()?;
-
-        self.build_thumbnail_summary_page(rows_out, total, offset)
-    }
-
-    pub(super) fn load_thumbnail_summary_by_category_id(
-        &self,
-        category_id: &str,
-        limit: usize,
-        offset: usize,
-    ) -> Result<ThumbnailSummaryPage, StoreError> {
-        let total_i64: i64 = self.conn.query_row(
-            "SELECT COUNT(*)
-             FROM category_images
-             WHERE category_id = ?1",
-            params![category_id],
-            |row| row.get(0),
-        )?;
-        let total = total_i64.max(0) as usize;
-
-        let rows = self.category_page(category_id, limit, offset)?;
-        self.build_thumbnail_summary_page(rows, total, offset)
-    }
-
-    /// One page of a category's `(id, created_at)`, newest first.
-    fn category_page(
-        &self,
-        category_id: &str,
-        limit: usize,
-        offset: usize,
-    ) -> Result<Vec<(String, i64)>, StoreError> {
-        let images = self.images_by_id()?;
-        let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT i.id, i.created_at
-             FROM category_images ci
-             INNER JOIN {images} ON i.id = ci.image_id
-             WHERE ci.category_id = ?1
-             ORDER BY i.created_at DESC, i.id DESC
-             LIMIT ?2 OFFSET ?3"
-        ))?;
-        let rows = stmt
-            .query_map(params![category_id, limit as i64, offset as i64], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
-    }
-
     pub fn find_image_ids_by_caption(
         &self,
         caption_type: &str,
@@ -495,7 +316,7 @@ impl VaultStore {
     }
 
     /// One image's thumbnail bytes: two indexed lookups at most and one
-    /// decrypt, without the link index or the page builder's thread pool.
+    /// decrypt, without the link index.
     pub fn load_thumbnail(&self, image_id: &str) -> Result<Option<Vec<u8>>, StoreError> {
         let mut payload = self
             .conn
@@ -513,51 +334,6 @@ impl VaultStore {
         payload
             .map(|(codec, encrypted)| self.decrypt_payload(encrypted, codec))
             .transpose()
-    }
-
-    pub fn load_thumbnails_by_ids(
-        &self,
-        image_ids: &[String],
-        limit: usize,
-        offset: usize,
-    ) -> Result<ThumbnailPage, StoreError> {
-        let limit = limit.clamp(1, MAX_THUMBNAIL_PAGE_SIZE);
-        let total = image_ids.len();
-        let page_ids = image_ids
-            .iter()
-            .skip(offset)
-            .take(limit)
-            .cloned()
-            .collect::<Vec<_>>();
-
-        if page_ids.is_empty() {
-            return self.build_thumbnail_page(Vec::new(), total, offset);
-        }
-
-        let marks = placeholders(page_ids.len());
-        let images = self.images_by_id()?;
-        let sql = format!(
-            "SELECT i.id, i.created_at, t.codec, t.thumbnail
-             FROM {images}
-             LEFT JOIN image_thumbnails t ON t.image_id = i.id
-             WHERE i.id IN ({marks})"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mut rows_by_id = stmt
-            .query_map(
-                params_from_iter(page_ids.iter().map(|id| id.as_str())),
-                thumbnail_row,
-            )?
-            .map(|row| row.map(|row| (row.id.clone(), row)))
-            .collect::<Result<HashMap<_, _>, _>>()?;
-        drop(stmt);
-
-        let rows_out = page_ids
-            .into_iter()
-            .filter_map(|id| rows_by_id.remove(&id))
-            .collect::<Vec<_>>();
-
-        self.build_thumbnail_page(rows_out, total, offset)
     }
 
     pub fn load_categories(&self) -> Result<Vec<CategoryRecord>, StoreError> {
@@ -647,93 +423,6 @@ impl VaultStore {
             )?;
         let image_data = self.decrypt_payload(encrypted_image, image_codec)?;
         Ok((image_type, image_data, created_at))
-    }
-
-    /// Looks up the stored thumbnail of each `(id, created_at)` row.
-    fn attach_thumbnails(&self, rows: Vec<(String, i64)>) -> Result<Vec<ThumbnailRow>, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT codec, thumbnail FROM image_thumbnails WHERE image_id = ?1")?;
-        rows.into_iter()
-            .map(|(id, created_at)| {
-                let payload = stmt
-                    .query_row(params![id], |row| Ok((row.get(0)?, row.get(1)?)))
-                    .optional()?;
-                Ok(ThumbnailRow {
-                    id,
-                    created_at,
-                    payload,
-                })
-            })
-            .collect()
-    }
-
-    /// Fills in thumbnails still stored in `images.thumbnail`: rows a schema 3
-    /// migration has not reached yet, or rows written by an older build.
-    fn fill_legacy_thumbnails(&self, rows: &mut [ThumbnailRow]) -> Result<(), StoreError> {
-        for row in rows.iter_mut().filter(|row| row.payload.is_none()) {
-            let mut stmt = self
-                .conn
-                .prepare_cached("SELECT thumbnail_codec, thumbnail FROM images WHERE id = ?1")?;
-            row.payload = stmt
-                .query_row(params![row.id], |row| Ok((row.get(0)?, row.get(1)?)))
-                .optional()?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn build_thumbnail_page(
-        &self,
-        mut rows: Vec<ThumbnailRow>,
-        total: usize,
-        offset: usize,
-    ) -> Result<ThumbnailPage, StoreError> {
-        self.fill_legacy_thumbnails(&mut rows)?;
-        // Decrypting thumbnails and copying ~60 captions per row is pure CPU
-        // work on data already in memory, so spread it over a few threads.
-        let cipher = &self.cipher;
-        let pool = thumbnail_pool()?;
-        let items = self.with_link_index(|index| {
-            pool.install(|| {
-                rows.into_par_iter()
-                    .map(
-                        |ThumbnailRow {
-                             id,
-                             created_at,
-                             payload,
-                         }| {
-                            let (codec, encrypted) =
-                                payload.ok_or(StoreError::InvalidMetadata("thumbnail missing"))?;
-                            Ok(ThumbnailRecord {
-                                thumbnail: decrypt_payload(cipher, encrypted, codec)?,
-                                created_at,
-                                captions: index
-                                    .image_captions(&id)
-                                    .map(|caption| LinkIndex::caption_record(caption, ""))
-                                    .collect(),
-                                categories: index
-                                    .image_categories(&id)
-                                    .map(LinkIndex::category_record)
-                                    .collect(),
-                                id,
-                            })
-                        },
-                    )
-                    .collect::<Result<Vec<_>, StoreError>>()
-            })
-        })?;
-
-        let next_offset = if offset + items.len() < total {
-            Some(offset + items.len())
-        } else {
-            None
-        };
-
-        Ok(ThumbnailPage {
-            items,
-            total,
-            next_offset,
-        })
     }
 
     pub(super) fn build_thumbnail_summary_page(

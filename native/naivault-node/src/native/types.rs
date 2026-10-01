@@ -2,34 +2,7 @@
 //! the mapping in one place so the JS contract stays stable.
 
 use super::*;
-use napi::bindgen_prelude::Buffer;
 use naivault_core as core;
-
-#[napi(object)]
-pub struct NativeCaption {
-    pub id: String,
-    pub image_id: String,
-    pub text: String,
-    pub caption_type: String,
-}
-
-impl From<core::CaptionRecord> for NativeCaption {
-    fn from(caption: core::CaptionRecord) -> Self {
-        Self {
-            id: caption.id,
-            image_id: caption.image_id,
-            text: caption.text,
-            caption_type: caption.caption_type,
-        }
-    }
-}
-
-#[napi(object)]
-pub struct NativeCategory {
-    pub id: String,
-    pub title: String,
-    pub image_count: Option<u32>,
-}
 
 #[napi(object)]
 pub struct NativeTagSummary {
@@ -37,48 +10,6 @@ pub struct NativeTagSummary {
     pub caption_type: String,
     pub image_count: u32,
     pub image_ids: Vec<String>,
-}
-
-#[napi(object)]
-pub struct NativeThumbnail {
-    pub id: String,
-    pub thumbnail: Buffer,
-    pub created_at: i64,
-    pub captions: Vec<NativeCaption>,
-    pub categories: Vec<NativeCategory>,
-}
-
-#[napi(object)]
-pub struct NativeThumbnailPage {
-    pub items: Vec<NativeThumbnail>,
-    pub total: u32,
-    pub next_offset: Option<u32>,
-}
-
-#[napi(object)]
-pub struct NativeThumbnailSummary {
-    pub id: String,
-    pub created_at: i64,
-    pub primary_caption: Option<String>,
-    pub search_text: String,
-    pub categories: Vec<NativeCategory>,
-}
-
-#[napi(object)]
-pub struct NativeThumbnailSummaryPage {
-    pub items: Vec<NativeThumbnailSummary>,
-    pub total: u32,
-    pub next_offset: Option<u32>,
-}
-
-#[napi(object)]
-pub struct NativeThumbnailFilter {
-    pub min_created_at: Option<i64>,
-    pub sort: Option<String>,
-    pub category_mode: Option<String>,
-    pub category_ids: Option<Vec<String>>,
-    pub caption_type: Option<String>,
-    pub caption_text: Option<String>,
 }
 
 #[napi(object)]
@@ -256,106 +187,4 @@ impl From<core::discovery::DiscoveredVault> for NativeVaultScanResult {
             protocol_version: u32::from(core::PROTOCOL_VERSION),
         }
     }
-}
-
-#[napi(object)]
-pub struct NativeFullImage {
-    pub image_id: String,
-    pub mime_type: String,
-    pub data: Buffer,
-}
-
-// Page payloads never carry the parent image id; clients pair caption rows
-// with the id of the page item that contains them.
-pub(crate) fn page_caption(caption: core::CaptionRecord) -> NativeCaption {
-    NativeCaption {
-        id: caption.id,
-        image_id: String::new(),
-        text: caption.text,
-        caption_type: caption.caption_type,
-    }
-}
-
-pub(crate) fn native_category(category: core::CategoryRecord) -> NativeCategory {
-    NativeCategory {
-        id: category.id,
-        title: category.title,
-        image_count: category.image_count,
-    }
-}
-
-pub(crate) fn native_thumbnail_page(page: core::ThumbnailPage) -> NativeThumbnailPage {
-    NativeThumbnailPage {
-        items: page
-            .items
-            .into_iter()
-            .map(|item| NativeThumbnail {
-                id: item.id,
-                thumbnail: Buffer::from(item.thumbnail),
-                created_at: item.created_at,
-                captions: item.captions.into_iter().map(page_caption).collect(),
-                categories: item.categories.into_iter().map(native_category).collect(),
-            })
-            .collect(),
-        total: page.total as u32,
-        next_offset: page.next_offset.map(|value| value as u32),
-    }
-}
-
-pub(crate) fn native_thumbnail_summary_page(
-    page: core::ThumbnailSummaryPage,
-) -> NativeThumbnailSummaryPage {
-    NativeThumbnailSummaryPage {
-        items: page
-            .items
-            .into_iter()
-            .map(|item| NativeThumbnailSummary {
-                id: item.id,
-                created_at: item.created_at,
-                primary_caption: item.primary_caption,
-                search_text: item.search_text,
-                categories: item.categories.into_iter().map(native_category).collect(),
-            })
-            .collect(),
-        total: page.total as u32,
-        next_offset: page.next_offset.map(|value| value as u32),
-    }
-}
-
-pub(crate) fn parse_thumbnail_filter(
-    filter: NativeThumbnailFilter,
-) -> Result<core::ThumbnailSummaryFilter> {
-    let sort = match filter.sort.as_deref().unwrap_or("newest") {
-        "newest" => core::ThumbnailSummarySort::Newest,
-        "oldest" => core::ThumbnailSummarySort::Oldest,
-        _ => {
-            return Err(code_error(
-                "invalid_vault",
-                "native filtered summary supports only newest or oldest sort",
-            ));
-        }
-    };
-    let category_mode = match filter.category_mode.as_deref().unwrap_or("any") {
-        "any" => core::ThumbnailSummaryCategoryMode::Any,
-        "categorized" => core::ThumbnailSummaryCategoryMode::Categorized,
-        "uncategorized" => core::ThumbnailSummaryCategoryMode::Uncategorized,
-        "selected_any" => core::ThumbnailSummaryCategoryMode::SelectedAny,
-        "selected_all" => core::ThumbnailSummaryCategoryMode::SelectedAll,
-        _ => return Err(code_error("invalid_vault", "unknown category filter mode")),
-    };
-    if filter.caption_type.is_some() != filter.caption_text.is_some() {
-        return Err(code_error(
-            "invalid_vault",
-            "caption type and text must be provided together",
-        ));
-    }
-    Ok(core::ThumbnailSummaryFilter {
-        min_created_at: filter.min_created_at,
-        sort,
-        category_mode,
-        category_ids: filter.category_ids.unwrap_or_default(),
-        caption_type: filter.caption_type,
-        caption_text: filter.caption_text.map(|text| text.trim().to_lowercase()),
-        search: None,
-    })
 }

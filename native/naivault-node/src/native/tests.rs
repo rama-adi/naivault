@@ -60,7 +60,8 @@ fn create_over_an_existing_vault_replaces_it_with_an_empty_one() {
     let vault =
         NativeVaultStore::create_vault(path.clone(), "password".to_string(), Some("new".into()))
             .unwrap();
-    assert_eq!(vault.load_thumbnail_page(10, 0, None).unwrap().total, 0);
+    assert!(vault.load_tag_summaries().unwrap().is_empty());
+    assert_eq!(vault.compression_config().unwrap().original_payload_bytes, 0);
     let wal_now = std::fs::read(&stale_wal).unwrap_or_default();
     assert!(!wal_now.starts_with(b"stale"), "the stale -wal was removed");
     vault.close().unwrap();
@@ -72,8 +73,8 @@ fn create_over_an_existing_vault_replaces_it_with_an_empty_one() {
     };
     assert!(error.reason.starts_with("missing_password:"));
     let reopened = NativeVaultStore::open_vault(path, Some("new".into())).unwrap();
-    assert_eq!(reopened.load_thumbnail_page(10, 0, None).unwrap().total, 0);
-    assert!(reopened.load_categories().unwrap().is_empty());
+    assert!(reopened.load_tag_summaries().unwrap().is_empty());
+    assert_eq!(reopened.compression_config().unwrap().original_payload_bytes, 0);
     assert!(!reopened.needs_schema_migration().unwrap());
     reopened.close().unwrap();
 }
@@ -145,34 +146,17 @@ fn seeded_vault_path(dir: &tempfile::TempDir) -> String {
 }
 
 #[test]
-fn loads_images_captions_tags_and_categories() {
+fn tag_summaries_cover_the_seeded_image() {
     let dir = tempdir().unwrap();
     let vault = NativeVaultStore::open_vault(seeded_vault_path(&dir), None).unwrap();
 
-    let categories = vault.load_categories().unwrap();
-    assert_eq!(categories[0].image_count, Some(1));
-    let category_id = categories[0].id.clone();
-
-    let page = vault.load_thumbnail_page(1, 0, None).unwrap();
-    assert_eq!(page.items.len(), 1);
-    assert_eq!(page.total, 1);
-    assert_eq!(page.items[0].thumbnail.as_ref(), &[9, 8, 7]);
-    assert_eq!(page.items[0].captions.len(), 3);
-    assert_eq!(page.items[0].categories[0].title, "Favorites");
-
-    let category_page = vault.load_thumbnail_page(10, 0, Some(category_id)).unwrap();
-    assert_eq!(category_page.items.len(), 1);
-
-    let full = vault.load_full_image("image-1".to_string()).unwrap();
-    assert_eq!(full.mime_type, "image/png");
-    assert_eq!(full.data.as_ref(), &[1, 2, 3, 4]);
-
-    let captions = vault.load_image_captions("image-1".to_string()).unwrap();
-    assert!(captions.iter().any(|caption| caption.text == "cat"));
+    // The tag rebuild worker reads this after rebuilding; vault data itself
+    // goes over the hosted HTTP server.
     let tags = vault.load_tag_summaries().unwrap();
     let cat_tag = tags.iter().find(|tag| tag.text == "cat").unwrap();
     assert_eq!(cat_tag.image_count, 1);
     assert_eq!(cat_tag.image_ids, vec!["image-1".to_string()]);
+    assert!(vault.compression_config().unwrap().original_payload_bytes > 0);
 }
 
 #[test]

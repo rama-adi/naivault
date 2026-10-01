@@ -103,24 +103,6 @@ pub struct CategoryRecord {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct ThumbnailRecord {
-    pub id: String,
-    /// A CBOR byte string on the wire, not an integer array (about 2x smaller).
-    #[serde(with = "serde_bytes")]
-    pub thumbnail: Vec<u8>,
-    pub created_at: i64,
-    pub captions: Vec<CaptionRecord>,
-    pub categories: Vec<CategoryRecord>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ThumbnailPage {
-    pub items: Vec<ThumbnailRecord>,
-    pub total: usize,
-    pub next_offset: Option<usize>,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct ThumbnailSummaryRecord {
     pub id: String,
     pub created_at: i64,
@@ -205,6 +187,8 @@ const MAX_THUMBNAIL_PAGE_SIZE: usize = 1000;
 const IN_QUERY_CHUNK_SIZE: usize = 300;
 const METADATA_COMPRESSION_LEVEL: i32 = 1;
 
+pub use devices::{DEVICE_KEY_LEN, MAX_PAIRED_DEVICES, PairedDeviceRecord};
+
 mod auth;
 #[cfg(test)]
 mod bench;
@@ -212,6 +196,7 @@ mod captions;
 mod categories;
 mod compression;
 mod crypto_helpers;
+mod devices;
 mod images;
 mod journal;
 mod link_index;

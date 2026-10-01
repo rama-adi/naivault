@@ -4,7 +4,6 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use napi::bindgen_prelude::Buffer;
 use napi::Result;
 use napi_derive::napi;
 use rusqlite::Connection;
@@ -12,12 +11,10 @@ use rusqlite::Connection;
 use naivault_core as core;
 
 use super::{
-    NativeCaption, NativeCategory, NativeCompressionBatch, NativeCompressionConfig,
-    NativeFullImage, NativeMigrationBatch, NativeServerAccessRule, NativeServerConfig,
-    NativeServerInfo, NativeTagRebuildBatch, NativeTagSummary, NativeThumbnailFilter,
-    NativeThumbnailPage, NativeThumbnailSummaryPage, code_error, js_server_config,
-    map_db_create_error, map_db_open_error, map_replace_error, map_store_error, native_category, native_thumbnail_page,
-    native_thumbnail_summary_page, page_caption, parse_lock_mode, parse_thumbnail_filter,
+    NativeCompressionBatch, NativeCompressionConfig, NativeMigrationBatch, NativeServerAccessRule,
+    NativeServerConfig, NativeServerInfo, NativeTagRebuildBatch, NativeTagSummary, code_error,
+    js_server_config, map_db_create_error, map_db_open_error, map_replace_error, map_store_error,
+    parse_lock_mode,
 };
 
 #[napi]
@@ -226,83 +223,6 @@ impl NativeVaultStore {
     }
 
     #[napi]
-    pub fn load_thumbnail_page(
-        &self,
-        limit: u32,
-        offset: u32,
-        category_id: Option<String>,
-    ) -> Result<NativeThumbnailPage> {
-        let page = self.with_store(|store| match category_id {
-            Some(category_id) => {
-                store.load_thumbnails_by_category_id(&category_id, limit as usize, offset as usize)
-            }
-            None => store.load_thumbnails(limit as usize, offset as usize),
-        })?;
-        Ok(native_thumbnail_page(page))
-    }
-
-    #[napi]
-    pub fn load_thumbnail_summary_page(
-        &self,
-        limit: u32,
-        offset: u32,
-        category_id: Option<String>,
-    ) -> Result<NativeThumbnailSummaryPage> {
-        let page = self.with_store(|store| {
-            store.load_thumbnail_summary(limit as usize, offset as usize, category_id.as_deref())
-        })?;
-        Ok(native_thumbnail_summary_page(page))
-    }
-
-    #[napi(js_name = "loadFilteredThumbnailSummaryPage")]
-    pub fn load_filtered_thumbnail_summary_page(
-        &self,
-        filter: NativeThumbnailFilter,
-        limit: u32,
-        offset: u32,
-        category_id: Option<String>,
-    ) -> Result<NativeThumbnailSummaryPage> {
-        let filter = parse_thumbnail_filter(filter)?;
-        let page = self.with_store(|store| {
-            store.load_filtered_thumbnail_summary(
-                &filter,
-                limit as usize,
-                offset as usize,
-                category_id.as_deref(),
-            )
-        })?;
-        Ok(native_thumbnail_summary_page(page))
-    }
-
-    #[napi]
-    pub fn find_image_ids_by_caption(
-        &self,
-        caption_type: String,
-        normalized_text: String,
-    ) -> Result<Vec<String>> {
-        self.with_store(|store| store.find_image_ids_by_caption(&caption_type, &normalized_text))
-    }
-
-    #[napi]
-    pub fn load_image_captions(&self, image_id: String) -> Result<Vec<NativeCaption>> {
-        let captions = self.with_store(|store| store.load_image_captions(&image_id))?;
-        Ok(captions.into_iter().map(page_caption).collect())
-    }
-
-    #[napi]
-    pub fn load_thumbnails_by_ids(
-        &self,
-        image_ids: Vec<String>,
-        limit: u32,
-        offset: u32,
-    ) -> Result<NativeThumbnailPage> {
-        let page = self.with_store(|store| {
-            store.load_thumbnails_by_ids(&image_ids, limit as usize, offset as usize)
-        })?;
-        Ok(native_thumbnail_page(page))
-    }
-
-    #[napi]
     pub fn load_tag_summaries(&self) -> Result<Vec<NativeTagSummary>> {
         let tags = self.with_store(|store| store.load_tag_summaries())?;
         Ok(tags
@@ -314,28 +234,6 @@ impl NativeVaultStore {
                 image_ids: tag.image_ids,
             })
             .collect())
-    }
-
-    #[napi]
-    pub fn load_categories(&self) -> Result<Vec<NativeCategory>> {
-        let categories = self.with_store(|store| store.load_categories())?;
-        Ok(categories.into_iter().map(native_category).collect())
-    }
-
-    #[napi]
-    pub fn load_full_image(&self, image_id: String) -> Result<NativeFullImage> {
-        let (mime_type, data, _created_at) =
-            self.with_store(|store| store.load_full_image_bytes(&image_id))?;
-        Ok(NativeFullImage {
-            image_id,
-            mime_type,
-            data: Buffer::from(data),
-        })
-    }
-
-    #[napi]
-    pub fn load_image_metadata(&self, image_id: String) -> Result<Option<String>> {
-        self.with_store(|store| store.load_image_metadata_json(&image_id))
     }
 }
 

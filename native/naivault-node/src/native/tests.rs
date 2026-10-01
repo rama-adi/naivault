@@ -1,4 +1,5 @@
 use super::*;
+use std::path::Path;
 use tempfile::tempdir;
 
 fn metadata() -> String {
@@ -46,6 +47,35 @@ fn create_open_password_failure_and_close() {
         Err(error) => error,
     };
     assert!(error.reason.starts_with("closed_session:"));
+}
+
+#[test]
+fn create_over_an_existing_vault_replaces_it_with_an_empty_one() {
+    let dir = tempdir().unwrap();
+    let path = seeded_vault_path(&dir);
+    // Leftovers of a crashed session must not be replayed into the new file.
+    let stale_wal = format!("{path}-wal");
+    std::fs::write(&stale_wal, b"stale write-ahead log").unwrap();
+
+    let vault =
+        NativeVaultStore::create_vault(path.clone(), "password".to_string(), Some("new".into()))
+            .unwrap();
+    assert_eq!(vault.load_thumbnail_page(10, 0, None).unwrap().total, 0);
+    let wal_now = std::fs::read(&stale_wal).unwrap_or_default();
+    assert!(!wal_now.starts_with(b"stale"), "the stale -wal was removed");
+    vault.close().unwrap();
+    assert!(!Path::new(&stale_wal).exists());
+
+    let error = match NativeVaultStore::open_vault(path.clone(), None) {
+        Ok(_) => panic!("the replaced open vault still opened without a password"),
+        Err(error) => error,
+    };
+    assert!(error.reason.starts_with("missing_password:"));
+    let reopened = NativeVaultStore::open_vault(path, Some("new".into())).unwrap();
+    assert_eq!(reopened.load_thumbnail_page(10, 0, None).unwrap().total, 0);
+    assert!(reopened.load_categories().unwrap().is_empty());
+    assert!(!reopened.needs_schema_migration().unwrap());
+    reopened.close().unwrap();
 }
 
 /// Writes go over HTTP now, so the fixture is seeded straight through the

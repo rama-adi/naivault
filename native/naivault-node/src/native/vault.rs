@@ -16,7 +16,7 @@ use super::{
     NativeFullImage, NativeMigrationBatch, NativeServerAccessRule, NativeServerConfig,
     NativeServerInfo, NativeTagRebuildBatch, NativeTagSummary, NativeThumbnailFilter,
     NativeThumbnailPage, NativeThumbnailSummaryPage, code_error, js_server_config,
-    map_db_open_error, map_store_error, native_category, native_thumbnail_page,
+    map_db_open_error, map_replace_error, map_store_error, native_category, native_thumbnail_page,
     native_thumbnail_summary_page, page_caption, parse_lock_mode, parse_thumbnail_filter,
 };
 
@@ -28,6 +28,10 @@ pub struct NativeVaultStore {
 
 #[napi]
 impl NativeVaultStore {
+    /// Creates a new, empty vault at `vault_path`. A vault already there is
+    /// replaced, sidecars included (the save dialog asked the user to
+    /// confirm); a file that is not a vault is refused. The caller ensures no
+    /// open session uses that path.
     #[napi(factory)]
     pub fn create_vault(
         vault_path: String,
@@ -35,6 +39,7 @@ impl NativeVaultStore {
         password: Option<String>,
     ) -> Result<Self> {
         let mode = parse_lock_mode(&lock_mode)?;
+        core::remove_vault_files(Path::new(&vault_path)).map_err(map_replace_error)?;
         let conn = Connection::open(vault_path).map_err(map_db_open_error)?;
         core::configure_connection(&conn).map_err(map_db_open_error)?;
         let store =

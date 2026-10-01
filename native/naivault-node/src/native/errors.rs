@@ -15,6 +15,18 @@ pub(crate) fn map_db_open_error(error: rusqlite::Error) -> Error {
     )
 }
 
+pub(crate) fn map_replace_error(error: std::io::Error) -> Error {
+    let code = if error.kind() == std::io::ErrorKind::InvalidData {
+        "invalid_vault"
+    } else {
+        "native_failure"
+    };
+    code_error(
+        code,
+        format!("the existing file at this path could not be replaced: {error}"),
+    )
+}
+
 pub(crate) fn map_store_error(error: core::StoreError) -> Error {
     match error {
         core::StoreError::MissingPassword => {

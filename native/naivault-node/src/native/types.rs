@@ -356,5 +356,6 @@ pub(crate) fn parse_thumbnail_filter(
         category_ids: filter.category_ids.unwrap_or_default(),
         caption_type: filter.caption_type,
         caption_text: filter.caption_text.map(|text| text.trim().to_lowercase()),
+        search: None,
     })
 }

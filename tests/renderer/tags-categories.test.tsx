@@ -48,6 +48,26 @@ describe('tags page', () => {
     await waitFor(() => expect(tagButton('hero')).toHaveAttribute('data-active', 'true'))
   })
 
+  it('loads a tag’s images only once it opens, also when the tags share no image', async () => {
+    const images = dummyImages(4, (index) => ({
+      captions: [{ type: 'generic', text: index < 2 ? 'aaa' : 'bbb' }]
+    }))
+    const { user, api } = renderApp('/tags', { seed: { images } })
+    await waitFor(() => expect(openTag()).toBe('aaa'))
+    await waitFor(() => expect(tileIds()).toEqual(['image-0', 'image-1']))
+    expect(api.loadTagImageIds).toHaveBeenCalledTimes(1)
+
+    await user.click(tagButton('bbb'))
+    await waitFor(() => expect(tileIds()).toEqual(['image-2', 'image-3']))
+    expect(api.loadTagImageIds).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: 'generic', text: 'bbb' })
+    )
+    // Back to a tag already loaded: no second request for its ids.
+    await user.click(tagButton('aaa'))
+    await waitFor(() => expect(tileIds()).toEqual(['image-0', 'image-1']))
+    expect(api.loadTagImageIds).toHaveBeenCalledTimes(2)
+  })
+
   it('keeps the list during a resync and after a failed one', async () => {
     const { user, vault } = renderApp('/tags', { seed: { images: taggedImages() } })
     await waitFor(() => expect(openTag()).toBe('landscape'))
@@ -86,8 +106,7 @@ describe('tags page', () => {
       type: index % 3 === 0 ? 'chara' : 'generic',
       text: `tag-${String(index).padStart(5, '0')}`,
       normalizedText: `tag-${String(index).padStart(5, '0')}`,
-      imageCount: 1,
-      imageIds: ['image-0']
+      imageCount: 1
     }))
     const started = performance.now()
     const { user } = renderApp('/tags', { seed: { images: dummyImages(1), tags } })

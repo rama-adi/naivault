@@ -9,7 +9,6 @@
 //! rewrites the tag tables.
 
 use super::*;
-use rayon::prelude::*;
 use std::cmp::Reverse;
 
 pub(super) struct IndexedCaption {
@@ -39,17 +38,25 @@ struct ImageLinks {
     categories: Vec<u32>,
 }
 
+/// The order captions are read in everywhere: type ASC, created_at DESC,
+/// rowid DESC. Rowids are unique, so this is a total order.
+fn caption_order(caption: &IndexedCaption) -> (&str, Reverse<i64>, Reverse<i64>) {
+    (
+        caption.caption_type.as_str(),
+        Reverse(caption.created_at),
+        Reverse(caption.rowid),
+    )
+}
+
 impl ImageLinks {
     fn sort(&mut self, captions: &[IndexedCaption], categories: &[IndexedCategory]) {
-        self.captions.sort_unstable_by_key(|&slot| {
-            let caption = &captions[slot as usize];
-            (
-                caption.caption_type.as_str(),
-                Reverse(caption.created_at),
-                Reverse(caption.rowid),
-            )
-        });
+        self.captions
+            .sort_unstable_by_key(|&slot| caption_order(&captions[slot as usize]));
         self.captions.dedup();
+        self.sort_categories(categories);
+    }
+
+    fn sort_categories(&mut self, categories: &[IndexedCategory]) {
         self.categories.sort_unstable_by_key(|&slot| {
             let category = &categories[slot as usize];
             (Reverse(category.created_at), Reverse(category.rowid))
@@ -156,11 +163,21 @@ impl LinkIndex {
         drop(rows);
         drop(stmt);
 
-        let (captions, categories) = (&index.captions, &index.categories);
-        index
-            .images
-            .par_iter_mut()
-            .for_each(|(_, links)| links.sort(captions, categories));
+        // Comparing the full key for each image's ~60 links dominated the
+        // build; ranking every caption once leaves plain integer sorts.
+        let mut order = (0..index.captions.len() as u32).collect::<Vec<_>>();
+        order.sort_unstable_by_key(|&slot| caption_order(&index.captions[slot as usize]));
+        let mut rank = vec![0_u32; order.len()];
+        for (position, slot) in order.into_iter().enumerate() {
+            rank[slot as usize] = position as u32;
+        }
+        for links in index.images.values_mut() {
+            links
+                .captions
+                .sort_unstable_by_key(|&slot| rank[slot as usize]);
+            links.captions.dedup();
+            links.sort_categories(&index.categories);
+        }
         Ok(index)
     }
 
@@ -347,6 +364,49 @@ impl LinkIndex {
             .map(|&slot| &self.categories[slot as usize])
     }
 
+    /// The caption a gallery row is titled by: its first generic caption,
+    /// else its first caption.
+    pub(super) fn primary_caption(&self, image_id: &str) -> Option<&IndexedCaption> {
+        self.image_captions(image_id)
+            .find(|caption| caption.caption_type == "generic")
+            .or_else(|| self.image_captions(image_id).next())
+    }
+
+    /// Whether any caption or category title of the image contains `query`,
+    /// which must already be lowercase. For a query without a newline this
+    /// is the clients' old match against all of them joined by newlines.
+    pub(super) fn matches_search(&self, image_id: &str, query: &str) -> bool {
+        self.image_captions(image_id)
+            .any(|caption| caption.lower.contains(query))
+            || self
+                .image_categories(image_id)
+                .any(|category| category.lower.contains(query))
+    }
+
+    /// Every caption linked to at least one `visible` image, with how many
+    /// such images it has, in tag order: type ASC, created_at DESC, rowid DESC.
+    pub(super) fn caption_counts(
+        &self,
+        visible: impl Fn(&str) -> bool,
+    ) -> Vec<(&IndexedCaption, u32)> {
+        let mut counts = vec![0_u32; self.captions.len()];
+        for (image_id, links) in &self.images {
+            if visible(image_id) {
+                for &slot in &links.captions {
+                    counts[slot as usize] += 1;
+                }
+            }
+        }
+        let mut linked = counts
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, count)| count > 0)
+            .map(|(slot, count)| (&self.captions[slot], count))
+            .collect::<Vec<_>>();
+        linked.sort_unstable_by_key(|(caption, _)| caption_order(caption));
+        linked
+    }
+
     /// Every linked caption with its distinct image IDs (ascending), in the
     /// tag order the SQL reads used: type ASC, created_at DESC, rowid DESC.
     pub(super) fn linked_captions(&self) -> Vec<(&IndexedCaption, Vec<&str>)> {
@@ -364,13 +424,7 @@ impl LinkIndex {
             .filter(|(_, images)| !images.is_empty())
             .map(|(slot, images)| (&self.captions[slot], images))
             .collect::<Vec<_>>();
-        linked.sort_unstable_by_key(|(caption, _)| {
-            (
-                caption.caption_type.as_str(),
-                Reverse(caption.created_at),
-                Reverse(caption.rowid),
-            )
-        });
+        linked.sort_unstable_by_key(|(caption, _)| caption_order(caption));
         linked
     }
 

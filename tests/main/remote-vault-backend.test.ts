@@ -560,23 +560,13 @@ describe('RemoteVaultBackend item pages', () => {
   afterEach(() => vi.unstubAllGlobals())
 
   const itemPage = {
-    items: [
-      [
-        'page-item',
-        10,
-        [
-          ['chara', ['Alpha Girl']],
-          ['generic', ['Blue Sky ', 'cat']]
-        ],
-        ['c1']
-      ]
-    ],
+    items: [['page-item', 10, 'Blue Sky ', 'alpha girl\nblue sky \ncat\nfavorites', ['c1']]],
     total: 20,
     next_offset: 6,
     categories: { c1: 'Favorites' }
   }
 
-  it('expands tuple rows and derives the summary fields the store used to send', async () => {
+  it('expands tuple rows, sharing category titles sent once per page', async () => {
     stubServer(() => cborResponse(itemPage))
     const backend = new RemoteVaultBackend('http://vault.test')
     await backend.connect()
@@ -588,29 +578,62 @@ describe('RemoteVaultBackend item pages', () => {
       {
         imageId: 'page-item',
         createdAt: new Date(10_000).toISOString(),
-        // The first generic caption, not simply the first caption.
         primaryCaption: 'Blue Sky ',
-        // Lowercase captions, then category titles, one per line (untrimmed, as the store did).
         searchText: 'alpha girl\nblue sky \ncat\nfavorites',
-        captions: [
-          { type: 'chara', text: 'Alpha Girl' },
-          { type: 'generic', text: 'Blue Sky ' },
-          { type: 'generic', text: 'cat' }
-        ],
         categories: [{ id: 'c1', title: 'Favorites' }]
       }
     ])
   })
 
-  it('falls back to the first caption when no caption is generic', async () => {
-    stubServer(() =>
-      cborResponse({ items: [['x', 1, [['chara', ['Solo']]], []]], total: 1, categories: {} })
-    )
+  it('leaves the title out of an uncaptioned row', async () => {
+    stubServer(() => cborResponse({ items: [['x', 1, null, '', []]], total: 1, categories: {} }))
     const backend = new RemoteVaultBackend('http://vault.test')
     await backend.connect()
 
     const [item] = (await backend.loadThumbnailPage({ sessionId: 'session', limit: 5 })).items
-    expect(item).toMatchObject({ primaryCaption: 'Solo', searchText: 'solo', categories: [] })
+    expect(item.primaryCaption).toBeUndefined()
+    expect(item).toMatchObject({ searchText: '', categories: [] })
+  })
+
+  it('loads one image’s captions on demand, expanding the type runs', async () => {
+    const fetchMock = stubServer(() =>
+      cborResponse([
+        ['chara', ['Alpha Girl']],
+        ['generic', ['Blue Sky ', 'cat']]
+      ])
+    )
+    const backend = new RemoteVaultBackend('http://vault.test')
+    await backend.connect()
+
+    await expect(
+      backend.loadImageCaptions({ sessionId: 'session', imageId: 'a b' })
+    ).resolves.toEqual([
+      { type: 'chara', text: 'Alpha Girl' },
+      { type: 'generic', text: 'Blue Sky ' },
+      { type: 'generic', text: 'cat' }
+    ])
+    expect(requestUrls(fetchMock)[2]).toBe('http://vault.test/v1/images/a%20b/captions')
+  })
+
+  it('decodes compact tag tuples and loads a tag’s images by type and text', async () => {
+    const fetchMock = stubServer((url) =>
+      url.pathname === '/v1/tags'
+        ? cborResponse([['Blue Sky ', 'generic', 2]])
+        : cborResponse(['new', 'old'])
+    )
+    const backend = new RemoteVaultBackend('http://vault.test')
+    await backend.connect()
+
+    await expect(backend.loadTagSummaries()).resolves.toEqual([
+      { text: 'Blue Sky ', normalizedText: 'blue sky', type: 'generic', imageCount: 2 }
+    ])
+    await expect(
+      backend.loadTagImageIds({ sessionId: 'session', type: 'generic', text: 'a&b c' })
+    ).resolves.toEqual(['new', 'old'])
+    const url = new URL(requestUrls(fetchMock)[3] ?? '')
+    expect(url.pathname).toBe('/v1/tags/images')
+    expect(url.searchParams.get('type')).toBe('generic')
+    expect(url.searchParams.get('text')).toBe('a&b c')
   })
 
   it('pages date-sorted filters on the server', async () => {
@@ -636,7 +659,7 @@ describe('RemoteVaultBackend item pages', () => {
     expect(url.search).not.toContain('caption')
   })
 
-  it('passes an exact caption match to the server', async () => {
+  it('passes search, caption sorts and caption matches to the server', async () => {
     const fetchMock = stubServer(() => cborResponse(itemPage))
     const backend = new RemoteVaultBackend('http://vault.test')
     await backend.connect()
@@ -644,30 +667,20 @@ describe('RemoteVaultBackend item pages', () => {
     await backend.loadThumbnailPage({
       sessionId: 'session',
       limit: 5,
-      filters: { captionType: 'generic', captionText: 'blue sky' }
+      filters: {
+        captionType: 'generic',
+        captionText: ' blue sky ',
+        search: ' Cat ',
+        sort: 'caption_desc'
+      }
     })
 
     const url = new URL(requestUrls(fetchMock)[2] ?? '')
     expect(url.pathname).toBe('/v1/items')
     expect(url.searchParams.get('captionType')).toBe('generic')
     expect(url.searchParams.get('captionText')).toBe('blue sky')
-  })
-
-  it.each([
-    { search: 'cat' },
-    { sort: 'caption_asc' as const },
-    { captionText: 'blue sky' },
-    { captionType: 'generic' }
-  ])('filters %o on the client', async (filters) => {
-    const fetchMock = stubServer(() => cborResponse({ items: [], total: 0, categories: {} }))
-    const backend = new RemoteVaultBackend('http://vault.test')
-    await backend.connect()
-
-    await backend.loadThumbnailPage({ sessionId: 'session', limit: 5, filters })
-
-    const url = new URL(requestUrls(fetchMock)[2] ?? '')
-    expect(url.pathname).toBe('/v1/items')
-    expect([...url.searchParams.keys()]).toEqual(['limit', 'offset'])
+    expect(url.searchParams.get('search')).toBe('Cat')
+    expect(url.searchParams.get('sort')).toBe('caption_desc')
   })
 
   it('pages through image ids itself, sending only the current page in bounded chunks', async () => {
@@ -675,7 +688,7 @@ describe('RemoteVaultBackend item pages', () => {
     const fetchMock = stubServer((url) => {
       const asked = url.searchParams.get('ids')?.split(',') ?? []
       return cborResponse({
-        items: asked.map((id) => [id, 1, [], []]),
+        items: asked.map((id) => [id, 1, null, '', []]),
         total: asked.length,
         categories: {}
       })

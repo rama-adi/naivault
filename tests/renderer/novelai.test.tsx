@@ -360,7 +360,8 @@ describe('NovelAI vault image picker', () => {
     expect(search).toHaveValue('')
     await user.type(search, 'prompt 2')
     await user.click(await within(sidebar).findByRole('button', { name: /prompt 2/i }))
-    expect(tiles()).toEqual(['Prompt 2'])
+    // The tag's images load when it is picked.
+    await waitFor(() => expect(tiles()).toEqual(['Prompt 2']))
   })
 
   it('picks a single image for inspect, and double-click picks at once', async () => {

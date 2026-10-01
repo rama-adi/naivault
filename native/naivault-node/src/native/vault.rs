@@ -303,12 +303,6 @@ impl NativeVaultStore {
     }
 
     #[napi]
-    pub fn load_captions(&self) -> Result<Vec<NativeCaption>> {
-        let captions = self.with_store(|store| store.load_captions())?;
-        Ok(captions.into_iter().map(Into::into).collect())
-    }
-
-    #[napi]
     pub fn load_tag_summaries(&self) -> Result<Vec<NativeTagSummary>> {
         let tags = self.with_store(|store| store.load_tag_summaries())?;
         Ok(tags

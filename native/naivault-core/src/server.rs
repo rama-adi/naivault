@@ -909,7 +909,7 @@ fn route(request: Request, state: &ServerState, client: &str) -> Response {
                     );
                     // Hidden rows must not leak the titles they referenced.
                     let referenced: HashSet<&String> =
-                        page.items.iter().flat_map(|item| &item.3).collect();
+                        page.items.iter().flat_map(|item| &item.4).collect();
                     page.categories.retain(|id, _| referenced.contains(id));
                 }
                 cbor_response(&page)
@@ -926,30 +926,31 @@ fn route(request: Request, state: &ServerState, client: &str) -> Response {
                 cbor_response(&Vec::<CategoryRecord>::new())
             }
         }
+        // Tags as (text, type, image count) tuples; a tag's images load on
+        // demand from `/v1/tags/images`, so this list stays small.
         ("GET", ["v1", "tags"]) => {
-            with_store(state, VaultStore::load_tag_summaries).and_then(|mut tags| {
-                let policy = state.policy(caller);
-                if !policy.is_unrestricted() {
-                    for tag in &mut tags {
-                        tag.image_ids.retain(|image_id| {
-                            policy.permits_item(image_id, RemotePermission::Read)
-                        });
-                        tag.image_count = tag.image_ids.len() as u32;
-                    }
-                    tags.retain(|tag| !tag.image_ids.is_empty());
-                }
-                cbor_response(&tags)
+            let policy = state.policy(caller);
+            with_store(state, |store| {
+                store.load_tag_counts(|image_id| {
+                    policy.permits_item(image_id, RemotePermission::Read)
+                })
             })
+            .and_then(|tags| cbor_response(&tags))
         }
-        ("GET", ["v1", "captions"]) => {
-            with_store(state, VaultStore::load_captions).and_then(|mut captions| {
+        // The ids of one tag's images, newest first.
+        ("GET", ["v1", "tags", "images"]) => {
+            let (Some(caption_type), Some(text)) =
+                (request.query.get("type"), request.query.get("text"))
+            else {
+                return error_response(400, "bad_request");
+            };
+            with_store(state, |store| {
+                store.find_image_ids_by_caption(caption_type, text)
+            })
+            .and_then(|mut ids| {
                 let policy = state.policy(caller);
-                if !policy.is_unrestricted() {
-                    captions.retain(|caption| {
-                        policy.permits_item(&caption.image_id, RemotePermission::Read)
-                    });
-                }
-                cbor_response(&captions)
+                ids.retain(|id| policy.permits_item(id, RemotePermission::Read));
+                cbor_response(&ids)
             })
         }
         ("GET", ["v1", "changes"]) => changes_route(state, &request.query),
@@ -964,21 +965,24 @@ fn route(request: Request, state: &ServerState, client: &str) -> Response {
             })
         }
         ("GET", ["v1", "images", id, "thumbnail"]) if is_readable(state, caller, id) => {
-            // The by-id page is the cheapest store read that yields thumbnail
-            // bytes; its captions and categories are dropped here.
-            with_store(state, |store| {
-                Ok(store
-                    .load_thumbnails_by_ids(&[id.to_string()], 1, 0)?
-                    .items
-                    .pop())
-            })
-            .map(|thumbnail| match thumbnail {
-                Some(thumbnail) => (
-                    200,
-                    sniff_image_type(&thumbnail.thumbnail),
-                    thumbnail.thumbnail,
-                ),
+            with_store(state, |store| store.load_thumbnail(id)).map(|thumbnail| match thumbnail {
+                Some(bytes) => (200, sniff_image_type(&bytes), bytes),
                 None => error_response(404, "not_found"),
+            })
+        }
+        // One image's captions in the store's order, as (type, texts) runs.
+        ("GET", ["v1", "images", id, "captions"]) if is_readable(state, caller, id) => {
+            with_store(state, |store| store.load_image_captions(id)).and_then(|captions| {
+                let mut runs: Vec<(String, Vec<String>)> = Vec::new();
+                for caption in captions {
+                    match runs.last_mut() {
+                        Some((caption_type, texts)) if *caption_type == caption.caption_type => {
+                            texts.push(caption.text)
+                        }
+                        _ => runs.push((caption.caption_type, vec![caption.text])),
+                    }
+                }
+                cbor_response(&runs)
             })
         }
         ("GET", ["v1", "images", id, "full"]) if is_readable(state, caller, id) => {
@@ -999,12 +1003,13 @@ fn route(request: Request, state: &ServerState, client: &str) -> Response {
     }
 }
 
-/// One gallery row: id, created_at, captions and category ids. Tuples go out
-/// as CBOR arrays, so no row repeats field names. Captions keep the store's
-/// order (type first) and are grouped as (type, texts) runs, so a type name
-/// is sent once per run rather than once per caption; category titles travel
-/// once per page instead of once per row.
-type ItemRow = (String, i64, Vec<(String, Vec<String>)>, Vec<String>);
+/// One gallery row: id, created_at, primary caption, search text and
+/// category ids. Tuples go out as CBOR arrays, so no row repeats field names;
+/// category titles travel once per page instead of once per row. The search
+/// text (lowercase captions, then category titles, one per line) lets the
+/// client filter its cached gallery as the user types; the captions
+/// themselves load per image from `/v1/images/{id}/captions`.
+type ItemRow = (String, i64, Option<String>, String, Vec<String>);
 
 #[derive(Serialize)]
 struct ItemPage {
@@ -1016,9 +1021,7 @@ struct ItemPage {
 }
 
 /// `GET /v1/items`: one page of gallery rows, by `ids` (in that order) or by
-/// the date/category/caption filters, with each row's captions but no image
-/// bytes. Summary rows carry everything but the captions, which come from
-/// the in-memory link index.
+/// the date/category/caption/search filters, without image bytes.
 fn load_items(
     store: &VaultStore,
     query: &HashMap<String, String>,
@@ -1036,15 +1039,6 @@ fn load_items(
     let mut categories = HashMap::new();
     let mut items = Vec::with_capacity(summaries.items.len());
     for summary in summaries.items {
-        let mut captions: Vec<(String, Vec<String>)> = Vec::new();
-        for caption in store.load_image_captions(&summary.id)? {
-            match captions.last_mut() {
-                Some((caption_type, texts)) if *caption_type == caption.caption_type => {
-                    texts.push(caption.text)
-                }
-                _ => captions.push((caption.caption_type, vec![caption.text])),
-            }
-        }
         let category_ids = summary
             .categories
             .into_iter()
@@ -1055,7 +1049,13 @@ fn load_items(
                 category.id
             })
             .collect();
-        items.push((summary.id, summary.created_at, captions, category_ids));
+        items.push((
+            summary.id,
+            summary.created_at,
+            summary.primary_caption,
+            summary.search_text,
+            category_ids,
+        ));
     }
     Ok(ItemPage {
         items,
@@ -1268,13 +1268,16 @@ fn page_params(
 }
 
 /// The store rejects a caption type without text (or the reverse) as
-/// invalid, which answers 400 like any other malformed filter.
+/// invalid, which answers 400 like any other malformed filter. `search` is a
+/// case-insensitive substring of any caption or category title.
 fn summary_filter(
     query: &HashMap<String, String>,
 ) -> std::result::Result<ThumbnailSummaryFilter, StoreError> {
     let sort = match query.get("sort").map(String::as_str).unwrap_or("newest") {
         "newest" => ThumbnailSummarySort::Newest,
         "oldest" => ThumbnailSummarySort::Oldest,
+        "caption_asc" => ThumbnailSummarySort::CaptionAsc,
+        "caption_desc" => ThumbnailSummarySort::CaptionDesc,
         _ => return Err(StoreError::InvalidMetadata("summary sort")),
     };
     let category_mode = match query
@@ -1301,6 +1304,7 @@ fn summary_filter(
         category_ids: comma_list(query, "categoryIds").unwrap_or_default(),
         caption_type: query.get("captionType").cloned(),
         caption_text: query.get("captionText").cloned(),
+        search: query.get("search").cloned(),
     })
 }
 
@@ -1720,7 +1724,7 @@ mod tests {
         assert_eq!(items.status, 200);
         assert_eq!(items.value()["items"], json!([]));
         assert_eq!(items.value()["total"], 0);
-        for path in ["categories", "tags", "captions"] {
+        for path in ["categories", "tags", "tags/images?type=generic&text=hidden"] {
             let response = client.get(&format!("/v1/{path}"));
             assert_eq!(response.status, 200);
             assert_eq!(
@@ -1729,7 +1733,7 @@ mod tests {
                 "{path} must not leak hidden item data"
             );
         }
-        for route in ["full", "thumbnail", "metadata"] {
+        for route in ["full", "thumbnail", "metadata", "captions"] {
             assert_eq!(client.get(&format!("/v1/images/hidden/{route}")).status, 404);
         }
         server.stop();
@@ -1880,7 +1884,7 @@ mod tests {
     }
 
     #[test]
-    fn items_carry_captions_and_each_category_title_once_per_page() {
+    fn items_carry_summary_fields_and_each_category_title_once_per_page() {
         let dir = tempdir().unwrap();
         let (server, port) = serve_vault(
             &dir,
@@ -1914,10 +1918,17 @@ mod tests {
 
         let page = owner.get("/v1/items").value();
         assert_eq!(page["total"], 3);
+        // Captions sort type first, then newest first: "cat" came after
+        // "blue sky" in the prompt, so it is the primary caption.
         assert_eq!(
             page["items"][2],
-            json!(["a", 1, [["generic", ["cat", "blue sky"]]], [shared]])
+            json!(["a", 1, "cat", "cat\nblue sky\nshared", [shared]])
         );
+        assert_eq!(
+            owner.get("/v1/images/a/captions").value(),
+            json!([["generic", ["cat", "blue sky"]]])
+        );
+        assert_eq!(owner.get("/v1/images/missing/captions").value(), json!([]));
         assert_eq!(
             page["categories"],
             json!({ shared.as_str(): "shared", private.as_str(): "private" })
@@ -1940,70 +1951,185 @@ mod tests {
         server.stop();
     }
 
-    /// Clients derive `primaryCaption` and `searchText` from item rows; this
-    /// pins that derivation to what the store's summary rows computed.
+    /// `search` must match exactly what clients matched before it moved to
+    /// the server: `searchText.includes(query.trim().toLowerCase())`, where
+    /// `searchText` is the lowercase captions and category titles, one per
+    /// line. This rebuilds that blob from the per-image captions route and
+    /// compares it with the server's answer, unicode lowercasing included.
     #[test]
-    fn item_rows_reproduce_the_store_summary_fields() {
+    fn search_matches_the_old_client_search_text_semantics() {
         let dir = tempdir().unwrap();
-        let metadata = json!({
-            "prompt": "Blue Sky, ÉCOLE",
-            "v4_prompt": {
-                "caption": {
-                    "base_caption": "Blue Sky, ÉCOLE",
-                    "char_captions": [{ "char_caption": "Alpha Girl" }]
-                }
-            }
-        })
-        .to_string();
+        let images = [
+            ("rich", r#"{"prompt":"Blue Sky, ÉCOLE, ΟΔΟΣ"}"#, 3),
+            ("cat", r#"{"prompt":"black cat"}"#, 2),
+            ("bare", "{}", 1),
+        ];
         let (server, port) = serve_vault(
             &dir,
-            "server-parity.naivl",
-            &[("rich", &metadata, 2), ("bare", "{}", 1)],
+            "server-search.naivl",
+            &images,
             ServerConfig::default(),
         );
-        let summaries = with_store_result(&server, |store| {
+        with_server_store(&server, |store| {
             let category = store.add_category("Ünïcode Cat").unwrap();
-            store.assign_image_to_category("rich", &category).unwrap();
-            store.load_thumbnail_summary(10, 0, None).unwrap()
+            store.assign_image_to_category("bare", &category).unwrap();
         });
-        let page = Client::auth(port).get("/v1/items").value();
+        let client = Client::auth(port);
+        let page = client.get("/v1/items").value();
+        let titles = &page["categories"];
+        let search_text = |row: &serde_json::Value| {
+            let id = row[0].as_str().unwrap();
+            let runs = client.get(&format!("/v1/images/{id}/captions")).value();
+            let captions = runs.as_array().unwrap().iter().flat_map(|run| {
+                run[1]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|text| text.as_str().unwrap().to_lowercase())
+            });
+            let categories = row[4].as_array().unwrap().iter().map(|id| {
+                titles[id.as_str().unwrap()]
+                    .as_str()
+                    .unwrap()
+                    .to_lowercase()
+            });
+            captions.chain(categories).collect::<Vec<_>>().join("\n")
+        };
+        let rows = page["items"].as_array().unwrap();
+        for row in rows {
+            assert_eq!(row[3].as_str().unwrap(), search_text(row));
+        }
 
-        for (row, summary) in page["items"].as_array().unwrap().iter().zip(&summaries.items) {
-            let captions: Vec<(&str, &str)> = row[2]
+        for query in [
+            "CAT", " cat ", "école", "ÉCOLE", "οδος", "ΟΔΟΣ", "ünï", "sky", "zebra", "e, b",
+        ] {
+            let expected: Vec<&str> = rows
+                .iter()
+                .filter(|row| search_text(row).contains(&query.trim().to_lowercase()))
+                .map(|row| row[0].as_str().unwrap())
+                .collect();
+            let encoded: String = query.bytes().map(|byte| format!("%{byte:02X}")).collect();
+            let found = client.get(&format!("/v1/items?search={encoded}")).value();
+            let ids: Vec<&str> = found["items"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .flat_map(|run| {
-                    let caption_type = run[0].as_str().unwrap();
-                    run[1]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(move |text| (caption_type, text.as_str().unwrap()))
-                })
+                .map(|row| row[0].as_str().unwrap())
                 .collect();
-            let primary = captions
-                .iter()
-                .find(|(caption_type, _)| *caption_type == "generic")
-                .or(captions.first())
-                .map(|(_, text)| text.to_string());
-            let search_text = captions
-                .iter()
-                .map(|(_, text)| text.to_lowercase())
-                .chain(row[3].as_array().unwrap().iter().map(|id| {
-                    page["categories"][id.as_str().unwrap()]
-                        .as_str()
-                        .unwrap()
-                        .to_lowercase()
-                }))
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert_eq!(row[0], summary.id.as_str());
-            assert_eq!(primary, summary.primary_caption);
-            assert_eq!(search_text, summary.search_text);
+            assert_eq!(ids, expected, "search {query:?}");
+            assert_eq!(found["total"], expected.len(), "search {query:?}");
         }
-        // The generic caption wins over the chara one that sorts first.
-        assert_eq!(summaries.items[0].primary_caption.as_deref(), Some("école"));
+        // Final sigma lowercases to ς in both JavaScript and Rust.
+        assert_eq!(
+            client
+                .get("/v1/items?search=%CE%BF%CE%B4%CE%BF%CF%82")
+                .value()["total"],
+            1
+        );
+        server.stop();
+    }
+
+    #[test]
+    fn search_and_caption_sorts_page_on_the_server() {
+        let dir = tempdir().unwrap();
+        let images = [
+            ("b-new", r#"{"prompt":"beta"}"#, 4),
+            ("a", r#"{"prompt":"Alpha"}"#, 3),
+            ("b-old", r#"{"prompt":"beta"}"#, 2),
+            ("none", "{}", 1),
+        ];
+        let (server, port) =
+            serve_vault(&dir, "server-sort.naivl", &images, ServerConfig::default());
+        let client = Client::auth(port);
+        let ids = |path: &str| -> (Vec<String>, serde_json::Value) {
+            let page = client.get(path).value();
+            let ids = page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row[0].as_str().unwrap().to_string())
+                .collect();
+            (ids, page)
+        };
+
+        // Ties keep the newest-first order; a missing caption sorts first.
+        assert_eq!(
+            ids("/v1/items?sort=caption_asc").0,
+            ["none", "a", "b-new", "b-old"]
+        );
+        assert_eq!(
+            ids("/v1/items?sort=caption_desc").0,
+            ["b-new", "b-old", "a", "none"]
+        );
+        let (page_ids, page) = ids("/v1/items?sort=caption_asc&limit=2&offset=1");
+        assert_eq!(page_ids, ["a", "b-new"]);
+        assert_eq!(page["total"], 4);
+        assert_eq!(page["next_offset"], 3);
+        let (page_ids, page) = ids("/v1/items?search=BETA&sort=oldest&limit=1");
+        assert_eq!(page_ids, ["b-old"]);
+        assert_eq!(
+            (page["total"].clone(), page["next_offset"].clone()),
+            (json!(2), json!(1))
+        );
+        // Search combines with the SQL filters.
+        assert_eq!(ids("/v1/items?search=beta&minCreatedAt=3").0, ["b-new"]);
+        assert_eq!(client.get("/v1/items?sort=sideways").status, 400);
+        server.stop();
+    }
+
+    #[test]
+    fn tags_list_counts_and_load_their_images_on_demand() {
+        let dir = tempdir().unwrap();
+        let (server, port) = serve_vault(
+            &dir,
+            "server-tags.naivl",
+            &[
+                ("old", r#"{"prompt":"cat, sky"}"#, 1),
+                ("hidden", r#"{"prompt":"cat"}"#, 2),
+                ("new", r#"{"prompt":"cat"}"#, 3),
+            ],
+            ServerConfig {
+                item_rules: vec![ServerAccessRule {
+                    image_id: "hidden".to_string(),
+                    access: "none".to_string(),
+                }],
+                ..ServerConfig::default()
+            },
+        );
+        let owner = Client {
+            port,
+            token: server.owner_token().to_string(),
+        };
+        let lan = Client::auth(port);
+        let sorted = |value: serde_json::Value| {
+            let mut rows = value.as_array().unwrap().clone();
+            rows.sort_by_key(|row| row[0].as_str().unwrap().to_string());
+            serde_json::Value::Array(rows)
+        };
+
+        // Compact (text, type, image count) tuples; no image ids.
+        assert_eq!(
+            sorted(owner.get("/v1/tags").value()),
+            json!([["cat", "generic", 3], ["sky", "generic", 1]])
+        );
+        assert_eq!(
+            owner.get("/v1/tags/images?type=generic&text=cat").value(),
+            json!(["new", "hidden", "old"])
+        );
+        // A LAN client's counts and ids leave out what it may not read.
+        assert_eq!(
+            sorted(lan.get("/v1/tags").value()),
+            json!([["cat", "generic", 2], ["sky", "generic", 1]])
+        );
+        assert_eq!(
+            lan.get("/v1/tags/images?type=generic&text=cat").value(),
+            json!(["new", "old"])
+        );
+        assert_eq!(
+            owner.get("/v1/tags/images?type=chara&text=cat").value(),
+            json!([])
+        );
+        assert_eq!(owner.get("/v1/tags/images?type=generic").status, 400);
         server.stop();
     }
 
@@ -2142,8 +2268,8 @@ mod tests {
         assert_eq!(owner.get("/v1/images/hidden/full").status, 200);
         assert_eq!(owner.get("/v1/images/hidden/metadata").status, 200);
         assert_eq!(
-            owner.get("/v1/captions").value().as_array().unwrap().len(),
-            1
+            owner.get("/v1/images/hidden/captions").value(),
+            json!([["generic", ["hidden"]]])
         );
         let category = owner.send("POST", "/v1/categories", &json!({ "title": "mine" }));
         assert_eq!(category.status, 200, "the owner writes under any policy");

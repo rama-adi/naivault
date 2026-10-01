@@ -3,7 +3,9 @@ import type {
   AddCategoryResponse,
   AssignCategoryRequest,
   AssignCategoryResponse,
-  Caption,
+  ImageCaptionsRequest,
+  TagImageIdsRequest,
+  ThumbnailCaption,
   Category,
   CompressVaultRequest,
   CompressVaultResponse,
@@ -63,8 +65,9 @@ export interface VaultBackend {
   ): Promise<RebuildTagsResponse>
   loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage>
   loadThumbnail(request: ThumbnailRequest): Promise<ThumbnailImage>
-  loadCaptions(sessionId: string): Promise<Caption[]>
+  loadImageCaptions(request: ImageCaptionsRequest): Promise<ThumbnailCaption[]>
   loadTagSummaries(sessionId: string): Promise<TagSummary[]>
+  loadTagImageIds(request: TagImageIdsRequest): Promise<string[]>
   loadCategories(sessionId: string): Promise<Category[]>
   loadFullImage(request: FullImageRequest): Promise<FullImage>
   loadImageMetadata(request: ImageMetadataRequest): Promise<NovelAIMetadata | null>

@@ -346,6 +346,32 @@ describe('gallery inspector', () => {
     expect(api.loadImageMetadata).toHaveBeenCalledTimes(2)
   })
 
+  it('loads an image’s captions only when it has no prompt metadata', async () => {
+    const images = dummyImages(2, (index) =>
+      index === 0
+        ? { captions: [{ type: 'generic', text: 'caption-only' }], metadata: null }
+        : { metadata: { prompt: 'from-metadata', extra: {} } }
+    )
+    const { user, api } = renderApp('/items', { seed: { images } })
+    await findGrid()
+    // Gallery rows carry a title and a search blob, never the captions themselves.
+    const page = await api.loadThumbnailPage.mock.results[0]?.value
+    expect(page.items[0]).not.toHaveProperty('captions')
+
+    await user.click(tile('image-1'))
+    const inspector = await openInspector(user)
+    expect(await within(inspector).findByText('from-metadata')).toBeInTheDocument()
+    expect(api.loadImageCaptions).not.toHaveBeenCalled()
+
+    await user.click(tile('image-0'))
+    expect(await within(inspector).findByText('caption-only')).toBeInTheDocument()
+    expect(api.loadImageCaptions).toHaveBeenCalledTimes(1)
+    expect(api.loadImageCaptions).toHaveBeenCalledWith({
+      sessionId: activeSession.id,
+      imageId: 'image-0'
+    })
+  })
+
   it('does not load metadata while the inspector is hidden', async () => {
     const { user, api } = renderApp('/items', { seed: { images: withMetadata() } })
     await findGrid()

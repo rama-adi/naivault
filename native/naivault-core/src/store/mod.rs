@@ -140,6 +140,9 @@ pub struct ThumbnailSummaryPage {
 pub enum ThumbnailSummarySort {
     Newest,
     Oldest,
+    /// By primary caption, case-insensitively; ties keep the newest order.
+    CaptionAsc,
+    CaptionDesc,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +162,8 @@ pub struct ThumbnailSummaryFilter {
     pub category_ids: Vec<String>,
     pub caption_type: Option<String>,
     pub caption_text: Option<String>,
+    /// Case-insensitive substring of any caption or category title.
+    pub search: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

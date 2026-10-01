@@ -12,7 +12,6 @@ import type {
   AddCategoryRequest,
   AssignCategoryResponse,
   AssignCategoryRequest,
-  Caption,
   Category,
   CompressVaultResponse,
   DeleteCategoryResponse,
@@ -22,6 +21,7 @@ import type {
   FullImage,
   FullImageRequest,
   GalleryFilters,
+  ImageCaptionsRequest,
   ImageMetadataRequest,
   ImportPreview,
   InsertImageResponse,
@@ -29,7 +29,9 @@ import type {
   MigrateVaultSchemaResponse,
   NovelAIMetadata,
   RebuildTagsResponse,
+  TagImageIdsRequest,
   TagSummary,
+  ThumbnailCaption,
   ThumbnailImage,
   ThumbnailPage,
   ThumbnailPageRequest,
@@ -41,13 +43,6 @@ import type {
 import type { VaultBackend } from './types'
 import { parseLabel } from '../untrusted'
 
-interface RemoteCaption {
-  id: string
-  image_id: string
-  text: string
-  caption_type: string
-}
-
 interface RemoteCategory {
   id: string
   title: string
@@ -55,15 +50,22 @@ interface RemoteCategory {
 }
 
 /**
- * A `/v1/items` row: id, created_at (Unix seconds), captions in the store's
- * order as runs of one type, and category ids.
+ * A `/v1/items` row: id, created_at (Unix seconds), primary caption, search
+ * text (lowercase captions, then category titles, one per line) and category ids.
  */
 type RemoteItem = [
   id: string,
   createdAt: number,
-  captions: Array<[type: string, texts: string[]]>,
+  primaryCaption: string | null,
+  searchText: string,
   categoryIds: string[]
 ]
+
+/** Captions in the store's order, as runs of one type. */
+type RemoteCaptionRuns = Array<[type: string, texts: string[]]>
+
+/** A `/v1/tags` row. */
+type RemoteTag = [text: string, type: string, imageCount: number]
 
 interface RemoteItemPage {
   items: RemoteItem[]
@@ -110,17 +112,23 @@ export interface RemoteVaultTransportOptions {
   retryDelayMs?: number
   /** Ask for zstd replies. Defaults to true for every host except loopback. */
   compress?: boolean
-  /** Requests in flight at once; more wait their turn. Change long polls never wait. */
+  /**
+   * Requests in flight at once (by default 4 on loopback, else 8); more wait
+   * their turn. Change long polls never wait.
+   */
   maxConcurrentRequests?: number
 }
 
 const PROTOCOL_VERSION = 2
 /**
  * Default cap on requests in flight per backend. Each one holds a socket and
- * a server thread, and a scrolling gallery asks for dozens of tiles at once;
- * past this many the vault's single store lock serializes them anyway.
+ * a server thread, and a scrolling gallery asks for dozens of tiles at once.
+ * Over the network more requests in flight hide round trips; on loopback the
+ * vault's single store lock serializes them anyway, and 4 loaded tiles as
+ * fast as 8 with 8 fewer server threads.
  */
 const MAX_CONCURRENT_REQUESTS = 8
+const MAX_CONCURRENT_LOOPBACK_REQUESTS = 4
 /**
  * Ids per `/v1/items?ids=` request. Content-hash ids are 68 characters, so
  * this keeps the query well inside the server's 64 KiB header limit.
@@ -165,7 +173,13 @@ export class RemoteVaultBackend implements VaultBackend {
     private readonly transport: RemoteVaultTransportOptions = {}
   ) {
     this.requestSlots = new RequestSlots(
-      Math.max(1, transport.maxConcurrentRequests ?? MAX_CONCURRENT_REQUESTS)
+      Math.max(
+        1,
+        transport.maxConcurrentRequests ??
+          (LOOPBACK_HOSTS.has(new URL(endpoint).hostname)
+            ? MAX_CONCURRENT_LOOPBACK_REQUESTS
+            : MAX_CONCURRENT_REQUESTS)
+      )
     )
   }
 
@@ -253,14 +267,12 @@ export class RemoteVaultBackend implements VaultBackend {
 
   /**
    * One gallery page. `imageIds` pages through exactly those images (filters
-   * then do not apply); otherwise the server filters and pages, except for
-   * what it cannot do yet (free-text search, caption sorts, a caption type or
-   * text on its own), which pages over every row on this side.
+   * then do not apply); otherwise the server filters, sorts and pages. A
+   * caption type and text only filter together.
    */
   async loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage> {
     if (request.imageIds) return this.loadThumbnailPageByIds(request, request.imageIds)
     const filters = request.filters ?? {}
-    if (!canFilterOnServer(filters)) return this.loadClientFilteredThumbnailPage(request)
     const offset = request.offset ?? 0
     const params = new URLSearchParams({
       limit: String(request.limit),
@@ -274,10 +286,10 @@ export class RemoteVaultBackend implements VaultBackend {
     if (cutoff) params.set('minCreatedAt', String(Math.ceil(cutoff / 1000)))
     const captionType = filters.captionType?.trim()
     const captionText = filters.captionText?.trim()
-    if (captionType && captionText) {
-      params.set('captionType', captionType)
-      params.set('captionText', captionText)
-    }
+    if (captionType) params.set('captionType', captionType)
+    if (captionText) params.set('captionText', captionText)
+    const search = filters.search?.trim()
+    if (search) params.set('search', search)
     const page = await this.call<RemoteItemPage>(`/v1/items?${params}`)
     return {
       items: mapItems(page),
@@ -316,33 +328,6 @@ export class RemoteVaultBackend implements VaultBackend {
     }
   }
 
-  private async loadClientFilteredThumbnailPage(
-    request: ThumbnailPageRequest
-  ): Promise<ThumbnailPage> {
-    const filters = request.filters ?? {}
-    const filtered: ThumbnailPage['items'] = []
-    for (let offset: number | undefined = 0; offset !== undefined; ) {
-      const params = new URLSearchParams({ limit: '1000', offset: String(offset) })
-      if (request.categoryId) params.set('categoryId', request.categoryId)
-      const page = await this.call<RemoteItemPage>(`/v1/items?${params}`)
-      for (const item of mapItems(page)) {
-        if (thumbnailMatchesFilters(item, filters)) filtered.push(item)
-      }
-      offset = page.next_offset ?? undefined
-    }
-    filtered.sort((left, right) => compareThumbnails(left, right, filters.sort ?? 'newest'))
-    const offset = request.offset ?? 0
-    const items = filtered.slice(offset, offset + request.limit)
-    const nextOffset = offset + items.length
-    return {
-      items,
-      limit: request.limit,
-      offset,
-      total: filtered.length,
-      nextOffset: nextOffset < filtered.length ? nextOffset : undefined
-    }
-  }
-
   /** Raw thumbnail bytes; the server types them and never zstd-compresses images. */
   async loadThumbnail(request: ThumbnailRequest): Promise<ThumbnailImage> {
     const response = await this.request(
@@ -354,22 +339,26 @@ export class RemoteVaultBackend implements VaultBackend {
     }
   }
 
-  async loadCaptions(): Promise<Caption[]> {
-    return (await this.call<RemoteCaption[]>('/v1/captions')).map(mapCaption)
+  async loadImageCaptions(request: ImageCaptionsRequest): Promise<ThumbnailCaption[]> {
+    const runs = await this.call<RemoteCaptionRuns>(
+      `/v1/images/${encodeURIComponent(request.imageId)}/captions`
+    )
+    return runs.flatMap(([type, texts]) => texts.map((text) => ({ type, text })))
   }
 
   async loadTagSummaries(): Promise<TagSummary[]> {
-    const rows =
-      await this.call<
-        Array<{ text: string; caption_type: string; image_count: number; image_ids: string[] }>
-      >('/v1/tags')
-    return rows.map((row) => ({
-      text: row.text,
-      normalizedText: row.text.trim().toLowerCase(),
-      type: row.caption_type,
-      imageCount: row.image_count,
-      imageIds: row.image_ids
+    const rows = await this.call<RemoteTag[]>('/v1/tags')
+    return rows.map(([text, type, imageCount]) => ({
+      text,
+      normalizedText: text.trim().toLowerCase(),
+      type,
+      imageCount
     }))
+  }
+
+  async loadTagImageIds(request: TagImageIdsRequest): Promise<string[]> {
+    const params = new URLSearchParams({ type: request.type, text: request.text })
+    return this.call(`/v1/tags/images?${params}`)
   }
 
   async loadCategories(): Promise<Category[]> {
@@ -715,91 +704,19 @@ function mapCategory(row: RemoteCategory): Category {
   return { id: row.id, title: row.title, imageCount: row.image_count }
 }
 
-function mapCaption(row: RemoteCaption): Caption {
-  return {
-    id: row.id,
-    imageId: row.image_id,
-    text: row.text,
-    normalizedText: row.text.trim().toLowerCase(),
-    type: row.caption_type
-  }
-}
-
-/**
- * Expands `/v1/items` rows into gallery thumbnails. `primaryCaption` and
- * `searchText` are derived exactly as the store's summary rows did: the first
- * generic caption (else the first caption), and the lowercase captions then
- * category titles, one per line. Rows of one page share category objects.
- */
+/** Expands `/v1/items` rows into gallery thumbnails. Rows of one page share category objects. */
 function mapItems(page: RemoteItemPage): ThumbnailPage['items'] {
   const categories = new Map<string, Category>()
   for (const [id, title] of Object.entries(page.categories)) categories.set(id, { id, title })
-  return page.items.map(([id, createdAt, runs, categoryIds]) => {
-    const captions = runs.flatMap(([type, texts]) => texts.map((text) => ({ type, text })))
-    const itemCategories = categoryIds.map(
+  return page.items.map(([id, createdAt, primaryCaption, searchText, categoryIds]) => ({
+    imageId: id,
+    createdAt: new Date(createdAt * 1000).toISOString(),
+    primaryCaption: primaryCaption ?? undefined,
+    searchText,
+    categories: categoryIds.map(
       (categoryId) => categories.get(categoryId) ?? { id: categoryId, title: '' }
     )
-    const primary = captions.find((caption) => caption.type === 'generic') ?? captions[0]
-    return {
-      imageId: id,
-      createdAt: new Date(createdAt * 1000).toISOString(),
-      primaryCaption: primary?.text,
-      searchText: [
-        ...captions.map((caption) => caption.text.toLowerCase()),
-        ...itemCategories.map((category) => category.title.toLowerCase())
-      ].join('\n'),
-      captions,
-      categories: itemCategories
-    }
-  })
-}
-
-function thumbnailMatchesFilters(
-  item: ThumbnailPage['items'][number],
-  filters: Partial<GalleryFilters>
-): boolean {
-  const search = filters.search?.trim().toLowerCase()
-  if (search && !item.searchText?.includes(search)) return false
-  const caption = filters.captionText?.trim().toLowerCase()
-  if (caption && !item.searchText?.includes(caption)) return false
-  const cutoff = createdWithinCutoff(filters.createdWithin)
-  if (cutoff && new Date(item.createdAt).getTime() < cutoff) return false
-  const categoryIds = filters.categoryIds ?? []
-  const itemCategoryIds = new Set(item.categories.map((category) => category.id))
-  if (filters.categoryMode === 'categorized' && item.categories.length === 0) return false
-  if (filters.categoryMode === 'uncategorized' && item.categories.length > 0) return false
-  if (filters.categoryMode === 'selected_any' && !categoryIds.some((id) => itemCategoryIds.has(id)))
-    return false
-  if (
-    filters.categoryMode === 'selected_all' &&
-    (categoryIds.length === 0 || !categoryIds.every((id) => itemCategoryIds.has(id)))
-  )
-    return false
-  return true
-}
-
-/** What `/v1/items` can filter and page itself; see `loadThumbnailPage`. */
-function canFilterOnServer(filters: Partial<GalleryFilters>): boolean {
-  const sort = filters.sort ?? 'newest'
-  return (
-    (sort === 'newest' || sort === 'oldest') &&
-    !filters.search?.trim() &&
-    !filters.captionType?.trim() === !filters.captionText?.trim()
-  )
-}
-
-function compareThumbnails(
-  left: ThumbnailPage['items'][number],
-  right: ThumbnailPage['items'][number],
-  sort: GalleryFilters['sort'] | undefined
-): number {
-  if (sort === 'oldest')
-    return new Date(left.createdAt).getTime() - new Date(right.createdAt).getTime()
-  if (sort === 'caption_asc')
-    return (left.primaryCaption ?? '').localeCompare(right.primaryCaption ?? '')
-  if (sort === 'caption_desc')
-    return (right.primaryCaption ?? '').localeCompare(left.primaryCaption ?? '')
-  return new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime()
+  }))
 }
 
 function createdWithinCutoff(

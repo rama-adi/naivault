@@ -5,11 +5,13 @@ import type {
   AssignCategoryResponse,
   AddCategoryRequest,
   AddCategoryResponse,
-  Caption,
   Category,
   DeleteCategoryRequest,
   DeleteCategoryResponse,
+  ImageCaptionsRequest,
+  TagImageIdsRequest,
   TagSummary,
+  ThumbnailCaption,
   ThumbnailPage,
   ThumbnailPageRequest
 } from './gallery'
@@ -139,8 +141,10 @@ export interface NaiVaultApi {
   rebuildTags(request: RebuildTagsRequest): Promise<RebuildTagsResponse>
   onTagRebuildProgress(listener: (event: TagRebuildProgressEvent) => void): () => void
   loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage>
-  loadCaptions(sessionId: string): Promise<Caption[]>
+  loadImageCaptions(request: ImageCaptionsRequest): Promise<ThumbnailCaption[]>
   loadTagSummaries(sessionId: string): Promise<TagSummary[]>
+  /** One tag's images, newest first. */
+  loadTagImageIds(request: TagImageIdsRequest): Promise<string[]>
   loadCategories(sessionId: string): Promise<Category[]>
   loadFullImage(request: FullImageRequest): Promise<FullImage>
   loadImageMetadata(request: ImageMetadataRequest): Promise<NovelAIMetadata | null>

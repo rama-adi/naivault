@@ -26,7 +26,9 @@ import { RemoteVaultBackend } from './remote-vault-backend'
 import type {
   AddCategoryRequest,
   AddCategoryResponse,
-  Caption,
+  ImageCaptionsRequest,
+  TagImageIdsRequest,
+  ThumbnailCaption,
   Category,
   CompressVaultRequest,
   CompressVaultResponse,
@@ -107,11 +109,15 @@ export class PlaceholderVaultBackend implements VaultBackend {
     throw createNaiVaultError('not_implemented')
   }
 
-  async loadCaptions(): Promise<Caption[]> {
+  async loadImageCaptions(): Promise<ThumbnailCaption[]> {
     throw createNaiVaultError('not_implemented')
   }
 
   async loadTagSummaries(): Promise<TagSummary[]> {
+    throw createNaiVaultError('not_implemented')
+  }
+
+  async loadTagImageIds(): Promise<string[]> {
     throw createNaiVaultError('not_implemented')
   }
 
@@ -830,12 +836,16 @@ export class NativeVaultBackend implements VaultBackend {
     return this.localClient().waitForChanges(since, timeoutMs)
   }
 
-  async loadCaptions(): Promise<Caption[]> {
-    return this.local((client) => client.loadCaptions())
+  async loadImageCaptions(request: ImageCaptionsRequest): Promise<ThumbnailCaption[]> {
+    return this.local((client) => client.loadImageCaptions(request))
   }
 
   async loadTagSummaries(): Promise<TagSummary[]> {
     return this.local((client) => client.loadTagSummaries())
+  }
+
+  async loadTagImageIds(request: TagImageIdsRequest): Promise<string[]> {
+    return this.local((client) => client.loadTagImageIds(request))
   }
 
   async loadCategories(): Promise<Category[]> {

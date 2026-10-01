@@ -25,6 +25,26 @@ fn thumbnail_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThumbnailRow> {
     })
 }
 
+/// Threads that build thumbnail pages. Four measured as fast as one per core
+/// (14 here) for 1000-row pages, and twice as fast as one thread; the server
+/// itself reads single thumbnails and never starts this pool.
+const THUMBNAIL_PAGE_THREADS: usize = 4;
+static THUMBNAIL_POOL: std::sync::OnceLock<Result<rayon::ThreadPool, ()>> =
+    std::sync::OnceLock::new();
+
+fn thumbnail_pool() -> Result<&'static rayon::ThreadPool, StoreError> {
+    THUMBNAIL_POOL
+        .get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(THUMBNAIL_PAGE_THREADS)
+                .thread_name(|index| format!("naivault-thumbs-{index}"))
+                .build()
+                .map_err(|_| ())
+        })
+        .as_ref()
+        .map_err(|_| StoreError::Internal("thumbnail worker pool"))
+}
+
 /// Builds a comma-separated `?,?,?` list for SQL `IN (...)` clauses.
 fn placeholders(count: usize) -> String {
     std::iter::repeat_n("?", count)
@@ -152,6 +172,37 @@ impl VaultStore {
     ) -> Result<ThumbnailSummaryPage, StoreError> {
         let limit = limit.clamp(1, MAX_THUMBNAIL_PAGE_SIZE);
         let (where_sql, values) = self.filtered_thumbnail_where_clause(filter, category_id)?;
+        let order = match filter.sort {
+            ThumbnailSummarySort::Oldest => "i.created_at ASC, i.id DESC",
+            // Array#sort in the previous implementation is stable, so image
+            // IDs remain in the original newest-page order when timestamps
+            // (or, for caption sorts, captions) tie.
+            _ => "i.created_at DESC, i.id DESC",
+        };
+        let search = filter
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|search| !search.is_empty())
+            .map(str::to_lowercase);
+        let caption_sort = matches!(
+            filter.sort,
+            ThumbnailSummarySort::CaptionAsc | ThumbnailSummarySort::CaptionDesc
+        );
+        if search.is_some() || caption_sort {
+            let sql = format!(
+                "SELECT i.id, i.created_at FROM images i WHERE {where_sql} ORDER BY {order}"
+            );
+            return self.load_searched_thumbnail_summary(
+                &sql,
+                values,
+                search.as_deref(),
+                filter.sort,
+                limit,
+                offset,
+            );
+        }
+
         let count_sql = format!("SELECT COUNT(*) FROM images i WHERE {where_sql}");
         let total_i64: i64 =
             self.conn
@@ -160,12 +211,6 @@ impl VaultStore {
                 })?;
         let total = total_i64.max(0) as usize;
 
-        let order = match filter.sort {
-            ThumbnailSummarySort::Newest => "i.created_at DESC, i.id DESC",
-            // Array#sort in the previous implementation is stable, so image
-            // IDs remain in the original newest-page order when timestamps tie.
-            ThumbnailSummarySort::Oldest => "i.created_at ASC, i.id DESC",
-        };
         let sql = format!(
             "SELECT i.id, i.created_at
              FROM images i
@@ -182,6 +227,63 @@ impl VaultStore {
         })?;
         let rows_out = rows.collect::<Result<Vec<_>, _>>()?;
         self.build_thumbnail_summary_page(rows_out, total, offset)
+    }
+
+    /// Search and caption sorts are answered from the link index, which
+    /// holds the plaintext SQL cannot see: `sql` narrows by date and category
+    /// and orders by date, then every row it yields is searched and sorted
+    /// here before the page is cut.
+    fn load_searched_thumbnail_summary(
+        &self,
+        sql: &str,
+        values: Vec<Value>,
+        search: Option<&str>,
+        sort: ThumbnailSummarySort,
+        limit: usize,
+        offset: usize,
+    ) -> Result<ThumbnailSummaryPage, StoreError> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt
+            .query_map(params_from_iter(values.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let rows = self.with_link_index(|index| {
+            let mut rows = match search {
+                Some(search) => rows
+                    .into_iter()
+                    .filter(|(id, _)| index.matches_search(id, search))
+                    .collect(),
+                None => rows,
+            };
+            if matches!(
+                sort,
+                ThumbnailSummarySort::CaptionAsc | ThumbnailSummarySort::CaptionDesc
+            ) {
+                // Lowercase first approximates the client's locale collation;
+                // a missing caption sorts as "". Both sorts are stable.
+                let mut keyed = rows
+                    .into_iter()
+                    .map(|row| {
+                        let key = index.primary_caption(&row.0).map_or(("", ""), |caption| {
+                            (caption.lower.as_str(), caption.text.as_str())
+                        });
+                        (key, row)
+                    })
+                    .collect::<Vec<_>>();
+                if sort == ThumbnailSummarySort::CaptionAsc {
+                    keyed.sort_by(|left, right| left.0.cmp(&right.0));
+                } else {
+                    keyed.sort_by(|left, right| right.0.cmp(&left.0));
+                }
+                rows = keyed.into_iter().map(|(_, row)| row).collect();
+            }
+            Ok(rows)
+        })?;
+        let total = rows.len();
+        let page = rows.into_iter().skip(offset).take(limit).collect();
+        self.build_thumbnail_summary_page(page, total, offset)
     }
 
     fn filtered_thumbnail_where_clause(
@@ -363,11 +465,16 @@ impl VaultStore {
         let lookup = self.caption_lookup_hash(normalized_text, caption_type);
         let legacy_lookup = self.legacy_caption_lookup_hash(normalized_text);
         let (captions_table, image_captions_table) = self.caption_read_tables()?;
+        let images = self.images_by_id()?;
+        // Newest first, so a tag's gallery pages in the order it shows.
         let sql = format!(
-            "SELECT DISTINCT ic.image_id
+            "SELECT i.id
              FROM {image_captions_table} ic
              INNER JOIN {captions_table} c ON c.id = ic.caption_id
-             WHERE c.lookup_hash IN (?1, ?2) AND c.type = ?3"
+             INNER JOIN {images} ON i.id = ic.image_id
+             WHERE c.lookup_hash IN (?1, ?2) AND c.type = ?3
+             GROUP BY i.id
+             ORDER BY i.created_at DESC, i.id DESC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(params![lookup, legacy_lookup, caption_type])?;
@@ -385,6 +492,27 @@ impl VaultStore {
                 .map(|caption| LinkIndex::caption_record(caption, ""))
                 .collect())
         })
+    }
+
+    /// One image's thumbnail bytes: two indexed lookups at most and one
+    /// decrypt, without the link index or the page builder's thread pool.
+    pub fn load_thumbnail(&self, image_id: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        let mut payload = self
+            .conn
+            .prepare_cached("SELECT codec, thumbnail FROM image_thumbnails WHERE image_id = ?1")?
+            .query_row(params![image_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        if payload.is_none() {
+            // Not migrated to schema 3 yet, or written by an older build.
+            payload = self
+                .conn
+                .prepare_cached("SELECT thumbnail_codec, thumbnail FROM images WHERE id = ?1")?
+                .query_row(params![image_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?;
+        }
+        payload
+            .map(|(codec, encrypted)| self.decrypt_payload(encrypted, codec))
+            .transpose()
     }
 
     pub fn load_thumbnails_by_ids(
@@ -461,13 +589,14 @@ impl VaultStore {
         Ok(out)
     }
 
+    /// Every caption link; store tests check tag maintenance with it.
+    #[cfg(test)]
     pub fn load_captions(&self) -> Result<Vec<CaptionRecord>, StoreError> {
         self.with_link_index(|index| {
-            // ~one record per link (120k for 2000 images): copy them in parallel.
             Ok(index
                 .linked_captions()
-                .into_par_iter()
-                .flat_map_iter(|(caption, image_ids)| {
+                .into_iter()
+                .flat_map(|(caption, image_ids)| {
                     image_ids
                         .into_iter()
                         .map(move |image_id| LinkIndex::caption_record(caption, image_id))
@@ -487,6 +616,21 @@ impl VaultStore {
                     image_count: image_ids.len() as u32,
                     image_ids: image_ids.into_iter().map(str::to_owned).collect(),
                 })
+                .collect())
+        })
+    }
+
+    /// Each tag (caption text and type) with how many `visible` images it
+    /// is linked to; tags without one are left out.
+    pub fn load_tag_counts(
+        &self,
+        visible: impl Fn(&str) -> bool,
+    ) -> Result<Vec<(String, String, u32)>, StoreError> {
+        self.with_link_index(|index| {
+            Ok(index
+                .caption_counts(visible)
+                .into_iter()
+                .map(|(caption, count)| (caption.text.clone(), caption.caption_type.clone(), count))
                 .collect())
         })
     }
@@ -546,34 +690,37 @@ impl VaultStore {
     ) -> Result<ThumbnailPage, StoreError> {
         self.fill_legacy_thumbnails(&mut rows)?;
         // Decrypting thumbnails and copying ~60 captions per row is pure CPU
-        // work on data already in memory, so spread it over the rayon pool.
+        // work on data already in memory, so spread it over a few threads.
         let cipher = &self.cipher;
+        let pool = thumbnail_pool()?;
         let items = self.with_link_index(|index| {
-            rows.into_par_iter()
-                .map(
-                    |ThumbnailRow {
-                         id,
-                         created_at,
-                         payload,
-                     }| {
-                        let (codec, encrypted) =
-                            payload.ok_or(StoreError::InvalidMetadata("thumbnail missing"))?;
-                        Ok(ThumbnailRecord {
-                            thumbnail: decrypt_payload(cipher, encrypted, codec)?,
-                            created_at,
-                            captions: index
-                                .image_captions(&id)
-                                .map(|caption| LinkIndex::caption_record(caption, ""))
-                                .collect(),
-                            categories: index
-                                .image_categories(&id)
-                                .map(LinkIndex::category_record)
-                                .collect(),
-                            id,
-                        })
-                    },
-                )
-                .collect::<Result<Vec<_>, StoreError>>()
+            pool.install(|| {
+                rows.into_par_iter()
+                    .map(
+                        |ThumbnailRow {
+                             id,
+                             created_at,
+                             payload,
+                         }| {
+                            let (codec, encrypted) =
+                                payload.ok_or(StoreError::InvalidMetadata("thumbnail missing"))?;
+                            Ok(ThumbnailRecord {
+                                thumbnail: decrypt_payload(cipher, encrypted, codec)?,
+                                created_at,
+                                captions: index
+                                    .image_captions(&id)
+                                    .map(|caption| LinkIndex::caption_record(caption, ""))
+                                    .collect(),
+                                categories: index
+                                    .image_categories(&id)
+                                    .map(LinkIndex::category_record)
+                                    .collect(),
+                                id,
+                            })
+                        },
+                    )
+                    .collect::<Result<Vec<_>, StoreError>>()
+            })
         })?;
 
         let next_offset = if offset + items.len() < total {
@@ -600,9 +747,7 @@ impl VaultStore {
                 .into_iter()
                 .map(|(id, created_at)| {
                     let primary_caption = index
-                        .image_captions(&id)
-                        .find(|caption| caption.caption_type == "generic")
-                        .or_else(|| index.image_captions(&id).next())
+                        .primary_caption(&id)
                         .map(|caption| caption.text.clone());
                     // Clients match summaries with a case-insensitive substring
                     // search, so precompute one lowercase blob per row.

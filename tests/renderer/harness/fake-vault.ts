@@ -4,7 +4,6 @@ import {
   naivaultErrorMessages,
   type BulkIngestFolder,
   type BulkIngestScanRow,
-  type Caption,
   type Category,
   type CompressionProgressEvent,
   type ImportPreview,
@@ -354,12 +353,22 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
   const categoryTitle = (data: VaultData, id: string): string =>
     data.categories.find((category) => category.id === id)?.title ?? id
 
-  const toThumbnail = (data: VaultData, image: DummyImage): Thumbnail => ({
-    imageId: image.imageId,
-    createdAt: image.createdAt,
-    captions: image.captions.map(({ type, text }) => ({ type, text })),
-    categories: image.categoryIds.map((id) => ({ id, title: categoryTitle(data, id) }))
-  })
+  /** A list row as the vault server builds it: captions only as a title and a search blob. */
+  const toThumbnail = (data: VaultData, image: DummyImage): Thumbnail => {
+    const categories = image.categoryIds.map((id) => ({ id, title: categoryTitle(data, id) }))
+    const primary =
+      image.captions.find((caption) => caption.type === 'generic') ?? image.captions[0]
+    return {
+      imageId: image.imageId,
+      createdAt: image.createdAt,
+      primaryCaption: primary?.text,
+      searchText: [
+        ...image.captions.map((caption) => caption.text.toLowerCase()),
+        ...categories.map((category) => category.title.toLowerCase())
+      ].join('\n'),
+      categories
+    }
+  }
 
   const sortedImages = (data: VaultData = primary): DummyImage[] =>
     [...data.images.values()].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
@@ -386,22 +395,21 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
       for (const caption of image.captions) {
         const normalizedText = caption.text.trim().toLowerCase()
         const key = `${caption.type}:${normalizedText}`
-        const summary = byKey.get(key) ?? {
-          type: caption.type,
-          text: caption.text,
-          normalizedText,
-          imageCount: 0,
-          imageIds: []
+        if (!byKey.has(key)) {
+          byKey.set(key, { type: caption.type, text: caption.text, normalizedText, imageCount: 0 })
         }
-        if (!summary.imageIds.includes(image.imageId)) {
-          summary.imageIds.push(image.imageId)
-          summary.imageCount += 1
-        }
-        byKey.set(key, summary)
       }
     }
-    return [...byKey.values()]
+    return [...byKey.values()].map((tag) => ({ ...tag, imageCount: tagImageIds(data, tag).length }))
   }
+
+  /** A tag's images, newest first: exact caption text and type, as the vault matches them. */
+  const tagImageIds = (data: VaultData, tag: Pick<TagSummary, 'type' | 'text'>): string[] =>
+    sortedImages(data)
+      .filter((image) =>
+        image.captions.some((caption) => caption.type === tag.type && caption.text === tag.text)
+      )
+      .map((image) => image.imageId)
 
   const categoryList = (data: VaultData = primary): Category[] =>
     data.categories.map((category) => ({
@@ -710,14 +718,15 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     async loadThumbnailPage(request) {
       return thumbnailPage(request)
     },
-    async loadCaptions(sessionId) {
-      return sortedImages(requireSession(sessionId)).flatMap(toCaptions)
+    async loadImageCaptions(request) {
+      const image = requireSession(request.sessionId).images.get(request.imageId)
+      return image ? image.captions.map(({ type, text }) => ({ type, text })) : []
     },
     async loadTagSummaries(sessionId) {
-      return tagSummaries(requireSession(sessionId)).map((tag) => ({
-        ...tag,
-        imageIds: [...tag.imageIds]
-      }))
+      return tagSummaries(requireSession(sessionId)).map((tag) => ({ ...tag }))
+    },
+    async loadTagImageIds(request) {
+      return tagImageIds(requireSession(request.sessionId), request)
     },
     async loadCategories(sessionId) {
       return categoryList(requireSession(sessionId))
@@ -932,8 +941,9 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     migrateVaultSchema: wrap('migrateVaultSchema'),
     rebuildTags: wrap('rebuildTags'),
     loadThumbnailPage: wrap('loadThumbnailPage'),
-    loadCaptions: wrap('loadCaptions'),
+    loadImageCaptions: wrap('loadImageCaptions'),
     loadTagSummaries: wrap('loadTagSummaries'),
+    loadTagImageIds: wrap('loadTagImageIds'),
     loadCategories: wrap('loadCategories'),
     loadFullImage: wrap('loadFullImage'),
     loadImageMetadata: wrap('loadImageMetadata'),
@@ -1055,16 +1065,6 @@ function subscribe<T>(listeners: Set<T>, listener: T): () => void {
   return () => {
     listeners.delete(listener)
   }
-}
-
-function toCaptions(image: DummyImage): Caption[] {
-  return image.captions.map((caption, index) => ({
-    id: `caption-${image.imageId}-${index}`,
-    imageId: image.imageId,
-    type: caption.type,
-    text: caption.text,
-    normalizedText: caption.text.trim().toLowerCase()
-  }))
 }
 
 function cloneImage(image: DummyImage): DummyImage {

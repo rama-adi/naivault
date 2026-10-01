@@ -229,12 +229,6 @@ export function ensureGalleryCache(
   if (useGalleryStore.getState().sessionId !== sessionId) configureGallerySession(sessionId)
   const state = useGalleryStore.getState()
   const control = state.control
-  if (control.promise && !options.force) return control.promise
-  if (state.complete && !options.force) return Promise.resolve()
-
-  const requestId = nextRequestId()
-  control.requestId = requestId
-
   const request = options.request
     ? {
         limit: options.request.limit ?? HYDRATE_PAGE_SIZE,
@@ -243,15 +237,25 @@ export function ensureGalleryCache(
         filters: options.request.filters
       }
     : (state.request ?? { limit: HYDRATE_PAGE_SIZE })
+  // A route whose images the cache may not hold (another tag's, or the whole vault after a
+  // tag's) loads afresh; any route can filter a cache that holds the whole vault.
+  const covered = coversRequest(state.request, request)
+  if (control.promise && !options.force && covered) return control.promise
+  if (state.complete && !options.force && covered) return Promise.resolve()
+
+  const requestId = nextRequestId()
+  control.requestId = requestId
 
   // A forced reload of a populated cache revalidates in the background: the current
   // items stay on screen (keeping scroll position and selection) and the fresh result
   // replaces them in one publish. Clearing first would unmount the grid on every edit.
-  const mode: HydrationMode = !options.force
-    ? 'append'
-    : state.items.length > 0 && sameRouteRequest(state.request, request)
-      ? 'revalidate'
-      : 'replace'
+  const mode: HydrationMode = !covered
+    ? 'replace'
+    : !options.force
+      ? 'append'
+      : state.items.length > 0 && sameRouteRequest(state.request, request)
+        ? 'revalidate'
+        : 'replace'
 
   useGalleryStore.setState((current) => {
     const next =
@@ -655,8 +659,7 @@ function sameThumbnail(a: Thumbnail, b: Thumbnail): boolean {
     a.createdAt !== b.createdAt ||
     a.primaryCaption !== b.primaryCaption ||
     a.searchText !== b.searchText ||
-    a.categories.length !== b.categories.length ||
-    a.captions.length !== b.captions.length
+    a.categories.length !== b.categories.length
   ) {
     return false
   }
@@ -668,12 +671,20 @@ function sameThumbnail(a: Thumbnail, b: Thumbnail): boolean {
       return false
     }
   }
-  for (let index = 0; index < a.captions.length; index += 1) {
-    const left = a.captions[index]
-    const right = b.captions[index]
-    if (left.type !== right.type || left.text !== right.text) return false
-  }
   return true
+}
+
+/** Whether a cache loaded for `current` holds every image `next` can show. */
+function coversRequest(
+  current: GalleryStoreState['request'],
+  next: NonNullable<GalleryStoreState['request']>
+): boolean {
+  if (!current) return true
+  const wholeVault =
+    current.categoryId === undefined &&
+    current.imageIds === undefined &&
+    current.filters === undefined
+  return wholeVault || sameRouteRequest(current, next)
 }
 
 function sameRouteRequest(
@@ -681,9 +692,14 @@ function sameRouteRequest(
   next: NonNullable<GalleryStoreState['request']>
 ): boolean {
   if (!current) return true
-  return (
-    current.categoryId === next.categoryId && (current.imageIds ?? null) === (next.imageIds ?? null)
-  )
+  return current.categoryId === next.categoryId && sameIds(current.imageIds, next.imageIds)
+}
+
+/** A tag's ids arrive as a new array on every reload; only a different list is a new route. */
+function sameIds(left: string[] | undefined, right: string[] | undefined): boolean {
+  if (left === right) return true
+  if (!left || !right || left.length !== right.length) return false
+  return left.every((id, index) => id === right[index])
 }
 
 interface MergedGalleryItems {
@@ -778,15 +794,10 @@ function resolveNextOffset(page: ThumbnailPage): number | null {
   return nextOffset
 }
 
+/** A tag route filters by its `imageIds`; its `tagFilter` only names the route. */
 function normalizeRouteFilter(options: GalleryRouteFilter): GalleryRouteFilter {
   return {
     categoryId: options.categoryId,
-    tagFilter: options.tagFilter
-      ? {
-          type: options.tagFilter.type,
-          text: options.tagFilter.text.trim().toLowerCase()
-        }
-      : undefined,
     imageIds: options.imageIds
   }
 }
@@ -820,8 +831,6 @@ interface CompiledFilter {
   selectedCategoryIds: Set<string>
   selectedImageIds: Set<string> | null
   query: string
-  tagType: string | null
-  tagText: string | null
   routeCategoryId: string | null
   categoryMode: GalleryFilters['categoryMode']
 }
@@ -836,8 +845,6 @@ function compileFilter(
     selectedCategoryIds: new Set(filters.categoryIds),
     selectedImageIds: routeFilter.imageIds ? new Set(routeFilter.imageIds) : null,
     query: search.trim().toLowerCase(),
-    tagType: routeFilter.tagFilter?.type ?? null,
-    tagText: routeFilter.tagFilter?.text ?? null,
     routeCategoryId: routeFilter.categoryId ?? null,
     categoryMode: filters.categoryMode
   }
@@ -852,18 +859,6 @@ function matchesCompiled(item: Thumbnail, compiled: CompiledFilter): boolean {
     return false
   }
   if (compiled.query && !thumbnailMatchesQuery(item, compiled.query)) return false
-  if (compiled.tagType !== null && compiled.tagText !== null) {
-    if (compiled.selectedImageIds && item.captions.length === 0) return true
-    const tagType = compiled.tagType
-    const tagText = compiled.tagText
-    if (
-      !item.captions.some(
-        (caption) => caption.type === tagType && caption.text.trim().toLowerCase() === tagText
-      )
-    ) {
-      return false
-    }
-  }
   if (compiled.minimumCreatedAt !== null && createdAtMs(item) < compiled.minimumCreatedAt) {
     return false
   }
@@ -926,15 +921,10 @@ function appendMatchingIds(
 }
 
 function thumbnailMatchesQuery(item: Thumbnail, query: string): boolean {
-  if (item.searchText?.includes(query)) return true
+  if (item.searchText.includes(query)) return true
   if (item.imageId.toLowerCase().includes(query)) return true
   // Categories assigned since the last fetch are not in `searchText` yet.
-  for (const category of item.categories) {
-    if (category.title.toLowerCase().includes(query)) return true
-  }
-  // `searchText` already holds every caption; scanning them again per keystroke is waste.
-  if (item.searchText !== undefined) return false
-  return item.captions.some((caption) => caption.text.toLowerCase().includes(query))
+  return item.categories.some((category) => category.title.toLowerCase().includes(query))
 }
 
 const captionCollator = new Intl.Collator()
@@ -952,9 +942,9 @@ function createdAtMs(item: Thumbnail): number {
 function compareThumbnails(a: Thumbnail, b: Thumbnail, sort: GalleryFilters['sort']): number {
   if (sort === 'oldest') return createdAtMs(a) - createdAtMs(b)
   if (sort === 'caption_asc')
-    return captionCollator.compare(primaryCaption(a) ?? '', primaryCaption(b) ?? '')
+    return captionCollator.compare(a.primaryCaption ?? '', b.primaryCaption ?? '')
   if (sort === 'caption_desc')
-    return captionCollator.compare(primaryCaption(b) ?? '', primaryCaption(a) ?? '')
+    return captionCollator.compare(b.primaryCaption ?? '', a.primaryCaption ?? '')
   return createdAtMs(b) - createdAtMs(a)
 }
 
@@ -965,10 +955,6 @@ function createdWithinCutoff(createdWithin: GalleryFilters['createdWithin']): nu
   if (createdWithin === '30d') return now - 30 * 24 * 60 * 60 * 1000
   if (createdWithin === '365d') return now - 365 * 24 * 60 * 60 * 1000
   return null
-}
-
-function primaryCaption(item: Thumbnail): string | null {
-  return item.primaryCaption ?? item.captions[0]?.text ?? null
 }
 
 /**

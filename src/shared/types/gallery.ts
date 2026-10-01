@@ -6,12 +6,18 @@ export interface Caption {
   normalizedText: string
 }
 
+/** One caption tag. Its images load on demand, see `loadTagImageIds`. */
 export interface TagSummary {
   type: string
   text: string
   normalizedText: string
   imageCount: number
-  imageIds: string[]
+}
+
+export interface TagImageIdsRequest {
+  sessionId: string
+  type: string
+  text: string
 }
 
 export interface Category {
@@ -30,21 +36,29 @@ export interface GalleryFilters {
   captionText?: string
 }
 
-/** One caption of a gallery item, as the gallery shows and filters it. */
+/** One caption of a gallery item, in the vault's order (type first). */
 export type ThumbnailCaption = Pick<Caption, 'type' | 'text'>
+
+export interface ImageCaptionsRequest {
+  sessionId: string
+  imageId: string
+}
 
 /**
  * One gallery item. Every open vault's list crosses main → renderer IPC on
- * each refresh, so it carries only what the renderer reads; the image itself
- * loads through the `naivault-image://` protocol.
+ * each refresh, so it carries only what the renderer reads: captions load per
+ * item on demand (`loadImageCaptions`), and the image itself through the
+ * `naivault-image://` protocol.
  */
 export interface Thumbnail {
   imageId: string
   createdAt: string
   primaryCaption?: string
-  /** Lowercase captions and category titles, one per line, for substring search. */
-  searchText?: string
-  captions: ThumbnailCaption[]
+  /**
+   * Lowercase captions and category titles, one per line, so typing in the
+   * gallery search filters the cached list without a round trip.
+   */
+  searchText: string
   categories: Category[]
 }
 

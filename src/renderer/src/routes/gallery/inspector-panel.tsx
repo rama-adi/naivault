@@ -1,7 +1,7 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 import { InfoIcon, Loader2Icon, PlusIcon, XIcon } from 'lucide-react'
-import { memo, useEffect, useMemo, useState } from 'react'
-import type { Category, NovelAIMetadata, Thumbnail } from '../../../../shared'
+import { memo, useEffect, useState } from 'react'
+import type { Category, NovelAIMetadata, Thumbnail, ThumbnailCaption } from '../../../../shared'
 import { formatDate, relativeTime } from './utils'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
@@ -40,7 +40,8 @@ export const InspectorPanel = memo(function InspectorPanel({
     imageId: string
     metadata: NovelAIMetadata | null
   } | null>(null)
-  const metadata = item && loadedMetadata?.imageId === item.imageId ? loadedMetadata.metadata : null
+  const displayMetadata =
+    item && loadedMetadata?.imageId === item.imageId ? loadedMetadata.metadata : null
   const [metadataStatus, setMetadataStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>(
     'idle'
   )
@@ -62,15 +63,17 @@ export const InspectorPanel = memo(function InspectorPanel({
     setMetadataStatus('loading')
     window.naivault
       .loadImageMetadata({ sessionId, imageId })
-      .then((nextMetadata) => {
+      .then(async (nextMetadata) => {
+        const shown = nextMetadata ?? (await captionMetadata(sessionId, imageId))
         if (cancelled) return
-        metadataCache.set(imageId, nextMetadata)
-        setLoadedMetadata({ imageId, metadata: nextMetadata })
+        metadataCache.set(imageId, shown)
+        setLoadedMetadata({ imageId, metadata: shown })
         setMetadataStatus('ready')
       })
-      .catch(() => {
+      .catch(async () => {
+        const fallback = await captionMetadata(sessionId, imageId)
         if (cancelled) return
-        setLoadedMetadata({ imageId, metadata: null })
+        setLoadedMetadata({ imageId, metadata: fallback })
         setMetadataStatus('error')
       })
     return () => {
@@ -80,8 +83,6 @@ export const InspectorPanel = memo(function InspectorPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [item?.imageId, metadataCache, sessionId])
 
-  const captionFallback = useMemo(() => (item ? captionsToMetadata(item) : null), [item])
-  const displayMetadata = metadata ?? captionFallback
   const showLoadingSkeleton = metadataStatus === 'loading' && !displayMetadata
   const showEmptyState = metadataStatus !== 'loading' && !displayMetadata
 
@@ -271,10 +272,25 @@ function InspectorCard({
   )
 }
 
-function captionsToMetadata(item: Thumbnail): NovelAIMetadata | null {
-  if (item.captions.length === 0) return null
+/**
+ * The image's captions stand in for prompt metadata the vault does not have (or could not
+ * read). The gallery list carries no captions, so they load here, only when needed.
+ */
+async function captionMetadata(
+  sessionId: string,
+  imageId: string
+): Promise<NovelAIMetadata | null> {
+  try {
+    return captionsToMetadata(await window.naivault.loadImageCaptions({ sessionId, imageId }))
+  } catch {
+    return null
+  }
+}
+
+function captionsToMetadata(captions: ThumbnailCaption[]): NovelAIMetadata | null {
+  if (captions.length === 0) return null
   const join = (type: string): string | undefined => {
-    const matches = item.captions
+    const matches = captions
       .filter((caption) => caption.type === type)
       .map((caption) => caption.text)
     return matches.length > 0 ? matches.join(', ') : undefined

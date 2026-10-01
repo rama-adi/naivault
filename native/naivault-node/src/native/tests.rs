@@ -42,8 +42,8 @@ fn create_open_password_failure_and_close() {
     )
     .unwrap();
     reopened.close().unwrap();
-    let error = match reopened.load_captions() {
-        Ok(_) => panic!("closed vault unexpectedly loaded captions"),
+    let error = match reopened.load_tag_summaries() {
+        Ok(_) => panic!("closed vault unexpectedly loaded tags"),
         Err(error) => error,
     };
     assert!(error.reason.starts_with("closed_session:"));
@@ -167,7 +167,7 @@ fn loads_images_captions_tags_and_categories() {
     assert_eq!(full.mime_type, "image/png");
     assert_eq!(full.data.as_ref(), &[1, 2, 3, 4]);
 
-    let captions = vault.load_captions().unwrap();
+    let captions = vault.load_image_captions("image-1".to_string()).unwrap();
     assert!(captions.iter().any(|caption| caption.text == "cat"));
     let tags = vault.load_tag_summaries().unwrap();
     let cat_tag = tags.iter().find(|tag| tag.text == "cat").unwrap();

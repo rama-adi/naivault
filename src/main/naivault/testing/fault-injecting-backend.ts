@@ -4,7 +4,9 @@ import type {
   AddCategoryResponse,
   AssignCategoryRequest,
   AssignCategoryResponse,
-  Caption,
+  ImageCaptionsRequest,
+  TagImageIdsRequest,
+  ThumbnailCaption,
   Category,
   CompressVaultRequest,
   CompressVaultResponse,
@@ -205,12 +207,16 @@ export class FaultInjectingVaultBackend implements VaultBackend {
     return this.run('loadThumbnail', request, () => this.inner.loadThumbnail(request))
   }
 
-  loadCaptions(sessionId: string): Promise<Caption[]> {
-    return this.run('loadCaptions', undefined, () => this.inner.loadCaptions(sessionId))
+  loadImageCaptions(request: ImageCaptionsRequest): Promise<ThumbnailCaption[]> {
+    return this.run('loadImageCaptions', request, () => this.inner.loadImageCaptions(request))
   }
 
   loadTagSummaries(sessionId: string): Promise<TagSummary[]> {
     return this.run('loadTagSummaries', undefined, () => this.inner.loadTagSummaries(sessionId))
+  }
+
+  loadTagImageIds(request: TagImageIdsRequest): Promise<string[]> {
+    return this.run('loadTagImageIds', request, () => this.inner.loadTagImageIds(request))
   }
 
   loadCategories(sessionId: string): Promise<Category[]> {

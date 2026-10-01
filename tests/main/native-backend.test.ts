@@ -160,7 +160,8 @@ describe('NativeVaultBackend temp vault slice', () => {
     await expect(
       backend.loadThumbnail({ sessionId: session.id, imageId: 'image-1' })
     ).resolves.toEqual({ mimeType: 'application/octet-stream', data: new Uint8Array([9, 8, 7]) })
-    expect(page.items[0]?.captions.map((caption) => caption.text).sort()).toEqual([
+    const captions = await backend.loadImageCaptions({ sessionId: session.id, imageId: 'image-1' })
+    expect(captions.map((caption) => caption.text).sort()).toEqual([
       'blue sky',
       'cat',
       'white dress'
@@ -181,7 +182,6 @@ describe('NativeVaultBackend temp vault slice', () => {
       mimeType: 'image/png',
       data: new Uint8Array([1, 2, 3, 4])
     })
-    await expect(backend.loadCaptions(session.id)).resolves.toHaveLength(3)
 
     await expect(
       backend.deleteCategory({ sessionId: session.id, categoryId: category.categoryId })
@@ -233,8 +233,11 @@ describe('NativeVaultBackend temp vault slice', () => {
       ]
     })
 
-    const page = await backend.loadThumbnailPage({ sessionId: session.id, limit: 1 })
-    expect(page.items[0]?.captions.some((caption) => caption.type === 'undesired')).toBe(true)
+    const captions = await backend.loadImageCaptions({
+      sessionId: session.id,
+      imageId: 'v2-metadata'
+    })
+    expect(captions.some((caption) => caption.type === 'undesired')).toBe(true)
   })
 
   it('keeps full-image preview loads metadata-free unless explicitly requested', async () => {
@@ -275,7 +278,7 @@ describe('NativeVaultBackend temp vault slice', () => {
     expect(extractNovelAiMetadataJson(parsePng(withMetadata.data).text)).toBe(metadataJson)
   })
 
-  it('lists gallery rows with their captions but no thumbnail bytes', async () => {
+  it('lists gallery rows with a title and search text but no captions or thumbnail bytes', async () => {
     const vaultPath = await tempVaultPath()
     const backend = new NativeVaultBackend()
     const session = await backend.createVault({ vaultPath, lockMode: 'open' })
@@ -294,9 +297,9 @@ describe('NativeVaultBackend temp vault slice', () => {
     expect(metadataPage.items[0]).toMatchObject({
       imageId: 'metadata-only',
       primaryCaption: 'blue sky',
-      searchText: expect.stringContaining('blue sky'),
-      captions: expect.arrayContaining([{ type: 'generic', text: 'blue sky' }])
+      searchText: expect.stringContaining('blue sky')
     })
+    expect(metadataPage.items[0]).not.toHaveProperty('captions')
     expect(metadataPage.items[0]).not.toHaveProperty('thumbnail')
 
     const thumbnail = await backend.loadThumbnail({
@@ -304,6 +307,97 @@ describe('NativeVaultBackend temp vault slice', () => {
       imageId: 'metadata-only'
     })
     expect(thumbnail.data).toEqual(new Uint8Array([2, 3, 4]))
+  })
+
+  it('searches on the server exactly as the client matched searchText before', async () => {
+    const vaultPath = await tempVaultPath()
+    const backend = new NativeVaultBackend()
+    const session = await backend.createVault({ vaultPath, lockMode: 'open' })
+    const sessionId = session.id
+    const prompts = ['Blue Sky, ÉCOLE, ΟΔΟΣ', 'İstanbul, Straße', 'black cat']
+    for (const [index, prompt] of prompts.entries()) {
+      await backend.insertImage({
+        sessionId,
+        imageId: `image-${index}`,
+        metadataCommentJson: metadata(prompt, ''),
+        imageType: 'image/png',
+        image: new Uint8Array([index]),
+        thumbnail: new Uint8Array([index]),
+        createdAt: 10 + index
+      })
+    }
+    const category = await backend.addCategory({ sessionId, title: 'Ünïcode CAT' })
+    await backend.assignCategory({ sessionId, imageId: 'image-0', categoryId: category.categoryId })
+
+    // The search text the client used to build itself: JavaScript-lowercased captions,
+    // then category titles, one per line.
+    const { items } = await backend.loadThumbnailPage({ sessionId, limit: 10 })
+    const oldSearchText = new Map<string, string>()
+    for (const item of items) {
+      const captions = await backend.loadImageCaptions({ sessionId, imageId: item.imageId })
+      const text = [
+        ...captions.map((caption) => caption.text.toLowerCase()),
+        ...item.categories.map((entry) => entry.title.toLowerCase())
+      ].join('\n')
+      oldSearchText.set(item.imageId, text)
+      expect(item.searchText).toBe(text)
+    }
+
+    for (const search of [
+      'CAT',
+      ' cat ',
+      'école',
+      'ÉCOLE',
+      'οδος',
+      'ΟΔΟΣ',
+      'i̇stanbul',
+      'STRASSE',
+      'ünï'
+    ]) {
+      const query = search.trim().toLowerCase()
+      const expected = items
+        .map((item) => item.imageId)
+        .filter((imageId) => oldSearchText.get(imageId)?.includes(query))
+      const page = await backend.loadThumbnailPage({ sessionId, limit: 10, filters: { search } })
+      expect(
+        page.items.map((item) => item.imageId),
+        search
+      ).toEqual(expected)
+      expect(page.total, search).toBe(expected.length)
+    }
+  })
+
+  it('lists tags with counts and loads one tag’s images newest first', async () => {
+    const vaultPath = await tempVaultPath()
+    const backend = new NativeVaultBackend()
+    const session = await backend.createVault({ vaultPath, lockMode: 'open' })
+    const sessionId = session.id
+    for (const [index, prompt] of ['cat, sky', 'cat', 'dog'].entries()) {
+      await backend.insertImage({
+        sessionId,
+        imageId: `image-${index}`,
+        metadataCommentJson: metadata(prompt, ''),
+        imageType: 'image/png',
+        image: new Uint8Array([index]),
+        thumbnail: new Uint8Array([index]),
+        createdAt: 10 + index
+      })
+    }
+
+    const tags = await backend.loadTagSummaries(sessionId)
+    expect(tags).toContainEqual({
+      text: 'cat',
+      normalizedText: 'cat',
+      type: 'generic',
+      imageCount: 2
+    })
+    expect(tags.every((tag) => !('imageIds' in tag))).toBe(true)
+    await expect(
+      backend.loadTagImageIds({ sessionId, type: 'generic', text: 'cat' })
+    ).resolves.toEqual(['image-1', 'image-0'])
+    await expect(
+      backend.loadTagImageIds({ sessionId, type: 'chara', text: 'cat' })
+    ).resolves.toEqual([])
   })
 
   it('does not serve stale cached category assignments for image-id thumbnail loads', async () => {
@@ -422,6 +516,7 @@ describe('NativeVaultBackend temp vault slice', () => {
       items: [{ imageId: 'later-page' }]
     })
 
+    // A caption text only filters together with its type.
     await expect(
       backend.loadThumbnailPage({
         sessionId: session.id,
@@ -429,10 +524,7 @@ describe('NativeVaultBackend temp vault slice', () => {
         offset: 0,
         filters: { captionText: 'distant-match', sort: 'newest' }
       })
-    ).resolves.toMatchObject({
-      total: 1,
-      items: [{ imageId: 'later-page' }]
-    })
+    ).rejects.toMatchObject({ code: 'native_failure' })
 
     await expect(
       backend.loadThumbnailPage({

@@ -12,7 +12,9 @@ import {
   type BulkIngestFolderRequest,
   type BulkIngestScanRequest,
   type BulkIngestScanResponse,
-  type Caption,
+  type ImageCaptionsRequest,
+  type TagImageIdsRequest,
+  type ThumbnailCaption,
   type Category,
   type CheckVaultPathsExistRequest,
   type CheckVaultPathsExistResponse,
@@ -167,10 +169,12 @@ export function createNaiVaultPreloadApi(
       subscribe(naivaultIpcChannels.rebuildTagsProgress, listener),
     loadThumbnailPage: (request: ThumbnailPageRequest) =>
       call<ThumbnailPage>(naivaultIpcChannels.loadThumbnailPage, request),
-    loadCaptions: (sessionId: string) =>
-      call<Caption[]>(naivaultIpcChannels.loadCaptions, sessionId),
+    loadImageCaptions: (request: ImageCaptionsRequest) =>
+      call<ThumbnailCaption[]>(naivaultIpcChannels.loadImageCaptions, request),
     loadTagSummaries: (sessionId: string) =>
       call<TagSummary[]>(naivaultIpcChannels.loadTagSummaries, sessionId),
+    loadTagImageIds: (request: TagImageIdsRequest) =>
+      call<string[]>(naivaultIpcChannels.loadTagImageIds, request),
     loadCategories: (sessionId: string) =>
       call<Category[]>(naivaultIpcChannels.loadCategories, sessionId),
     loadFullImage: (request: FullImageRequest) =>

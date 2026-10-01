@@ -134,7 +134,9 @@ describe('preload ↔ main contract', () => {
     const { invoke } = loopbackInvoke()
     const api = createNaiVaultPreloadApi(invoke, new FakeEventSource())
 
-    await expect(api.loadCaptions('stale-session')).rejects.toMatchObject({
+    await expect(
+      api.loadImageCaptions({ sessionId: 'stale-session', imageId: 'image-1' })
+    ).rejects.toMatchObject({
       name: 'NaiVaultApiError',
       code: 'closed_session',
       message: 'This vault session has ended. Reopen the vault and try again.'

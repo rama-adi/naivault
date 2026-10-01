@@ -282,6 +282,7 @@ fn run_bench(lock_mode: LockMode) {
         category_ids: Vec::new(),
         caption_type: Some("generic".to_string()),
         caption_text: Some(common_tag),
+        search: None,
     };
     let categorized_filter = ThumbnailSummaryFilter {
         min_created_at: Some(1_700_000_000 + image_count as i64 / 4),
@@ -290,6 +291,7 @@ fn run_bench(lock_mode: LockMode) {
         category_ids: Vec::new(),
         caption_type: None,
         caption_text: None,
+        search: None,
     };
 
     let mut timings = Vec::new();
@@ -301,6 +303,15 @@ fn run_bench(lock_mode: LockMode) {
     }));
     timings.push(time_op("load_thumbnails all, pages of 1000", runs, || {
         assert_eq!(all_thumbnail_pages(&store, 1000), image_count);
+    }));
+    timings.push(time_op("load_thumbnail x100 (one tile each)", runs, || {
+        for id in &ids_100 {
+            store.load_thumbnail(id).expect("thumbnail");
+        }
+    }));
+    timings.push(time_op("link index rebuild", runs, || {
+        store.invalidate_link_index();
+        store.load_thumbnail_summary(1, 0, None).expect("summary");
     }));
     timings.push(time_op("load_thumbnails_by_ids (100)", runs, || {
         store
@@ -365,8 +376,20 @@ fn run_bench(lock_mode: LockMode) {
     timings.push(time_op("load_tag_summaries", runs, || {
         store.load_tag_summaries().expect("tags");
     }));
-    timings.push(time_op("load_captions", runs, || {
-        store.load_captions().expect("captions");
+    timings.push(time_op("load_tag_counts", runs, || {
+        store.load_tag_counts(|_| true).expect("tag counts");
+    }));
+    let search_filter = ThumbnailSummaryFilter {
+        sort: ThumbnailSummarySort::CaptionAsc,
+        caption_type: None,
+        caption_text: None,
+        search: Some("Hair".to_string()),
+        ..caption_filter.clone()
+    };
+    timings.push(time_op("search + caption sort, first 100", runs, || {
+        store
+            .load_filtered_thumbnail_summary(&search_filter, 100, 0, None)
+            .expect("search");
     }));
     timings.push(time_op("load_categories", runs, || {
         store.load_categories().expect("categories");

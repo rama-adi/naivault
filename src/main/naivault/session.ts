@@ -15,7 +15,9 @@ import type {
   VaultChangedEvent
 } from '../../shared/types'
 import type {
-  Caption,
+  ImageCaptionsRequest,
+  TagImageIdsRequest,
+  ThumbnailCaption,
   Category,
   CloseVaultRequest,
   CloseVaultResponse,
@@ -761,12 +763,16 @@ export class NaiVaultSessionService {
     return this.requireSession(request?.sessionId).backend.loadThumbnail(request)
   }
 
-  async loadCaptions(sessionId: string): Promise<Caption[]> {
-    return this.requireSession(sessionId).backend.loadCaptions(sessionId)
+  async loadImageCaptions(request: ImageCaptionsRequest): Promise<ThumbnailCaption[]> {
+    return this.requireSession(request?.sessionId).backend.loadImageCaptions(request)
   }
 
   async loadTagSummaries(sessionId: string): Promise<TagSummary[]> {
     return this.requireSession(sessionId).backend.loadTagSummaries(sessionId)
+  }
+
+  async loadTagImageIds(request: TagImageIdsRequest): Promise<string[]> {
+    return this.requireSession(request?.sessionId).backend.loadTagImageIds(request)
   }
 
   async loadCategories(sessionId: string): Promise<Category[]> {

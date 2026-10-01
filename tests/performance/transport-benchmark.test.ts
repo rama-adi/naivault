@@ -21,7 +21,7 @@ import type { ThumbnailPageRequest } from '../../src/shared/types'
  *
  * Everything runs in this one process, as in the app's main process: the
  * native store is a worker_thread, and the Rust server's accept loop,
- * per-connection threads and rayon pool are threads of the same process.
+ * per-connection threads and thread pools are threads of the same process.
  * So CPU time (process.cpuUsage covers every thread), RSS and the OS thread
  * count of this process cover the whole transport, client and server.
  */
@@ -286,8 +286,30 @@ describe.skipIf(!enabled)('transport benchmark', () => {
               ipc: true
             })
           )
-          results.push(await measure(`tags${suffix}`, 5, () => reader.loadTagSummaries()))
-          results.push(await measure(`captions${suffix}`, 5, () => reader.loadCaptions()))
+          results.push(
+            await measure(`tags${suffix}`, 5, () => reader.loadTagSummaries(), { ipc: true })
+          )
+          // What opening a tag costs: the ids of its images (the most common tag here).
+          const [commonTag] = (await reader.loadTagSummaries()).sort(
+            (left, right) => right.imageCount - left.imageCount
+          )
+          results.push(
+            await measure(
+              `tag_image_ids${suffix}`,
+              15,
+              () => reader.loadTagImageIds({ sessionId, ...commonTag }),
+              { ipc: true }
+            )
+          )
+          // What the inspector loads for an image without prompt metadata.
+          results.push(
+            await measure(
+              `image_captions${suffix}`,
+              15,
+              () => reader.loadImageCaptions({ sessionId, imageId: sampleId }),
+              { ipc: true }
+            )
+          )
           results.push(await measure(`categories${suffix}`, 15, () => reader.loadCategories()))
           results.push(
             await measure(`full_image_with_metadata${suffix}`, 15, () =>
@@ -329,19 +351,28 @@ describe.skipIf(!enabled)('transport benchmark', () => {
         // Idle cost: one parked change watcher (as the app always has) and
         // whatever kept-alive server threads are still around from the work above.
         const idleCursor = cursor
-        const parked = watcher.waitForChanges(idleCursor, 10_000).catch(() => undefined)
-        const idleCpu = process.cpuUsage()
-        await new Promise((resolve) => setTimeout(resolve, 3_000))
-        const idleCpuUsed = process.cpuUsage(idleCpu)
-        results.push({
-          name: 'idle_3s_parked_watcher',
-          medianMs: 0,
-          p90Ms: 0,
-          bytes: 0,
-          cpuMs: round((idleCpuUsed.user + idleCpuUsed.system) / 1000),
-          peakRssMb: round(process.memoryUsage.rss() / 2 ** 20),
-          peakThreads: await threadCount()
-        })
+        const parked = watcher.waitForChanges(idleCursor, 30_000).catch(() => undefined)
+        const idle = async (name: string): Promise<void> => {
+          const idleCpu = process.cpuUsage()
+          await new Promise((resolve) => setTimeout(resolve, 3_000))
+          const idleCpuUsed = process.cpuUsage(idleCpu)
+          results.push({
+            name,
+            medianMs: 0,
+            p90Ms: 0,
+            bytes: 0,
+            cpuMs: round((idleCpuUsed.user + idleCpuUsed.system) / 1000),
+            peakRssMb: round(process.memoryUsage.rss() / 2 ** 20),
+            peakThreads: await threadCount()
+          })
+        }
+        await idle('idle_3s_parked_watcher')
+        // The first window still pays V8's deferred collection of the garbage
+        // the work above left (a `sample` of it shows only GC threads, no
+        // vault or server thread), and V8's memory reducer runs a full GC
+        // 6-9 s after allocation stops. This window starts after both.
+        await new Promise((resolve) => setTimeout(resolve, 6_000))
+        await idle('idle_3s_settled')
         await watcher.closeVault()
         await parked
         const median = (values: number[]): number =>

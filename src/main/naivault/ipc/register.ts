@@ -1,7 +1,9 @@
 import { clipboard, dialog as electronDialog, nativeImage, shell } from 'electron'
 import type { Clipboard, IpcMain, Shell } from 'electron'
 import type {
-  Caption,
+  ImageCaptionsRequest,
+  TagImageIdsRequest,
+  ThumbnailCaption,
   Category,
   CloseVaultRequest,
   CloseVaultResponse,
@@ -280,11 +282,16 @@ export function registerNaiVaultIpcHandlers(
       request
     ])
   )
-  ipcMain.handle(naivaultIpcChannels.loadCaptions, (_event, sessionId: string) =>
-    asResult<[string], Caption[]>(service.loadCaptions.bind(service), [sessionId])
+  ipcMain.handle(naivaultIpcChannels.loadImageCaptions, (_event, request: ImageCaptionsRequest) =>
+    asResult<[ImageCaptionsRequest], ThumbnailCaption[]>(service.loadImageCaptions.bind(service), [
+      request
+    ])
   )
   ipcMain.handle(naivaultIpcChannels.loadTagSummaries, (_event, sessionId: string) =>
     asResult<[string], TagSummary[]>(service.loadTagSummaries.bind(service), [sessionId])
+  )
+  ipcMain.handle(naivaultIpcChannels.loadTagImageIds, (_event, request: TagImageIdsRequest) =>
+    asResult<[TagImageIdsRequest], string[]>(service.loadTagImageIds.bind(service), [request])
   )
   ipcMain.handle(naivaultIpcChannels.loadCategories, (_event, sessionId: string) =>
     asResult<[string], Category[]>(service.loadCategories.bind(service), [sessionId])

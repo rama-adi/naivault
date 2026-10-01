@@ -1295,6 +1295,7 @@ fn filtered_summary_page_applies_sql_eligible_filters_and_paging() {
                 category_ids: Vec::new(),
                 caption_type: None,
                 caption_text: None,
+                search: None,
             },
             1,
             0,
@@ -1314,6 +1315,7 @@ fn filtered_summary_page_applies_sql_eligible_filters_and_paging() {
                 category_ids: vec![category_a.clone(), category_b.clone()],
                 caption_type: None,
                 caption_text: None,
+                search: None,
             },
             10,
             0,
@@ -1332,6 +1334,7 @@ fn filtered_summary_page_applies_sql_eligible_filters_and_paging() {
                 category_ids: Vec::new(),
                 caption_type: Some("generic".to_string()),
                 caption_text: Some("alpha".to_string()),
+                search: None,
             },
             10,
             0,
@@ -2369,6 +2372,7 @@ fn gallery_reads_never_touch_images_rows_and_always_use_an_index() {
         category_ids: vec![category.clone()],
         caption_type: Some("generic".to_string()),
         caption_text: Some("tag 1".to_string()),
+        search: None,
     };
     let modes = [
         ThumbnailSummaryCategoryMode::Any,
@@ -2394,6 +2398,7 @@ fn gallery_reads_never_touch_images_rows_and_always_use_an_index() {
                 category_mode: mode,
                 caption_type: None,
                 caption_text: None,
+                search: None,
                 ..caption_filter.clone()
             };
             store

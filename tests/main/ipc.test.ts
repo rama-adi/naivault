@@ -7,7 +7,7 @@ import type { NaiVaultIpcOptions } from '../../src/main/naivault/ipc/register'
 import { serveVaultImage } from '../../src/main/naivault/protocols/full-image-protocol'
 import { NaiVaultSessionService } from '../../src/main/naivault/session'
 import type {
-  Caption,
+  ThumbnailCaption,
   Category,
   CompressionProgressEvent,
   FullImage,
@@ -131,8 +131,9 @@ function createBackend(session: VaultSession): VaultBackend {
       return { items: [], limit: 50, offset: 0 }
     }),
     loadThumbnail: vi.fn(async () => ({ mimeType: 'image/webp', data: new Uint8Array([1, 2, 3]) })),
-    loadCaptions: vi.fn(async (): Promise<Caption[]> => []),
+    loadImageCaptions: vi.fn(async (): Promise<ThumbnailCaption[]> => []),
     loadTagSummaries: vi.fn(async (): Promise<TagSummary[]> => []),
+    loadTagImageIds: vi.fn(async (): Promise<string[]> => []),
     loadCategories: vi.fn(async (): Promise<Category[]> => []),
     loadFullImage: vi.fn(async (request: FullImageRequest): Promise<FullImage> => {
       return { imageId: request.imageId, mimeType: 'image/png', data: new Uint8Array() }

@@ -2,6 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { Buffer } from 'node:buffer'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
 import { deflateSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 import { NativeVaultBackend } from '../../src/main/naivault/backend'
@@ -59,6 +60,33 @@ async function tempVaultPath(): Promise<string> {
   return join(dir, 'vault.naivl')
 }
 
+/**
+ * Rewrites a closed schema 3 vault into the schema 2 layout (thumbnails back
+ * in `images.thumbnail`, the indexes v3 dropped recreated), mirroring the
+ * engine's own `downgrade_to_v2_layout` test helper.
+ */
+function downgradeToSchema2(vaultPath: string): void {
+  const db = new DatabaseSync(vaultPath)
+  try {
+    db.exec(`
+      UPDATE images SET
+        thumbnail = (SELECT t.thumbnail FROM image_thumbnails t WHERE t.image_id = images.id),
+        thumbnail_codec = (SELECT t.codec FROM image_thumbnails t WHERE t.image_id = images.id),
+        thumbnail_original_size =
+          (SELECT t.original_size FROM image_thumbnails t WHERE t.image_id = images.id);
+      DELETE FROM image_thumbnails;
+      CREATE INDEX idx_images_created_at ON images(created_at DESC);
+      CREATE INDEX idx_captions_created_at ON captions(created_at DESC);
+      CREATE INDEX idx_v2_captions_created_at ON v2_captions(created_at DESC);
+      CREATE INDEX idx_v2_image_captions_image_id ON v2_image_captions(image_id);
+      CREATE INDEX idx_categories_created_at ON categories(created_at DESC);
+      UPDATE vault_metadata SET value = CAST('2' AS BLOB) WHERE key = 'schema_version';
+    `)
+  } finally {
+    db.close()
+  }
+}
+
 afterEach(async () => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()
@@ -104,7 +132,7 @@ describe('NativeVaultBackend temp vault slice', () => {
     const vaultPath = await tempVaultPath()
     const backend = new NativeVaultBackend()
     const session = await backend.createVault({ vaultPath, lockMode: 'open' })
-    expect(session).toMatchObject({ schemaVersion: 2, needsMigration: false })
+    expect(session).toMatchObject({ schemaVersion: 3, needsMigration: false })
 
     const inserted = await backend.insertImage({
       sessionId: session.id,
@@ -466,7 +494,7 @@ describe('NativeVaultBackend temp vault slice', () => {
         if (event.detail) progress.push(event.detail)
       })
     ).resolves.toMatchObject({
-      schemaVersion: 2,
+      schemaVersion: 3,
       backcompatTarget: null,
       migrated: true
     })
@@ -475,6 +503,62 @@ describe('NativeVaultBackend temp vault slice', () => {
     await expect(
       backend.loadThumbnailPage({ sessionId: session.id, limit: 10 })
     ).resolves.toMatchObject({ total: 2 })
+  })
+
+  it('migrates a schema 2 vault to schema 3 and keeps its thumbnails', async () => {
+    const vaultPath = await tempVaultPath()
+    const backend = new NativeVaultBackend()
+    const created = await backend.createVault({ vaultPath, lockMode: 'open' })
+    const thumbnails = new Map<string, Uint8Array>()
+    for (let index = 0; index < 3; index += 1) {
+      const imageId = `v2-${index}`
+      const thumbnail = new Uint8Array(200 + index).fill(0x40 + index)
+      thumbnails.set(imageId, thumbnail)
+      await backend.insertImage({
+        sessionId: created.id,
+        imageId,
+        metadataCommentJson: metadata(`scene ${index}`, 'subject'),
+        imageType: 'image/png',
+        image: new Uint8Array([index, 1, 2]),
+        thumbnail,
+        createdAt: 10 + index
+      })
+    }
+    await backend.closeVault(created)
+    // A clean close leaves one file, so the downgrade sees every row.
+    downgradeToSchema2(vaultPath)
+
+    const opened = await backend.openVault({ vaultPath })
+    expect(opened).toMatchObject({ schemaVersion: 2, needsMigration: true })
+    const expectThumbnails = async (sessionId: string): Promise<void> => {
+      const page = await backend.loadThumbnailPage({ sessionId, limit: 10 })
+      expect(page.total).toBe(3)
+      expect(
+        new Map(page.items.map((item) => [item.imageId, new Uint8Array(item.thumbnail)]))
+      ).toEqual(thumbnails)
+    }
+    // Reads fall back to images.thumbnail until the migration moves them.
+    await expectThumbnails(opened.id)
+
+    await expect(
+      backend.migrateVaultSchema({ sessionId: opened.id, backcompatTarget: null })
+    ).resolves.toMatchObject({ schemaVersion: 3, migrated: true })
+    await expectThumbnails(opened.id)
+    await backend.closeVault(opened)
+
+    const db = new DatabaseSync(vaultPath, { readOnly: true })
+    try {
+      expect(db.prepare('SELECT COUNT(*) AS n FROM image_thumbnails').get()).toEqual({ n: 3 })
+      expect(
+        db.prepare('SELECT COUNT(*) AS n FROM images WHERE length(thumbnail) > 0').get()
+      ).toEqual({ n: 0 })
+    } finally {
+      db.close()
+    }
+    const reopened = await backend.openVault({ vaultPath })
+    expect(reopened).toMatchObject({ schemaVersion: 3, needsMigration: false })
+    await expectThumbnails(reopened.id)
+    await backend.closeVault(reopened)
   })
 
   it('rewrites vault payloads in a background worker and preserves exact bytes', async () => {

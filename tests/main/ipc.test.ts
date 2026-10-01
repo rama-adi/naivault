@@ -113,7 +113,7 @@ function createBackend(session: VaultSession): VaultBackend {
       return response
     }),
     migrateVaultSchema: vi.fn(async () => ({
-      schemaVersion: 2,
+      schemaVersion: 3,
       backcompatTarget: null,
       migrated: true
     })),

@@ -533,9 +533,12 @@ describe('NativeVaultBackend temp vault slice', () => {
     const expectThumbnails = async (sessionId: string): Promise<void> => {
       const page = await backend.loadThumbnailPage({ sessionId, limit: 10 })
       expect(page.total).toBe(3)
-      expect(
-        new Map(page.items.map((item) => [item.imageId, new Uint8Array(item.thumbnail)]))
-      ).toEqual(thumbnails)
+      const loaded = new Map<string, Uint8Array>()
+      for (const item of page.items) {
+        const { data } = await backend.loadThumbnail({ sessionId, imageId: item.imageId })
+        loaded.set(item.imageId, new Uint8Array(data))
+      }
+      expect(loaded).toEqual(thumbnails)
     }
     // Reads fall back to images.thumbnail until the migration moves them.
     await expectThumbnails(opened.id)

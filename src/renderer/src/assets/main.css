@@ -42,6 +42,15 @@
   --color-chart-3: var(--chart-3);
   --color-chart-4: var(--chart-4);
   --color-chart-5: var(--chart-5);
+  /* Per-vault accents (lib/vault-identity.ts picks one by hashing the vault's identity). */
+  --color-vault-accent-1: var(--vault-accent-1);
+  --color-vault-accent-2: var(--vault-accent-2);
+  --color-vault-accent-3: var(--vault-accent-3);
+  --color-vault-accent-4: var(--vault-accent-4);
+  --color-vault-accent-5: var(--vault-accent-5);
+  --color-vault-accent-6: var(--vault-accent-6);
+  --color-vault-accent-7: var(--vault-accent-7);
+  --color-vault-accent-8: var(--vault-accent-8);
   --radius-sm: calc(var(--radius) * 0.6);
   --radius-md: calc(var(--radius) * 0.8);
   --radius-lg: var(--radius);
@@ -109,6 +118,16 @@
   --sidebar-accent-foreground: #fefaa8;
   --sidebar-border: #292d50;
   --sidebar-ring: #b7a1f8;
+  /* Vault accents: soft pastels that read on #13152c and stay distinct from each other.
+     Order matters only for stability; lib/vault-identity.ts indexes them 1..8. */
+  --vault-accent-1: #b7a1f8;
+  --vault-accent-2: #fefaa8;
+  --vault-accent-3: #7fdcc4;
+  --vault-accent-4: #ff91b6;
+  --vault-accent-5: #8fb8ff;
+  --vault-accent-6: #ffb88a;
+  --vault-accent-7: #b3e38a;
+  --vault-accent-8: #e8a3f2;
 }
 
 @layer base {

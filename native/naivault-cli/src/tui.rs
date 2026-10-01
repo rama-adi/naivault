@@ -1,10 +1,12 @@
 //! Ratatui dashboard for the headless server: connection details, a live
-//! request feed, and running counters. `q` quits cleanly and releases ports.
+//! request feed, and running counters. `q`, Esc, Ctrl+C or SIGTERM quits
+//! cleanly and releases ports.
 
 use std::io::{Stdout, stdout};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crossterm::event::{Event, KeyCode, KeyEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -73,39 +75,61 @@ impl FeedState {
 }
 
 pub fn serve(
-    info: &core::server::ServerInfo,
+    server: &core::server::ServerHandle,
     options: &Options,
     events: core::server::ServerEventReceiver,
+    shutdown: &AtomicBool,
 ) {
     let mut terminal = match setup_terminal() {
         Ok(terminal) => terminal,
         // A terminal that cannot enter raw mode (redirected output races,
         // restricted TTYs) still deserves a working server.
-        Err(_) => return crate::logging::serve(info, options, events),
+        Err(_) => return crate::logging::serve(server, options, events, shutdown),
     };
 
+    let info = core::server::ServerInfo::from(server);
     let mut feed = FeedState::new();
-    let header = header_lines(info, options);
+    let mut pairing = None;
+    let mut header = Vec::new();
 
-    loop {
+    // Raw mode turns Ctrl+C into a key event; SIGTERM still arrives as a signal.
+    while !shutdown.load(Ordering::Relaxed) {
         // Drain everything that arrived during the last tick, then redraw.
         let mut received = false;
         while let Some(event) = events.recv_timeout(Duration::from_millis(0)) {
             feed.observe(&event);
             received = true;
         }
+        // Polling also rotates an expired code; the countdown text changes
+        // once a second, which is when the header needs a redraw.
+        let status = server.pairing_status();
+        let code = crate::logging::pairing_code(&status);
+        if header.is_empty() || code != pairing {
+            pairing = code;
+            header = header_lines(&info, &status, pairing.as_deref(), options);
+            received = true;
+        }
         if crossterm::event::poll(Duration::from_millis(TICK_MS)).unwrap_or(false)
             && let Ok(Event::Key(key)) = crossterm::event::read()
-                && key.kind == KeyEventKind::Press && matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
-                {
-                    break;
-                }
+            && is_quit_key(&key)
+        {
+            break;
+        }
         if received || feed.lines.is_empty() {
             let _ = terminal.draw(|frame| draw(frame, &header, &feed));
         }
     }
 
     restore_terminal(&mut terminal).ok();
+}
+
+fn is_quit_key(key: &KeyEvent) -> bool {
+    key.kind == KeyEventKind::Press
+        && match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => true,
+            KeyCode::Char('c') => key.modifiers.contains(KeyModifiers::CONTROL),
+            _ => false,
+        }
 }
 
 fn setup_terminal() -> std::io::Result<Terminal<CrosstermBackend<Stdout>>> {
@@ -121,7 +145,12 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> std::i
     Ok(())
 }
 
-fn header_lines(info: &core::server::ServerInfo, options: &Options) -> Vec<Line<'static>> {
+fn header_lines(
+    info: &core::server::ServerInfo,
+    status: &core::server::PairingStatus,
+    pairing: Option<&str>,
+    options: &Options,
+) -> Vec<Line<'static>> {
     let mut lines = vec![
         detail("vault", &options.vault_path),
         detail("access", options.acl.as_str()),
@@ -138,17 +167,24 @@ fn header_lines(info: &core::server::ServerInfo, options: &Options) -> Vec<Line<
     if let Some(discoverable) = &info.discoverable_as {
         lines.push(detail("discover", discoverable));
     }
-    lines.push(Line::from(vec![
-        Span::styled("auth     ", label_style()),
-        Span::raw(
-            if info.auth_required {
-                "required — clients must send the vault password"
-            } else {
-                "not required"
-            }
-            .to_string(),
-        ),
-    ]));
+    lines.push(detail(
+        "auth",
+        &crate::logging::auth_summary(info.auth_mode),
+    ));
+    if let Some(pairing) = pairing {
+        lines.push(Line::from(vec![
+            Span::styled(format!("{:<8} ", "code"), label_style()),
+            Span::styled(
+                pairing.to_string(),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+    if let Some(note) = crate::logging::pairing_note(options, status) {
+        lines.push(detail("note", note));
+    }
     lines
 }
 
@@ -176,8 +212,11 @@ fn draw(frame: &mut Frame, header: &[Line<'static>], feed: &FeedState) {
         .areas(frame.area());
 
     frame.render_widget(
-        Paragraph::new(header.to_vec())
-            .block(Block::default().borders(Borders::ALL).title(" naivault-headless ")),
+        Paragraph::new(header.to_vec()).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" naivault-headless "),
+        ),
         header_area,
     );
 
@@ -202,17 +241,36 @@ fn draw(frame: &mut Frame, header: &[Line<'static>], feed: &FeedState) {
         .map(|line| ListItem::new(Line::from(line.as_str())))
         .collect();
     frame.render_widget(
-        List::new(items)
-            .block(Block::default().borders(Borders::ALL).title(" activity ")),
+        List::new(items).block(Block::default().borders(Borders::ALL).title(" activity ")),
         feed_area,
     );
 
     frame.render_widget(
         Paragraph::new(Span::styled(
-            "q: stop server",
+            "q / Ctrl+C: stop server",
             Style::default().fg(Color::DarkGray),
         ))
         .alignment(ratatui::layout::Alignment::Right),
         hint_area,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn q_esc_and_ctrl_c_quit_but_plain_c_does_not() {
+        let press = |code, modifiers| KeyEvent::new(code, modifiers);
+        assert!(is_quit_key(&press(KeyCode::Char('q'), KeyModifiers::NONE)));
+        assert!(is_quit_key(&press(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(is_quit_key(&press(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(!is_quit_key(&press(KeyCode::Char('c'), KeyModifiers::NONE)));
+        let mut release = press(KeyCode::Char('q'), KeyModifiers::NONE);
+        release.kind = KeyEventKind::Release;
+        assert!(!is_quit_key(&release));
+    }
 }

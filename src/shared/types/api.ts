@@ -5,11 +5,13 @@ import type {
   AssignCategoryResponse,
   AddCategoryRequest,
   AddCategoryResponse,
-  Caption,
   Category,
   DeleteCategoryRequest,
   DeleteCategoryResponse,
+  ImageCaptionsRequest,
+  TagImageIdsRequest,
   TagSummary,
+  ThumbnailCaption,
   ThumbnailPage,
   ThumbnailPageRequest
 } from './gallery'
@@ -39,7 +41,10 @@ import type {
   CheckVaultPathsExistRequest,
   CheckVaultPathsExistResponse,
   OpenVaultRequest,
+  OpenVaultsChangedEvent,
+  OpenVaultsState,
   SelectVaultPathResponse,
+  SetActiveVaultRequest,
   VaultSession
 } from './vault'
 import type {
@@ -84,28 +89,51 @@ import type {
 import type {
   ConnectRemoteVaultRequest,
   DiscoveredRemoteVault,
+  GetPairingStatusRequest,
+  GetVaultServerRequest,
+  ListPairedDevicesRequest,
   LockVaultServerRequest,
+  PairedDevice,
+  PairingStatus,
+  RemovePairedDeviceRequest,
+  RemovePairedDeviceResponse,
   ScanRemoteVaultsRequest,
+  SetPairingRequiredRequest,
   StartVaultServerRequest,
   StopVaultServerRequest,
   UnlockVaultServerRequest,
   UpdateVaultServerAccessRequest,
-  VaultServerInfo
+  VaultServerInfo,
+  VerifyRemoteVaultRequest,
+  VerifyRemoteVaultResponse
 } from './server'
 
 export interface NaiVaultApi {
   createVault(request: CreateVaultRequest): Promise<VaultSession>
   openVault(request: OpenVaultRequest): Promise<VaultSession>
   closeVault(request?: CloseVaultRequest): Promise<CloseVaultResponse>
+  /** Closes every open vault, including locked hosted ones. */
+  closeAllVaults(): Promise<CloseVaultResponse>
+  /** The active vault, or null when no unlocked vault is open. */
   getSession(): Promise<VaultSession | null>
+  listOpenVaults(): Promise<OpenVaultsState>
+  setActiveVault(request: SetActiveVaultRequest): Promise<OpenVaultsState>
+  onOpenVaultsChanged(listener: (event: OpenVaultsChangedEvent) => void): () => void
   connectRemoteVault(request: ConnectRemoteVaultRequest): Promise<VaultSession>
+  verifyRemoteVault(request: VerifyRemoteVaultRequest): Promise<VerifyRemoteVaultResponse>
   scanRemoteVaults(request?: ScanRemoteVaultsRequest): Promise<DiscoveredRemoteVault[]>
-  getVaultServer(): Promise<VaultServerInfo>
+  getVaultServer(request?: GetVaultServerRequest): Promise<VaultServerInfo>
   startVaultServer(request: StartVaultServerRequest): Promise<VaultServerInfo>
   stopVaultServer(request: StopVaultServerRequest): Promise<VaultServerInfo>
   updateVaultServerAccess(request: UpdateVaultServerAccessRequest): Promise<VaultServerInfo>
   lockVaultServer(request: LockVaultServerRequest): Promise<void>
   unlockVaultServer(request: UnlockVaultServerRequest): Promise<VaultSession>
+  /** Hosted (local) vaults only; remote sessions reject with `not_implemented`. */
+  getPairingStatus(request?: GetPairingStatusRequest): Promise<PairingStatus>
+  /** Turning pairing on ends every client session on the vault's server. */
+  setPairingRequired(request: SetPairingRequiredRequest): Promise<PairingStatus>
+  listPairedDevices(request?: ListPairedDevicesRequest): Promise<PairedDevice[]>
+  removePairedDevice(request: RemovePairedDeviceRequest): Promise<RemovePairedDeviceResponse>
   getVaultCompression(request: GetVaultCompressionRequest): Promise<VaultCompressionConfig>
   compressVault(request: CompressVaultRequest): Promise<CompressVaultResponse>
   onCompressionProgress(listener: (event: CompressionProgressEvent) => void): () => void
@@ -126,8 +154,10 @@ export interface NaiVaultApi {
   rebuildTags(request: RebuildTagsRequest): Promise<RebuildTagsResponse>
   onTagRebuildProgress(listener: (event: TagRebuildProgressEvent) => void): () => void
   loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage>
-  loadCaptions(sessionId: string): Promise<Caption[]>
+  loadImageCaptions(request: ImageCaptionsRequest): Promise<ThumbnailCaption[]>
   loadTagSummaries(sessionId: string): Promise<TagSummary[]>
+  /** One tag's images, newest first. */
+  loadTagImageIds(request: TagImageIdsRequest): Promise<string[]>
   loadCategories(sessionId: string): Promise<Category[]>
   loadFullImage(request: FullImageRequest): Promise<FullImage>
   loadImageMetadata(request: ImageMetadataRequest): Promise<NovelAIMetadata | null>

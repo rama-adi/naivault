@@ -1,7 +1,9 @@
 import { clipboard, dialog as electronDialog, nativeImage, shell } from 'electron'
 import type { Clipboard, IpcMain, Shell } from 'electron'
 import type {
-  Caption,
+  ImageCaptionsRequest,
+  TagImageIdsRequest,
+  ThumbnailCaption,
   Category,
   CloseVaultRequest,
   CloseVaultResponse,
@@ -63,6 +65,18 @@ import type {
   ConnectRemoteVaultRequest,
   ScanRemoteVaultsRequest,
   DiscoveredRemoteVault,
+  GetVaultServerRequest,
+  GetPairingStatusRequest,
+  ListPairedDevicesRequest,
+  PairedDevice,
+  PairingStatus,
+  RemovePairedDeviceRequest,
+  RemovePairedDeviceResponse,
+  SetPairingRequiredRequest,
+  OpenVaultsState,
+  SetActiveVaultRequest,
+  VerifyRemoteVaultRequest,
+  VerifyRemoteVaultResponse,
   NovelAiConfig,
   NovelAiDownload,
   NovelAiFileChooserChoice,
@@ -71,7 +85,7 @@ import type {
   ResolveNovelAiFileChooserRequest,
   SetNovelAiConfigRequest
 } from '../../../shared'
-import { naivaultIpcChannels } from '../../../shared'
+import { naivaultIpcChannels } from '../../../shared/types/ipc'
 import {
   cleanupBulkIngestFolder,
   createBulkIngestFolder,
@@ -83,7 +97,11 @@ import {
   trashBulkIngestSources
 } from '../import-support'
 import { PlaceholderVaultBackend, type VaultBackend } from '../backend'
-import { NaiVaultSessionService } from '../session'
+import {
+  NaiVaultSessionService,
+  type RemoteBackendFactory,
+  type SessionBroadcast
+} from '../session'
 import {
   checkVaultPathsExist,
   selectCreateVaultPath,
@@ -93,8 +111,9 @@ import {
   type DialogApis
 } from './dialog-handlers'
 import { asResult } from './result'
+import type { DeviceCredentialStore } from '../device-credentials'
+import { isString } from '../untrusted'
 import { inertNovelAiHost, type NovelAiHost } from '../novelai/controller'
-import { createNaiVaultError } from '../../../shared/errors'
 
 /**
  * The native Electron surface the IPC handlers depend on. Dependency injection
@@ -117,21 +136,36 @@ export const defaultNativeApis: NaiVaultNativeApis = {
 export interface NaiVaultIpcOptions {
   /** The embedded NovelAI capture pipeline; inert unless the app wires one in. */
   novelai?: NovelAiHost
+  /** Sends open-vault changes to every window; without it only change watchers hear them. */
+  broadcast?: SessionBroadcast
+  /** Substitutes the remote vault client (tests). */
+  createRemoteBackend?: RemoteBackendFactory
+  /** Where device keys from pairing with remote vaults are kept; in memory when omitted. */
+  deviceCredentials?: DeviceCredentialStore
 }
 
+const createPlaceholderBackend = (): VaultBackend => new PlaceholderVaultBackend()
+
+/**
+ * Registers every request channel. `createLocalBackend` is called once per
+ * local vault opened (plus once for LAN scanning), so each vault gets its own
+ * engine; it must return a fresh backend every call in production.
+ */
 export function registerNaiVaultIpcHandlers(
   ipcMain: Pick<IpcMain, 'handle'>,
-  backend: VaultBackend = new PlaceholderVaultBackend(),
+  createLocalBackend: () => VaultBackend = createPlaceholderBackend,
   nativeApis: NaiVaultNativeApis = defaultNativeApis,
   options: NaiVaultIpcOptions = {}
 ): NaiVaultSessionService {
-  const service = new NaiVaultSessionService(backend)
+  const service = new NaiVaultSessionService(createLocalBackend, {
+    broadcast: options.broadcast,
+    createRemoteBackend: options.createRemoteBackend,
+    deviceCredentials: options.deviceCredentials
+  })
   const novelai = options.novelai ?? inertNovelAiHost
-  const activeSessionFor = (sessionId: string): VaultSession => {
-    const session = service.getSession()
-    if (!session || session.id !== sessionId) throw createNaiVaultError('closed_session')
-    return session
-  }
+  // NovelAI settings and picks work for any open vault, not only the active one.
+  const openSessionFor = (sessionId: string | undefined): VaultSession =>
+    service.requireOpenSession(sessionId)
 
   ipcMain.handle(naivaultIpcChannels.createVault, (_event, request: CreateVaultRequest) =>
     asResult<[CreateVaultRequest], VaultSession>(service.createVault.bind(service), [request])
@@ -145,8 +179,27 @@ export function registerNaiVaultIpcHandlers(
       [request]
     )
   )
+  ipcMain.handle(naivaultIpcChannels.closeAllVaults, () =>
+    asResult<[], CloseVaultResponse>(service.closeAllVaults.bind(service), [])
+  )
   ipcMain.handle(naivaultIpcChannels.getSession, () =>
     asResult<[], VaultSession | null>(service.getSession.bind(service), [])
+  )
+  ipcMain.handle(naivaultIpcChannels.listOpenVaults, () =>
+    asResult<[], OpenVaultsState>(service.listOpenVaults.bind(service), [])
+  )
+  ipcMain.handle(naivaultIpcChannels.setActiveVault, (_event, request: SetActiveVaultRequest) =>
+    asResult<[SetActiveVaultRequest], OpenVaultsState>(service.setActiveVault.bind(service), [
+      request
+    ])
+  )
+  ipcMain.handle(
+    naivaultIpcChannels.verifyRemoteVault,
+    (_event, request: VerifyRemoteVaultRequest) =>
+      asResult<[VerifyRemoteVaultRequest], VerifyRemoteVaultResponse>(
+        service.verifyRemoteVault.bind(service),
+        [request]
+      )
   )
   ipcMain.handle(
     naivaultIpcChannels.connectRemoteVault,
@@ -164,8 +217,11 @@ export function registerNaiVaultIpcHandlers(
         [request]
       )
   )
-  ipcMain.handle(naivaultIpcChannels.getVaultServer, () =>
-    asResult<[], VaultServerInfo>(service.getVaultServer.bind(service), [])
+  ipcMain.handle(naivaultIpcChannels.getVaultServer, (_event, request?: GetVaultServerRequest) =>
+    asResult<[GetVaultServerRequest | undefined], VaultServerInfo>(
+      service.getVaultServer.bind(service),
+      [request]
+    )
   )
   ipcMain.handle(naivaultIpcChannels.startVaultServer, (_event, request: StartVaultServerRequest) =>
     asResult<[StartVaultServerRequest], VaultServerInfo>(service.startVaultServer.bind(service), [
@@ -194,6 +250,38 @@ export function registerNaiVaultIpcHandlers(
       asResult<[UnlockVaultServerRequest], VaultSession>(service.unlockVaultServer.bind(service), [
         request
       ])
+  )
+  ipcMain.handle(
+    naivaultIpcChannels.getPairingStatus,
+    (_event, request?: GetPairingStatusRequest) =>
+      asResult<[GetPairingStatusRequest | undefined], PairingStatus>(
+        service.getPairingStatus.bind(service),
+        [request]
+      )
+  )
+  ipcMain.handle(
+    naivaultIpcChannels.setPairingRequired,
+    (_event, request: SetPairingRequiredRequest) =>
+      asResult<[SetPairingRequiredRequest], PairingStatus>(
+        service.setPairingRequired.bind(service),
+        [request]
+      )
+  )
+  ipcMain.handle(
+    naivaultIpcChannels.listPairedDevices,
+    (_event, request?: ListPairedDevicesRequest) =>
+      asResult<[ListPairedDevicesRequest | undefined], PairedDevice[]>(
+        service.listPairedDevices.bind(service),
+        [request]
+      )
+  )
+  ipcMain.handle(
+    naivaultIpcChannels.removePairedDevice,
+    (_event, request: RemovePairedDeviceRequest) =>
+      asResult<[RemovePairedDeviceRequest], RemovePairedDeviceResponse>(
+        service.removePairedDevice.bind(service),
+        [request]
+      )
   )
   ipcMain.handle(
     naivaultIpcChannels.getVaultCompression,
@@ -237,11 +325,16 @@ export function registerNaiVaultIpcHandlers(
       request
     ])
   )
-  ipcMain.handle(naivaultIpcChannels.loadCaptions, (_event, sessionId: string) =>
-    asResult<[string], Caption[]>(service.loadCaptions.bind(service), [sessionId])
+  ipcMain.handle(naivaultIpcChannels.loadImageCaptions, (_event, request: ImageCaptionsRequest) =>
+    asResult<[ImageCaptionsRequest], ThumbnailCaption[]>(service.loadImageCaptions.bind(service), [
+      request
+    ])
   )
   ipcMain.handle(naivaultIpcChannels.loadTagSummaries, (_event, sessionId: string) =>
     asResult<[string], TagSummary[]>(service.loadTagSummaries.bind(service), [sessionId])
+  )
+  ipcMain.handle(naivaultIpcChannels.loadTagImageIds, (_event, request: TagImageIdsRequest) =>
+    asResult<[TagImageIdsRequest], string[]>(service.loadTagImageIds.bind(service), [request])
   )
   ipcMain.handle(naivaultIpcChannels.loadCategories, (_event, sessionId: string) =>
     asResult<[string], Category[]>(service.loadCategories.bind(service), [sessionId])
@@ -389,15 +482,12 @@ export function registerNaiVaultIpcHandlers(
     asResult<[], NovelAiDownload[]>(() => novelai.clearDownloads(), [])
   )
   ipcMain.handle(naivaultIpcChannels.getNovelAiConfig, (_event, sessionId: string) =>
-    asResult<[string], NovelAiConfig>((id) => novelai.getConfig(activeSessionFor(id)), [sessionId])
+    asResult<[string], NovelAiConfig>((id) => novelai.getConfig(openSessionFor(id)), [sessionId])
   )
   ipcMain.handle(naivaultIpcChannels.setNovelAiConfig, (_event, request: SetNovelAiConfigRequest) =>
     asResult<[SetNovelAiConfigRequest], NovelAiConfig>(
       (payload) =>
-        novelai.setConfig(
-          activeSessionFor(payload?.sessionId),
-          parseNovelAiConfig(payload?.config)
-        ),
+        novelai.setConfig(openSessionFor(payload?.sessionId), parseNovelAiConfig(payload?.config)),
       [request]
     )
   )
@@ -407,7 +497,7 @@ export function registerNaiVaultIpcHandlers(
       asResult<[InsertNovelAiImagesRequest], InsertNovelAiImagesResponse>(
         (payload) =>
           novelai.insertImages(
-            activeSessionFor(payload?.sessionId),
+            openSessionFor(payload?.sessionId),
             payload?.page === 'inspect' ? 'inspect' : 'image',
             parseIdList(payload?.imageIds)
           ),
@@ -420,7 +510,7 @@ export function registerNaiVaultIpcHandlers(
       asResult<[ResolveNovelAiFileChooserRequest], void>(
         (payload) =>
           novelai.resolveFileChooser(
-            activeSessionFor(payload?.sessionId),
+            openSessionFor(payload?.sessionId),
             isString(payload?.chooserId) ? payload.chooserId : '',
             parseFileChooserChoice(payload?.choice)
           ),
@@ -453,9 +543,4 @@ function parseFileChooserChoice(
   if (choice?.kind === 'system') return { kind: 'system' }
   if (choice?.kind === 'vault') return { kind: 'vault', imageIds: parseIdList(choice.imageIds) }
   return { kind: 'cancel' }
-}
-
-// Structured clone keeps strings primitive, so the prototype identifies them exactly.
-function isString(value: string | null | undefined): value is string {
-  return value !== null && value !== undefined && Object.getPrototypeOf(value) === String.prototype
 }

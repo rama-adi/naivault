@@ -9,20 +9,23 @@ mod errors;
 #[cfg(test)]
 mod tests;
 mod thumbnail;
+mod transport;
 mod types;
 mod vault;
 
 pub(crate) use errors::*;
-pub(crate) use types::{native_category, page_caption};
 
 pub use thumbnail::{generate_thumbnail_payload, generate_thumbnail_payload_async};
+pub use transport::{
+    NativeHandshakeTranscript, NativeSessionKeys, Spake2Client, owner_session_keys,
+};
 pub use types::*;
 pub use vault::NativeVaultStore;
 
 /// Broadcast-probes the LAN for running vault servers and waits up to
 /// `timeoutMs` (default 2000) for replies. Only servers started with
 /// `lanEnabled: true` answer; each result carries every reachable base URL,
-/// plus whether the server requires `/v1/auth` before serving data. Probes go
+/// plus whether clients log in with the vault password. Probes go
 /// to every discovery port on every local subnet broadcast address, so a vault
 /// whose primary port is occupied stays findable and multi-subnet hosts stay
 /// reachable.
@@ -58,6 +61,7 @@ pub(crate) fn js_server_config(config: NativeServerConfig) -> Result<core::serve
             .collect(),
         lan_enabled: config.lan_enabled.unwrap_or(false),
         vault_file_name: config.vault_file_name,
+        pairing_required: config.pairing_required,
         events: None,
     })
 }

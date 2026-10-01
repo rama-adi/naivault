@@ -332,7 +332,7 @@ export function BulkIngestPage(): React.JSX.Element {
     if (importedPaths.length > 0) {
       await refreshGalleryCache(session.id)
       await reloadCategories()
-      invalidateTagsCache()
+      invalidateTagsCache(session.id)
     }
   }, [
     excludedPaths,

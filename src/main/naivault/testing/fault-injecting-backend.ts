@@ -4,7 +4,9 @@ import type {
   AddCategoryResponse,
   AssignCategoryRequest,
   AssignCategoryResponse,
-  Caption,
+  ImageCaptionsRequest,
+  TagImageIdsRequest,
+  ThumbnailCaption,
   Category,
   CompressVaultRequest,
   CompressVaultResponse,
@@ -34,11 +36,15 @@ import type {
   StartVaultServerRequest,
   TagRebuildProgressEvent,
   TagSummary,
+  ThumbnailImage,
   ThumbnailPage,
   ThumbnailPageRequest,
+  ThumbnailRequest,
   UpdateVaultServerAccessRequest,
   VaultCompressionConfig,
   VaultServerInfo,
+  PairingStatus,
+  PairedDevice,
   VaultSession
 } from '../../../shared/types'
 import type { VaultBackend } from '../backend'
@@ -62,6 +68,7 @@ type BackendRequest =
   | ScanRemoteVaultsRequest
   | StartVaultServerRequest
   | ThumbnailPageRequest
+  | ThumbnailRequest
   | UpdateVaultServerAccessRequest
   | VaultSession
 
@@ -87,11 +94,17 @@ export class FaultInjectingVaultBackend implements VaultBackend {
   updateVaultServerAccess?: (request: UpdateVaultServerAccessRequest) => Promise<VaultServerInfo>
   scanRemoteVaults?: (request: ScanRemoteVaultsRequest) => Promise<DiscoveredRemoteVault[]>
   validateHostedVaultPassword?: (password?: string) => Promise<boolean>
+  getPairingStatus?: () => Promise<PairingStatus>
+  setPairingRequired?: (required: boolean) => Promise<PairingStatus>
+  listPairedDevices?: () => Promise<PairedDevice[]>
+  removePairedDevice?: (deviceId: string) => Promise<boolean>
   waitForChanges?: (
     since?: number,
     timeoutMs?: number
   ) => Promise<{ changed: boolean; cursor: number }>
   onSessionLost?: (listener: (reason: string) => void) => () => void
+  dispose?: () => Promise<void>
+  whenIdle?: () => Promise<void>
 
   constructor(
     private readonly inner: VaultBackend,
@@ -100,6 +113,8 @@ export class FaultInjectingVaultBackend implements VaultBackend {
   ) {
     // Lifecycle notifications pass straight through; there is nothing to inject.
     this.onSessionLost = inner.onSessionLost?.bind(inner)
+    this.dispose = inner.dispose?.bind(inner)
+    this.whenIdle = inner.whenIdle?.bind(inner)
     const getVaultServer = inner.getVaultServer?.bind(inner)
     if (getVaultServer) {
       this.getVaultServer = () => this.run('getVaultServer', undefined, getVaultServer)
@@ -129,6 +144,24 @@ export class FaultInjectingVaultBackend implements VaultBackend {
         this.run('validateHostedVaultPassword', undefined, () =>
           validateHostedVaultPassword(password)
         )
+    }
+    const getPairingStatus = inner.getPairingStatus?.bind(inner)
+    if (getPairingStatus) {
+      this.getPairingStatus = () => this.run('getPairingStatus', undefined, getPairingStatus)
+    }
+    const setPairingRequired = inner.setPairingRequired?.bind(inner)
+    if (setPairingRequired) {
+      this.setPairingRequired = (required) =>
+        this.run('setPairingRequired', undefined, () => setPairingRequired(required))
+    }
+    const listPairedDevices = inner.listPairedDevices?.bind(inner)
+    if (listPairedDevices) {
+      this.listPairedDevices = () => this.run('listPairedDevices', undefined, listPairedDevices)
+    }
+    const removePairedDevice = inner.removePairedDevice?.bind(inner)
+    if (removePairedDevice) {
+      this.removePairedDevice = (deviceId) =>
+        this.run('removePairedDevice', undefined, () => removePairedDevice(deviceId))
     }
     const waitForChanges = inner.waitForChanges?.bind(inner)
     if (waitForChanges) {
@@ -194,12 +227,20 @@ export class FaultInjectingVaultBackend implements VaultBackend {
     return this.run('loadThumbnailPage', request, () => this.inner.loadThumbnailPage(request))
   }
 
-  loadCaptions(sessionId: string): Promise<Caption[]> {
-    return this.run('loadCaptions', undefined, () => this.inner.loadCaptions(sessionId))
+  loadThumbnail(request: ThumbnailRequest): Promise<ThumbnailImage> {
+    return this.run('loadThumbnail', request, () => this.inner.loadThumbnail(request))
+  }
+
+  loadImageCaptions(request: ImageCaptionsRequest): Promise<ThumbnailCaption[]> {
+    return this.run('loadImageCaptions', request, () => this.inner.loadImageCaptions(request))
   }
 
   loadTagSummaries(sessionId: string): Promise<TagSummary[]> {
     return this.run('loadTagSummaries', undefined, () => this.inner.loadTagSummaries(sessionId))
+  }
+
+  loadTagImageIds(request: TagImageIdsRequest): Promise<string[]> {
+    return this.run('loadTagImageIds', request, () => this.inner.loadTagImageIds(request))
   }
 
   loadCategories(sessionId: string): Promise<Category[]> {

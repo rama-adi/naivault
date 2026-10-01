@@ -9,9 +9,9 @@ import {
   type NaiVaultError,
   type NaiVaultErrorCode
 } from '../../../shared/errors'
-import { stripNovelAiMetadataFromPng } from '../import-support'
 import { nativeModuleCandidates } from '../native-module'
 import type {
+  NativePairingStatus,
   NativeServerInfo,
   VaultBackend,
   WorkerMigrationRequest,
@@ -27,7 +27,9 @@ import { RemoteVaultBackend } from './remote-vault-backend'
 import type {
   AddCategoryRequest,
   AddCategoryResponse,
-  Caption,
+  ImageCaptionsRequest,
+  TagImageIdsRequest,
+  ThumbnailCaption,
   Category,
   CompressVaultRequest,
   CompressVaultResponse,
@@ -56,15 +58,20 @@ import type {
   RebuildTagsResponse,
   TagRebuildProgressEvent,
   TagSummary,
+  ThumbnailImage,
   ThumbnailPage,
   ThumbnailPageRequest,
+  ThumbnailRequest,
   VaultCompressionConfig,
   VaultSession,
   StartVaultServerRequest,
   UpdateVaultServerAccessRequest,
   ScanRemoteVaultsRequest,
   DiscoveredRemoteVault,
-  VaultServerInfo
+  VaultServerInfo,
+  PairingStatus,
+  PairedDevice,
+  ServerAuthMode
 } from '../../../shared/types'
 
 export type { VaultBackend } from './types'
@@ -102,11 +109,19 @@ export class PlaceholderVaultBackend implements VaultBackend {
     throw createNaiVaultError('not_implemented')
   }
 
-  async loadCaptions(): Promise<Caption[]> {
+  async loadThumbnail(): Promise<ThumbnailImage> {
+    throw createNaiVaultError('not_implemented')
+  }
+
+  async loadImageCaptions(): Promise<ThumbnailCaption[]> {
     throw createNaiVaultError('not_implemented')
   }
 
   async loadTagSummaries(): Promise<TagSummary[]> {
+    throw createNaiVaultError('not_implemented')
+  }
+
+  async loadTagImageIds(): Promise<string[]> {
     throw createNaiVaultError('not_implemented')
   }
 
@@ -310,9 +325,15 @@ export class NativeVaultBackend implements VaultBackend {
   private vaultPath: string | null = null
   private lockMode: VaultSession['lockMode'] | null = null
   private password: string | undefined
+  /** Set while compression, migration, a tag rebuild or a server restart runs. */
   private maintenancePromise: Promise<void> | null = null
-  /** The desktop client reads through this private loopback server. */
-  private localReadBackend: RemoteVaultBackend | null = null
+  /**
+   * The app's own client of the hosted server. Every data call (reads and
+   * writes) goes through it over loopback HTTP, in the same encrypted
+   * envelope as a network client's, but on the owner session: full access,
+   * exempt from the LAN policy.
+   */
+  private localVaultClient: RemoteVaultBackend | null = null
   private serverAccess: Pick<VaultServerInfo, 'defaultAccess' | 'itemRules'> = {
     defaultAccess: 'read',
     itemRules: []
@@ -400,20 +421,39 @@ export class NativeVaultBackend implements VaultBackend {
     await this.closeCurrent()
   }
 
+  whenIdle(): Promise<void> {
+    return this.waitForMaintenance()
+  }
+
+  /**
+   * Closes the vault and stops the worker thread. The exit is not reported as
+   * a lost session: the vault was already closed on purpose.
+   */
+  async dispose(): Promise<void> {
+    this.sessionLostListeners.clear()
+    try {
+      await this.closeVault()
+    } finally {
+      const worker = this.nativeWorker
+      this.nativeWorker = null
+      await worker?.terminate()
+    }
+  }
+
   async getVaultCompression(): Promise<VaultCompressionConfig> {
     try {
       await this.waitForMaintenance()
       this.requireNativeOpen()
       const vaultPath = this.vaultPath
       if (!vaultPath) throw createNaiVaultError('closed_session')
-      const [config, file] = await Promise.all([
+      const [config, vaultSize] = await Promise.all([
         this.worker().call('compressionConfig'),
-        stat(vaultPath)
+        vaultFileSize(vaultPath)
       ])
       return {
         ...config,
-        originalVaultSize: config.originalVaultSize || file.size,
-        currentVaultSize: file.size
+        originalVaultSize: config.originalVaultSize || vaultSize,
+        currentVaultSize: vaultSize
       }
     } catch (error) {
       // SAFETY: errors rejected across the worker RPC are Errors whose vault
@@ -462,16 +502,16 @@ export class NativeVaultBackend implements VaultBackend {
     }
 
     try {
-      const [existingConfig, before] = await Promise.all([
+      const [existingConfig, sizeBefore] = await Promise.all([
         this.worker().call('compressionConfig'),
-        stat(vaultPath)
+        vaultFileSize(vaultPath)
       ])
-      const originalVaultSize = existingConfig.originalVaultSize || before.size
+      const originalVaultSize = existingConfig.originalVaultSize || sizeBefore
       latest = {
         ...existingConfig,
         algorithm: request.algorithm,
         originalVaultSize,
-        currentVaultSize: before.size,
+        currentVaultSize: sizeBefore,
         processed: 0,
         remaining: 0,
         total: 0,
@@ -538,7 +578,7 @@ export class NativeVaultBackend implements VaultBackend {
               return
             }
 
-            latest = { ...message, currentVaultSize: before.size }
+            latest = { ...message, currentVaultSize: sizeBefore }
             const detail = message.finalized
               ? 'SQLite compaction complete; checking the vault size'
               : `Compressed a queue of ${message.queuedItems.toLocaleString()} images (${formatMemoryBytes(message.queuedBytes)}); processed ${message.processed.toLocaleString()} of ${message.total.toLocaleString()}`
@@ -550,11 +590,10 @@ export class NativeVaultBackend implements VaultBackend {
         clearInterval(heartbeat)
       }
 
-      const after = await stat(vaultPath)
       const response: CompressVaultResponse = {
         ...lastBatch,
         originalVaultSize,
-        currentVaultSize: after.size
+        currentVaultSize: await vaultFileSize(vaultPath)
       }
       latest = response
 
@@ -644,7 +683,7 @@ export class NativeVaultBackend implements VaultBackend {
           latestMigrationProgress = progress
           emit(
             'backfill_metadata',
-            'Migrating image metadata',
+            'Upgrading vault storage',
             progress,
             `${message.processed.toLocaleString()} of ${message.total.toLocaleString()} images migrated`,
             message.finalized ? 'completed' : 'running'
@@ -652,12 +691,10 @@ export class NativeVaultBackend implements VaultBackend {
           if (message.finalized) {
             emit(
               'compatibility',
-              backcompatTarget === null
-                ? 'Discarded legacy v1 metadata'
-                : 'Preserved v1 compatibility data',
+              backcompatTarget === null ? 'Compacted the vault' : 'Kept v1 compatibility data',
               100,
               backcompatTarget === null
-                ? 'Legacy v1 caption data was cleared and the vault was compacted.'
+                ? 'No legacy v1 caption data is kept, and the vault was compacted.'
                 : 'Legacy v1 caption data is still maintained for older builds.',
               'completed'
             )
@@ -789,174 +826,63 @@ export class NativeVaultBackend implements VaultBackend {
   }
 
   async loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage> {
-    try {
-      await this.waitForMaintenance()
-      this.requireNativeOpen()
-      return this.localReader().loadThumbnailPage(request)
-    } catch (error) {
-      // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix; local guards
-      // throw NaiVault envelopes.
-      throw mapNativeError(error as NativeStoreError | NaiVaultError)
-    }
+    return this.local((client) => client.loadThumbnailPage(request))
   }
 
-  /** Long-polls the hosted server's change feed via the loopback reader. */
+  async loadThumbnail(request: ThumbnailRequest): Promise<ThumbnailImage> {
+    return this.local((client) => client.loadThumbnail(request))
+  }
+
+  /** Long-polls the hosted server's change feed via the host client. */
   async waitForChanges(
     since?: number,
     timeoutMs?: number
   ): Promise<{ changed: boolean; cursor: number }> {
-    return this.localReader().waitForChanges(since, timeoutMs)
+    return this.localClient().waitForChanges(since, timeoutMs)
   }
 
-  async loadCaptions(): Promise<Caption[]> {
-    try {
-      await this.waitForMaintenance()
-      this.requireNativeOpen()
-      return this.localReader().loadCaptions()
-    } catch (error) {
-      // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix; local guards
-      // throw NaiVault envelopes.
-      throw mapNativeError(error as NativeStoreError | NaiVaultError)
-    }
+  async loadImageCaptions(request: ImageCaptionsRequest): Promise<ThumbnailCaption[]> {
+    return this.local((client) => client.loadImageCaptions(request))
   }
 
   async loadTagSummaries(): Promise<TagSummary[]> {
-    try {
-      await this.waitForMaintenance()
-      this.requireNativeOpen()
-      return this.localReader().loadTagSummaries()
-    } catch (error) {
-      // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix; local guards
-      // throw NaiVault envelopes.
-      throw mapNativeError(error as NativeStoreError | NaiVaultError)
-    }
+    return this.local((client) => client.loadTagSummaries())
+  }
+
+  async loadTagImageIds(request: TagImageIdsRequest): Promise<string[]> {
+    return this.local((client) => client.loadTagImageIds(request))
   }
 
   async loadCategories(): Promise<Category[]> {
-    try {
-      await this.waitForMaintenance()
-      this.requireNativeOpen()
-      return this.localReader().loadCategories()
-    } catch (error) {
-      // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix; local guards
-      // throw NaiVault envelopes.
-      throw mapNativeError(error as NativeStoreError | NaiVaultError)
-    }
+    return this.local((client) => client.loadCategories())
   }
 
   async loadFullImage(request: FullImageRequest): Promise<FullImage> {
-    try {
-      await this.waitForMaintenance()
-      this.requireNativeOpen()
-      return this.localReader().loadFullImage(request)
-    } catch (error) {
-      // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix; local guards
-      // throw NaiVault envelopes.
-      throw mapNativeError(error as NativeStoreError | NaiVaultError)
-    }
+    return this.local((client) => client.loadFullImage(request))
   }
 
   async loadImageMetadata(request: ImageMetadataRequest): Promise<NovelAIMetadata | null> {
-    try {
-      await this.waitForMaintenance()
-      this.requireNativeOpen()
-      return this.localReader().loadImageMetadata(request)
-    } catch (error) {
-      // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix; local guards
-      // throw NaiVault envelopes.
-      throw mapNativeError(error as NativeStoreError | NaiVaultError)
-    }
+    return this.local((client) => client.loadImageMetadata(request))
   }
 
   async insertImage(request: InsertImageRequest): Promise<InsertImageResponse> {
-    try {
-      await this.waitForMaintenance()
-      const image =
-        request.imageType === 'image/png'
-          ? stripNovelAiMetadataFromPng(request.image, request.metadataCommentJson)
-          : request.image
-      const thumbnail =
-        request.imageType === 'image/png'
-          ? stripNovelAiMetadataFromPng(request.thumbnail, request.metadataCommentJson)
-          : request.thumbnail
-      this.requireNativeOpen()
-      const imageId = await this.worker().call(
-        'insertImage',
-        request.imageId,
-        request.metadataCommentJson,
-        request.imageType,
-        image,
-        thumbnail,
-        request.createdAt
-      )
-      return { imageId }
-    } catch (error) {
-      // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix; local guards
-      // throw NaiVault envelopes.
-      throw mapNativeError(error as NativeStoreError | NaiVaultError)
-    }
+    return this.local((client) => client.insertImage(request))
   }
 
   async deleteImage(request: DeleteImageRequest): Promise<DeleteImageResponse> {
-    try {
-      await this.waitForMaintenance()
-      this.requireNativeOpen()
-      const deleted = await this.worker().call('deleteImage', request.imageId)
-      return { deleted }
-    } catch (error) {
-      // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix; local guards
-      // throw NaiVault envelopes.
-      throw mapNativeError(error as NativeStoreError | NaiVaultError)
-    }
+    return this.local((client) => client.deleteImage(request))
   }
 
   async addCategory(request: AddCategoryRequest): Promise<AddCategoryResponse> {
-    try {
-      await this.waitForMaintenance()
-      this.requireNativeOpen()
-      return { categoryId: await this.worker().call('addCategory', request.title) }
-    } catch (error) {
-      // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix; local guards
-      // throw NaiVault envelopes.
-      throw mapNativeError(error as NativeStoreError | NaiVaultError)
-    }
+    return this.local((client) => client.addCategory(request))
   }
 
   async deleteCategory(request: DeleteCategoryRequest): Promise<DeleteCategoryResponse> {
-    try {
-      await this.waitForMaintenance()
-      this.requireNativeOpen()
-      const deleted = await this.worker().call('deleteCategory', request.categoryId)
-      return { deleted }
-    } catch (error) {
-      // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix; local guards
-      // throw NaiVault envelopes.
-      throw mapNativeError(error as NativeStoreError | NaiVaultError)
-    }
+    return this.local((client) => client.deleteCategory(request))
   }
 
   async assignCategory(request: AssignCategoryRequest): Promise<AssignCategoryResponse> {
-    try {
-      await this.waitForMaintenance()
-      this.requireNativeOpen()
-      await this.worker().call('assignCategory', request.imageId, request.categoryId)
-      return { assigned: true }
-    } catch (error) {
-      // SAFETY: errors rejected across the worker RPC are Errors whose vault
-      // code travels on `code` or as a `<code>:` message prefix; local guards
-      // throw NaiVault envelopes.
-      throw mapNativeError(error as NativeStoreError | NaiVaultError)
-    }
+    return this.local((client) => client.assignCategory(request))
   }
 
   async previewImport(): Promise<ImportPreview> {
@@ -976,19 +902,14 @@ export class NativeVaultBackend implements VaultBackend {
       defaultAccess: request.defaultAccess ?? 'read',
       itemRules: request.itemRules ?? []
     }
-    const previous = await this.worker().call('serverStatus')
-    if (previous.running) await this.worker().call('stopServer')
-    const info = await this.startNativeServer(true, request.preferredPort)
-    await this.connectLocalReader(info)
+    const info = await this.restartServer(true, () => request.preferredPort)
     return mapServerInfo(info, this.serverAccess)
   }
 
   async stopVaultServer(): Promise<VaultServerInfo> {
     if (!this.nativeOpen) return stoppedServerInfo(this.serverAccess)
-    const previous = await this.worker().call('serverStatus')
-    if (previous.running) await this.worker().call('stopServer')
-    const info = await this.startNativeServer(false, previous.port)
-    await this.connectLocalReader(info)
+    // Back to loopback only, on the port the server already has.
+    const info = await this.restartServer(false, (current) => current.port)
     return mapServerInfo(info, this.serverAccess)
   }
 
@@ -998,7 +919,7 @@ export class NativeVaultBackend implements VaultBackend {
     const previous = await this.worker().call('serverStatus')
     if (!previous.running) return stoppedServerInfo(this.serverAccess)
     // Apply the policy to the live server: same port, same announcement, same
-    // bearer token — connected clients keep working without a reconnect.
+    // sessions — connected clients keep working without a reconnect.
     const info = await this.worker().call(
       'updateServerAccess',
       request.defaultAccess,
@@ -1013,6 +934,51 @@ export class NativeVaultBackend implements VaultBackend {
     const expected = Buffer.from(this.password)
     const candidate = Buffer.from(password)
     return expected.byteLength === candidate.byteLength && timingSafeEqual(expected, candidate)
+  }
+
+  async getPairingStatus(): Promise<PairingStatus> {
+    return this.store(async (worker) => mapPairingStatus(await worker.call('pairingStatus')))
+  }
+
+  /** Turning pairing on ends every client session; the owner session stays. */
+  async setPairingRequired(required: boolean): Promise<PairingStatus> {
+    return this.store(async (worker) =>
+      mapPairingStatus(await worker.call('setPairingRequired', required))
+    )
+  }
+
+  async listPairedDevices(): Promise<PairedDevice[]> {
+    return this.store(async (worker) =>
+      (await worker.call('listPairedDevices')).map((device) => ({
+        id: device.id,
+        name: device.name,
+        pairedAt: new Date(device.createdAt * 1000).toISOString(),
+        lastSeenAt:
+          device.lastSeen === undefined ? undefined : new Date(device.lastSeen * 1000).toISOString()
+      }))
+    )
+  }
+
+  /** Forgets a paired device; its sessions on the running server end at once. */
+  async removePairedDevice(deviceId: string): Promise<boolean> {
+    return this.store((worker) => worker.call('removePairedDevice', deviceId))
+  }
+
+  /**
+   * One call on the open vault's store. It waits out maintenance, when the
+   * maintenance worker owns the vault file and this handle is closed.
+   */
+  private async store<T>(operation: (worker: NativeStoreWorkerClient) => Promise<T>): Promise<T> {
+    try {
+      await this.waitForMaintenance()
+      this.requireNativeOpen()
+      return await operation(this.worker())
+    } catch (error) {
+      // SAFETY: errors rejected across the worker RPC are Errors whose vault
+      // code travels on `code` or as a `<code>:` message prefix; local guards
+      // throw NaiVault envelopes.
+      throw mapNativeError(error as NativeStoreError | NaiVaultError)
+    }
   }
 
   /**
@@ -1031,6 +997,9 @@ export class NativeVaultBackend implements VaultBackend {
       const hadOpenVault = this.nativeOpen
       this.nativeOpen = false
       this.nativeWorker = null
+      // Its server went down with the store, so in-flight HTTP calls end too.
+      void this.localVaultClient?.closeVault()
+      this.localVaultClient = null
       if (!hadOpenVault) return
       for (const listener of this.sessionLostListeners) listener(error.message)
     })
@@ -1064,8 +1033,8 @@ export class NativeVaultBackend implements VaultBackend {
   }
 
   private async closeCurrent(): Promise<void> {
-    await this.localReadBackend?.closeVault()
-    this.localReadBackend = null
+    await this.localVaultClient?.closeVault()
+    this.localVaultClient = null
     await this.closeNativeHandle()
     this.vaultPath = null
     this.lockMode = null
@@ -1086,9 +1055,30 @@ export class NativeVaultBackend implements VaultBackend {
 
   private async startLocalServer(): Promise<void> {
     const info = await this.startNativeServer(false)
-    await this.connectLocalReader(info)
+    await this.connectLocalClient(info)
   }
 
+  /**
+   * Restarts the hosted server (LAN on or off) and points the host client at
+   * the new port and owner session. It runs as exclusive maintenance from the
+   * first call on, so data calls made meanwhile wait for the new client
+   * instead of hitting the closing port; calls already in flight fail like
+   * any network client's would when its host restarts.
+   */
+  private async restartServer(
+    lanEnabled: boolean,
+    port: (current: NativeServerInfo) => number | undefined
+  ): Promise<NativeServerInfo> {
+    return this.runExclusiveMaintenance(async () => {
+      const current = await this.worker().call('serverStatus')
+      if (current.running) await this.worker().call('stopServer')
+      const info = await this.startNativeServer(lanEnabled, port(current))
+      await this.connectLocalClient(info)
+      return info
+    })
+  }
+
+  /** `pairingRequired` is left out: the switch the vault stores applies. */
   private async startNativeServer(lanEnabled: boolean, port?: number): Promise<NativeServerInfo> {
     return this.worker().call('startServer', {
       port,
@@ -1100,19 +1090,62 @@ export class NativeVaultBackend implements VaultBackend {
     })
   }
 
-  private async connectLocalReader(info: NativeServerInfo): Promise<void> {
-    if (!info.localAddress)
+  /**
+   * Swaps in a host client for a freshly started server. No handshake: the
+   * owner session is the credential, and the vault is already unlocked,
+   * password or not. Only the call that started the server gets it, so a
+   * start that returned none (the server was already running) fails here.
+   */
+  private async connectLocalClient(info: NativeServerInfo): Promise<void> {
+    if (!info.localAddress) {
       throw createNaiVaultError('native_failure', 'Local server has no address')
-    const reader = new RemoteVaultBackend(info.localAddress)
-    await reader.connect(this.lockMode === 'password' ? this.password : undefined)
-    await this.localReadBackend?.closeVault()
-    this.localReadBackend = reader
+    }
+    if (!info.ownerSessionId || !info.ownerKey) {
+      throw createNaiVaultError('native_failure', 'Local server returned no owner session')
+    }
+    const client = new RemoteVaultBackend(info.localAddress)
+    client.connectWithOwnerSession(info.ownerSessionId, info.ownerKey)
+    await this.localVaultClient?.closeVault()
+    this.localVaultClient = client
   }
 
-  private localReader(): RemoteVaultBackend {
-    if (!this.localReadBackend) throw createNaiVaultError('closed_session')
-    return this.localReadBackend
+  private localClient(): RemoteVaultBackend {
+    if (!this.localVaultClient) throw createNaiVaultError('closed_session')
+    return this.localVaultClient
   }
+
+  /**
+   * One vault data call over the host client, the same HTTP path network
+   * clients take. It waits out maintenance (which also covers server
+   * restarts), so a call never reaches a vault the maintenance worker owns.
+   */
+  private async local<T>(operation: (client: RemoteVaultBackend) => Promise<T>): Promise<T> {
+    try {
+      await this.waitForMaintenance()
+      this.requireNativeOpen()
+      return await operation(this.localClient())
+    } catch (error) {
+      // SAFETY: the HTTP client and the local guards reject with NaiVault
+      // envelopes; anything else (a CBOR or zstd decode failure) is an Error.
+      throw mapNativeError(error as NativeStoreError | NaiVaultError)
+    }
+  }
+}
+
+/**
+ * The vault's size on disk: the main file plus its write-ahead log. While a
+ * vault is open on a local disk, recent commits live in `-wal` (up to the
+ * 32 MiB autocheckpoint) until a checkpoint or the clean close folds them into
+ * the main file, so the main file alone under-reports. A closed vault has no
+ * `-wal`. After a checkpoint the log keeps its length until close, so this can
+ * over-report by at most that much.
+ */
+async function vaultFileSize(vaultPath: string): Promise<number> {
+  const [main, wal] = await Promise.all([
+    stat(vaultPath),
+    stat(`${vaultPath}-wal`).catch(() => null)
+  ])
+  return main.size + (wal?.size ?? 0)
 }
 
 function formatMemoryBytes(bytes: number): string {
@@ -1152,6 +1185,7 @@ function mapNativeError(error: NativeStoreError | NaiVaultError): NaiVaultError 
   if (isNativeCode(error, 'wrong_password')) return createNaiVaultError('wrong_password', error)
   if (isNativeCode(error, 'missing_file')) return createNaiVaultError('missing_file', error)
   if (isNativeCode(error, 'invalid_vault')) return createNaiVaultError('invalid_vault', error)
+  if (isNativeCode(error, 'read_only_vault')) return createNaiVaultError('read_only_vault', error)
   if (isNativeCode(error, 'not_implemented')) return createNaiVaultError('not_implemented', error)
   return createNaiVaultError('native_failure', error)
 }
@@ -1171,10 +1205,11 @@ function mapServerInfo(
     networkAddresses: info.networkAddresses,
     lanEnabled: info.lanEnabled,
     requiresPassword: info.authRequired,
+    authMode: parseAuthMode(info.authMode, info.authRequired),
     discoverableAs: info.discoverableAs,
     defaultAccess: access.defaultAccess,
     itemRules: access.itemRules,
-    protocolVersion: 1
+    protocolVersion: 3
   }
 }
 
@@ -1186,8 +1221,24 @@ function stoppedServerInfo(
     networkAddresses: [],
     lanEnabled: false,
     requiresPassword: false,
+    authMode: 'open',
     defaultAccess: access.defaultAccess,
     itemRules: access.itemRules,
-    protocolVersion: 1
+    protocolVersion: 3
+  }
+}
+
+/** The addon reports a plain string; anything unknown falls back on the password flag. */
+function parseAuthMode(authMode: string, authRequired: boolean): ServerAuthMode {
+  if (authMode === 'password' || authMode === 'pairing' || authMode === 'open') return authMode
+  return authRequired ? 'password' : 'open'
+}
+
+function mapPairingStatus(status: NativePairingStatus): PairingStatus {
+  return {
+    required: status.required,
+    available: status.available,
+    code: status.code,
+    expiresInMs: status.expiresInMs
   }
 }

@@ -37,7 +37,7 @@ describe('e2e harness guard', () => {
   ])('stays off for %s', async (_label, runtime) => {
     expect(isE2eHarnessEnabled(runtime)).toBe(false)
     const dependencies = await createMainDependencies(runtime)
-    expect(dependencies.backend).not.toBeInstanceOf(FaultInjectingVaultBackend)
+    expect(dependencies.createLocalBackend()).not.toBeInstanceOf(FaultInjectingVaultBackend)
     expect(globalThis.__naivaultE2eHarness).toBeUndefined()
   })
 
@@ -61,14 +61,17 @@ describe('e2e harness guard', () => {
         isPackaged: false,
         env: { ...testEnv, NAIVAULT_E2E_SANDBOX: sandbox }
       })
-      expect(dependencies.backend).toBeInstanceOf(FaultInjectingVaultBackend)
+      const backend = dependencies.createLocalBackend()
+      expect(backend).toBeInstanceOf(FaultInjectingVaultBackend)
+      // Every vault gets its own backend (and engine worker).
+      expect(dependencies.createLocalBackend()).not.toBe(backend)
       expect(globalThis.__naivaultE2eHarness?.sandboxRoot).toBe(sandbox)
 
       await expect(
-        dependencies.backend.openVault({ vaultPath: join(homedir(), 'real.naivl') })
+        backend.openVault({ vaultPath: join(homedir(), 'real.naivl') })
       ).rejects.toMatchObject({ code: 'invalid_vault' })
       await expect(
-        dependencies.backend.createVault({
+        backend.createVault({
           vaultPath: '~/Documents/naivault.naivl',
           lockMode: 'open'
         })
@@ -87,7 +90,9 @@ describe('e2e harness guard', () => {
   })
 
   it('production wiring uses the live backend', () => {
-    expect(createLiveDependencies().backend).not.toBeInstanceOf(FaultInjectingVaultBackend)
+    const dependencies = createLiveDependencies()
+    expect(dependencies.createLocalBackend()).not.toBeInstanceOf(FaultInjectingVaultBackend)
+    expect(dependencies.createLocalBackend()).not.toBe(dependencies.createLocalBackend())
   })
 })
 

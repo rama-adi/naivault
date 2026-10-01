@@ -1,10 +1,13 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { chmod, mkdtemp, rm, stat } from 'node:fs/promises'
 import { Buffer } from 'node:buffer'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
 import { deflateSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 import { NativeVaultBackend } from '../../src/main/naivault/backend'
+import { RemoteVaultBackend } from '../../src/main/naivault/backend/remote-vault-backend'
+import { naivaultErrorMessages, type InsertImageRequest } from '../../src/shared'
 import { extractNovelAiMetadataJson, parsePng } from '../../src/main/naivault/import-support'
 
 const tempDirs: string[] = []
@@ -57,6 +60,34 @@ async function tempVaultPath(): Promise<string> {
   return join(dir, 'vault.naivl')
 }
 
+/**
+ * Rewrites a closed schema 3 vault into the schema 2 layout: thumbnails back
+ * in `images.thumbnail`, no `image_thumbnails` table or v3 index, and the
+ * indexes v3 dropped recreated (like the engine's `downgrade_to_v2_layout`).
+ */
+function downgradeToSchema2(vaultPath: string): void {
+  const db = new DatabaseSync(vaultPath)
+  try {
+    db.exec(`
+      UPDATE images SET
+        thumbnail = (SELECT t.thumbnail FROM image_thumbnails t WHERE t.image_id = images.id),
+        thumbnail_codec = (SELECT t.codec FROM image_thumbnails t WHERE t.image_id = images.id),
+        thumbnail_original_size =
+          (SELECT t.original_size FROM image_thumbnails t WHERE t.image_id = images.id);
+      DROP TABLE image_thumbnails;
+      DROP INDEX idx_images_id_created_at;
+      CREATE INDEX idx_images_created_at ON images(created_at DESC);
+      CREATE INDEX idx_captions_created_at ON captions(created_at DESC);
+      CREATE INDEX idx_v2_captions_created_at ON v2_captions(created_at DESC);
+      CREATE INDEX idx_v2_image_captions_image_id ON v2_image_captions(image_id);
+      CREATE INDEX idx_categories_created_at ON categories(created_at DESC);
+      UPDATE vault_metadata SET value = CAST('2' AS BLOB) WHERE key = 'schema_version';
+    `)
+  } finally {
+    db.close()
+  }
+}
+
 afterEach(async () => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()
@@ -102,7 +133,7 @@ describe('NativeVaultBackend temp vault slice', () => {
     const vaultPath = await tempVaultPath()
     const backend = new NativeVaultBackend()
     const session = await backend.createVault({ vaultPath, lockMode: 'open' })
-    expect(session).toMatchObject({ schemaVersion: 2, needsMigration: false })
+    expect(session).toMatchObject({ schemaVersion: 3, needsMigration: false })
 
     const inserted = await backend.insertImage({
       sessionId: session.id,
@@ -126,8 +157,11 @@ describe('NativeVaultBackend temp vault slice', () => {
 
     const page = await backend.loadThumbnailPage({ sessionId: session.id, limit: 1 })
     expect(page.total).toBe(1)
-    expect(page.items[0]?.thumbnail).toEqual(new Uint8Array([9, 8, 7]))
-    expect(page.items[0]?.captions.map((caption) => caption.text).sort()).toEqual([
+    await expect(
+      backend.loadThumbnail({ sessionId: session.id, imageId: 'image-1' })
+    ).resolves.toEqual({ mimeType: 'application/octet-stream', data: new Uint8Array([9, 8, 7]) })
+    const captions = await backend.loadImageCaptions({ sessionId: session.id, imageId: 'image-1' })
+    expect(captions.map((caption) => caption.text).sort()).toEqual([
       'blue sky',
       'cat',
       'white dress'
@@ -148,7 +182,6 @@ describe('NativeVaultBackend temp vault slice', () => {
       mimeType: 'image/png',
       data: new Uint8Array([1, 2, 3, 4])
     })
-    await expect(backend.loadCaptions(session.id)).resolves.toHaveLength(3)
 
     await expect(
       backend.deleteCategory({ sessionId: session.id, categoryId: category.categoryId })
@@ -200,8 +233,11 @@ describe('NativeVaultBackend temp vault slice', () => {
       ]
     })
 
-    const page = await backend.loadThumbnailPage({ sessionId: session.id, limit: 1 })
-    expect(page.items[0]?.captions.some((caption) => caption.type === 'undesired')).toBe(true)
+    const captions = await backend.loadImageCaptions({
+      sessionId: session.id,
+      imageId: 'v2-metadata'
+    })
+    expect(captions.some((caption) => caption.type === 'undesired')).toBe(true)
   })
 
   it('keeps full-image preview loads metadata-free unless explicitly requested', async () => {
@@ -221,10 +257,12 @@ describe('NativeVaultBackend temp vault slice', () => {
       createdAt: 10
     })
 
-    const page = await backend.loadThumbnailPage({ sessionId: session.id, limit: 1 })
-    expect(
-      extractNovelAiMetadataJson(parsePng(page.items[0]?.thumbnail ?? new Uint8Array()).text)
-    ).toBeNull()
+    const thumbnail = await backend.loadThumbnail({
+      sessionId: session.id,
+      imageId: 'preview-fast-path'
+    })
+    expect(thumbnail.mimeType).toBe('image/png')
+    expect(extractNovelAiMetadataJson(parsePng(thumbnail.data).text)).toBeNull()
 
     const preview = await backend.loadFullImage({
       sessionId: session.id,
@@ -240,7 +278,7 @@ describe('NativeVaultBackend temp vault slice', () => {
     expect(extractNovelAiMetadataJson(parsePng(withMetadata.data).text)).toBe(metadataJson)
   })
 
-  it('loads gallery metadata without returning thumbnail bytes', async () => {
+  it('lists gallery rows with a title and search text but no captions or thumbnail bytes', async () => {
     const vaultPath = await tempVaultPath()
     const backend = new NativeVaultBackend()
     const session = await backend.createVault({ vaultPath, lockMode: 'open' })
@@ -255,21 +293,111 @@ describe('NativeVaultBackend temp vault slice', () => {
       createdAt: 10
     })
 
-    const metadataPage = await backend.loadThumbnailPage({
-      sessionId: session.id,
-      limit: 1,
-      includeThumbnailBytes: false
-    })
+    const metadataPage = await backend.loadThumbnailPage({ sessionId: session.id, limit: 1 })
     expect(metadataPage.items[0]).toMatchObject({
       imageId: 'metadata-only',
       primaryCaption: 'blue sky',
-      searchText: expect.stringContaining('blue sky'),
-      captions: []
+      searchText: expect.stringContaining('blue sky')
     })
-    expect(metadataPage.items[0]?.thumbnail.byteLength).toBe(0)
+    expect(metadataPage.items[0]).not.toHaveProperty('captions')
+    expect(metadataPage.items[0]).not.toHaveProperty('thumbnail')
 
-    const thumbnailPage = await backend.loadThumbnailPage({ sessionId: session.id, limit: 1 })
-    expect(thumbnailPage.items[0]?.thumbnail.byteLength).toBeGreaterThan(0)
+    const thumbnail = await backend.loadThumbnail({
+      sessionId: session.id,
+      imageId: 'metadata-only'
+    })
+    expect(thumbnail.data).toEqual(new Uint8Array([2, 3, 4]))
+  })
+
+  it('searches on the server exactly as the client matched searchText before', async () => {
+    const vaultPath = await tempVaultPath()
+    const backend = new NativeVaultBackend()
+    const session = await backend.createVault({ vaultPath, lockMode: 'open' })
+    const sessionId = session.id
+    const prompts = ['Blue Sky, ÉCOLE, ΟΔΟΣ', 'İstanbul, Straße', 'black cat']
+    for (const [index, prompt] of prompts.entries()) {
+      await backend.insertImage({
+        sessionId,
+        imageId: `image-${index}`,
+        metadataCommentJson: metadata(prompt, ''),
+        imageType: 'image/png',
+        image: new Uint8Array([index]),
+        thumbnail: new Uint8Array([index]),
+        createdAt: 10 + index
+      })
+    }
+    const category = await backend.addCategory({ sessionId, title: 'Ünïcode CAT' })
+    await backend.assignCategory({ sessionId, imageId: 'image-0', categoryId: category.categoryId })
+
+    // The search text the client used to build itself: JavaScript-lowercased captions,
+    // then category titles, one per line.
+    const { items } = await backend.loadThumbnailPage({ sessionId, limit: 10 })
+    const oldSearchText = new Map<string, string>()
+    for (const item of items) {
+      const captions = await backend.loadImageCaptions({ sessionId, imageId: item.imageId })
+      const text = [
+        ...captions.map((caption) => caption.text.toLowerCase()),
+        ...item.categories.map((entry) => entry.title.toLowerCase())
+      ].join('\n')
+      oldSearchText.set(item.imageId, text)
+      expect(item.searchText).toBe(text)
+    }
+
+    for (const search of [
+      'CAT',
+      ' cat ',
+      'école',
+      'ÉCOLE',
+      'οδος',
+      'ΟΔΟΣ',
+      'i̇stanbul',
+      'STRASSE',
+      'ünï'
+    ]) {
+      const query = search.trim().toLowerCase()
+      const expected = items
+        .map((item) => item.imageId)
+        .filter((imageId) => oldSearchText.get(imageId)?.includes(query))
+      const page = await backend.loadThumbnailPage({ sessionId, limit: 10, filters: { search } })
+      expect(
+        page.items.map((item) => item.imageId),
+        search
+      ).toEqual(expected)
+      expect(page.total, search).toBe(expected.length)
+    }
+  })
+
+  it('lists tags with counts and loads one tag’s images newest first', async () => {
+    const vaultPath = await tempVaultPath()
+    const backend = new NativeVaultBackend()
+    const session = await backend.createVault({ vaultPath, lockMode: 'open' })
+    const sessionId = session.id
+    for (const [index, prompt] of ['cat, sky', 'cat', 'dog'].entries()) {
+      await backend.insertImage({
+        sessionId,
+        imageId: `image-${index}`,
+        metadataCommentJson: metadata(prompt, ''),
+        imageType: 'image/png',
+        image: new Uint8Array([index]),
+        thumbnail: new Uint8Array([index]),
+        createdAt: 10 + index
+      })
+    }
+
+    const tags = await backend.loadTagSummaries(sessionId)
+    expect(tags).toContainEqual({
+      text: 'cat',
+      normalizedText: 'cat',
+      type: 'generic',
+      imageCount: 2
+    })
+    expect(tags.every((tag) => !('imageIds' in tag))).toBe(true)
+    await expect(
+      backend.loadTagImageIds({ sessionId, type: 'generic', text: 'cat' })
+    ).resolves.toEqual(['image-1', 'image-0'])
+    await expect(
+      backend.loadTagImageIds({ sessionId, type: 'chara', text: 'cat' })
+    ).resolves.toEqual([])
   })
 
   it('does not serve stale cached category assignments for image-id thumbnail loads', async () => {
@@ -381,26 +509,22 @@ describe('NativeVaultBackend temp vault slice', () => {
         sessionId: session.id,
         limit: 1,
         offset: 0,
-        filters: { search: 'distant-match', sort: 'newest' },
-        includeThumbnailBytes: false
+        filters: { search: 'distant-match', sort: 'newest' }
       })
     ).resolves.toMatchObject({
       total: 1,
-      items: [{ imageId: 'later-page', captions: [] }]
+      items: [{ imageId: 'later-page' }]
     })
 
+    // A caption text only filters together with its type.
     await expect(
       backend.loadThumbnailPage({
         sessionId: session.id,
         limit: 1,
         offset: 0,
-        filters: { captionText: 'distant-match', sort: 'newest' },
-        includeThumbnailBytes: false
+        filters: { captionText: 'distant-match', sort: 'newest' }
       })
-    ).resolves.toMatchObject({
-      total: 1,
-      items: [{ imageId: 'later-page', captions: [] }]
-    })
+    ).rejects.toMatchObject({ code: 'native_failure' })
 
     await expect(
       backend.loadThumbnailPage({
@@ -411,12 +535,11 @@ describe('NativeVaultBackend temp vault slice', () => {
           captionType: 'generic',
           captionText: 'distant-match',
           sort: 'newest'
-        },
-        includeThumbnailBytes: false
+        }
       })
     ).resolves.toMatchObject({
       total: 1,
-      items: [{ imageId: 'later-page', captions: [] }]
+      items: [{ imageId: 'later-page' }]
     })
 
     await expect(
@@ -424,12 +547,11 @@ describe('NativeVaultBackend temp vault slice', () => {
         sessionId: session.id,
         limit: 1,
         offset: 0,
-        filters: { sort: 'caption_asc' },
-        includeThumbnailBytes: false
+        filters: { sort: 'caption_asc' }
       })
     ).resolves.toMatchObject({
       total: 2,
-      items: [{ imageId: 'later-page', captions: [] }],
+      items: [{ imageId: 'later-page' }],
       nextOffset: 1
     })
   })
@@ -464,7 +586,7 @@ describe('NativeVaultBackend temp vault slice', () => {
         if (event.detail) progress.push(event.detail)
       })
     ).resolves.toMatchObject({
-      schemaVersion: 2,
+      schemaVersion: 3,
       backcompatTarget: null,
       migrated: true
     })
@@ -473,6 +595,119 @@ describe('NativeVaultBackend temp vault slice', () => {
     await expect(
       backend.loadThumbnailPage({ sessionId: session.id, limit: 10 })
     ).resolves.toMatchObject({ total: 2 })
+  })
+
+  it('migrates a schema 2 vault to schema 3 and keeps its thumbnails', async () => {
+    const vaultPath = await tempVaultPath()
+    const backend = new NativeVaultBackend()
+    const created = await backend.createVault({ vaultPath, lockMode: 'open' })
+    const thumbnails = new Map<string, Uint8Array>()
+    for (let index = 0; index < 3; index += 1) {
+      const imageId = `v2-${index}`
+      const thumbnail = new Uint8Array(200 + index).fill(0x40 + index)
+      thumbnails.set(imageId, thumbnail)
+      await backend.insertImage({
+        sessionId: created.id,
+        imageId,
+        metadataCommentJson: metadata(`scene ${index}`, 'subject'),
+        imageType: 'image/png',
+        image: new Uint8Array([index, 1, 2]),
+        thumbnail,
+        createdAt: 10 + index
+      })
+    }
+    await backend.closeVault(created)
+    // A clean close leaves one file, so the downgrade sees every row.
+    downgradeToSchema2(vaultPath)
+
+    const opened = await backend.openVault({ vaultPath })
+    expect(opened).toMatchObject({ schemaVersion: 2, needsMigration: true })
+    const expectThumbnails = async (sessionId: string): Promise<void> => {
+      const page = await backend.loadThumbnailPage({ sessionId, limit: 10 })
+      expect(page.total).toBe(3)
+      const loaded = new Map<string, Uint8Array>()
+      for (const item of page.items) {
+        const { data } = await backend.loadThumbnail({ sessionId, imageId: item.imageId })
+        loaded.set(item.imageId, new Uint8Array(data))
+      }
+      expect(loaded).toEqual(thumbnails)
+    }
+    // Reads fall back to images.thumbnail until the migration moves them.
+    await expectThumbnails(opened.id)
+
+    await expect(
+      backend.migrateVaultSchema({ sessionId: opened.id, backcompatTarget: null })
+    ).resolves.toMatchObject({ schemaVersion: 3, migrated: true })
+    await expectThumbnails(opened.id)
+    await backend.closeVault(opened)
+
+    const db = new DatabaseSync(vaultPath, { readOnly: true })
+    try {
+      expect(db.prepare('SELECT COUNT(*) AS n FROM image_thumbnails').get()).toEqual({ n: 3 })
+      expect(
+        db.prepare('SELECT COUNT(*) AS n FROM images WHERE length(thumbnail) > 0').get()
+      ).toEqual({ n: 0 })
+    } finally {
+      db.close()
+    }
+    const reopened = await backend.openVault({ vaultPath })
+    expect(reopened).toMatchObject({ schemaVersion: 3, needsMigration: false })
+    await expectThumbnails(reopened.id)
+    await backend.closeVault(reopened)
+  })
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'reports a read-only schema 2 vault as read_only_vault, not a native failure',
+    async () => {
+      const vaultPath = await tempVaultPath()
+      const backend = new NativeVaultBackend()
+      await backend.closeVault(await backend.createVault({ vaultPath, lockMode: 'open' }))
+      downgradeToSchema2(vaultPath)
+      await chmod(vaultPath, 0o444)
+
+      await expect(backend.openVault({ vaultPath })).rejects.toMatchObject({
+        code: 'read_only_vault',
+        message: naivaultErrorMessages.read_only_vault
+      })
+      await chmod(vaultPath, 0o644)
+      await expect(backend.openVault({ vaultPath })).resolves.toMatchObject({
+        schemaVersion: 2,
+        needsMigration: true
+      })
+      await backend.closeVault()
+    }
+  )
+
+  it('counts commits still in the write-ahead log in the open vault size', async () => {
+    const vaultPath = await tempVaultPath()
+    const backend = new NativeVaultBackend()
+    const session = await backend.createVault({ vaultPath, lockMode: 'open' })
+    const image = new Uint8Array(256 * 1024).fill(0x5a)
+    for (let index = 0; index < 8; index += 1) {
+      await backend.insertImage({
+        sessionId: session.id,
+        imageId: `wal-${index}`,
+        metadataCommentJson: metadata(),
+        imageType: 'application/octet-stream',
+        image,
+        thumbnail: new Uint8Array([index]),
+        createdAt: index + 1
+      })
+    }
+
+    // 2 MiB of commits stay in -wal, below the 32 MiB autocheckpoint.
+    const wal = await stat(`${vaultPath}-wal`)
+    expect(wal.size).toBeGreaterThan(8 * image.byteLength)
+    const open = await backend.getVaultCompression({ sessionId: session.id })
+    expect(open.currentVaultSize).toBe((await stat(vaultPath)).size + wal.size)
+    expect(open.originalVaultSize).toBe(open.currentVaultSize)
+
+    // The clean close folds the log into the main file, which then holds it all.
+    await backend.closeVault(session)
+    await expect(stat(`${vaultPath}-wal`)).rejects.toMatchObject({ code: 'ENOENT' })
+    const closedSize = (await stat(vaultPath)).size
+    expect(closedSize).toBeGreaterThan(8 * image.byteLength)
+    expect(closedSize).toBeLessThanOrEqual(open.currentVaultSize)
   })
 
   it('rewrites vault payloads in a background worker and preserves exact bytes', async () => {
@@ -527,8 +762,102 @@ describe('NativeVaultBackend temp vault slice', () => {
       backend.loadFullImage({ sessionId: session.id, imageId: 'compress-0' })
     ).resolves.toMatchObject({ data: image })
     await expect(
-      backend.loadThumbnailPage({ sessionId: session.id, imageIds: ['compress-0'], limit: 1 })
-    ).resolves.toMatchObject({ items: [{ thumbnail }] })
+      backend.loadThumbnail({ sessionId: session.id, imageId: 'compress-0' })
+    ).resolves.toMatchObject({ data: thumbnail })
+  })
+})
+
+describe('NativeVaultBackend as a client of its own server', () => {
+  async function hostedVault(): Promise<{
+    backend: NativeVaultBackend
+    sessionId: string
+    lan: RemoteVaultBackend
+  }> {
+    const backend = new NativeVaultBackend()
+    const session = await backend.createVault({
+      vaultPath: await tempVaultPath(),
+      lockMode: 'password',
+      password: 'pw'
+    })
+    // A LAN-style client of the same server: it authenticates with the vault
+    // password and is held to the access policy (read-only by default).
+    const { localAddress } = await backend.getVaultServer()
+    const lan = new RemoteVaultBackend(String(localAddress))
+    await lan.connect({ password: 'pw' })
+    return { backend, sessionId: session.id, lan }
+  }
+
+  const image = (imageId: string): Omit<InsertImageRequest, 'sessionId'> => ({
+    imageId,
+    metadataCommentJson: metadata(),
+    imageType: 'image/png',
+    image: new Uint8Array([1, 2, 3]),
+    thumbnail: new Uint8Array([4]),
+    createdAt: 10
+  })
+
+  it('writes over HTTP and wakes a parked /v1/changes watcher', async () => {
+    const { backend, sessionId, lan } = await hostedVault()
+    const { cursor } = await lan.waitForChanges()
+    const parked = lan.waitForChanges(cursor, 5_000)
+
+    const started = Date.now()
+    await backend.insertImage({ sessionId, ...image('woken') })
+
+    await expect(parked).resolves.toMatchObject({ changed: true })
+    expect(Date.now() - started).toBeLessThan(2_000)
+    await expect(lan.loadThumbnailPage({ sessionId, limit: 10 })).resolves.toMatchObject({
+      total: 1
+    })
+    await lan.closeVault()
+    await backend.closeVault({ sessionId })
+  })
+
+  it('keeps full access under a restrictive policy that still binds LAN clients', async () => {
+    const { backend, sessionId, lan } = await hostedVault()
+    await backend.insertImage({ sessionId, ...image('kept') })
+
+    // Read-only LAN default: the LAN client may read but not write.
+    await expect(lan.addCategory({ sessionId, title: 'nope' })).rejects.toMatchObject({
+      code: 'access_denied'
+    })
+    await backend.updateVaultServerAccess({ sessionId, defaultAccess: 'none', itemRules: [] })
+    await expect(lan.loadThumbnailPage({ sessionId, limit: 10 })).resolves.toMatchObject({
+      total: 0
+    })
+
+    // The host is the owner: the policy never applies to it.
+    await expect(backend.loadThumbnailPage({ sessionId, limit: 10 })).resolves.toMatchObject({
+      total: 1
+    })
+    const { categoryId } = await backend.addCategory({ sessionId, title: 'mine' })
+    await expect(
+      backend.assignCategory({ sessionId, imageId: 'kept', categoryId })
+    ).resolves.toEqual({ assigned: true })
+    await expect(backend.loadCategories(sessionId)).resolves.toMatchObject([
+      { title: 'mine', imageCount: 1 }
+    ])
+    await expect(backend.deleteImage({ sessionId, imageId: 'kept' })).resolves.toEqual({
+      deleted: true
+    })
+    await lan.closeVault()
+    await backend.closeVault({ sessionId })
+  })
+
+  it('reconnects with the new owner session when the server restarts', async () => {
+    const { backend, sessionId, lan } = await hostedVault()
+    await lan.closeVault()
+
+    // Calls made during the restart wait for the new client instead of
+    // hitting the closing port.
+    const restart = backend.stopVaultServer()
+    const write = backend.insertImage({ sessionId, ...image('during-restart') })
+    await restart
+    await expect(write).resolves.toEqual({ imageId: 'during-restart' })
+    await expect(backend.loadThumbnailPage({ sessionId, limit: 10 })).resolves.toMatchObject({
+      total: 1
+    })
+    await backend.closeVault({ sessionId })
   })
 })
 

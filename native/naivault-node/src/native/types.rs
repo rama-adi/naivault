@@ -2,34 +2,8 @@
 //! the mapping in one place so the JS contract stays stable.
 
 use super::*;
-use napi::bindgen_prelude::Buffer;
 use naivault_core as core;
-
-#[napi(object)]
-pub struct NativeCaption {
-    pub id: String,
-    pub image_id: String,
-    pub text: String,
-    pub caption_type: String,
-}
-
-impl From<core::CaptionRecord> for NativeCaption {
-    fn from(caption: core::CaptionRecord) -> Self {
-        Self {
-            id: caption.id,
-            image_id: caption.image_id,
-            text: caption.text,
-            caption_type: caption.caption_type,
-        }
-    }
-}
-
-#[napi(object)]
-pub struct NativeCategory {
-    pub id: String,
-    pub title: String,
-    pub image_count: Option<u32>,
-}
+use napi::bindgen_prelude::Buffer;
 
 #[napi(object)]
 pub struct NativeTagSummary {
@@ -37,48 +11,6 @@ pub struct NativeTagSummary {
     pub caption_type: String,
     pub image_count: u32,
     pub image_ids: Vec<String>,
-}
-
-#[napi(object)]
-pub struct NativeThumbnail {
-    pub id: String,
-    pub thumbnail: Buffer,
-    pub created_at: i64,
-    pub captions: Vec<NativeCaption>,
-    pub categories: Vec<NativeCategory>,
-}
-
-#[napi(object)]
-pub struct NativeThumbnailPage {
-    pub items: Vec<NativeThumbnail>,
-    pub total: u32,
-    pub next_offset: Option<u32>,
-}
-
-#[napi(object)]
-pub struct NativeThumbnailSummary {
-    pub id: String,
-    pub created_at: i64,
-    pub primary_caption: Option<String>,
-    pub search_text: String,
-    pub categories: Vec<NativeCategory>,
-}
-
-#[napi(object)]
-pub struct NativeThumbnailSummaryPage {
-    pub items: Vec<NativeThumbnailSummary>,
-    pub total: u32,
-    pub next_offset: Option<u32>,
-}
-
-#[napi(object)]
-pub struct NativeThumbnailFilter {
-    pub min_created_at: Option<i64>,
-    pub sort: Option<String>,
-    pub category_mode: Option<String>,
-    pub category_ids: Option<Vec<String>>,
-    pub caption_type: Option<String>,
-    pub caption_text: Option<String>,
 }
 
 #[napi(object)]
@@ -177,6 +109,9 @@ pub struct NativeServerConfig {
     /// Vault file name (e.g. `archive.naivl`) shown to LAN scanners that
     /// discover this server. Cosmetic only.
     pub vault_file_name: Option<String>,
+    /// Open vaults: require a pairing code for new devices. Omitted keeps
+    /// the setting stored in the vault.
+    pub pairing_required: Option<bool>,
 }
 
 #[napi(object)]
@@ -192,10 +127,20 @@ pub struct NativeServerInfo {
     pub local_address: Option<String>,
     pub network_addresses: Vec<String>,
     pub lan_enabled: bool,
+    /// Whether clients log in with the vault password.
     pub auth_required: bool,
+    /// How clients log in: `password`, `pairing` or `open`.
+    pub auth_mode: String,
     /// The exact name LAN devices see when scanning, set while the server is
     /// running with LAN discovery enabled.
     pub discoverable_as: Option<String>,
+    /// The owner session the host app itself uses against this server: full
+    /// read and write, exempt from the LAN access policy, no handshake.
+    /// Returned only by the `startServer` call that started the server; never
+    /// served over HTTP, so it must not leave the host process either.
+    pub owner_session_id: Option<String>,
+    /// The owner session's 32-byte key; see `ownerSessionKeys`.
+    pub owner_key: Option<Buffer>,
 }
 
 impl From<core::server::ServerInfo> for NativeServerInfo {
@@ -207,7 +152,63 @@ impl From<core::server::ServerInfo> for NativeServerInfo {
             network_addresses: info.network_addresses,
             lan_enabled: info.lan_enabled,
             auth_required: info.auth_required,
+            auth_mode: info.auth_mode.as_str().to_string(),
             discoverable_as: info.discoverable_as,
+            owner_session_id: None,
+            owner_key: None,
+        }
+    }
+}
+
+impl From<&core::server::ServerHandle> for NativeServerInfo {
+    fn from(handle: &core::server::ServerHandle) -> Self {
+        core::server::ServerInfo::from(handle).into()
+    }
+}
+
+/// The "Require pairing code" switch and, while it is on, the current code.
+#[napi(object)]
+pub struct NativePairingStatus {
+    pub required: bool,
+    /// Pairing applies only to open vaults; password vaults use the password.
+    pub available: bool,
+    /// The 6-digit code new devices enter, while pairing is required and the
+    /// server runs.
+    pub code: Option<String>,
+    /// Milliseconds until the code is replaced.
+    pub expires_in_ms: Option<u32>,
+}
+
+impl From<core::server::PairingStatus> for NativePairingStatus {
+    fn from(status: core::server::PairingStatus) -> Self {
+        Self {
+            required: status.required,
+            available: status.available,
+            code: status.code,
+            expires_in_ms: status
+                .expires_in
+                .map(|left| u32::try_from(left.as_millis()).unwrap_or(u32::MAX)),
+        }
+    }
+}
+
+#[napi(object)]
+pub struct NativePairedDevice {
+    pub id: String,
+    pub name: String,
+    /// Unix seconds.
+    pub created_at: i64,
+    /// Unix seconds of the last login with this device's key.
+    pub last_seen: Option<i64>,
+}
+
+impl From<core::PairedDeviceRecord> for NativePairedDevice {
+    fn from(device: core::PairedDeviceRecord) -> Self {
+        Self {
+            id: device.id,
+            name: device.name,
+            created_at: device.created_at,
+            last_seen: device.last_seen,
         }
     }
 }
@@ -222,6 +223,7 @@ pub struct NativeVaultScanResult {
     pub port: u32,
     /// Stable for one server run; dedupe scan results with it.
     pub instance_id: String,
+    /// Whether the server's vault is password protected.
     pub auth_required: bool,
     /// Advertised computer name, e.g. `Ramas-MacBook`.
     pub computer_name: String,
@@ -242,105 +244,4 @@ impl From<core::discovery::DiscoveredVault> for NativeVaultScanResult {
             protocol_version: u32::from(core::PROTOCOL_VERSION),
         }
     }
-}
-
-#[napi(object)]
-pub struct NativeFullImage {
-    pub image_id: String,
-    pub mime_type: String,
-    pub data: Buffer,
-}
-
-// Page payloads never carry the parent image id; clients pair caption rows
-// with the id of the page item that contains them.
-pub(crate) fn page_caption(caption: core::CaptionRecord) -> NativeCaption {
-    NativeCaption {
-        id: caption.id,
-        image_id: String::new(),
-        text: caption.text,
-        caption_type: caption.caption_type,
-    }
-}
-
-pub(crate) fn native_category(category: core::CategoryRecord) -> NativeCategory {
-    NativeCategory {
-        id: category.id,
-        title: category.title,
-        image_count: category.image_count,
-    }
-}
-
-pub(crate) fn native_thumbnail_page(page: core::ThumbnailPage) -> NativeThumbnailPage {
-    NativeThumbnailPage {
-        items: page
-            .items
-            .into_iter()
-            .map(|item| NativeThumbnail {
-                id: item.id,
-                thumbnail: Buffer::from(item.thumbnail),
-                created_at: item.created_at,
-                captions: item.captions.into_iter().map(page_caption).collect(),
-                categories: item.categories.into_iter().map(native_category).collect(),
-            })
-            .collect(),
-        total: page.total as u32,
-        next_offset: page.next_offset.map(|value| value as u32),
-    }
-}
-
-pub(crate) fn native_thumbnail_summary_page(
-    page: core::ThumbnailSummaryPage,
-) -> NativeThumbnailSummaryPage {
-    NativeThumbnailSummaryPage {
-        items: page
-            .items
-            .into_iter()
-            .map(|item| NativeThumbnailSummary {
-                id: item.id,
-                created_at: item.created_at,
-                primary_caption: item.primary_caption,
-                search_text: item.search_text,
-                categories: item.categories.into_iter().map(native_category).collect(),
-            })
-            .collect(),
-        total: page.total as u32,
-        next_offset: page.next_offset.map(|value| value as u32),
-    }
-}
-
-pub(crate) fn parse_thumbnail_filter(
-    filter: NativeThumbnailFilter,
-) -> Result<core::ThumbnailSummaryFilter> {
-    let sort = match filter.sort.as_deref().unwrap_or("newest") {
-        "newest" => core::ThumbnailSummarySort::Newest,
-        "oldest" => core::ThumbnailSummarySort::Oldest,
-        _ => {
-            return Err(code_error(
-                "invalid_vault",
-                "native filtered summary supports only newest or oldest sort",
-            ));
-        }
-    };
-    let category_mode = match filter.category_mode.as_deref().unwrap_or("any") {
-        "any" => core::ThumbnailSummaryCategoryMode::Any,
-        "categorized" => core::ThumbnailSummaryCategoryMode::Categorized,
-        "uncategorized" => core::ThumbnailSummaryCategoryMode::Uncategorized,
-        "selected_any" => core::ThumbnailSummaryCategoryMode::SelectedAny,
-        "selected_all" => core::ThumbnailSummaryCategoryMode::SelectedAll,
-        _ => return Err(code_error("invalid_vault", "unknown category filter mode")),
-    };
-    if filter.caption_type.is_some() != filter.caption_text.is_some() {
-        return Err(code_error(
-            "invalid_vault",
-            "caption type and text must be provided together",
-        ));
-    }
-    Ok(core::ThumbnailSummaryFilter {
-        min_created_at: filter.min_created_at,
-        sort,
-        category_mode,
-        category_ids: filter.category_ids.unwrap_or_default(),
-        caption_type: filter.caption_type,
-        caption_text: filter.caption_text.map(|text| text.trim().to_lowercase()),
-    })
 }

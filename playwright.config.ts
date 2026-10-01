@@ -5,6 +5,8 @@ import { defineConfig } from '@playwright/test'
 export default defineConfig({
   testDir: '.',
   testMatch: 'tests/e2e/**/*.spec.ts',
+  // Agent worktrees under .claude/ hold their own copies of the specs.
+  testIgnore: '.claude/**',
   timeout: 60_000,
   expect: {
     timeout: 10_000

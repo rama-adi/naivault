@@ -11,7 +11,12 @@ import { createNaiVaultError } from '../../../shared/errors'
 import type { NovelAiConfigStore } from './config-store'
 import { NovelAiDownloadManager } from './download-manager'
 import { NovelAiGuestBridge, type GuestFile, type NovelAiGuestPort } from './guest-bridge'
-import { createVaultImporter, type NovelAiVaultPort } from './vault-importer'
+import {
+  activeImportTarget,
+  createVaultImporter,
+  type NovelAiImporter,
+  type NovelAiVaultPort
+} from './vault-importer'
 
 /** What the IPC layer needs from the NovelAI integration. */
 export interface NovelAiHost {
@@ -56,7 +61,9 @@ export interface NovelAiControllerOptions {
 
 /**
  * Owns the capture pipeline. The vault is bound after the session service exists, since
- * the service is created by IPC registration while downloads need it to import.
+ * the service is created by IPC registration while downloads need it to import. The
+ * pipeline and its guests live for the whole app run; switching or closing vaults only
+ * changes where the next download lands.
  */
 export class NovelAiController implements NovelAiHost {
   readonly downloads: NovelAiDownloadManager
@@ -64,14 +71,15 @@ export class NovelAiController implements NovelAiHost {
   private vault: NovelAiVaultPort | null = null
 
   constructor(private readonly options: NovelAiControllerOptions) {
-    const importer = (filePath: string): ReturnType<ReturnType<typeof createVaultImporter>> => {
+    const importer: NovelAiImporter = (filePath, target) => {
       if (!this.vault) throw createNaiVaultError('closed_session', 'No vault is open.')
-      return createVaultImporter(this.vault, (session) => this.getConfig(session))(filePath)
+      return createVaultImporter(this.vault, (session) => this.getConfig(session))(filePath, target)
     }
     this.downloads = new NovelAiDownloadManager({
       tempRoot: options.tempRoot,
       emit: options.emit,
-      importer
+      importer,
+      resolveTarget: () => (this.vault ? activeImportTarget(this.vault) : null)
     })
     this.guests = new NovelAiGuestBridge({
       emitFileChooser: options.emitFileChooser,

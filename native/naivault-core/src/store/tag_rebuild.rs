@@ -93,8 +93,8 @@ impl VaultStore {
     fn start_tag_rebuild(&self) -> Result<(), StoreError> {
         let schema_version = self.schema_version()?;
         let targets = RebuildTargets {
-            v1: schema_version < CURRENT_SCHEMA_VERSION || self.backcompat_target()? == Some(1),
-            v2: schema_version >= CURRENT_SCHEMA_VERSION,
+            v1: schema_version < V2_SCHEMA_VERSION || self.backcompat_target()? == Some(1),
+            v2: schema_version >= V2_SCHEMA_VERSION,
         };
         let total = self.count_images()?.max(0) as u32;
 
@@ -158,6 +158,7 @@ impl VaultStore {
     }
 
     fn finalize_tag_rebuild(&self, targets: RebuildTargets) -> Result<(), StoreError> {
+        self.invalidate_link_index();
         let tx = self.conn.unchecked_transaction()?;
         if targets.v1 {
             self.replace_tag_tables("captions", "image_captions", V1_CAPTIONS, V1_LINKS)?;

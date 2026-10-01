@@ -92,17 +92,20 @@ export class FaultEngine {
   /**
    * Runs one intercepted call. `proceed` performs the real call; it is invoked
    * synchronously when no rule applies so wrapped RPCs keep their ordering.
+   * `crash` overrides which worker a crash rule kills (the worker making the
+   * call); without it the engine-wide hook decides.
    */
   async run<T>(
     target: string,
     subject: FaultCallSubject | undefined,
     proceed: () => Promise<T>,
-    makeError: FaultErrorFactory
+    makeError: FaultErrorFactory,
+    crash?: () => void
   ): Promise<T> {
     const rule = this.take(target, subject)
     const record = this.record(target, rule)
     try {
-      const value = await this.apply(rule, proceed, makeError)
+      const value = await this.apply(rule, proceed, makeError, crash ?? this.hooks.crashWorker)
       record.outcome = 'ok'
       return value
     } catch (error) {
@@ -117,7 +120,8 @@ export class FaultEngine {
   private async apply<T>(
     rule: ActiveRule | null,
     proceed: () => Promise<T>,
-    makeError: FaultErrorFactory
+    makeError: FaultErrorFactory,
+    crash: () => void
   ): Promise<T> {
     if (!rule) return proceed()
     switch (rule.action) {
@@ -130,7 +134,7 @@ export class FaultEngine {
         await new Promise<void>((resume) => this.parked.push({ ruleId: rule.id, resume }))
         return proceed()
       case 'crash':
-        this.hooks.crashWorker()
+        crash()
         return proceed()
     }
   }

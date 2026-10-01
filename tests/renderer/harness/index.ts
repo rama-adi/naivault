@@ -18,6 +18,7 @@ import * as React from 'react'
 import { afterEach, beforeEach } from 'vitest'
 import App from '../../../src/renderer/src/App'
 import { clearGalleryCache } from '../../../src/renderer/src/stores/gallery-cache'
+import { resetNetworkVaultsDialog } from '../../../src/renderer/src/stores/network-vaults-dialog'
 import { setPrivacyMode } from '../../../src/renderer/src/stores/privacy-mode'
 import { clearTagsCache } from '../../../src/renderer/src/stores/tags-cache'
 import { createFakeVault, type FakeVault, type FakeVaultSeed } from './fake-vault'
@@ -31,7 +32,9 @@ export {
   vaultError,
   type DummyFile,
   type DummyImage,
+  type FakeLanVault,
   type FakeNaiVaultApi,
+  type FakePairingSeed,
   type FakeVault,
   type FakeVaultSeed
 } from './fake-vault'
@@ -45,6 +48,7 @@ afterEach(() => {
   cleanup()
   clearGalleryCache()
   clearTagsCache()
+  resetNetworkVaultsDialog()
   setPrivacyMode(false)
   window.localStorage.clear()
   window.location.hash = ''

@@ -4,7 +4,6 @@ import {
   naivaultErrorMessages,
   type BulkIngestFolder,
   type BulkIngestScanRow,
-  type Caption,
   type Category,
   type CompressionProgressEvent,
   type ImportPreview,
@@ -15,6 +14,10 @@ import {
   type NovelAiConfig,
   type NovelAiDownload,
   type NovelAiFileChooser,
+  type OpenVaultsState,
+  type PairedDevice,
+  type PairingStatus,
+  type ServerAuthMode,
   type SessionLostEvent,
   type TagRebuildProgressEvent,
   type TagSummary,
@@ -61,8 +64,27 @@ export interface DummyFile {
   metadata: NovelAIMetadata | null
 }
 
+/** Another vault file the fake main process knows about, with its own contents. */
+export interface FakeVaultFile {
+  vaultPath: string
+  /** The session id main hands out when this vault opens. */
+  sessionId: string
+  displayName?: string
+  /** `remote` models a LAN server; `vaultPath` is then its endpoint. */
+  source?: 'local' | 'remote'
+  images?: DummyImage[]
+  categories?: Array<{ id: string; title: string }>
+  /** Already open, in the background, when the app starts. */
+  open?: boolean
+  /** Open but app-locked ("Lock this app"): listed, while data calls reject. */
+  locked?: boolean
+}
+
 export interface FakeVaultSeed {
-  /** `null` starts on the locked splash. Defaults to an unlocked local session. */
+  /**
+   * The primary vault's session. `null` starts on the locked splash (unless another vault in
+   * `vaults` is open). Defaults to an unlocked local session.
+   */
   session?: VaultSession | null
   images?: DummyImage[]
   categories?: Array<{ id: string; title: string }>
@@ -72,7 +94,42 @@ export interface FakeVaultSeed {
   files?: DummyFile[]
   /** When set, opening a vault requires this password. */
   vaultPassword?: string
+  /** The hosted vault's server; `authMode` defaults from `vaultPassword`. */
   server?: Partial<VaultServerInfo>
+  /** The hosted vault's "Require pairing code" switch, current code and paired devices. */
+  pairing?: FakePairingSeed
+  /** More vaults besides the primary one, for multi-vault tests. */
+  vaults?: FakeVaultFile[]
+  /** Vault servers the LAN scan finds (and verify/connect answer for). */
+  lan?: FakeLanVault[]
+}
+
+export interface FakePairingSeed {
+  required?: boolean
+  /** The code shown while pairing is on and the server runs. Defaults to `482915`. */
+  code?: string
+  /** Defaults to 60 s. */
+  expiresInMs?: number
+  devices?: PairedDevice[]
+}
+
+/** A vault server on the fake LAN. */
+export interface FakeLanVault {
+  instanceId: string
+  addresses: string[]
+  computerName: string
+  fileName?: string
+  /** When set, verify and connect require exactly this password. */
+  password?: string
+  /**
+   * An open vault with pairing on: until this device has paired, verify and connect answer
+   * `pairing_required`, and accept exactly this code once.
+   */
+  pairingCode?: string
+  /** This device already holds a device key for the vault (main remembers it). */
+  paired?: boolean
+  /** Addresses that never answer (`unreachable_host`), like a VPN or VM-bridge address. */
+  unreachable?: string[]
 }
 
 export const activeSession: VaultSession = {
@@ -110,27 +167,53 @@ export function dummyFile(
 
 /** Snapshot helpers the tests use to assert on the fake vault's durable state. */
 export interface FakeVaultInspector {
+  /** The primary vault's images (see {@link FakeVault.vaultState} for the others). */
   imageIds(): string[]
   image(imageId: string): DummyImage | undefined
   categoryIdsOf(imageId: string): string[]
   categories(): Category[]
   filePaths(): string[]
+  /** The active session, or null when no vault is active. */
   readonly session: VaultSession | null
+  /** Every open session, in the order they were opened. */
+  readonly openSessions: VaultSession[]
+  readonly activeSessionId: string | null
   readonly cleanedFolders: string[]
   readonly trashedPaths: string[]
+}
+
+/** The hosted vault's pairing state, as the host's native server would change it. */
+export interface FakePairingControls {
+  readonly required: boolean
+  /** The server rotated its code (a minute passed, a device paired, or too many wrong tries). */
+  setCode(code: string, expiresInMs?: number): void
+  /** The countdown moved on without a new code. */
+  setExpiresInMs(expiresInMs: number): void
+  /** A LAN device paired with the code. */
+  addDevice(device: PairedDevice): void
+  devices(): PairedDevice[]
+  /** LAN vaults this device has paired with, by instance id (device keys stay in main). */
+  readonly pairedLanVaults: string[]
+}
+
+export interface FakeExternalEdits {
+  addImage(image: DummyImage): void
+  deleteImage(imageId: string): void
+  assignCategory(imageId: string, categoryId: string): void
+  addFile(file: DummyFile): void
 }
 
 export interface FakeVault {
   api: FakeNaiVaultApi
   faults: Faults
   state: FakeVaultInspector
-  /** Direct vault edits, as another device (a LAN client) would make them. */
-  external: {
-    addImage(image: DummyImage): void
-    deleteImage(imageId: string): void
-    assignCategory(imageId: string, categoryId: string): void
-    addFile(file: DummyFile): void
-  }
+  /** Direct edits to the primary vault, as another device (a LAN client) would make them. */
+  external: FakeExternalEdits
+  /** The same edits applied to another vault, by its path or session id. */
+  externalFor(vault: string): FakeExternalEdits
+  /** Image ids of any vault by path or session id, newest first. */
+  vaultState(vault: string): { imageIds(): string[]; categories(): Category[] }
+  pairing: FakePairingControls
   /** Queue results for native dialogs; an empty queue means the user cancelled. */
   dialogs: {
     selectImportFiles: string[][]
@@ -143,8 +226,10 @@ export interface FakeVault {
     compressionProgress(event: CompressionProgressEvent): void
     migrationProgress(event: MigrationProgressEvent): void
     tagRebuildProgress(event: TagRebuildProgressEvent): void
-    /** The vault engine died under the renderer (not a user lock). */
-    sessionLost(reason?: string): void
+    /** A vault's engine died under the renderer (not a user lock); defaults to the active one. */
+    sessionLost(reason?: string, sessionId?: string): void
+    /** Re-broadcasts the open-vault list, as main does after any change. */
+    openVaultsChanged(): void
     /** Main pushed a NovelAI download update. */
     novelAiDownload(download: NovelAiDownload): void
     /** A NovelAI page opened a file chooser. */
@@ -152,27 +237,162 @@ export interface FakeVault {
   }
 }
 
+/** One vault file's contents plus the session template main uses when it opens. */
+interface VaultData {
+  template: VaultSession
+  images: Map<string, DummyImage>
+  categories: Category[]
+  tags?: TagSummary[]
+  novelAiConfig: NovelAiConfig
+  nextCategoryId: number
+  /** Only the primary vault honours `seed.vaultPassword`. */
+  primary: boolean
+}
+
+function vaultData(
+  template: VaultSession,
+  images: DummyImage[] = [],
+  categories: Array<{ id: string; title: string }> = [],
+  primary = false
+): VaultData {
+  const byId = new Map<string, DummyImage>()
+  for (const image of images) byId.set(image.imageId, cloneImage(image))
+  return {
+    template,
+    images: byId,
+    categories: categories.map((category) => ({ ...category })),
+    novelAiConfig: { autoCategoryIds: [] },
+    nextCategoryId: 1,
+    primary
+  }
+}
+
 export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
-  let session: VaultSession | null = seed.session === undefined ? activeSession : seed.session
-  const images = new Map<string, DummyImage>()
-  for (const image of seed.images ?? []) images.set(image.imageId, cloneImage(image))
-  let categories = (seed.categories ?? []).map((category) => ({ ...category }))
+  const primarySession = seed.session === undefined ? activeSession : seed.session
+  const primary = vaultData(primarySession ?? activeSession, seed.images, seed.categories, true)
+  primary.tags = seed.tags
+  const vaults: VaultData[] = [primary]
+  for (const file of seed.vaults ?? []) {
+    const template: VaultSession = {
+      id: file.sessionId,
+      vaultPath: file.vaultPath,
+      lockMode: 'open',
+      openedAt: '2026-05-15T10:00:00.000Z',
+      displayName: file.displayName
+    }
+    if (file.source === 'remote') {
+      template.source = 'remote'
+      template.remoteHost = file.vaultPath
+      template.remoteAccess = 'write'
+    }
+    vaults.push(vaultData(template, file.images, file.categories))
+  }
+  /** Open sessions in open order; `dataById` maps each to the vault it opened. */
+  let openSessions: VaultSession[] = []
+  const dataById = new Map<string, VaultData>()
+  let activeId: string | null = null
+  /** Most recently active last; main re-activates from the end when the active one closes. */
+  let activationOrder: string[] = []
+  let nextFreshVault = 2
+  const openVaultsListeners = new Set<(event: OpenVaultsState) => void>()
+
+  const listState = (): OpenVaultsState => ({
+    sessions: openSessions.map((session) => ({ ...session })),
+    activeSessionId: activeId
+  })
+  const broadcast = (): void => {
+    const state = listState()
+    // IPC events arrive asynchronously, like main's `webContents.send`.
+    queueMicrotask(() => notify(openVaultsListeners, state))
+  }
+  const activate = (sessionId: string): void => {
+    activeId = sessionId
+    activationOrder = [...activationOrder.filter((id) => id !== sessionId), sessionId]
+  }
+  /** The most recently active unlocked vault, else the newest unlocked one never activated. */
+  const activateMostRecent = (): void => {
+    const usable = (id: string): boolean =>
+      openSessions.some((session) => session.id === id && !session.locked)
+    const next =
+      activationOrder.findLast(usable) ?? openSessions.findLast((session) => usable(session.id))?.id
+    if (next) activate(next)
+    else activeId = null
+  }
+  const addOpenSession = (data: VaultData, session: VaultSession, makeActive: boolean): void => {
+    openSessions = [...openSessions.filter((open) => open.id !== session.id), session]
+    dataById.set(session.id, data)
+    if (makeActive) activate(session.id)
+  }
+  const removeOpenSession = (sessionId: string): void => {
+    openSessions = openSessions.filter((session) => session.id !== sessionId)
+    dataById.delete(sessionId)
+    activationOrder = activationOrder.filter((id) => id !== sessionId)
+    if (activeId === sessionId) activateMostRecent()
+  }
+  const openSessionFor = (data: VaultData): VaultSession | undefined =>
+    openSessions.find((session) => dataById.get(session.id) === data)
+  /** The vault a path opens: a known file, else the primary one (fresh if it is open elsewhere). */
+  const vaultForPath = (vaultPath: string, remote = false): VaultData => {
+    const known = vaults.find((data) => data.template.vaultPath === vaultPath)
+    if (known) return known
+    const primaryOpen = openSessionFor(primary)
+    if (!primaryOpen || primaryOpen.vaultPath === vaultPath) return primary
+    const fresh = vaultData({
+      id: `session-${nextFreshVault++}`,
+      vaultPath,
+      lockMode: 'open',
+      openedAt: '2026-05-15T10:00:00.000Z'
+    })
+    if (remote) fresh.template.source = 'remote'
+    vaults.push(fresh)
+    return fresh
+  }
+
+  if (primarySession) addOpenSession(primary, { ...primarySession }, true)
+  for (const [index, file] of (seed.vaults ?? []).entries()) {
+    if (!file.open && !file.locked) continue
+    const data = vaults[index + 1]
+    const session: VaultSession = { ...data.template }
+    if (file.locked) session.locked = true
+    addOpenSession(data, session, activeId === null && !file.locked)
+  }
+
   const files = new Map<string, DummyFile>()
   for (const file of seed.files ?? []) files.set(file.path, file)
   const folders = new Map<string, BulkIngestFolder>()
   const cleanedFolders: string[] = []
   const trashedPaths: string[] = []
+  const passwordMode = seed.vaultPassword !== undefined
   let server: VaultServerInfo = {
     state: 'stopped',
     networkAddresses: [],
     lanEnabled: false,
-    requiresPassword: false,
+    requiresPassword: passwordMode,
+    authMode: passwordMode ? 'password' : seed.pairing?.required ? 'pairing' : 'open',
     defaultAccess: 'read',
     itemRules: [],
-    protocolVersion: 1,
+    protocolVersion: 3,
     ...seed.server
   }
-  let nextCategoryId = 1
+  const pairing = {
+    required: seed.pairing?.required ?? false,
+    code: seed.pairing?.code ?? '482915',
+    expiresInMs: seed.pairing?.expiresInMs ?? 60_000,
+    devices: [...(seed.pairing?.devices ?? [])]
+  }
+  const pairingStatus = (): PairingStatus => {
+    const available = server.authMode !== 'password'
+    const status: PairingStatus = { required: available && pairing.required, available }
+    if (status.required && server.state === 'running') {
+      status.code = pairing.code
+      status.expiresInMs = pairing.expiresInMs
+    }
+    return status
+  }
+  /** LAN vaults this device holds a device key for, by instance id. */
+  const pairedLanVaults = new Set(
+    (seed.lan ?? []).filter((lanVault) => lanVault.paired).map((lanVault) => lanVault.instanceId)
+  )
   let nextImportId = 1
   let nextFolderId = 1
   const faults = new Faults()
@@ -181,7 +401,6 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
   const tagRebuildListeners = new Set<(event: TagRebuildProgressEvent) => void>()
   const sessionLostListeners = new Set<(event: SessionLostEvent) => void>()
   const novelAiDownloads = new Map<string, NovelAiDownload>()
-  let novelAiConfig: NovelAiConfig = { autoCategoryIds: [] }
   const dialogs: FakeVault['dialogs'] = {
     selectImportFiles: [],
     selectBulkIngestFolder: [],
@@ -189,75 +408,107 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     selectCreateVaultPath: []
   }
 
-  const categoryTitle = (id: string): string =>
-    categories.find((category) => category.id === id)?.title ?? id
+  const categoryTitle = (data: VaultData, id: string): string =>
+    data.categories.find((category) => category.id === id)?.title ?? id
 
-  const toThumbnail = (image: DummyImage): Thumbnail => ({
-    id: `thumb-${image.imageId}`,
-    imageId: image.imageId,
-    mimeType: 'image/png',
-    width: image.width ?? 256,
-    height: image.height ?? 256,
-    thumbnail: new Uint8Array([137, 80, 78, 71]),
-    createdAt: image.createdAt,
-    captions: toCaptions(image),
-    categories: image.categoryIds.map((id) => ({ id, title: categoryTitle(id) }))
-  })
+  /** A list row as the vault server builds it: captions only as a title and a search blob. */
+  const toThumbnail = (data: VaultData, image: DummyImage): Thumbnail => {
+    const categories = image.categoryIds.map((id) => ({ id, title: categoryTitle(data, id) }))
+    const primary =
+      image.captions.find((caption) => caption.type === 'generic') ?? image.captions[0]
+    return {
+      imageId: image.imageId,
+      createdAt: image.createdAt,
+      primaryCaption: primary?.text,
+      searchText: [
+        ...image.captions.map((caption) => caption.text.toLowerCase()),
+        ...categories.map((category) => category.title.toLowerCase())
+      ].join('\n'),
+      categories
+    }
+  }
 
-  const sortedImages = (): DummyImage[] =>
-    [...images.values()].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+  const sortedImages = (data: VaultData = primary): DummyImage[] =>
+    [...data.images.values()].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
 
   const thumbnailPage = (request: ThumbnailPageRequest): ThumbnailPage => {
-    requireSession(request.sessionId)
+    const data = requireSession(request.sessionId)
     const wanted = request.imageIds ? new Set(request.imageIds) : null
-    const matching = sortedImages().filter(
+    const matching = sortedImages(data).filter(
       (image) =>
         (!wanted || wanted.has(image.imageId)) &&
         (!request.categoryId || image.categoryIds.includes(request.categoryId))
     )
     const offset = request.offset ?? 0
     const limit = request.limit
-    const items = matching.slice(offset, offset + limit).map(toThumbnail)
+    const items = matching.slice(offset, offset + limit).map((image) => toThumbnail(data, image))
     const nextOffset = offset + limit < matching.length ? offset + limit : undefined
     return { items, limit, offset, total: matching.length, nextOffset }
   }
 
-  const tagSummaries = (): TagSummary[] => {
-    if (seed.tags) return seed.tags
+  const tagSummaries = (data: VaultData = primary): TagSummary[] => {
+    if (data.tags) return data.tags
     const byKey = new Map<string, TagSummary>()
-    for (const image of sortedImages()) {
+    for (const image of sortedImages(data)) {
       for (const caption of image.captions) {
         const normalizedText = caption.text.trim().toLowerCase()
         const key = `${caption.type}:${normalizedText}`
-        const summary = byKey.get(key) ?? {
-          type: caption.type,
-          text: caption.text,
-          normalizedText,
-          imageCount: 0,
-          imageIds: []
+        if (!byKey.has(key)) {
+          byKey.set(key, { type: caption.type, text: caption.text, normalizedText, imageCount: 0 })
         }
-        if (!summary.imageIds.includes(image.imageId)) {
-          summary.imageIds.push(image.imageId)
-          summary.imageCount += 1
-        }
-        byKey.set(key, summary)
       }
     }
-    return [...byKey.values()]
+    return [...byKey.values()].map((tag) => ({ ...tag, imageCount: tagImageIds(data, tag).length }))
   }
 
-  const categoryList = (): Category[] =>
-    categories.map((category) => ({
+  /** A tag's images, newest first: exact caption text and type, as the vault matches them. */
+  const tagImageIds = (data: VaultData, tag: Pick<TagSummary, 'type' | 'text'>): string[] =>
+    sortedImages(data)
+      .filter((image) =>
+        image.captions.some((caption) => caption.type === tag.type && caption.text === tag.text)
+      )
+      .map((image) => image.imageId)
+
+  const categoryList = (data: VaultData = primary): Category[] =>
+    data.categories.map((category) => ({
       ...category,
-      imageCount: [...images.values()].filter((image) => image.categoryIds.includes(category.id))
-        .length
+      imageCount: [...data.images.values()].filter((image) =>
+        image.categoryIds.includes(category.id)
+      ).length
     }))
 
-  const requireSession = (sessionId: string | undefined): void => {
-    if (!session || (sessionId !== undefined && session.id !== sessionId)) {
-      throw vaultError('closed_session')
-    }
+  /** The vault behind an open, unlocked session (the active one when no id is given). */
+  const requireSession = (sessionId: string | undefined): VaultData => {
+    const id = sessionId ?? activeId
+    const open = openSessions.find((session) => session.id === id)
+    const data = id ? dataById.get(id) : undefined
+    if (!open || open.locked || !data) throw vaultError('closed_session')
+    return data
   }
+  const vaultByRef = (ref: string): VaultData => {
+    const data =
+      dataById.get(ref) ??
+      vaults.find(
+        (candidate) => candidate.template.vaultPath === ref || candidate.template.id === ref
+      )
+    if (!data) throw new Error(`No fake vault ${ref}`)
+    return data
+  }
+  const externalEdits = (data: VaultData): FakeExternalEdits => ({
+    addImage(image) {
+      data.images.set(image.imageId, cloneImage(image))
+    },
+    deleteImage(imageId) {
+      data.images.delete(imageId)
+    },
+    assignCategory(imageId, categoryId) {
+      const image = data.images.get(imageId)
+      if (image && !image.categoryIds.includes(categoryId)) image.categoryIds.push(categoryId)
+    },
+    addFile(file) {
+      files.set(file.path, file)
+    }
+  })
 
   const previewFile = (filePath: string, relativeTo?: string): BulkIngestScanRow => {
     const file = files.get(filePath)
@@ -301,48 +552,160 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
       .map((path) => previewFile(path, root))
   }
 
-  const removeImage = (imageId: string): boolean => images.delete(imageId)
+  /** Opens (or returns the already open session of) a vault, like main's open handlers. */
+  const openData = (
+    data: VaultData,
+    session: VaultSession,
+    activateIt: boolean | undefined
+  ): VaultSession => {
+    const existing = openSessionFor(data)
+    if (existing && !existing.locked) {
+      if (activateIt !== false) activate(existing.id)
+      broadcast()
+      return { ...existing }
+    }
+    addOpenSession(data, session, activateIt !== false || activeId === null)
+    broadcast()
+    return { ...session }
+  }
+
+  /**
+   * The LAN vault at `host`, after checking it answers and accepts the login. A correct
+   * pairing code pairs this device, so later logins need no code.
+   */
+  const checkLanVault = (
+    host: string,
+    login: { password?: string; pairingCode?: string }
+  ): FakeLanVault | undefined => {
+    const { password, pairingCode } = login
+    const endpoint = fakeEndpoint(host)
+    const lanVault = (seed.lan ?? []).find((candidate) =>
+      candidate.addresses.some((address) => fakeEndpoint(address) === endpoint)
+    )
+    if (!lanVault) return undefined
+    if (lanVault.unreachable?.some((address) => fakeEndpoint(address) === endpoint)) {
+      throw vaultError('unreachable_host')
+    }
+    if (lanVault.password !== undefined && password !== lanVault.password) {
+      throw vaultError(password ? 'wrong_password' : 'missing_password')
+    }
+    if (lanVault.pairingCode !== undefined && !pairedLanVaults.has(lanVault.instanceId)) {
+      if (!pairingCode) throw vaultError('pairing_required')
+      if (pairingCode !== lanVault.pairingCode) throw vaultError('wrong_code')
+      pairedLanVaults.add(lanVault.instanceId)
+    }
+    return lanVault
+  }
 
   const impl: Pick<NaiVaultApi, AsyncApiMethod> = {
     async createVault(request) {
-      session = {
-        ...activeSession,
-        vaultPath: request.vaultPath,
-        lockMode: request.lockMode
-      }
-      return session
+      const data = vaultForPath(request.vaultPath)
+      return openData(
+        data,
+        {
+          ...(data.primary ? activeSession : data.template),
+          id: data.template.id,
+          vaultPath: request.vaultPath,
+          lockMode: request.lockMode
+        },
+        request.activate
+      )
     },
     async openVault(request) {
-      if (seed.vaultPassword !== undefined) {
+      const data = vaultForPath(request.vaultPath)
+      const passwordProtected = data.primary && seed.vaultPassword !== undefined
+      if (passwordProtected && !openSessionFor(data)) {
         if (!request.password) throw vaultError('missing_password')
         if (request.password !== seed.vaultPassword) throw vaultError('wrong_password')
       }
-      session = {
-        ...activeSession,
-        vaultPath: request.vaultPath,
-        lockMode: seed.vaultPassword !== undefined ? 'password' : 'open'
-      }
-      return session
+      return openData(
+        data,
+        {
+          ...(data.primary ? activeSession : data.template),
+          id: data.template.id,
+          vaultPath: request.vaultPath,
+          lockMode: passwordProtected ? 'password' : 'open'
+        },
+        request.activate
+      )
     },
-    async closeVault() {
-      session = null
+    async closeVault(request) {
+      const sessionId = request?.sessionId ?? activeId
+      if (sessionId) removeOpenSession(sessionId)
+      broadcast()
+      return { closed: true }
+    },
+    async closeAllVaults() {
+      openSessions = []
+      dataById.clear()
+      activationOrder = []
+      activeId = null
+      broadcast()
       return { closed: true }
     },
     async getSession() {
-      return session
+      const active = openSessions.find((session) => session.id === activeId)
+      return active ? { ...active } : null
+    },
+    async listOpenVaults() {
+      return listState()
+    },
+    async setActiveVault(request) {
+      const target = openSessions.find((session) => session.id === request.sessionId)
+      if (!target || target.locked) throw vaultError('closed_session')
+      activate(target.id)
+      broadcast()
+      return listState()
     },
     async connectRemoteVault(request) {
-      session = {
-        ...activeSession,
-        vaultPath: `remote://${request.host}`,
+      checkLanVault(request.host, request)
+      const vaultPath = `remote://${request.host}`
+      const data = vaultForPath(vaultPath, true)
+      const session: VaultSession = {
+        ...(data.primary ? activeSession : data.template),
+        id: data.template.id,
+        vaultPath,
         source: 'remote',
         remoteHost: request.host,
         remoteAccess: 'read'
       }
-      return session
+      if (request.displayName) session.displayName = request.displayName
+      if (request.computerName) session.remoteComputerName = request.computerName
+      return openData(data, session, request.activate)
+    },
+    async verifyRemoteVault(request) {
+      const endpoint = fakeEndpoint(request.host)
+      const lanVault = checkLanVault(request.host, request)
+      if (lanVault) {
+        return {
+          endpoint,
+          authRequired: lanVault.password !== undefined,
+          authMode: lanAuthMode(lanVault),
+          mode: 'read',
+          fileName: lanVault.fileName,
+          computerName: lanVault.computerName
+        }
+      }
+      if (seed.vaultPassword !== undefined && request.password !== seed.vaultPassword) {
+        throw vaultError(request.password ? 'wrong_password' : 'missing_password')
+      }
+      return {
+        endpoint,
+        authRequired: seed.vaultPassword !== undefined,
+        authMode: seed.vaultPassword !== undefined ? 'password' : 'open',
+        mode: 'read'
+      }
     },
     async scanRemoteVaults() {
-      return []
+      return (seed.lan ?? []).map((lanVault) => ({
+        addresses: [...lanVault.addresses],
+        port: 45823,
+        instanceId: lanVault.instanceId,
+        authRequired: lanVault.password !== undefined,
+        computerName: lanVault.computerName,
+        fileName: lanVault.fileName,
+        protocolVersion: 3
+      }))
     },
     async getVaultServer() {
       return server
@@ -367,16 +730,54 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
       server = { ...server, defaultAccess: request.defaultAccess, itemRules: request.itemRules }
       return server
     },
+    async getPairingStatus(request) {
+      requireSession(request?.sessionId)
+      return pairingStatus()
+    },
+    async setPairingRequired(request) {
+      requireSession(request.sessionId)
+      if (server.authMode === 'password') throw vaultError('not_implemented')
+      pairing.required = request.required
+      server = { ...server, authMode: request.required ? 'pairing' : 'open' }
+      return pairingStatus()
+    },
+    async listPairedDevices(request) {
+      requireSession(request?.sessionId)
+      return pairing.devices.map((device) => ({ ...device }))
+    },
+    async removePairedDevice(request) {
+      requireSession(request.sessionId)
+      const before = pairing.devices.length
+      pairing.devices = pairing.devices.filter((device) => device.id !== request.deviceId)
+      return { removed: pairing.devices.length < before }
+    },
     async lockVaultServer(request) {
       requireSession(request.sessionId)
-      session = null
+      openSessions = openSessions.map((session) =>
+        session.id === request.sessionId ? { ...session, locked: true } : session
+      )
+      if (activeId === request.sessionId) activateMostRecent()
+      broadcast()
     },
     async unlockVaultServer(request) {
       if (seed.vaultPassword !== undefined && request.password !== seed.vaultPassword) {
         throw vaultError(request.password ? 'wrong_password' : 'missing_password')
       }
-      session = { ...activeSession }
-      return session
+      const locked = openSessions.filter((session) => session.locked)
+      const target = request.sessionId
+        ? locked.find((session) => session.id === request.sessionId)
+        : locked.length === 1
+          ? locked[0]
+          : undefined
+      if (!target) {
+        // No locked session is listed: model the pre-multi-vault hosted unlock of the primary.
+        return openData(primary, { ...activeSession }, true)
+      }
+      const unlocked: VaultSession = { ...target, locked: false }
+      openSessions = openSessions.map((session) => (session.id === target.id ? unlocked : session))
+      activate(target.id)
+      broadcast()
+      return { ...unlocked }
     },
     async getVaultCompression() {
       return {
@@ -388,43 +789,43 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
       }
     },
     async compressVault(request) {
+      const data = requireSession(request.sessionId)
       return {
         algorithm: request.algorithm,
         originalVaultSize: 10 * 1024 * 1024,
         currentVaultSize: 6 * 1024 * 1024,
         originalPayloadBytes: 8 * 1024 * 1024,
         storedPayloadBytes: 4 * 1024 * 1024,
-        processed: images.size,
+        processed: data.images.size,
         remaining: 0,
-        total: images.size,
+        total: data.images.size,
         finalized: true
       }
     },
     async migrateVaultSchema(request) {
-      return { schemaVersion: 2, backcompatTarget: request.backcompatTarget, migrated: true }
+      return { schemaVersion: 3, backcompatTarget: request.backcompatTarget, migrated: true }
     },
     async rebuildTags(request) {
-      requireSession(request.sessionId)
-      return { rebuiltCount: tagSummaries().length }
+      return { rebuiltCount: tagSummaries(requireSession(request.sessionId)).length }
     },
     async loadThumbnailPage(request) {
       return thumbnailPage(request)
     },
-    async loadCaptions(sessionId) {
-      requireSession(sessionId)
-      return sortedImages().flatMap(toCaptions)
+    async loadImageCaptions(request) {
+      const image = requireSession(request.sessionId).images.get(request.imageId)
+      return image ? image.captions.map(({ type, text }) => ({ type, text })) : []
     },
     async loadTagSummaries(sessionId) {
-      requireSession(sessionId)
-      return tagSummaries().map((tag) => ({ ...tag, imageIds: [...tag.imageIds] }))
+      return tagSummaries(requireSession(sessionId)).map((tag) => ({ ...tag }))
+    },
+    async loadTagImageIds(request) {
+      return tagImageIds(requireSession(request.sessionId), request)
     },
     async loadCategories(sessionId) {
-      requireSession(sessionId)
-      return categoryList()
+      return categoryList(requireSession(sessionId))
     },
     async loadFullImage(request) {
-      requireSession(request.sessionId)
-      const image = images.get(request.imageId)
+      const image = requireSession(request.sessionId).images.get(request.imageId)
       if (!image) throw vaultError('missing_file')
       return {
         imageId: image.imageId,
@@ -435,18 +836,18 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
       }
     },
     async loadImageMetadata(request) {
-      requireSession(request.sessionId)
-      return images.get(request.imageId)?.metadata ?? null
+      return requireSession(request.sessionId).images.get(request.imageId)?.metadata ?? null
     },
     async copyFullImage(request) {
-      requireSession(request.sessionId)
-      if (!images.has(request.imageId)) throw vaultError('missing_file')
+      if (!requireSession(request.sessionId).images.has(request.imageId)) {
+        throw vaultError('missing_file')
+      }
       return { copied: true }
     },
     async insertImage(request) {
-      requireSession(request.sessionId)
+      const data = requireSession(request.sessionId)
       const imageId = request.imageId ?? `inserted-${nextImportId++}`
-      images.set(imageId, {
+      data.images.set(imageId, {
         imageId,
         createdAt: new Date(request.createdAt ?? Date.now()).toISOString(),
         captions: [],
@@ -455,29 +856,28 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
       return { imageId }
     },
     async deleteImage(request) {
-      requireSession(request.sessionId)
-      return { deleted: removeImage(request.imageId) }
+      return { deleted: requireSession(request.sessionId).images.delete(request.imageId) }
     },
     async addCategory(request) {
-      requireSession(request.sessionId)
-      const categoryId = `category-${nextCategoryId++}`
-      categories.push({ id: categoryId, title: request.title })
+      const data = requireSession(request.sessionId)
+      const categoryId = `category-${data.nextCategoryId++}`
+      data.categories.push({ id: categoryId, title: request.title })
       return { categoryId }
     },
     async deleteCategory(request) {
-      requireSession(request.sessionId)
-      const before = categories.length
-      categories = categories.filter((category) => category.id !== request.categoryId)
-      for (const image of images.values()) {
+      const data = requireSession(request.sessionId)
+      const before = data.categories.length
+      data.categories = data.categories.filter((category) => category.id !== request.categoryId)
+      for (const image of data.images.values()) {
         image.categoryIds = image.categoryIds.filter((id) => id !== request.categoryId)
       }
-      return { deleted: categories.length < before }
+      return { deleted: data.categories.length < before }
     },
     async assignCategory(request) {
-      requireSession(request.sessionId)
-      const image = images.get(request.imageId)
+      const data = requireSession(request.sessionId)
+      const image = data.images.get(request.imageId)
       if (!image) throw vaultError('missing_file')
-      if (!categories.some((category) => category.id === request.categoryId)) {
+      if (!data.categories.some((category) => category.id === request.categoryId)) {
         throw new Error(`Unknown category ${request.categoryId}`)
       }
       if (!image.categoryIds.includes(request.categoryId))
@@ -500,12 +900,12 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
       return previewFile(request.filePath)
     },
     async importImageFile(request) {
-      requireSession(request.sessionId)
+      const data = requireSession(request.sessionId)
       const file = files.get(request.filePath)
       if (!file) throw vaultError('missing_file')
       if (!file.metadata) throw vaultError('missing_metadata')
       const imageId = `imported-${nextImportId++}`
-      images.set(imageId, {
+      data.images.set(imageId, {
         imageId,
         createdAt: new Date(BASE_TIME + nextImportId * 60_000).toISOString(),
         captions: splitPrompt(file.metadata.prompt ?? '').map((text) => ({
@@ -541,13 +941,12 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
       return [...novelAiDownloads.values()]
     },
     async getNovelAiConfig(sessionId) {
-      requireSession(sessionId)
-      return { autoCategoryIds: [...novelAiConfig.autoCategoryIds] }
+      return { autoCategoryIds: [...requireSession(sessionId).novelAiConfig.autoCategoryIds] }
     },
     async setNovelAiConfig(request) {
-      requireSession(request.sessionId)
-      novelAiConfig = { autoCategoryIds: [...request.config.autoCategoryIds] }
-      return { autoCategoryIds: [...novelAiConfig.autoCategoryIds] }
+      const data = requireSession(request.sessionId)
+      data.novelAiConfig = { autoCategoryIds: [...request.config.autoCategoryIds] }
+      return { autoCategoryIds: [...data.novelAiConfig.autoCategoryIds] }
     },
     async insertNovelAiImages(request) {
       requireSession(request.sessionId)
@@ -614,8 +1013,15 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     createVault: wrap('createVault'),
     openVault: wrap('openVault'),
     closeVault: wrap('closeVault'),
+    closeAllVaults: wrap('closeAllVaults'),
     getSession: wrap('getSession'),
+    listOpenVaults: wrap('listOpenVaults'),
+    setActiveVault: wrap('setActiveVault'),
+    onOpenVaultsChanged: vi.fn<NaiVaultApi['onOpenVaultsChanged']>((listener) =>
+      subscribe(openVaultsListeners, listener)
+    ),
     connectRemoteVault: wrap('connectRemoteVault'),
+    verifyRemoteVault: wrap('verifyRemoteVault'),
     scanRemoteVaults: wrap('scanRemoteVaults'),
     getVaultServer: wrap('getVaultServer'),
     startVaultServer: wrap('startVaultServer'),
@@ -623,13 +1029,18 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     updateVaultServerAccess: wrap('updateVaultServerAccess'),
     lockVaultServer: wrap('lockVaultServer'),
     unlockVaultServer: wrap('unlockVaultServer'),
+    getPairingStatus: wrap('getPairingStatus'),
+    setPairingRequired: wrap('setPairingRequired'),
+    listPairedDevices: wrap('listPairedDevices'),
+    removePairedDevice: wrap('removePairedDevice'),
     getVaultCompression: wrap('getVaultCompression'),
     compressVault: wrap('compressVault'),
     migrateVaultSchema: wrap('migrateVaultSchema'),
     rebuildTags: wrap('rebuildTags'),
     loadThumbnailPage: wrap('loadThumbnailPage'),
-    loadCaptions: wrap('loadCaptions'),
+    loadImageCaptions: wrap('loadImageCaptions'),
     loadTagSummaries: wrap('loadTagSummaries'),
+    loadTagImageIds: wrap('loadTagImageIds'),
     loadCategories: wrap('loadCategories'),
     loadFullImage: wrap('loadFullImage'),
     loadImageMetadata: wrap('loadImageMetadata'),
@@ -681,38 +1092,55 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     api,
     faults,
     dialogs,
+    pairing: {
+      get required() {
+        return pairing.required
+      },
+      setCode(code, expiresInMs = 60_000) {
+        pairing.code = code
+        pairing.expiresInMs = expiresInMs
+      },
+      setExpiresInMs(expiresInMs) {
+        pairing.expiresInMs = expiresInMs
+      },
+      addDevice(device) {
+        pairing.devices.push({ ...device })
+      },
+      devices: () => pairing.devices.map((device) => ({ ...device })),
+      get pairedLanVaults() {
+        return [...pairedLanVaults]
+      }
+    },
     state: {
       imageIds: () => sortedImages().map((image) => image.imageId),
       image: (imageId) => {
-        const image = images.get(imageId)
+        const image = primary.images.get(imageId)
         return image ? cloneImage(image) : undefined
       },
-      categoryIdsOf: (imageId) => [...(images.get(imageId)?.categoryIds ?? [])],
-      categories: categoryList,
+      categoryIdsOf: (imageId) => [...(primary.images.get(imageId)?.categoryIds ?? [])],
+      categories: () => categoryList(),
       filePaths: () => [...files.keys()].sort(),
       get session() {
-        return session
+        const active = openSessions.find((session) => session.id === activeId)
+        return active ? { ...active } : null
+      },
+      get openSessions() {
+        return openSessions.map((session) => ({ ...session }))
+      },
+      get activeSessionId() {
+        return activeId
       },
       cleanedFolders,
       trashedPaths
     },
-    external: {
-      addImage(image) {
-        images.set(image.imageId, cloneImage(image))
-      },
-      deleteImage(imageId) {
-        removeImage(imageId)
-      },
-      assignCategory(imageId, categoryId) {
-        const image = images.get(imageId)
-        if (image && !image.categoryIds.includes(categoryId)) image.categoryIds.push(categoryId)
-      },
-      addFile(file) {
-        files.set(file.path, file)
-      }
-    },
+    external: externalEdits(primary),
+    externalFor: (ref) => externalEdits(vaultByRef(ref)),
+    vaultState: (ref) => ({
+      imageIds: () => sortedImages(vaultByRef(ref)).map((image) => image.imageId),
+      categories: () => categoryList(vaultByRef(ref))
+    }),
     emit: {
-      vaultChanged(sessionId = session?.id ?? activeSession.id) {
+      vaultChanged(sessionId = activeId ?? activeSession.id) {
         emitVaultChangedToHub({ sessionId })
       },
       compressionProgress: (event) => notify(compressionListeners, event),
@@ -723,14 +1151,26 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
         emitNovelAiDownloadToHub(download)
       },
       novelAiFileChooser: emitNovelAiFileChooserToHub,
-      sessionLost(reason = 'native worker exited') {
-        const lost = session
-        if (!lost) return
-        session = null
-        notify(sessionLostListeners, { sessionId: lost.id, reason })
-      }
+      sessionLost(reason = 'native worker exited', sessionId = activeId ?? undefined) {
+        if (!sessionId || !openSessions.some((session) => session.id === sessionId)) return
+        removeOpenSession(sessionId)
+        notify(sessionLostListeners, { sessionId, reason })
+        broadcast()
+      },
+      openVaultsChanged: broadcast
     }
   }
+}
+
+function lanAuthMode(lanVault: FakeLanVault): ServerAuthMode {
+  if (lanVault.password !== undefined) return 'password'
+  return lanVault.pairingCode !== undefined ? 'pairing' : 'open'
+}
+
+/** `http://host:port` for a typed or announced address, the way main normalizes endpoints. */
+function fakeEndpoint(host: string): string {
+  const trimmed = host.trim().replace(/\/+$/, '')
+  return /^[a-z][a-z\d+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`
 }
 
 export function vaultError(code: NaiVaultErrorCode): NaiVaultApiError {
@@ -746,16 +1186,6 @@ function subscribe<T>(listeners: Set<T>, listener: T): () => void {
   return () => {
     listeners.delete(listener)
   }
-}
-
-function toCaptions(image: DummyImage): Caption[] {
-  return image.captions.map((caption, index) => ({
-    id: `caption-${image.imageId}-${index}`,
-    imageId: image.imageId,
-    type: caption.type,
-    text: caption.text,
-    normalizedText: caption.text.trim().toLowerCase()
-  }))
 }
 
 function cloneImage(image: DummyImage): DummyImage {

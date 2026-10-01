@@ -4,7 +4,6 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use napi::bindgen_prelude::Buffer;
 use napi::Result;
 use napi_derive::napi;
 use rusqlite::Connection;
@@ -12,12 +11,10 @@ use rusqlite::Connection;
 use naivault_core as core;
 
 use super::{
-    NativeCaption, NativeCategory, NativeCompressionBatch, NativeCompressionConfig,
-    NativeFullImage, NativeMigrationBatch, NativeServerAccessRule, NativeServerConfig,
-    NativeServerInfo, NativeTagRebuildBatch, NativeTagSummary, NativeThumbnailFilter,
-    NativeThumbnailPage, NativeThumbnailSummaryPage, code_error, js_server_config,
-    map_db_open_error, map_store_error, native_category, native_thumbnail_page,
-    native_thumbnail_summary_page, page_caption, parse_lock_mode, parse_thumbnail_filter,
+    NativeCompressionBatch, NativeCompressionConfig, NativeMigrationBatch, NativePairedDevice,
+    NativePairingStatus, NativeServerAccessRule, NativeServerConfig, NativeServerInfo,
+    NativeTagRebuildBatch, NativeTagSummary, code_error, js_server_config, map_db_create_error,
+    map_db_open_error, map_replace_error, map_store_error, parse_lock_mode,
 };
 
 #[napi]
@@ -28,6 +25,10 @@ pub struct NativeVaultStore {
 
 #[napi]
 impl NativeVaultStore {
+    /// Creates a new, empty vault at `vault_path`. A vault already there is
+    /// replaced, sidecars included (the save dialog asked the user to
+    /// confirm); a file that is not a vault is refused. The caller ensures no
+    /// open session uses that path.
     #[napi(factory)]
     pub fn create_vault(
         vault_path: String,
@@ -35,8 +36,9 @@ impl NativeVaultStore {
         password: Option<String>,
     ) -> Result<Self> {
         let mode = parse_lock_mode(&lock_mode)?;
-        let conn = Connection::open(vault_path).map_err(map_db_open_error)?;
-        core::configure_connection(&conn).map_err(map_db_open_error)?;
+        core::remove_vault_files(Path::new(&vault_path)).map_err(map_replace_error)?;
+        let conn = Connection::open(vault_path).map_err(map_db_create_error)?;
+        core::configure_connection(&conn).map_err(map_db_create_error)?;
         let store =
             core::VaultStore::create(conn, mode, password.as_deref()).map_err(map_store_error)?;
         Ok(Self::new(store))
@@ -71,7 +73,7 @@ impl NativeVaultStore {
             .lock()
             .map_err(|_| code_error("native_failure", "server mutex poisoned"))?;
         if let Some(existing) = server.as_ref() {
-            return Ok(core::server::ServerInfo::from(existing).into());
+            return Ok(existing.into());
         }
         // Fail before binding if this N-API object was already closed.
         if self
@@ -84,9 +86,64 @@ impl NativeVaultStore {
         }
         let handle = core::server::start(self.inner.clone(), js_server_config(config)?)
             .map_err(map_store_error)?;
-        let info = core::server::ServerInfo::from(&handle);
+        let mut info = NativeServerInfo::from(&handle);
+        if let Some((session_id, key)) = handle.take_owner_credentials() {
+            info.owner_session_id = Some(session_id);
+            info.owner_key = Some(key.to_vec().into());
+        }
         *server = Some(handle);
-        Ok(info.into())
+        Ok(info)
+    }
+
+    /// The pairing switch, and the current code while the server runs with
+    /// pairing on. Reading it may rotate an expired code.
+    #[napi(js_name = "pairingStatus")]
+    pub fn pairing_status(&self) -> Result<NativePairingStatus> {
+        if let Some(handle) = self.server()?.as_ref() {
+            return Ok(handle.pairing_status().into());
+        }
+        self.with_store(|store| {
+            Ok(NativePairingStatus {
+                required: store.pairing_required()?,
+                available: store.lock_mode()? == core::LockMode::Open,
+                code: None,
+                expires_in_ms: None,
+            })
+        })
+    }
+
+    /// Turns "require pairing code" on or off; stored in the vault. Turning
+    /// it on ends every client session of the running server.
+    #[napi(js_name = "setPairingRequired")]
+    pub fn set_pairing_required(&self, required: bool) -> Result<NativePairingStatus> {
+        {
+            let server = self.server()?;
+            match server.as_ref() {
+                Some(handle) => handle
+                    .set_pairing_required(required)
+                    .map_err(map_store_error)?,
+                None => self.with_store(|store| store.set_pairing_required(required))?,
+            }
+        }
+        self.pairing_status()
+    }
+
+    #[napi(js_name = "listPairedDevices")]
+    pub fn list_paired_devices(&self) -> Result<Vec<NativePairedDevice>> {
+        let devices = self.with_store(|store| store.list_paired_devices())?;
+        Ok(devices.into_iter().map(Into::into).collect())
+    }
+
+    /// Forgets a paired device; its sessions on the running server end at once.
+    #[napi(js_name = "removePairedDevice")]
+    pub fn remove_paired_device(&self, device_id: String) -> Result<bool> {
+        let server = self.server()?;
+        match server.as_ref() {
+            Some(handle) => handle
+                .remove_paired_device(&device_id)
+                .map_err(map_store_error),
+            None => self.with_store(|store| store.remove_paired_device(&device_id)),
+        }
     }
 
     #[napi(js_name = "stopServer")]
@@ -104,7 +161,7 @@ impl NativeVaultStore {
     }
 
     /// Applies a new access policy to the running server in place: same port,
-    /// same discovery announcement, same bearer token — no restart.
+    /// same discovery announcement, same sessions — no restart.
     #[napi(js_name = "updateServerAccess")]
     pub fn update_server_access(
         &self,
@@ -129,7 +186,7 @@ impl NativeVaultStore {
         handle
             .update_access(&default_access, &rules)
             .map_err(map_store_error)?;
-        Ok(core::server::ServerInfo::from(handle).into())
+        Ok(handle.into())
     }
 
     #[napi(js_name = "serverStatus")]
@@ -139,7 +196,7 @@ impl NativeVaultStore {
             .lock()
             .map_err(|_| code_error("native_failure", "server mutex poisoned"))?;
         Ok(match server.as_ref() {
-            Some(handle) => core::server::ServerInfo::from(handle),
+            Some(handle) => handle.into(),
             None => core::server::ServerInfo {
                 running: false,
                 port: None,
@@ -147,10 +204,11 @@ impl NativeVaultStore {
                 network_addresses: Vec::new(),
                 lan_enabled: false,
                 auth_required: false,
+                auth_mode: core::server::AuthMode::Open,
                 discoverable_as: None,
-            },
-        }
-        .into())
+            }
+            .into(),
+        })
     }
 
     #[napi]
@@ -221,89 +279,6 @@ impl NativeVaultStore {
     }
 
     #[napi]
-    pub fn load_thumbnail_page(
-        &self,
-        limit: u32,
-        offset: u32,
-        category_id: Option<String>,
-    ) -> Result<NativeThumbnailPage> {
-        let page = self.with_store(|store| match category_id {
-            Some(category_id) => {
-                store.load_thumbnails_by_category_id(&category_id, limit as usize, offset as usize)
-            }
-            None => store.load_thumbnails(limit as usize, offset as usize),
-        })?;
-        Ok(native_thumbnail_page(page))
-    }
-
-    #[napi]
-    pub fn load_thumbnail_summary_page(
-        &self,
-        limit: u32,
-        offset: u32,
-        category_id: Option<String>,
-    ) -> Result<NativeThumbnailSummaryPage> {
-        let page = self.with_store(|store| {
-            store.load_thumbnail_summary(limit as usize, offset as usize, category_id.as_deref())
-        })?;
-        Ok(native_thumbnail_summary_page(page))
-    }
-
-    #[napi(js_name = "loadFilteredThumbnailSummaryPage")]
-    pub fn load_filtered_thumbnail_summary_page(
-        &self,
-        filter: NativeThumbnailFilter,
-        limit: u32,
-        offset: u32,
-        category_id: Option<String>,
-    ) -> Result<NativeThumbnailSummaryPage> {
-        let filter = parse_thumbnail_filter(filter)?;
-        let page = self.with_store(|store| {
-            store.load_filtered_thumbnail_summary(
-                &filter,
-                limit as usize,
-                offset as usize,
-                category_id.as_deref(),
-            )
-        })?;
-        Ok(native_thumbnail_summary_page(page))
-    }
-
-    #[napi]
-    pub fn find_image_ids_by_caption(
-        &self,
-        caption_type: String,
-        normalized_text: String,
-    ) -> Result<Vec<String>> {
-        self.with_store(|store| store.find_image_ids_by_caption(&caption_type, &normalized_text))
-    }
-
-    #[napi]
-    pub fn load_image_captions(&self, image_id: String) -> Result<Vec<NativeCaption>> {
-        let captions = self.with_store(|store| store.load_image_captions(&image_id))?;
-        Ok(captions.into_iter().map(page_caption).collect())
-    }
-
-    #[napi]
-    pub fn load_thumbnails_by_ids(
-        &self,
-        image_ids: Vec<String>,
-        limit: u32,
-        offset: u32,
-    ) -> Result<NativeThumbnailPage> {
-        let page = self.with_store(|store| {
-            store.load_thumbnails_by_ids(&image_ids, limit as usize, offset as usize)
-        })?;
-        Ok(native_thumbnail_page(page))
-    }
-
-    #[napi]
-    pub fn load_captions(&self) -> Result<Vec<NativeCaption>> {
-        let captions = self.with_store(|store| store.load_captions())?;
-        Ok(captions.into_iter().map(Into::into).collect())
-    }
-
-    #[napi]
     pub fn load_tag_summaries(&self) -> Result<Vec<NativeTagSummary>> {
         let tags = self.with_store(|store| store.load_tag_summaries())?;
         Ok(tags
@@ -316,94 +291,6 @@ impl NativeVaultStore {
             })
             .collect())
     }
-
-    #[napi]
-    pub fn load_categories(&self) -> Result<Vec<NativeCategory>> {
-        let categories = self.with_store(|store| store.load_categories())?;
-        Ok(categories.into_iter().map(native_category).collect())
-    }
-
-    #[napi]
-    pub fn load_full_image(&self, image_id: String) -> Result<NativeFullImage> {
-        let (mime_type, data, _created_at) =
-            self.with_store(|store| store.load_full_image_bytes(&image_id))?;
-        Ok(NativeFullImage {
-            image_id,
-            mime_type,
-            data: Buffer::from(data),
-        })
-    }
-
-    #[napi]
-    pub fn load_image_metadata(&self, image_id: String) -> Result<Option<String>> {
-        self.with_store(|store| store.load_image_metadata_json(&image_id))
-    }
-
-    #[napi]
-    pub fn insert_image(
-        &self,
-        image_id: Option<String>,
-        metadata_comment_json: String,
-        image_type: String,
-        image: Buffer,
-        thumbnail: Buffer,
-        created_at: Option<i64>,
-    ) -> Result<String> {
-        self.mutate(|store| {
-            store.insert_image(core::ImageInput {
-                id: image_id.as_deref(),
-                metadata_comment_json: &metadata_comment_json,
-                image_type: &image_type,
-                image_bytes: image.as_ref(),
-                thumbnail_bytes: thumbnail.as_ref(),
-                created_at,
-            })
-        })
-    }
-
-    #[napi]
-    pub fn update_thumbnail(&self, image_id: String, thumbnail: Buffer) -> Result<bool> {
-        self.mutate(|store| store.update_thumbnail(&image_id, thumbnail.as_ref()))
-    }
-
-    #[napi]
-    pub fn delete_image(&self, image_id: String) -> Result<bool> {
-        self.mutate(|store| store.delete_image(&image_id))
-    }
-
-    #[napi]
-    pub fn add_category(&self, title: String) -> Result<String> {
-        self.mutate(|store| store.add_category(&title))
-    }
-
-    #[napi]
-    pub fn delete_category(&self, category_id: String) -> Result<bool> {
-        self.mutate(|store| store.delete_category(&category_id))
-    }
-
-    #[napi]
-    pub fn assign_category(&self, image_id: String, category_id: String) -> Result<bool> {
-        self.mutate(|store| {
-            store.assign_image_to_category(&image_id, &category_id)?;
-            Ok(true)
-        })
-    }
-
-    /// Wakes every `/v1/changes` long-poll watcher. Host-local writes bypass
-    /// the HTTP server (they share the store directly), so the embedder must
-    /// report them or remote clients would never learn about host activity.
-    /// A no-op while no server is running.
-    #[napi(js_name = "notifyServerMutation")]
-    pub fn notify_server_mutation(&self) -> bool {
-        let server = self.server.lock().ok();
-        match server.as_deref().and_then(|handle| handle.as_ref()) {
-            Some(handle) => {
-                handle.notify_change();
-                true
-            }
-            None => false,
-        }
-    }
 }
 
 impl NativeVaultStore {
@@ -412,6 +299,12 @@ impl NativeVaultStore {
             inner: Arc::new(Mutex::new(Some(store))),
             server: Mutex::new(None),
         }
+    }
+
+    fn server(&self) -> Result<std::sync::MutexGuard<'_, Option<core::server::ServerHandle>>> {
+        self.server
+            .lock()
+            .map_err(|_| code_error("native_failure", "server mutex poisoned"))
     }
 
     fn with_store<T>(
@@ -426,14 +319,5 @@ impl NativeVaultStore {
             .as_ref()
             .ok_or_else(|| code_error("closed_session", "vault session is closed"))?;
         action(store).map_err(map_store_error)
-    }
-
-    fn mutate<T>(
-        &self,
-        action: impl FnOnce(&core::VaultStore) -> std::result::Result<T, core::StoreError>,
-    ) -> Result<T> {
-        let result = self.with_store(action)?;
-        self.notify_server_mutation();
-        Ok(result)
     }
 }

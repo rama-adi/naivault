@@ -38,6 +38,10 @@ export interface NovelAiDownload {
   /** First failure, for display. */
   error?: string
   imageIds: string[]
+  /** The vault that was active when the download started; its images land there even after a switch. */
+  sessionId?: string
+  /** Display name of that vault, kept for the downloads list after it closes. */
+  vaultName?: string
 }
 
 /** Per-vault settings for images captured from NovelAI. */

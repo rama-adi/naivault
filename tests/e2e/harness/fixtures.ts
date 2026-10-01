@@ -134,6 +134,7 @@ export class NaiVaultApp {
       this.mainLog.push(`[main exited code=${code} signal=${signal}]\n`)
     )
     this.window = await this.electronApp.firstWindow()
+    await this.ignoreOsPointer()
     this.window.on('pageerror', (error) => this.pageErrors.push(error.message))
     if (!(await this.faults.installed())) {
       throw new Error(
@@ -141,6 +142,21 @@ export class NaiVaultApp {
       )
     }
     await this.page.waitForLoadState('domcontentloaded')
+  }
+
+  /**
+   * Test windows open on the real desktop, where the physical mouse cursor can rest over
+   * them. Whenever another test window opens over this one or closes off it, macOS sends
+   * a real mouse exit/enter/move at the cursor's position. Radix reads that as the
+   * pointer leaving an open submenu away from it and closes the submenu mid-click.
+   * Playwright drives input over CDP, which bypasses the OS window, so click-through
+   * windows lose only those stray physical events.
+   */
+  private async ignoreOsPointer(): Promise<void> {
+    await this.app.evaluate(({ app, BrowserWindow }) => {
+      for (const window of BrowserWindow.getAllWindows()) window.setIgnoreMouseEvents(true)
+      app.on('browser-window-created', (_event, window) => window.setIgnoreMouseEvents(true))
+    })
   }
 
   /** Quits the app (closing the vault the way a user quit does) and starts it on the same profile. */
@@ -259,8 +275,7 @@ export class NaiVaultApp {
       if (!session) throw new Error('No active session')
       const page = await window.naivault.loadThumbnailPage({
         sessionId: session.id,
-        limit: 1,
-        includeThumbnailBytes: false
+        limit: 1
       })
       return page.total ?? page.items.length
     })
@@ -276,8 +291,7 @@ export class NaiVaultApp {
         const page = await window.naivault.loadThumbnailPage({
           sessionId: session.id,
           categoryId: category.id,
-          limit: 1,
-          includeThumbnailBytes: false
+          limit: 1
         })
         counts[category.title] = page.total ?? page.items.length
       }

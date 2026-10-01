@@ -15,9 +15,9 @@ use crate::metadata::{
     extract_undesired_content, split_caption_tokens,
 };
 use crate::schema::{
-    CURRENT_SCHEMA_VERSION, get_meta, initialize_schema, read_backcompat_target, read_fixed_meta,
-    read_schema_version, read_u32_meta, set_meta, write_backcompat_target,
-    write_current_schema_version,
+    CURRENT_SCHEMA_VERSION, REDUNDANT_V2_INDEXES, V2_SCHEMA_VERSION, get_meta, initialize_schema,
+    read_backcompat_target, read_fixed_meta, read_schema_version, read_u32_meta, set_meta,
+    write_backcompat_target, write_current_schema_version,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +63,18 @@ impl Default for KdfParams {
 pub struct VaultStore {
     conn: Connection,
     vault_key: [u8; VAULT_KEY_LEN],
+    cipher: crypto_helpers::VaultCipher,
+    /// Lazily built plaintext caption/category links; see `link_index`.
+    link_index: std::cell::RefCell<Option<link_index::LinkIndex>>,
+    journal_mode: journal::JournalMode,
+}
+
+impl Drop for VaultStore {
+    fn drop(&mut self) {
+        if self.journal_mode == journal::JournalMode::Wal {
+            journal::close_cleanly(&self.conn);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,22 +103,6 @@ pub struct CategoryRecord {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct ThumbnailRecord {
-    pub id: String,
-    pub thumbnail: Vec<u8>,
-    pub created_at: i64,
-    pub captions: Vec<CaptionRecord>,
-    pub categories: Vec<CategoryRecord>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ThumbnailPage {
-    pub items: Vec<ThumbnailRecord>,
-    pub total: usize,
-    pub next_offset: Option<usize>,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct ThumbnailSummaryRecord {
     pub id: String,
     pub created_at: i64,
@@ -126,6 +122,9 @@ pub struct ThumbnailSummaryPage {
 pub enum ThumbnailSummarySort {
     Newest,
     Oldest,
+    /// By primary caption, case-insensitively; ties keep the newest order.
+    CaptionAsc,
+    CaptionDesc,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +144,8 @@ pub struct ThumbnailSummaryFilter {
     pub category_ids: Vec<String>,
     pub caption_type: Option<String>,
     pub caption_text: Option<String>,
+    /// Case-insensitive substring of any caption or category title.
+    pub search: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -186,12 +187,19 @@ const MAX_THUMBNAIL_PAGE_SIZE: usize = 1000;
 const IN_QUERY_CHUNK_SIZE: usize = 300;
 const METADATA_COMPRESSION_LEVEL: i32 = 1;
 
+pub use devices::{DEVICE_KEY_LEN, MAX_PAIRED_DEVICES, PairedDeviceRecord};
+
 mod auth;
+#[cfg(test)]
+mod bench;
 mod captions;
 mod categories;
 mod compression;
 mod crypto_helpers;
+mod devices;
 mod images;
+mod journal;
+mod link_index;
 mod migration;
 mod queries;
 mod tag_rebuild;

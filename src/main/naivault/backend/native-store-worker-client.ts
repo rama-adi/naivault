@@ -2,6 +2,8 @@ import { Worker } from 'node:worker_threads'
 import { nativeModuleCandidates } from '../native-module'
 import type {
   NativeCompressionConfig,
+  NativePairedDevice,
+  NativePairingStatus,
   NativeVaultScanResult,
   NativeServerConfig,
   NativeServerInfo,
@@ -19,23 +21,14 @@ export interface NativeStoreWorkerOperations {
   openVault: [string, string | undefined, NativeStoreSessionInfo]
   close: [void]
   compressionConfig: [NativeCompressionConfig]
-  insertImage: [
-    string | undefined,
-    string,
-    string,
-    Uint8Array,
-    Uint8Array,
-    number | undefined,
-    string
-  ]
-  deleteImage: [string, boolean]
-  addCategory: [string, string]
-  deleteCategory: [string, boolean]
-  assignCategory: [string, string, boolean]
   startServer: [NativeServerConfig, NativeServerInfo]
   stopServer: [boolean]
   serverStatus: [NativeServerInfo]
   updateServerAccess: [string, NativeServerAccessRule[] | undefined, NativeServerInfo]
+  pairingStatus: [NativePairingStatus]
+  setPairingRequired: [boolean, NativePairingStatus]
+  listPairedDevices: [NativePairedDevice[]]
+  removePairedDevice: [string, boolean]
   scanLanVaults: [number | undefined, NativeVaultScanResult[]]
 }
 
@@ -75,8 +68,9 @@ export class NativeStoreWorkerError extends Error {
 /**
  * Owns the native addon and its active vault handle outside Electron's event loop.
  * The addon is synchronous, so every store operation is an RPC even when the caller
- * only needs a small result. Gallery reads use the HTTP backend; this worker owns
- * mutations, maintenance configuration, and the hosted server lifecycle.
+ * only needs a small result. Vault data (reads and writes) goes over the hosted HTTP
+ * server; this worker owns the vault lifecycle, maintenance configuration, and the
+ * server itself.
  */
 export class NativeStoreWorkerClient {
   private worker: Worker | null = null
@@ -95,15 +89,18 @@ export class NativeStoreWorkerClient {
     worker.unref()
     worker.on('message', (response: Response) => this.handleResponse(response))
     worker.on('error', (error) => this.handleWorkerFailure(worker, error))
+    // The store worker never exits on its own, so any exit of the current one
+    // is a failure. A worker terminated before it came online exits with code
+    // 0; ignoring that would leave the calls posted to it pending forever.
     worker.on('exit', (code) => {
-      if (code !== 0)
-        this.handleWorkerFailure(worker, new Error(`Native store worker exited with code ${code}`))
+      this.handleWorkerFailure(worker, new Error(`Native store worker exited with code ${code}`))
     })
     this.worker = worker
     return worker
   }
 
-  private getWorker(): Worker {
+  /** The running worker thread, started on first use. Protected for the e2e fault client. */
+  protected getWorker(): Worker {
     return this.worker ?? this.startWorker()
   }
 
@@ -204,19 +201,16 @@ function nativeStoreWorkerSource(): string {
       },
       close() { if (store) store.close(); store = null },
       compressionConfig() { return requireStore().compressionConfig() },
-      insertImage(imageId, metadataCommentJson, imageType, image, thumbnail, createdAt) {
-        return requireStore().insertImage(imageId, metadataCommentJson, imageType, image, thumbnail, createdAt)
-      },
-      deleteImage(imageId) { return requireStore().deleteImage(imageId) },
-      addCategory(title) { return requireStore().addCategory(title) },
-      deleteCategory(categoryId) { return requireStore().deleteCategory(categoryId) },
-      assignCategory(imageId, categoryId) { return requireStore().assignCategory(imageId, categoryId) },
       startServer(config) { return requireStore().startServer(config) },
       stopServer() { return requireStore().stopServer() },
       serverStatus() { return requireStore().serverStatus() },
       updateServerAccess(defaultAccess, itemRules) {
         return requireStore().updateServerAccess(defaultAccess, itemRules)
       },
+      pairingStatus() { return requireStore().pairingStatus() },
+      setPairingRequired(required) { return requireStore().setPairingRequired(required) },
+      listPairedDevices() { return requireStore().listPairedDevices() },
+      removePairedDevice(deviceId) { return requireStore().removePairedDevice(deviceId) },
       scanLanVaults(timeoutMs) { return native.scanLanVaults(timeoutMs) }
     }
 

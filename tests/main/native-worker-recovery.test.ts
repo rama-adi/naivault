@@ -65,7 +65,8 @@ describe('native store worker crash recovery', () => {
     const session = await backend.createVault({ vaultPath, lockMode: 'password', password: 'pw' })
     await insertImages(backend, session, 5)
 
-    const inFlight = backend.addCategory({ sessionId: session.id, title: 'lost in the crash' })
+    // Data calls travel over HTTP; the worker still serves vault-level RPCs.
+    const inFlight = backend.getVaultCompression({ sessionId: session.id })
     await workers[0]?.terminate()
     await expect(inFlight).rejects.toMatchObject({ code: 'native_failure' })
 
@@ -86,6 +87,16 @@ describe('native store worker crash recovery', () => {
     ).resolves.toMatchObject({ total: 5 })
     await expect(backend.loadCategories(reopened.id)).resolves.toEqual([])
     await backend.closeVault(reopened)
+  })
+
+  it('rejects calls posted to a worker that is killed before it comes online', async () => {
+    const failures: Error[] = []
+    const client = new NativeStoreWorkerClient((error) => failures.push(error))
+    // A thread terminated this early exits with code 0; the call must still settle.
+    const call = client.call('close')
+    await client.terminate()
+    await expect(call).rejects.toThrow('Native store worker exited')
+    expect(failures).toHaveLength(1)
   })
 
   it('keeps many concurrent RPCs matched to their callers', async () => {
@@ -120,57 +131,60 @@ describe('native store worker crash recovery', () => {
 })
 
 describe('session lifecycle ordering', () => {
-  it('serializes overlapping opens so the reported session is the one being served', async () => {
+  it('serializes overlapping opens; both vaults stay open and each call reaches its own', async () => {
     const slowPath = await tempVaultPath('slow-password')
     const fastPath = await tempVaultPath('fast-open')
-    const backend = new NativeVaultBackend()
-    const seeded = await backend.createVault({
+    const seeder = new NativeVaultBackend()
+    const seeded = await seeder.createVault({
       vaultPath: slowPath,
       lockMode: 'password',
       password: 'pw'
     })
-    await insertImages(backend, seeded, 3)
-    await backend.closeVault(seeded)
-    await backend.closeVault(await backend.createVault({ vaultPath: fastPath, lockMode: 'open' }))
+    await insertImages(seeder, seeded, 3)
+    await seeder.closeVault(seeded)
+    await seeder.closeVault(await seeder.createVault({ vaultPath: fastPath, lockMode: 'open' }))
 
-    const service = new NaiVaultSessionService(backend)
-    // The password KDF makes the first open slow, so without ordering the
-    // second open's worker calls interleave with the first's.
+    const service = new NaiVaultSessionService(() => new NativeVaultBackend())
+    // The password KDF makes the first open slow; the second still lands
+    // after it, so the later request is the active vault.
     const [slow, fast] = await Promise.all([
       service.openVault({ vaultPath: slowPath, password: 'pw' }),
       service.openVault({ vaultPath: fastPath })
     ])
     expect(slow.vaultPath).toBe(slowPath)
     expect(fast.vaultPath).toBe(fastPath)
+    expect(service.getSession()?.id).toBe(fast.id)
 
-    const active = service.getSession()
-    expect(active?.vaultPath).toBe(fastPath)
-    if (!active) throw new Error('Expected an active session')
     await expect(
-      service.loadThumbnailPage({ sessionId: active.id, limit: 10 })
-    ).resolves.toMatchObject({
-      total: 0
-    })
+      service.loadThumbnailPage({ sessionId: slow.id, limit: 10 })
+    ).resolves.toMatchObject({ total: 3 })
     await expect(
-      service.addCategory({ sessionId: active.id, title: 'lands in the fast vault' })
+      service.loadThumbnailPage({ sessionId: fast.id, limit: 10 })
+    ).resolves.toMatchObject({ total: 0 })
+    await expect(
+      service.addCategory({ sessionId: fast.id, title: 'lands in the fast vault' })
     ).resolves.toMatchObject({ categoryId: expect.any(String) })
-    await service.closeVault()
+    await service.closeAllVaults()
 
-    const check = await backend.openVault({ vaultPath: fastPath })
-    await expect(backend.loadCategories(check.id)).resolves.toHaveLength(1)
-    await backend.closeVault(check)
+    const check = await seeder.openVault({ vaultPath: fastPath })
+    await expect(seeder.loadCategories(check.id)).resolves.toHaveLength(1)
+    await seeder.closeVault(check)
   })
 
   it('a close queued behind an open closes the vault that open produced', async () => {
     const vaultPath = await tempVaultPath()
-    const backend = new NativeVaultBackend()
-    await backend.closeVault(await backend.createVault({ vaultPath, lockMode: 'open' }))
-    const service = new NaiVaultSessionService(backend)
+    const seeder = new NativeVaultBackend()
+    await seeder.closeVault(await seeder.createVault({ vaultPath, lockMode: 'open' }))
+    const service = new NaiVaultSessionService(() => new NativeVaultBackend())
 
     const open = service.openVault({ vaultPath })
     const close = service.closeVault()
     await expect(open).resolves.toMatchObject({ vaultPath })
     await expect(close).resolves.toEqual({ closed: true })
     expect(service.getSession()).toBeNull()
+    expect(service.listOpenVaults().sessions).toEqual([])
+    // closeVault releases the engine in the background; its clean-close
+    // checkpoint touches the -wal/-journal files, so wait before cleanup.
+    await service.closeAllVaults()
   })
 })

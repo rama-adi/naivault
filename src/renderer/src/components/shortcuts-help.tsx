@@ -1,6 +1,7 @@
 import { KeyboardIcon } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { isEditableKeyboardTarget } from '../lib/keyboard-shortcuts'
+import { usePlatform } from '../hooks/use-platform'
+import { formatShortcut, isEditableKeyboardTarget } from '../lib/keyboard-shortcuts'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog'
 import { Table, TableBody, TableCell, TableRow } from './ui/table'
 
@@ -16,6 +17,8 @@ const shortcuts: Shortcut[] = [
   { keys: '↑ ↓', description: 'Move up / down in grid' },
   { keys: 'Enter', description: 'Open gallery view / toggle inspector' },
   { keys: 'Esc', description: 'Clear selection' },
+  { keys: '⌘ 1–9', description: 'Switch to open vault 1–9' },
+  { keys: '⌘ ⇧ [ ]', description: 'Switch to previous / next open vault' },
   { keys: '?', description: 'Open this shortcut sheet' }
 ]
 
@@ -25,6 +28,7 @@ export function ShortcutsHelpProvider({
   children: React.ReactNode
 }): React.JSX.Element {
   const [open, setOpen] = useState(false)
+  const platform = usePlatform()
 
   useEffect(() => {
     const handler = (event: KeyboardEvent): void => {
@@ -54,7 +58,9 @@ export function ShortcutsHelpProvider({
             <TableBody>
               {shortcuts.map((shortcut) => (
                 <TableRow key={shortcut.keys}>
-                  <TableCell className="w-24 font-mono text-xs">{shortcut.keys}</TableCell>
+                  <TableCell className="w-28 font-mono text-xs">
+                    {formatShortcut(shortcut.keys, platform)}
+                  </TableCell>
                   <TableCell>{shortcut.description}</TableCell>
                 </TableRow>
               ))}

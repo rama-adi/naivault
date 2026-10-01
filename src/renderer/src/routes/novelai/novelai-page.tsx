@@ -36,7 +36,7 @@ import {
   useNovelAiPage,
   useNovelAiUnseenCount
 } from '../../stores/novelai'
-import { useVaultSession } from '../session'
+import { useOpenVaults, useVaultSession } from '../session'
 
 /**
  * NovelAI's image generator and inspector, full width. The page itself only claims the
@@ -122,6 +122,8 @@ function InsertFromVaultButton(): React.JSX.Element {
 function DownloadsTray(): React.JSX.Element {
   const downloads = useNovelAiDownloads()
   const unseen = useNovelAiUnseenCount()
+  const { sessions, activeSessionId } = useOpenVaults()
+  const severalVaultsOpen = sessions.length > 1
   const [open, setOpen] = useState(false)
   const active = downloads.some(isInFlight)
   const hasFinished = downloads.some((download) => !isInFlight(download))
@@ -176,7 +178,15 @@ function DownloadsTray(): React.JSX.Element {
         ) : (
           <ul className="flex max-h-96 flex-col overflow-y-auto py-1" aria-label="Downloads">
             {downloads.map((download) => (
-              <DownloadRow key={download.id} download={download} />
+              <DownloadRow
+                key={download.id}
+                download={download}
+                // Name the target vault only when it could be ambiguous.
+                showVault={
+                  severalVaultsOpen ||
+                  (download.sessionId !== undefined && download.sessionId !== activeSessionId)
+                }
+              />
             ))}
           </ul>
         )}
@@ -185,9 +195,16 @@ function DownloadsTray(): React.JSX.Element {
   )
 }
 
-function DownloadRow({ download }: { download: NovelAiDownload }): React.JSX.Element {
+function DownloadRow({
+  download,
+  showVault
+}: {
+  download: NovelAiDownload
+  showVault: boolean
+}): React.JSX.Element {
   const KindIcon = download.kind === 'archive' ? FileArchiveIcon : ImageIcon
   const progress = downloadProgress(download)
+  const vaultName = showVault ? download.vaultName : undefined
   return (
     <li className="flex items-start gap-2.5 px-3 py-2 animate-in fade-in-0 slide-in-from-top-1 duration-200">
       <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground">
@@ -212,6 +229,14 @@ function DownloadRow({ download }: { download: NovelAiDownload }): React.JSX.Ele
         >
           {describeDownload(download)}
         </p>
+        {vaultName && (
+          <p className="flex min-w-0 items-center gap-1 text-[11px] text-muted-foreground/80">
+            <span className="shrink-0">To</span>
+            <span className="min-w-0 truncate font-medium" title={vaultName}>
+              {vaultName}
+            </span>
+          </p>
+        )}
       </div>
     </li>
   )

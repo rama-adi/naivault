@@ -1,5 +1,4 @@
 import {
-  ArchiveIcon,
   ArrowUpCircleIcon,
   BoxesIcon,
   FolderIcon,
@@ -35,11 +34,12 @@ import {
   useSidebar
 } from '../components/ui/sidebar'
 import { PrivacyText } from '../components/privacy-text'
+import { VaultSwitcher } from '../components/vault-switcher'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/tooltip'
 import { useIsFullscreen } from '../hooks/use-fullscreen'
 import { usePlatform } from '../hooks/use-platform'
+import { useVaultSwitchShortcuts } from '../hooks/use-vault-switch-shortcuts'
 import { cn } from '../lib/utils'
-import { vaultName } from '../lib/session-utils'
 import { useGalleryItems } from '../stores/gallery-cache'
 import { usePrivacyMode } from '../stores/privacy-mode'
 import { BootScreen } from './locked'
@@ -76,6 +76,7 @@ export function VaultShell(): React.JSX.Element {
   }, [])
   const hiddenByPage = useDetailSidebarHiddenByPage()
   const showDetail = detailOpen && !hiddenByPage
+  useVaultSwitchShortcuts()
 
   return (
     <UiSlotsProvider>
@@ -192,9 +193,9 @@ function IconRail(): React.JSX.Element {
       aria-label="Sections"
       className="flex w-14 shrink-0 select-none flex-col items-center gap-1 pb-2"
     >
-      <span aria-hidden className="mb-1 flex size-9 items-center justify-center text-secondary">
-        <ArchiveIcon className="size-5" />
-      </span>
+      {/* Always visible, unlike the sidebar card: NovelAI hides the sidebar, and its captures
+          land in whichever vault is active. */}
+      <VaultSwitcher placement="rail" />
       <RailLink to="/items" label="Library" icon={LibraryIcon} active={libraryMatch} />
       <RailLink to="/tags" label="All Tags" icon={TagsIcon} />
       <RailLink to="/categories" label="Manage Categories" icon={BoxesIcon} />
@@ -202,7 +203,7 @@ function IconRail(): React.JSX.Element {
       <RailLink to="/novelai" label="NovelAI" icon={WandSparklesIcon} />
       <div className="mt-auto flex flex-col items-center gap-1">
         {session?.needsMigration && (
-          <RailLink to="/migration" label="Upgrade metadata" icon={ArrowUpCircleIcon} />
+          <RailLink to="/migration" label="Upgrade vault" icon={ArrowUpCircleIcon} />
         )}
         <RailLink to="/settings" label="Vault Settings" icon={SettingsIcon} />
         <LockConfirmDialog
@@ -273,9 +274,6 @@ const RailButton = forwardRef<
 })
 
 function DetailSidebar(): React.JSX.Element {
-  const { session } = useVaultSession()
-  const [privacyMode] = usePrivacyMode()
-
   return (
     <aside
       aria-label="Page navigation"
@@ -293,36 +291,7 @@ function DetailSidebar(): React.JSX.Element {
         className="flex min-h-0 flex-1 flex-col"
       />
       <div className="shrink-0 p-2">
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <div className="flex min-w-0 items-center gap-2 rounded-item bg-sidebar-accent/50 px-2 py-1.5">
-              <span
-                aria-hidden
-                className="flex size-7 shrink-0 items-center justify-center rounded-item bg-sidebar text-sidebar-foreground"
-              >
-                <ArchiveIcon className="size-3.5" />
-              </span>
-              <div className="min-w-0 flex-1">
-                <PrivacyText
-                  hidden={privacyMode}
-                  className="select-text truncate text-xs font-medium"
-                >
-                  {vaultName(session?.vaultPath)}
-                </PrivacyText>
-                <p className="flex items-center gap-1 text-[10px] text-muted-foreground">
-                  <span
-                    aria-hidden
-                    className="size-1.5 rounded-full bg-secondary shadow-[0_0_0_2px_color-mix(in_srgb,var(--secondary)_22%,transparent)]"
-                  />
-                  Unlocked
-                </p>
-              </div>
-            </div>
-          </TooltipTrigger>
-          <TooltipContent side="top" className="max-w-md break-all">
-            {privacyMode ? 'Vault path hidden' : session?.vaultPath}
-          </TooltipContent>
-        </Tooltip>
+        <VaultSwitcher />
       </div>
     </aside>
   )

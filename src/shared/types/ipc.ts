@@ -7,7 +7,12 @@ export const naivaultIpcChannels = {
   rebuildTagsProgress: 'naivault:tags:rebuild:progress',
   closeVault: 'naivault:vault:close',
   getSession: 'naivault:session:get',
+  listOpenVaults: 'naivault:vaults:list',
+  setActiveVault: 'naivault:vaults:activate',
+  closeAllVaults: 'naivault:vaults:close-all',
+  openVaultsChanged: 'naivault:vaults:changed',
   connectRemoteVault: 'naivault:remote:connect',
+  verifyRemoteVault: 'naivault:remote:verify',
   scanRemoteVaults: 'naivault:remote:scan',
   getVaultServer: 'naivault:server:get',
   startVaultServer: 'naivault:server:start',
@@ -15,12 +20,17 @@ export const naivaultIpcChannels = {
   updateVaultServerAccess: 'naivault:server:access:update',
   lockVaultServer: 'naivault:server:lock',
   unlockVaultServer: 'naivault:server:unlock',
+  getPairingStatus: 'naivault:server:pairing:get',
+  setPairingRequired: 'naivault:server:pairing:set',
+  listPairedDevices: 'naivault:server:devices:list',
+  removePairedDevice: 'naivault:server:devices:remove',
   getVaultCompression: 'naivault:vault:compression:get',
   compressVault: 'naivault:vault:compression:run',
   compressVaultProgress: 'naivault:vault:compression:progress',
   loadThumbnailPage: 'naivault:thumbnails:page',
-  loadCaptions: 'naivault:captions:list',
+  loadImageCaptions: 'naivault:image:captions',
   loadTagSummaries: 'naivault:tags:list',
+  loadTagImageIds: 'naivault:tags:images',
   loadCategories: 'naivault:categories:list',
   loadFullImage: 'naivault:image:full',
   loadImageMetadata: 'naivault:image:metadata',
@@ -59,12 +69,12 @@ export const naivaultIpcChannels = {
   novelAiFileChooserOpened: 'naivault:novelai:file-chooser-opened'
 } as const
 
-/** Pushed to subscribed renderers whenever the active vault mutates. */
+/** Pushed to subscribed renderers whenever any open vault mutates; filter by `sessionId`. */
 export interface VaultChangedEvent {
   sessionId: string
 }
 
-/** The active vault became unusable without the user locking it (e.g. the engine crashed). */
+/** An open vault became unusable without the user closing it (e.g. its engine crashed). Other vaults stay open. */
 export interface SessionLostEvent {
   sessionId: string
   reason: string

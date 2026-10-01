@@ -7,23 +7,37 @@ edition.workspace = true
 aes-gcm = "0.10"
 argon2 = "0.5"
 base64.workspace = true
+hkdf = "0.12"
+hmac = "0.12"
 hostname = "0.4"
 image = { version = "0.25", default-features = false, features = ["png"] }
 mdns-sd = "0.21"
 rand.workspace = true
 rayon = "1.10"
+ring = "0.17"
 rusqlite.workspace = true
 serde.workspace = true
 serde_cbor.workspace = true
+serde_bytes.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+spake2 = "0.4"
 subtle.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+zeroize = "1"
 zstd.workspace = true
 crossbeam-channel = "0.5"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
+# Test-only: lets tests capture the SQL each store method runs.
+rusqlite = { workspace = true, features = ["trace"] }
 tempfile = "3"
 
 [lints.rust]

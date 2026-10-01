@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react'
 import { create } from 'zustand'
 import type { TagSummary } from '../../../shared/types/gallery'
 
@@ -8,17 +9,24 @@ export interface TagsCacheState {
   error: string | null
 }
 
-const initialState = (): TagsCacheState => ({
-  sessionId: null,
-  tags: [],
-  status: 'idle',
-  error: null
-})
+type TagsEntry = Omit<TagsCacheState, 'sessionId'>
 
-const useTagsStore = create<TagsCacheState>(() => initialState())
+/**
+ * One entry per open vault, so switching back to a vault shows its tags at once. An entry
+ * goes back to `idle` when its vault changes and reloads the next time it is needed.
+ */
+const useTagsStore = create<{ bySession: ReadonlyMap<string, TagsEntry> }>(() => ({
+  bySession: new Map()
+}))
 
 const EMPTY_TAGS: TagSummary[] = []
-let activeRequest: symbol | null = null
+/** The request each session is waiting on; answers from older requests are dropped. */
+const activeRequests = new Map<string, symbol>()
+/**
+ * Each vault's tag image ids, by tag, loaded on first use: the tag list itself carries only
+ * counts. They go stale together with the vault's tags.
+ */
+const tagImageIds = new Map<string, Map<string, Promise<string[]>>>()
 
 /** The slice of the tags cache consumed by gallery UI for one session. */
 export interface TagsCacheView {
@@ -28,57 +36,59 @@ export interface TagsCacheView {
 }
 
 export function useTagsCache(sessionId: string): TagsCacheView {
-  const tags = useTagsStore((state) => (state.sessionId === sessionId ? state.tags : EMPTY_TAGS))
-  const status = useTagsStore((state) => (state.sessionId === sessionId ? state.status : 'idle'))
-  const error = useTagsStore((state) => (state.sessionId === sessionId ? state.error : null))
+  const tags = useTagsStore((state) => state.bySession.get(sessionId)?.tags ?? EMPTY_TAGS)
+  const status = useTagsStore((state) => state.bySession.get(sessionId)?.status ?? 'idle')
+  const error = useTagsStore((state) => state.bySession.get(sessionId)?.error ?? null)
 
   return { tags, status, error }
 }
 
-export function invalidateTagsCache(): void {
-  activeRequest = null
-  useTagsStore.setState({ status: 'idle' })
+/** Marks one vault's tags stale; the list stays on screen until the reload lands. */
+export function invalidateTagsCache(sessionId: string): void {
+  activeRequests.delete(sessionId)
+  tagImageIds.delete(sessionId)
+  const entry = useTagsStore.getState().bySession.get(sessionId)
+  if (entry) updateEntry(sessionId, { ...entry, status: 'idle' })
 }
 
-export function clearTagsCache(): void {
-  activeRequest = null
-  useTagsStore.setState(initialState())
+/** Drops one vault's tags (it closed), or every vault's when no id is given. */
+export function clearTagsCache(sessionId?: string): void {
+  if (sessionId === undefined) {
+    activeRequests.clear()
+    tagImageIds.clear()
+    useTagsStore.setState({ bySession: new Map() })
+    return
+  }
+  activeRequests.delete(sessionId)
+  tagImageIds.delete(sessionId)
+  const bySession = useTagsStore.getState().bySession
+  if (!bySession.has(sessionId)) return
+  const next = new Map(bySession)
+  next.delete(sessionId)
+  useTagsStore.setState({ bySession: next })
 }
 
 export async function ensureTagsCache(sessionId: string, force?: boolean): Promise<void> {
-  const state = useTagsStore.getState()
+  const entry = useTagsStore.getState().bySession.get(sessionId)
 
-  if (
-    state.sessionId === sessionId &&
-    !force &&
-    (state.status === 'ready' || state.status === 'loading')
-  ) {
-    return
-  }
+  if (entry && !force && (entry.status === 'ready' || entry.status === 'loading')) return
 
   const request = Symbol()
-  activeRequest = request
-  useTagsStore.setState((currentState) => ({
-    sessionId,
-    tags: currentState.sessionId === sessionId ? currentState.tags : [],
-    status: 'loading',
-    error: null
-  }))
+  activeRequests.set(sessionId, request)
+  updateEntry(sessionId, { tags: entry?.tags ?? [], status: 'loading', error: null })
 
   try {
     const summaries = await window.naivault.loadTagSummaries(sessionId)
 
-    if (activeRequest !== request) return
-
-    useTagsStore.setState({
-      tags: sortTagSummaries(summaries),
-      status: 'ready',
-      error: null
-    })
+    if (activeRequests.get(sessionId) !== request) return
+    activeRequests.delete(sessionId)
+    updateEntry(sessionId, { tags: sortTagSummaries(summaries), status: 'ready', error: null })
   } catch (error) {
-    if (activeRequest !== request) return
-
-    useTagsStore.setState({
+    if (activeRequests.get(sessionId) !== request) return
+    activeRequests.delete(sessionId)
+    const current = useTagsStore.getState().bySession.get(sessionId)
+    updateEntry(sessionId, {
+      tags: current?.tags ?? [],
       status: 'error',
       error: error instanceof Error ? error.message : String(error)
     })
@@ -87,6 +97,72 @@ export async function ensureTagsCache(sessionId: string, force?: boolean): Promi
 
 export function reloadTagsCache(sessionId: string): Promise<void> {
   return ensureTagsCache(sessionId, true)
+}
+
+/** One tag's image ids, newest first; a failed load is retried on the next call. */
+export function loadTagImageIds(
+  sessionId: string,
+  tag: Pick<TagSummary, 'type' | 'text'>
+): Promise<string[]> {
+  let byTag = tagImageIds.get(sessionId)
+  if (!byTag) {
+    byTag = new Map()
+    tagImageIds.set(sessionId, byTag)
+  }
+  const key = `${tag.type}\0${tag.text}`
+  let ids = byTag.get(key)
+  if (!ids) {
+    const loading = window.naivault.loadTagImageIds({ sessionId, type: tag.type, text: tag.text })
+    const owner = byTag
+    loading.catch(() => {
+      if (owner.get(key) === loading) owner.delete(key)
+    })
+    byTag.set(key, loading)
+    ids = loading
+  }
+  return ids
+}
+
+export interface TagImageIdsView {
+  /** `undefined` until the tag's ids first arrive. */
+  imageIds: string[] | undefined
+  error: string | null
+}
+
+/**
+ * The image ids of `tag` (none for `null`). A reload of the same tag, after its vault
+ * changed, keeps showing the previous ids until the new ones arrive.
+ */
+export function useTagImageIds(sessionId: string, tag: TagSummary | null): TagImageIdsView {
+  const key = tag ? `${sessionId}\0${tag.type}\0${tag.text}` : null
+  const [loaded, setLoaded] = useState<(TagImageIdsView & { key: string }) | null>(null)
+  useEffect(() => {
+    if (!tag || key === null) return undefined
+    let cancelled = false
+    loadTagImageIds(sessionId, tag).then(
+      (imageIds) => {
+        if (!cancelled) setLoaded({ key, imageIds, error: null })
+      },
+      (error: unknown) => {
+        if (cancelled) return
+        setLoaded({
+          key,
+          imageIds: undefined,
+          error: error instanceof Error ? error.message : String(error)
+        })
+      }
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [key, sessionId, tag])
+  return loaded && loaded.key === key ? loaded : { imageIds: undefined, error: null }
+}
+
+function updateEntry(sessionId: string, entry: TagsEntry): void {
+  const next = new Map(useTagsStore.getState().bySession)
+  next.set(sessionId, entry)
+  useTagsStore.setState({ bySession: next })
 }
 
 function sortTagSummaries(tags: TagSummary[]): TagSummary[] {

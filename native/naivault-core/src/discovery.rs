@@ -3,10 +3,10 @@
 //! A vault server started with `lan_enabled: true` registers a
 //! `_naivault._tcp.local.` service whose SRV record carries the HTTP port and
 //! whose TXT record carries the instance id, protocol version, computer name,
-//! vault file name, and whether `/v1/auth` is required. Clients browse the
-//! service type instead of typing an address by hand, so no port has to be
-//! agreed on in advance: whatever port the OS handed the server travels
-//! inside the announcement.
+//! vault file name, and whether the vault is password protected. Clients
+//! browse the service type instead of typing an address by hand, so no port
+//! has to be agreed on in advance: whatever port the OS handed the server
+//! travels inside the announcement.
 //!
 //! The announcement reveals only what a connection to the already-open HTTP
 //! listener would reveal: that an authenticated naivault server listens at
@@ -17,9 +17,7 @@
 //! fallback.
 
 use crate::server::PROTOCOL_VERSION;
-use base64::Engine;
 use mdns_sd::{RecvTimeoutError, ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
-use rand::RngCore;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -104,15 +102,16 @@ pub(crate) struct Announcement {
 /// us, the announcement stays empty-ish but the server keeps running — it is
 /// simply undiscoverable while manual entry still works. One registration
 /// covers every interface because the stack answers per-address.
+/// `instance_id` is the server run's id, the same one `/v1/info` reports
+/// and the SPAKE2 server identity is built from.
 pub(crate) fn announce(
     http_port: u16,
     auth_required: bool,
     file_name: Option<&str>,
+    instance_id: &str,
     shutdown: Arc<AtomicBool>,
 ) -> Announcement {
-    let mut instance_bytes = [0_u8; 16];
-    rand::thread_rng().fill_bytes(&mut instance_bytes);
-    let instance_id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(instance_bytes);
+    let instance_id = instance_id.to_string();
     let computer_name = computer_name();
     let file_name = file_name.map(str::to_string);
 
@@ -212,7 +211,8 @@ fn respond_loop(
     }
 }
 
-fn computer_name() -> String {
+/// The host name announced over mDNS and reported by `/v1/info`.
+pub(crate) fn computer_name() -> String {
     match hostname::get() {
         Ok(name) => {
             let name = name.to_string_lossy().trim().to_string();
@@ -468,7 +468,13 @@ mod tests {
     #[test]
     fn scan_discovers_a_running_responder_over_loopback() {
         let shutdown = Arc::new(AtomicBool::new(false));
-        let announcement = announce(48_311, true, Some("loopback.naivl"), shutdown.clone());
+        let announcement = announce(
+            48_311,
+            true,
+            Some("loopback.naivl"),
+            "instance-loopback",
+            shutdown.clone(),
+        );
         assert!(announcement.join.is_some(), "responder thread must spawn");
         assert!(
             announcement.advertised_as.contains("loopback.naivl"),
@@ -503,7 +509,13 @@ mod tests {
     fn long_vault_name_is_discovered_on_repeated_scans() {
         let file = format!("{}.naivl", "写真".repeat(20));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let announcement = announce(48_313, false, Some(&file), shutdown.clone());
+        let announcement = announce(
+            48_313,
+            false,
+            Some(&file),
+            "instance-long-name",
+            shutdown.clone(),
+        );
         let scans: Vec<_> = (0..3).map(|_| scan(Duration::from_secs(2))).collect();
         shutdown.store(true, Ordering::Release);
         announcement.join.unwrap().join().unwrap();
@@ -522,8 +534,20 @@ mod tests {
         let shutdown = Arc::new(AtomicBool::new(false));
         // Two registrations with distinct instance ids (the real multi-vault
         // case); a single scan must see both exactly once each.
-        let first = announce(48_311, false, Some("a.naivl"), shutdown.clone());
-        let second = announce(48_312, true, Some("b.naivl"), shutdown.clone());
+        let first = announce(
+            48_311,
+            false,
+            Some("a.naivl"),
+            "instance-a",
+            shutdown.clone(),
+        );
+        let second = announce(
+            48_312,
+            true,
+            Some("b.naivl"),
+            "instance-b",
+            shutdown.clone(),
+        );
 
         let mut found = Vec::new();
         for _ in 0..30 {

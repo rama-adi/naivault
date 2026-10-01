@@ -17,7 +17,7 @@ import { ToggleGroup, ToggleGroupItem } from '../../components/ui/toggle-group'
 import { cn } from '../../lib/utils'
 import { ensureAllGalleryItems, useGalleryCache, useGalleryItems } from '../../stores/gallery-cache'
 import { usePrivacyMode } from '../../stores/privacy-mode'
-import { ensureTagsCache, useTagsCache } from '../../stores/tags-cache'
+import { ensureTagsCache, useTagImageIds, useTagsCache } from '../../stores/tags-cache'
 import { PRIVATE_THUMBNAIL_IMAGE_CLASS, thumbnailLabel, thumbnailSourceUrl } from '../gallery/utils'
 
 const TILE_MIN_SIZE = 128
@@ -48,7 +48,7 @@ type Scope =
   | { kind: 'all' }
   | { kind: 'uncategorized' }
   | { kind: 'category'; id: string }
-  | { kind: 'tag'; key: string; imageIds: string[] }
+  | { kind: 'tag'; key: string; tag: TagSummary }
 
 /**
  * A deliberately small vault browser, shown like a file picker: a category or tag list
@@ -94,7 +94,12 @@ function PickerBody({
     void ensureAllGalleryItems(sessionId)
   }, [sessionId])
 
-  const scopedItems = useMemo(() => filterByScope(items, scope), [items, scope])
+  // A tag's images load when it is picked; until then its scope shows as loading.
+  const tagImages = useTagImageIds(sessionId, scope.kind === 'tag' ? scope.tag : null)
+  const scopedItems = useMemo(
+    () => filterByScope(items, scope, tagImages.imageIds),
+    [items, scope, tagImages.imageIds]
+  )
   // Selection survives moving between lists, but only items that still exist count.
   const selectedIds = useMemo(() => new Set(selected), [selected])
 
@@ -111,7 +116,9 @@ function PickerBody({
   }
 
   const count = selected.length
-  const loadingFirstPage = cache.loading && items.length === 0
+  const loadingFirstPage =
+    (cache.loading && items.length === 0) ||
+    (scope.kind === 'tag' && !tagImages.imageIds && !tagImages.error)
 
   return (
     <>
@@ -137,7 +144,7 @@ function PickerBody({
           ) : scopedItems.length === 0 ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-2 text-muted-foreground">
               <ImageIcon className="size-6" aria-hidden />
-              <p className="text-sm">{cache.error ?? 'No images here yet.'}</p>
+              <p className="text-sm">{cache.error ?? tagImages.error ?? 'No images here yet.'}</p>
             </div>
           ) : (
             <PickerGrid
@@ -298,9 +305,7 @@ function PickerSidebar({
                 count={tag.imageCount}
                 active={scope.kind === 'tag' && scope.key === tagKey(tag)}
                 privacyMode={privacyMode}
-                onSelect={() =>
-                  onScopeChange({ kind: 'tag', key: tagKey(tag), imageIds: tag.imageIds })
-                }
+                onSelect={() => onScopeChange({ kind: 'tag', key: tagKey(tag), tag })}
               />
             ))}
             {matchingTags.length === 0 && (
@@ -471,7 +476,11 @@ function PickerGrid({
   )
 }
 
-function filterByScope(items: Thumbnail[], scope: Scope): Thumbnail[] {
+function filterByScope(
+  items: Thumbnail[],
+  scope: Scope,
+  tagImageIds: string[] | undefined
+): Thumbnail[] {
   switch (scope.kind) {
     case 'all':
       return items
@@ -480,7 +489,7 @@ function filterByScope(items: Thumbnail[], scope: Scope): Thumbnail[] {
     case 'category':
       return items.filter((item) => item.categories.some((category) => category.id === scope.id))
     case 'tag': {
-      const ids = new Set(scope.imageIds)
+      const ids = new Set(tagImageIds)
       return items.filter((item) => ids.has(item.imageId))
     }
   }

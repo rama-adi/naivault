@@ -26,7 +26,12 @@ import { PrivacyText } from '../components/privacy-text'
 import { UiSlot } from '../components/ui-slots'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/tooltip'
 import { usePrivacyMode } from '../stores/privacy-mode'
-import { useTagsCache, ensureTagsCache, reloadTagsCache } from '../stores/tags-cache'
+import {
+  useTagsCache,
+  ensureTagsCache,
+  reloadTagsCache,
+  useTagImageIds
+} from '../stores/tags-cache'
 import { useVaultSession } from './session'
 
 type TagSortMode = 'alpha' | 'count'
@@ -65,6 +70,7 @@ export function TagsPage(): React.JSX.Element {
     [selectedTagKey, tags]
   )
   const activeTagKey = selectedTag ? tagKey(selectedTag) : null
+  const tagImages = useTagImageIds(session?.id ?? '', selectedTag)
 
   const tagSidebar = useMemo(
     () => (
@@ -131,7 +137,7 @@ export function TagsPage(): React.JSX.Element {
       )}
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        {selectedTag ? (
+        {selectedTag && tagImages.imageIds ? (
           <GalleryView
             key={tagKey(selectedTag)}
             title={selectedTag.text}
@@ -140,7 +146,7 @@ export function TagsPage(): React.JSX.Element {
             sessionId={session.id}
             categories={categories}
             onCategoriesChanged={reloadCategories}
-            imageIds={selectedTag.imageIds}
+            imageIds={tagImages.imageIds}
             tagFilter={{ type: selectedTag.type, text: selectedTag.text }}
             className="h-full"
           />
@@ -150,8 +156,18 @@ export function TagsPage(): React.JSX.Element {
               <EmptyMedia variant="icon">
                 <TagsIcon />
               </EmptyMedia>
-              <EmptyTitle>{status === 'loading' ? 'Loading tags' : 'Select a tag'}</EmptyTitle>
-              <EmptyDescription>Choose a caption tag to open its gallery.</EmptyDescription>
+              <EmptyTitle>
+                {tagImages.error
+                  ? 'Could not load the tag images'
+                  : selectedTag
+                    ? 'Loading images'
+                    : status === 'loading'
+                      ? 'Loading tags'
+                      : 'Select a tag'}
+              </EmptyTitle>
+              <EmptyDescription>
+                {tagImages.error ?? 'Choose a caption tag to open its gallery.'}
+              </EmptyDescription>
             </EmptyHeader>
           </Empty>
         )}

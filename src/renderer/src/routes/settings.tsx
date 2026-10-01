@@ -32,10 +32,10 @@ import {
   type CaughtError,
   formatDate,
   lockModeLabel,
-  vaultName
+  lockVaultDescription
 } from '../lib/session-utils'
+import { vaultLabel } from '../lib/vault-identity'
 import { refreshGalleryCache } from '../stores/gallery-cache'
-import { usePrivacyMode } from '../stores/privacy-mode'
 import { UiSlot } from '../components/ui-slots'
 import {
   SidebarGroup,
@@ -44,7 +44,6 @@ import {
   SidebarMenuButton,
   SidebarMenuItem
 } from '../components/ui/sidebar'
-import { PrivacyText } from '../components/privacy-text'
 import { ensureTagsCache, invalidateTagsCache } from '../stores/tags-cache'
 import { useVaultSession } from './session'
 import { VaultCompressionCard } from './vault-compression-card'
@@ -53,8 +52,8 @@ import { ServerAccessCard } from '../components/server-access-card'
 type TagRebuildPhase = 'idle' | 'rebuilding' | 'resyncing' | 'done' | 'error'
 
 export function SettingsPage(): React.JSX.Element {
-  const { session, reloadCategories, lockServer } = useVaultSession()
-  const [privacyMode] = usePrivacyMode()
+  const { session, sessions, reloadCategories, lockServer } = useVaultSession()
+  const otherVaultsOpen = sessions.filter((open) => open.id !== session?.id).length
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [phase, setPhase] = useState<TagRebuildPhase>('idle')
   const [progress, setProgress] = useState({ current: 0, total: 0, detail: '' })
@@ -97,7 +96,7 @@ export function SettingsPage(): React.JSX.Element {
       const result = await window.naivault.rebuildTags({ sessionId: session.id })
       setPhase('resyncing')
       setProgress((current) => ({ ...current, detail: 'Refreshing vault views' }))
-      invalidateTagsCache()
+      invalidateTagsCache(session.id)
       await Promise.all([
         ensureTagsCache(session.id, true),
         reloadCategories(),
@@ -138,19 +137,15 @@ export function SettingsPage(): React.JSX.Element {
             <dl className="grid grid-cols-[6.5rem_minmax(0,1fr)] items-baseline gap-x-4 gap-y-3 text-sm">
               <dt className="font-bold">Name</dt>
               <dd className="min-w-0 font-medium">
-                <PrivacyText hidden={privacyMode} className="select-text">
-                  {vaultName(session?.vaultPath)}
-                </PrivacyText>
+                <span className="select-text break-words">
+                  {session ? vaultLabel(session) : 'No vault'}
+                </span>
               </dd>
               <dt className="font-bold">Location</dt>
               <dd className="min-w-0 font-mono text-xs">
-                {privacyMode ? (
-                  <PrivacyText hidden>{session?.vaultPath ?? ''}</PrivacyText>
-                ) : (
-                  <span className="select-text break-all">
-                    {session?.vaultPath ?? 'No active vault'}
-                  </span>
-                )}
+                <span className="select-text break-all">
+                  {session?.vaultPath ?? 'No active vault'}
+                </span>
               </dd>
               <dt className="font-bold">Status</dt>
               <dd className="inline-flex items-center gap-1.5 font-medium">
@@ -170,10 +165,7 @@ export function SettingsPage(): React.JSX.Element {
         <Card>
           <CardHeader>
             <CardTitle>Lock Vault</CardTitle>
-            <CardDescription>
-              Locks the vault and returns to the splash screen. All loaded images and categories
-              will be cleared.
-            </CardDescription>
+            <CardDescription>{lockVaultDescription(otherVaultsOpen)}</CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
             <LockConfirmDialog

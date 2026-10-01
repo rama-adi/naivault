@@ -28,7 +28,7 @@ function deferredTags(): DeferredTags {
 
 const loadTags = vi.fn<(sessionId: string) => Promise<TagSummary[]>>()
 const freshTags: TagSummary[] = [
-  { text: 'fresh', normalizedText: 'fresh', type: 'generic', imageCount: 1, imageIds: ['image-1'] }
+  { text: 'fresh', normalizedText: 'fresh', type: 'generic', imageCount: 1 }
 ]
 
 beforeEach(() => {
@@ -96,7 +96,7 @@ describe('tags cache request ownership', () => {
     let second!: Promise<void>
     act(() => {
       first = ensureTagsCache('session')
-      invalidateTagsCache()
+      invalidateTagsCache('session')
       second = ensureTagsCache('session')
     })
     await act(async () => {

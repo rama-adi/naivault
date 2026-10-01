@@ -1,5 +1,5 @@
 use super::*;
-use napi::bindgen_prelude::Buffer;
+use std::path::Path;
 use tempfile::tempdir;
 
 fn metadata() -> String {
@@ -42,72 +42,256 @@ fn create_open_password_failure_and_close() {
     )
     .unwrap();
     reopened.close().unwrap();
-    let error = match reopened.load_captions() {
-        Ok(_) => panic!("closed vault unexpectedly loaded captions"),
+    let error = match reopened.load_tag_summaries() {
+        Ok(_) => panic!("closed vault unexpectedly loaded tags"),
         Err(error) => error,
     };
     assert!(error.reason.starts_with("closed_session:"));
 }
 
 #[test]
-fn insert_load_delete_image_and_categories() {
+fn create_over_an_existing_vault_replaces_it_with_an_empty_one() {
     let dir = tempdir().unwrap();
-    let path = dir.path().join("vault.naivl");
-    let vault = NativeVaultStore::create_vault(
-        path.to_string_lossy().to_string(),
-        "open".to_string(),
-        None,
+    let path = seeded_vault_path(&dir);
+    // Leftovers of a crashed session must not be replayed into the new file.
+    let stale_wal = format!("{path}-wal");
+    std::fs::write(&stale_wal, b"stale write-ahead log").unwrap();
+
+    let vault =
+        NativeVaultStore::create_vault(path.clone(), "password".to_string(), Some("new".into()))
+            .unwrap();
+    assert!(vault.load_tag_summaries().unwrap().is_empty());
+    assert_eq!(
+        vault.compression_config().unwrap().original_payload_bytes,
+        0
+    );
+    let wal_now = std::fs::read(&stale_wal).unwrap_or_default();
+    assert!(!wal_now.starts_with(b"stale"), "the stale -wal was removed");
+    vault.close().unwrap();
+    assert!(!Path::new(&stale_wal).exists());
+
+    let error = match NativeVaultStore::open_vault(path.clone(), None) {
+        Ok(_) => panic!("the replaced open vault still opened without a password"),
+        Err(error) => error,
+    };
+    assert!(error.reason.starts_with("missing_password:"));
+    let reopened = NativeVaultStore::open_vault(path, Some("new".into())).unwrap();
+    assert!(reopened.load_tag_summaries().unwrap().is_empty());
+    assert_eq!(
+        reopened
+            .compression_config()
+            .unwrap()
+            .original_payload_bytes,
+        0
+    );
+    assert!(!reopened.needs_schema_migration().unwrap());
+    reopened.close().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_vaults_fail_with_read_only_vault() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let path = seeded_vault_path(&dir);
+    // A schema 2 vault: opening it creates the schema 3 thumbnail table.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "UPDATE images SET thumbnail = (SELECT t.thumbnail FROM image_thumbnails t
+                                        WHERE t.image_id = images.id);
+         DROP TABLE image_thumbnails;
+         UPDATE vault_metadata SET value = CAST('2' AS BLOB) WHERE key = 'schema_version';",
     )
     .unwrap();
+    drop(conn);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+        return; // Running as root: permissions are not enforced.
+    }
 
-    let image_id = vault
-        .insert_image(
-            Some("image-1".to_string()),
-            metadata(),
-            "image/png".to_string(),
-            Buffer::from(vec![1, 2, 3, 4]),
-            Buffer::from(vec![9, 8, 7]),
-            Some(10),
-        )
-        .unwrap();
-    assert_eq!(image_id, "image-1");
-
-    let category_id = vault.add_category("Favorites".to_string()).unwrap();
+    let error = match NativeVaultStore::open_vault(path.clone(), None) {
+        Ok(_) => panic!("a read-only schema 2 vault opened"),
+        Err(error) => error,
+    };
     assert!(
-        vault
-            .assign_category(image_id.clone(), category_id.clone())
-            .unwrap()
+        error.reason.starts_with("read_only_vault:"),
+        "{}",
+        error.reason
     );
-    let categories = vault.load_categories().unwrap();
-    assert_eq!(categories[0].image_count, Some(1));
 
-    let page = vault.load_thumbnail_page(1, 0, None).unwrap();
-    assert_eq!(page.items.len(), 1);
-    assert_eq!(page.total, 1);
-    assert_eq!(page.items[0].thumbnail.as_ref(), &[9, 8, 7]);
-    assert_eq!(page.items[0].captions.len(), 3);
-    assert_eq!(page.items[0].categories[0].title, "Favorites");
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let error = match NativeVaultStore::create_vault(
+        locked.join("new.naivl").to_string_lossy().to_string(),
+        "open".to_string(),
+        None,
+    ) {
+        Ok(_) => panic!("created a vault in a read-only folder"),
+        Err(error) => error,
+    };
+    assert!(
+        error.reason.starts_with("read_only_vault:"),
+        "{}",
+        error.reason
+    );
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
 
-    let category_page = vault
-        .load_thumbnail_page(10, 0, Some(category_id.clone()))
+/// Writes go over HTTP now, so the fixture is seeded straight through the
+/// core store, as the server's write routes would.
+fn seeded_vault_path(dir: &tempfile::TempDir) -> String {
+    let path = dir.path().join("vault.naivl");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    core::configure_connection(&conn).unwrap();
+    let store = core::VaultStore::create(conn, core::LockMode::Open, None).unwrap();
+    store
+        .insert_image(core::ImageInput {
+            id: Some("image-1"),
+            metadata_comment_json: &metadata(),
+            image_type: "image/png",
+            image_bytes: &[1, 2, 3, 4],
+            thumbnail_bytes: &[9, 8, 7],
+            created_at: Some(10),
+        })
         .unwrap();
-    assert_eq!(category_page.items.len(), 1);
+    let category_id = store.add_category("Favorites").unwrap();
+    store
+        .assign_image_to_category("image-1", &category_id)
+        .unwrap();
+    path.to_string_lossy().to_string()
+}
 
-    let full = vault.load_full_image(image_id.clone()).unwrap();
-    assert_eq!(full.mime_type, "image/png");
-    assert_eq!(full.data.as_ref(), &[1, 2, 3, 4]);
+#[test]
+fn tag_summaries_cover_the_seeded_image() {
+    let dir = tempdir().unwrap();
+    let vault = NativeVaultStore::open_vault(seeded_vault_path(&dir), None).unwrap();
 
-    let captions = vault.load_captions().unwrap();
-    assert!(captions.iter().any(|caption| caption.text == "cat"));
+    // The tag rebuild worker reads this after rebuilding; vault data itself
+    // goes over the hosted HTTP server.
     let tags = vault.load_tag_summaries().unwrap();
     let cat_tag = tags.iter().find(|tag| tag.text == "cat").unwrap();
     assert_eq!(cat_tag.image_count, 1);
     assert_eq!(cat_tag.image_ids, vec!["image-1".to_string()]);
+    assert!(vault.compression_config().unwrap().original_payload_bytes > 0);
+}
 
-    assert!(vault.delete_category(category_id).unwrap());
-    assert!(vault.load_categories().unwrap().is_empty());
-    assert!(vault.delete_image(image_id).unwrap());
-    assert_eq!(vault.load_thumbnail_page(10, 0, None).unwrap().total, 0);
+fn server_config() -> NativeServerConfig {
+    NativeServerConfig {
+        port: None,
+        password: None,
+        default_access: None,
+        item_rules: None,
+        lan_enabled: None,
+        vault_file_name: None,
+        pairing_required: None,
+    }
+}
+
+#[test]
+fn only_the_first_start_hands_out_the_owner_session() {
+    let dir = tempdir().unwrap();
+    let vault = NativeVaultStore::open_vault(seeded_vault_path(&dir), None).unwrap();
+    assert_eq!(vault.server_status().unwrap().owner_session_id, None);
+
+    let started = vault.start_server(server_config()).unwrap();
+    assert_eq!(started.auth_mode, "open");
+    let session_id = started
+        .owner_session_id
+        .clone()
+        .expect("the first start has it");
+    let key = started.owner_key.expect("and its key");
+    assert_eq!(key.len(), 32);
+    let keys = owner_session_keys(key, session_id).unwrap();
+    assert_eq!(keys.c2s.len(), 32);
+    assert_ne!(keys.c2s.to_vec(), keys.s2c.to_vec());
+    assert!(keys.confirm.is_none());
+
+    // A second holder would reuse the session's nonces.
+    let again = vault.start_server(server_config()).unwrap();
+    assert!(again.owner_session_id.is_none() && again.owner_key.is_none());
+    assert!(vault.server_status().unwrap().owner_session_id.is_none());
+    assert!(
+        vault
+            .update_server_access("none".to_string(), None)
+            .unwrap()
+            .owner_key
+            .is_none()
+    );
+
+    assert!(vault.stop_server().unwrap());
+    assert!(
+        vault
+            .start_server(server_config())
+            .unwrap()
+            .owner_key
+            .is_some()
+    );
+    vault.close().unwrap();
+}
+
+#[test]
+fn pairing_switch_works_with_and_without_a_running_server() {
+    let dir = tempdir().unwrap();
+    let vault = NativeVaultStore::open_vault(seeded_vault_path(&dir), None).unwrap();
+    let status = vault.pairing_status().unwrap();
+    assert!(!status.required && status.available && status.code.is_none());
+    assert!(vault.set_pairing_required(true).unwrap().required);
+
+    let started = vault.start_server(server_config()).unwrap();
+    assert_eq!(started.auth_mode, "pairing", "the stored switch applies");
+    let status = vault.pairing_status().unwrap();
+    assert_eq!(status.code.as_deref().map(str::len), Some(6));
+    assert!(status.expires_in_ms.unwrap() <= 60_000);
+    assert!(vault.list_paired_devices().unwrap().is_empty());
+    assert!(!vault.remove_paired_device("missing".to_string()).unwrap());
+
+    let status = vault.set_pairing_required(false).unwrap();
+    assert!(!status.required && status.code.is_none());
+    assert_eq!(vault.server_status().unwrap().auth_mode, "open");
+    vault.close().unwrap();
+}
+
+#[test]
+fn spake2_client_is_single_use_and_reports_a_wrong_secret() {
+    use naivault_core::transport::{SessionKeys, Transcript, spake2_server};
+    let client = Spake2Client::start(b"secret".to_vec().into(), "instance".to_string());
+    let message = client.message().to_vec();
+    let (server_message, shared) = spake2_server(b"other", "instance", &message).unwrap();
+    let transcript = |server_message: &[u8]| NativeHandshakeTranscript {
+        mode: "password".to_string(),
+        device_id: None,
+        zstd: false,
+        instance_id: "instance".to_string(),
+        session_id: "session".to_string(),
+        server_message: server_message.to_vec().into(),
+    };
+    let server_keys = SessionKeys::derive(
+        &shared,
+        Transcript {
+            mode: "password",
+            device_id: "",
+            zstd: false,
+            instance_id: "instance",
+            session_id: "session",
+            client_message: &message,
+            server_message: &server_message,
+        }
+        .hash(),
+    );
+    let error = match client.finish(
+        transcript(&server_message),
+        server_keys.server_confirmation().to_vec().into(),
+    ) {
+        Ok(_) => panic!("a different secret must fail"),
+        Err(error) => error,
+    };
+    assert!(error.reason.starts_with("wrong_secret:"));
+    let error = match client.finish(transcript(&server_message), vec![0; 32].into()) {
+        Ok(_) => panic!("the handshake is single use"),
+        Err(error) => error,
+    };
+    assert!(error.reason.starts_with("native_failure:"));
 }
 
 #[test]

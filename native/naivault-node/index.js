@@ -577,6 +577,8 @@ if (!nativeBinding) {
 
 module.exports = nativeBinding
 module.exports.NativeVaultStore = nativeBinding.NativeVaultStore
+module.exports.Spake2Client = nativeBinding.Spake2Client
 module.exports.generateThumbnailPayload = nativeBinding.generateThumbnailPayload
 module.exports.generateThumbnailPayloadAsync = nativeBinding.generateThumbnailPayloadAsync
+module.exports.ownerSessionKeys = nativeBinding.ownerSessionKeys
 module.exports.scanLanVaults = nativeBinding.scanLanVaults

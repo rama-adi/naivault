@@ -40,6 +40,8 @@ interface GalleryRouteFilter {
 interface HydrationControl {
   requestId: number
   promise: Promise<void> | null
+  /** What the in-flight `promise` is doing; a parked revalidation must rerun on return. */
+  mode: HydrationMode | null
   hydrationPauseCount: number
   hydrationResumeListeners: Set<() => void>
 }
@@ -85,6 +87,7 @@ const nextRequestId = (): number => ++requestSequence
 const initialControl = (): HydrationControl => ({
   requestId: nextRequestId(),
   promise: null,
+  mode: null,
   hydrationPauseCount: 0,
   hydrationResumeListeners: new Set()
 })
@@ -110,6 +113,20 @@ const initialState = (): GalleryStoreState => ({
 })
 
 const useGalleryStore = create<GalleryStoreState>(() => initialState())
+
+/**
+ * Galleries of open vaults that are not showing, most recently used last. The store holds
+ * one live gallery (the active vault's); switching parks it here whole (items, filters,
+ * search, route, paging progress) and restores the incoming vault's, so switching back is
+ * instant. A parked gallery never fetches; a vault change marks it stale instead.
+ */
+interface ParkedGallery {
+  state: GalleryStoreState
+  stale: boolean
+}
+
+const parkedGalleries = new Map<string, ParkedGallery>()
+const PARKED_GALLERY_LIMIT = 6
 
 export function useGalleryCache(sessionId: string): GalleryCacheSnapshot {
   return useGalleryStore((state) =>
@@ -159,23 +176,8 @@ export function configureGallerySession(
   const nextRouteFilter = normalizeRouteFilter(options)
 
   if (state.sessionId !== sessionId) {
-    resumeHydrationWaiters(state.control)
-    const nextState: GalleryStoreState = {
-      ...initialState(),
-      sessionId,
-      routeKey,
-      filters: nextFilters,
-      routeFilter: nextRouteFilter
-    }
-    nextState.visibleImageIds = filterThumbnails(
-      nextState.items,
-      nextState.filters,
-      '',
-      nextState.routeFilter
-    )
-    nextState.snapshot = buildSnapshot(nextState)
-    useGalleryStore.setState(nextState, true)
-    return
+    activateGallerySession(sessionId)
+    if (useGalleryStore.getState().routeKey === routeKey) return
   }
 
   useGalleryStore.setState((current) =>
@@ -227,33 +229,33 @@ export function ensureGalleryCache(
   if (useGalleryStore.getState().sessionId !== sessionId) configureGallerySession(sessionId)
   const state = useGalleryStore.getState()
   const control = state.control
-  if (control.promise && !options.force) return control.promise
-  if (state.complete && !options.force) return Promise.resolve()
-
-  const requestId = nextRequestId()
-  control.requestId = requestId
-
   const request = options.request
     ? {
         limit: options.request.limit ?? HYDRATE_PAGE_SIZE,
-        includeThumbnailBytes: options.request.includeThumbnailBytes ?? false,
         categoryId: options.request.categoryId,
         imageIds: options.request.imageIds,
         filters: options.request.filters
       }
-    : (state.request ?? {
-        limit: HYDRATE_PAGE_SIZE,
-        includeThumbnailBytes: false
-      })
+    : (state.request ?? { limit: HYDRATE_PAGE_SIZE })
+  // A route whose images the cache may not hold (another tag's, or the whole vault after a
+  // tag's) loads afresh; any route can filter a cache that holds the whole vault.
+  const covered = coversRequest(state.request, request)
+  if (control.promise && !options.force && covered) return control.promise
+  if (state.complete && !options.force && covered) return Promise.resolve()
+
+  const requestId = nextRequestId()
+  control.requestId = requestId
 
   // A forced reload of a populated cache revalidates in the background: the current
   // items stay on screen (keeping scroll position and selection) and the fresh result
   // replaces them in one publish. Clearing first would unmount the grid on every edit.
-  const mode: HydrationMode = !options.force
-    ? 'append'
-    : state.items.length > 0 && sameRouteRequest(state.request, request)
-      ? 'revalidate'
-      : 'replace'
+  const mode: HydrationMode = !covered
+    ? 'replace'
+    : !options.force
+      ? 'append'
+      : state.items.length > 0 && sameRouteRequest(state.request, request)
+        ? 'revalidate'
+        : 'replace'
 
   useGalleryStore.setState((current) => {
     const next =
@@ -280,6 +282,7 @@ export function ensureGalleryCache(
   const offset = mode === 'append' ? (state.nextOffset ?? state.items.length) : 0
   const promise = hydrateThumbnailCache(requestId, { sessionId, ...request, offset }, mode)
   control.promise = promise
+  control.mode = mode
   return promise
 }
 
@@ -317,13 +320,80 @@ export function loadNextGalleryCachePage(
   return ensureGalleryCache(sessionId, { request })
 }
 
+/**
+ * Drops one vault's gallery, live or parked (it closed, or its data was rewritten), or
+ * every gallery when no id is given.
+ */
 export function clearGalleryCache(sessionId?: string): void {
+  if (sessionId) parkedGalleries.delete(sessionId)
+  else parkedGalleries.clear()
   const state = useGalleryStore.getState()
   if (sessionId && state.sessionId !== sessionId) return
 
-  state.control.requestId = nextRequestId()
-  resumeHydrationWaiters(state.control)
+  abandonHydration(state.control)
   useGalleryStore.setState(initialState(), true)
+}
+
+/**
+ * Makes `sessionId` the live gallery: the outgoing one is parked with its in-flight pages
+ * abandoned (their request id no longer matches, so they cannot land in any gallery), and
+ * the incoming one is restored as it was left. A parked gallery that went stale revalidates
+ * in the background with its items still on screen. `null` parks the live gallery only.
+ */
+export function activateGallerySession(sessionId: string | null): void {
+  const live = useGalleryStore.getState()
+  if (live.sessionId === sessionId) return
+  if (live.sessionId) parkLiveGallery(live)
+
+  const parked = sessionId ? parkedGalleries.get(sessionId) : undefined
+  if (!sessionId) {
+    useGalleryStore.setState(initialState(), true)
+    return
+  }
+  if (!parked) {
+    const fresh: GalleryStoreState = { ...initialState(), sessionId }
+    fresh.snapshot = buildSnapshot(fresh)
+    useGalleryStore.setState(fresh, true)
+    return
+  }
+
+  parkedGalleries.delete(sessionId)
+  useGalleryStore.setState(publish({ ...parked.state, control: initialControl() }), true)
+  if (parked.stale && (parked.state.items.length > 0 || parked.state.complete)) {
+    void ensureGalleryCache(sessionId, { force: true })
+  }
+}
+
+/** A vault that is not showing changed: refetch when it is shown again, not now. */
+export function markGallerySessionStale(sessionId: string): void {
+  const parked = parkedGalleries.get(sessionId)
+  if (parked) parked.stale = true
+}
+
+function parkLiveGallery(live: GalleryStoreState): void {
+  if (!live.sessionId) return
+  const interruptedRevalidation =
+    live.control.promise !== null && live.control.mode === 'revalidate'
+  abandonHydration(live.control)
+  const previous = parkedGalleries.get(live.sessionId)
+  parkedGalleries.delete(live.sessionId)
+  parkedGalleries.set(live.sessionId, {
+    // An interrupted append resumes from `nextOffset` on return; only the loading flag goes.
+    state: { ...live, loading: false },
+    stale: interruptedRevalidation || Boolean(previous?.stale)
+  })
+  while (parkedGalleries.size > PARKED_GALLERY_LIMIT) {
+    const oldest = parkedGalleries.keys().next().value
+    if (oldest === undefined) break
+    parkedGalleries.delete(oldest)
+  }
+}
+
+function abandonHydration(control: HydrationControl): void {
+  control.requestId = nextRequestId()
+  control.promise = null
+  control.mode = null
+  resumeHydrationWaiters(control)
 }
 
 export function pauseGalleryCacheHydration(sessionId: string): () => void {
@@ -370,7 +440,7 @@ export function removeCachedThumbnails(sessionId: string, imageIds: string[]): v
       total: current.total === null ? null : Math.max(0, current.total - removedIds.size)
     })
   )
-  invalidateTagsCache()
+  invalidateTagsCache(sessionId)
 }
 
 export function assignCachedCategory(
@@ -430,7 +500,6 @@ async function hydrateThumbnailCache(
         sessionId: request.sessionId,
         limit: request.limit || HYDRATE_PAGE_SIZE,
         offset,
-        includeThumbnailBytes: request.includeThumbnailBytes,
         categoryId: request.categoryId,
         imageIds: request.imageIds,
         filters: request.filters
@@ -521,7 +590,6 @@ async function revalidateThumbnailCache(
         sessionId: request.sessionId,
         limit: request.limit || HYDRATE_PAGE_SIZE,
         offset,
-        includeThumbnailBytes: request.includeThumbnailBytes,
         categoryId: request.categoryId,
         imageIds: request.imageIds,
         filters: request.filters
@@ -587,16 +655,11 @@ function preserveUnchangedItems(
 
 function sameThumbnail(a: Thumbnail, b: Thumbnail): boolean {
   if (
-    a.id !== b.id ||
+    a.imageId !== b.imageId ||
     a.createdAt !== b.createdAt ||
     a.primaryCaption !== b.primaryCaption ||
     a.searchText !== b.searchText ||
-    a.width !== b.width ||
-    a.height !== b.height ||
-    a.mimeType !== b.mimeType ||
-    a.thumbnail.byteLength !== b.thumbnail.byteLength ||
-    a.categories.length !== b.categories.length ||
-    a.captions.length !== b.captions.length
+    a.categories.length !== b.categories.length
   ) {
     return false
   }
@@ -608,12 +671,20 @@ function sameThumbnail(a: Thumbnail, b: Thumbnail): boolean {
       return false
     }
   }
-  for (let index = 0; index < a.captions.length; index += 1) {
-    const left = a.captions[index]
-    const right = b.captions[index]
-    if (left.type !== right.type || left.text !== right.text) return false
-  }
   return true
+}
+
+/** Whether a cache loaded for `current` holds every image `next` can show. */
+function coversRequest(
+  current: GalleryStoreState['request'],
+  next: NonNullable<GalleryStoreState['request']>
+): boolean {
+  if (!current) return true
+  const wholeVault =
+    current.categoryId === undefined &&
+    current.imageIds === undefined &&
+    current.filters === undefined
+  return wholeVault || sameRouteRequest(current, next)
 }
 
 function sameRouteRequest(
@@ -621,11 +692,14 @@ function sameRouteRequest(
   next: NonNullable<GalleryStoreState['request']>
 ): boolean {
   if (!current) return true
-  return (
-    current.categoryId === next.categoryId &&
-    (current.imageIds ?? null) === (next.imageIds ?? null) &&
-    current.includeThumbnailBytes === next.includeThumbnailBytes
-  )
+  return current.categoryId === next.categoryId && sameIds(current.imageIds, next.imageIds)
+}
+
+/** A tag's ids arrive as a new array on every reload; only a different list is a new route. */
+function sameIds(left: string[] | undefined, right: string[] | undefined): boolean {
+  if (left === right) return true
+  if (!left || !right || left.length !== right.length) return false
+  return left.every((id, index) => id === right[index])
 }
 
 interface MergedGalleryItems {
@@ -720,15 +794,10 @@ function resolveNextOffset(page: ThumbnailPage): number | null {
   return nextOffset
 }
 
+/** A tag route filters by its `imageIds`; its `tagFilter` only names the route. */
 function normalizeRouteFilter(options: GalleryRouteFilter): GalleryRouteFilter {
   return {
     categoryId: options.categoryId,
-    tagFilter: options.tagFilter
-      ? {
-          type: options.tagFilter.type,
-          text: options.tagFilter.text.trim().toLowerCase()
-        }
-      : undefined,
     imageIds: options.imageIds
   }
 }
@@ -762,8 +831,6 @@ interface CompiledFilter {
   selectedCategoryIds: Set<string>
   selectedImageIds: Set<string> | null
   query: string
-  tagType: string | null
-  tagText: string | null
   routeCategoryId: string | null
   categoryMode: GalleryFilters['categoryMode']
 }
@@ -778,8 +845,6 @@ function compileFilter(
     selectedCategoryIds: new Set(filters.categoryIds),
     selectedImageIds: routeFilter.imageIds ? new Set(routeFilter.imageIds) : null,
     query: search.trim().toLowerCase(),
-    tagType: routeFilter.tagFilter?.type ?? null,
-    tagText: routeFilter.tagFilter?.text ?? null,
     routeCategoryId: routeFilter.categoryId ?? null,
     categoryMode: filters.categoryMode
   }
@@ -794,20 +859,6 @@ function matchesCompiled(item: Thumbnail, compiled: CompiledFilter): boolean {
     return false
   }
   if (compiled.query && !thumbnailMatchesQuery(item, compiled.query)) return false
-  if (compiled.tagType !== null && compiled.tagText !== null) {
-    if (compiled.selectedImageIds && item.captions.length === 0) return true
-    const tagType = compiled.tagType
-    const tagText = compiled.tagText
-    if (
-      !item.captions.some(
-        (caption) =>
-          caption.type === tagType &&
-          (caption.normalizedText || caption.text.trim().toLowerCase()) === tagText
-      )
-    ) {
-      return false
-    }
-  }
   if (compiled.minimumCreatedAt !== null && createdAtMs(item) < compiled.minimumCreatedAt) {
     return false
   }
@@ -870,16 +921,10 @@ function appendMatchingIds(
 }
 
 function thumbnailMatchesQuery(item: Thumbnail, query: string): boolean {
-  if (item.searchText?.includes(query)) return true
+  if (item.searchText.includes(query)) return true
   if (item.imageId.toLowerCase().includes(query)) return true
-  for (const category of item.categories) {
-    if (category.title.toLowerCase().includes(query)) return true
-  }
-  for (const caption of item.captions) {
-    const normalized = caption.normalizedText || caption.text.trim().toLowerCase()
-    if (normalized.includes(query)) return true
-  }
-  return false
+  // Categories assigned since the last fetch are not in `searchText` yet.
+  return item.categories.some((category) => category.title.toLowerCase().includes(query))
 }
 
 const captionCollator = new Intl.Collator()
@@ -897,9 +942,9 @@ function createdAtMs(item: Thumbnail): number {
 function compareThumbnails(a: Thumbnail, b: Thumbnail, sort: GalleryFilters['sort']): number {
   if (sort === 'oldest') return createdAtMs(a) - createdAtMs(b)
   if (sort === 'caption_asc')
-    return captionCollator.compare(primaryCaption(a) ?? '', primaryCaption(b) ?? '')
+    return captionCollator.compare(a.primaryCaption ?? '', b.primaryCaption ?? '')
   if (sort === 'caption_desc')
-    return captionCollator.compare(primaryCaption(b) ?? '', primaryCaption(a) ?? '')
+    return captionCollator.compare(b.primaryCaption ?? '', a.primaryCaption ?? '')
   return createdAtMs(b) - createdAtMs(a)
 }
 
@@ -912,26 +957,34 @@ function createdWithinCutoff(createdWithin: GalleryFilters['createdWithin']): nu
   return null
 }
 
-function primaryCaption(item: Thumbnail): string | null {
-  return item.primaryCaption ?? item.captions[0]?.text ?? null
-}
-
 /**
  * Realtime cache invalidation: the main process long-polls the vault's change
  * feed and pushes `vaultChanged` when anything mutates — whether the write
  * came from this app or from a connected client over the network. Refreshes
- * are debounced so a bulk import lands as one refetch, not one per image.
+ * are throttled: a change after a quiet spell refreshes at once, and changes
+ * inside the following 250 ms coalesce into one trailing refresh, so single
+ * edits show up instantly and a bulk import does not refetch once per image.
  */
 function installVaultChangeListener(): void {
   if (!globalThis.window?.naivault?.onVaultChanged) return
-  let pending: ReturnType<typeof setTimeout> | null = null
-  window.naivault.onVaultChanged(({ sessionId }) => {
-    if (pending) clearTimeout(pending)
-    pending = setTimeout(() => {
-      pending = null
-      invalidateTagsCache()
-      void refreshGalleryCache(sessionId)
+  // Every open vault reports its own changes; throttle each one separately.
+  const throttles = new Map<string, { trailing: boolean }>()
+  const refresh = (sessionId: string): void => {
+    // Each refresh opens the window later changes coalesce into.
+    const throttle = { trailing: false }
+    throttles.set(sessionId, throttle)
+    setTimeout(() => {
+      throttles.delete(sessionId)
+      if (throttle.trailing) refresh(sessionId)
     }, 250)
+    invalidateTagsCache(sessionId)
+    if (useGalleryStore.getState().sessionId === sessionId) void refreshGalleryCache(sessionId)
+    else markGallerySessionStale(sessionId)
+  }
+  window.naivault.onVaultChanged(({ sessionId }) => {
+    const throttle = throttles.get(sessionId)
+    if (throttle) throttle.trailing = true
+    else refresh(sessionId)
   })
 }
 

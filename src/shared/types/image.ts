@@ -15,6 +15,17 @@ export interface FullImage {
   metadata?: NovelAIMetadata
 }
 
+export interface ThumbnailRequest {
+  sessionId: string
+  imageId: string
+}
+
+/** A stored thumbnail as raw image bytes, typed by its content. */
+export interface ThumbnailImage {
+  mimeType: string
+  data: Uint8Array<ArrayBuffer>
+}
+
 export interface CopyFullImageRequest {
   sessionId: string
   imageId: string

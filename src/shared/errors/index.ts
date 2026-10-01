@@ -4,8 +4,15 @@ export const naivaultErrorMessages = {
   missing_password: 'This vault is password protected. Enter its password first.',
   unexpected_password: 'This vault has no password, so leave the password field empty.',
   wrong_password: 'That password is incorrect. Check it and try again.',
+  wrong_code:
+    'That pairing code is wrong or has expired. Enter the 6-digit code the host shows now.',
+  pairing_required:
+    'This vault needs a pairing code. Enter the 6-digit code shown on the host under Server access.',
+  rate_limited: 'Too many failed attempts. Wait a moment, then try again.',
   missing_file: 'The vault file no longer exists at that location.',
   invalid_vault: 'That is not a valid NaiVault vault. Check the file path or server address.',
+  read_only_vault:
+    'NaiVault cannot write to this vault. Make sure the file and its folder are not read-only, or copy the vault to a writable folder.',
   unreachable_host:
     'No vault server answered at that address. Check the IP and port, make sure the host vault is open to LAN, and confirm both devices are on the same network.',
   invalid_import: 'This image cannot be imported. Use a PNG file with NovelAI metadata.',
@@ -15,6 +22,7 @@ export const naivaultErrorMessages = {
   novelai_unavailable:
     'NovelAI is not ready for images yet. Open the image generator, sign in, and try again.',
   novelai_too_large: 'That is more than NovelAI can take at once. Choose fewer or smaller images.',
+  invalid_request: 'NaiVault received a malformed request. Restart the app and try again.',
   native_failure:
     'The vault engine hit an unexpected error. Try again, and restart the app if it keeps happening.'
 } as const

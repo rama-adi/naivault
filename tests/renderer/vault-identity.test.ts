@@ -1,0 +1,131 @@
+import { describe, expect, it } from 'vitest'
+import type { VaultSession } from '../../src/shared'
+import {
+  VAULT_ACCENT_COUNT,
+  vaultAccent,
+  vaultAccentIndex,
+  vaultKey,
+  vaultLabel,
+  vaultSubtitle
+} from '../../src/renderer/src/lib/vault-identity'
+import {
+  clearVaultViews,
+  forgetVaultViews,
+  locationForVaultSwitch,
+  recallGalleryScroll,
+  recallVaultLocation,
+  rememberGalleryScroll,
+  rememberVaultLocation
+} from '../../src/renderer/src/lib/vault-view-memory'
+
+function local(vaultPath: string, overrides: Partial<VaultSession> = {}): VaultSession {
+  return {
+    id: 'local',
+    vaultPath,
+    lockMode: 'open',
+    openedAt: '2026-10-01T00:00:00Z',
+    ...overrides
+  }
+}
+
+function remote(host: string, overrides: Partial<VaultSession> = {}): VaultSession {
+  return {
+    id: 'remote',
+    vaultPath: host,
+    lockMode: 'open',
+    openedAt: '2026-10-01T00:00:00Z',
+    source: 'remote',
+    remoteHost: host,
+    remoteAccess: 'write',
+    ...overrides
+  }
+}
+
+describe('vaultLabel', () => {
+  it('prefers the display name, then the file name, then the server', () => {
+    expect(vaultLabel(local('/Users/me/Art/main.naivl', { displayName: 'Main' }))).toBe('Main')
+    expect(vaultLabel(local('/Users/me/Art/main.naivl'))).toBe('main.naivl')
+    expect(vaultLabel(local('C:\\Vaults\\work.naivl'))).toBe('work.naivl')
+    expect(vaultLabel(remote('http://192.168.1.10:45823'))).toBe('192.168.1.10:45823')
+    expect(vaultLabel(remote('http://192.168.1.10:45823', { displayName: '  ' }))).toBe(
+      '192.168.1.10:45823'
+    )
+  })
+})
+
+describe('vaultSubtitle', () => {
+  it('shows the parent folder of a local vault', () => {
+    expect(vaultSubtitle(local('/Users/me/Art/main.naivl'))).toBe('Art')
+    expect(vaultSubtitle(local('/main.naivl'))).toBe('/')
+  })
+
+  it('shows computer and host of a remote vault, marking read-only access', () => {
+    expect(
+      vaultSubtitle(
+        remote('http://192.168.1.10:45823', {
+          remoteComputerName: 'Ramas-MacBook',
+          remoteAccess: 'read'
+        })
+      )
+    ).toBe('Ramas-MacBook · 192.168.1.10:45823 · Read-only')
+    expect(vaultSubtitle(remote('https://vault.lan'))).toBe('https://vault.lan')
+  })
+})
+
+describe('vaultKey', () => {
+  it('stays the same across reopen and ignores cosmetic path differences', () => {
+    const first = local('/Users/me/Art//main.naivl', { id: 'a' })
+    const reopened = local('/Users/me/Art/main.naivl/', { id: 'b', displayName: 'Main' })
+    expect(vaultKey(first)).toBe(vaultKey(reopened))
+    expect(vaultKey(local('C:\\Vaults\\work.naivl'))).toBe('local:C:/Vaults/work.naivl')
+  })
+
+  it('normalizes remote endpoints and never collides with a local path', () => {
+    expect(vaultKey(remote('HTTP://Vault.LAN:45823/'))).toBe(vaultKey(remote('vault.lan:45823')))
+    expect(vaultKey(remote('vault.lan'))).not.toBe(vaultKey(local('vault.lan')))
+  })
+})
+
+describe('vaultAccent', () => {
+  it('is deterministic per vault and always one of the defined tokens', () => {
+    const vault = local('/Users/me/Art/main.naivl')
+    expect(vaultAccent(vault)).toBe(vaultAccent({ ...vault, displayName: 'Renamed' }))
+    expect(vaultAccent(vault)).toBe(`var(--vault-accent-${vaultAccentIndex(vault)})`)
+
+    const indexes = new Set<number>()
+    for (let index = 0; index < 64; index += 1) {
+      const accent = vaultAccentIndex(local(`/vaults/v${index}.naivl`))
+      expect(accent).toBeGreaterThanOrEqual(1)
+      expect(accent).toBeLessThanOrEqual(VAULT_ACCENT_COUNT)
+      indexes.add(accent)
+    }
+    // Spread over the palette rather than bunching on a couple of colors.
+    expect(indexes.size).toBeGreaterThanOrEqual(VAULT_ACCENT_COUNT - 1)
+  })
+})
+
+describe('vault view memory', () => {
+  it('returns to a remembered page, else keeps the section without vault-specific parts', () => {
+    clearVaultViews()
+    expect(locationForVaultSwitch('/tags?tag=generic:cat', undefined)).toBe('/tags')
+    expect(locationForVaultSwitch('/categories/favorites', undefined)).toBe('/items')
+    expect(locationForVaultSwitch('/settings', '/uncategorized')).toBe('/uncategorized')
+    // NovelAI's webviews are shared by every vault; switching never leaves it.
+    expect(locationForVaultSwitch('/novelai', '/tags')).toBe('/novelai')
+  })
+
+  it('remembers only shell routes and forgets a closed vault', () => {
+    clearVaultViews()
+    rememberVaultLocation('a', '/categories/favorites')
+    rememberVaultLocation('a', '/migration')
+    rememberVaultLocation('b', '/')
+    rememberGalleryScroll('a', 'All Items', 480)
+    expect(recallVaultLocation('a')).toBe('/categories/favorites')
+    expect(recallVaultLocation('b')).toBeUndefined()
+    expect(recallGalleryScroll('a', 'All Items')).toBe(480)
+
+    forgetVaultViews('a')
+    expect(recallVaultLocation('a')).toBeUndefined()
+    expect(recallGalleryScroll('a', 'All Items')).toBe(0)
+  })
+})

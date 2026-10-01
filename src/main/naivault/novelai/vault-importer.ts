@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { basename } from 'node:path'
 import type {
   AssignCategoryRequest,
   AssignCategoryResponse,
@@ -11,12 +12,14 @@ import type {
   ThumbnailPageRequest,
   VaultSession
 } from '../../../shared/types'
-import { createNaiVaultError } from '../../../shared/errors'
 import { readImportImageForInsert } from '../import-support'
 
 /** The slice of the session service the importer needs; the real service satisfies it. */
 export interface NovelAiVaultPort {
+  /** The active vault: where new downloads are headed. */
   getSession(): VaultSession | null
+  /** Any open, unlocked vault by id, or null once it has closed or locked. */
+  getOpenSession(sessionId: string): VaultSession | null
   loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage>
   insertImage(request: InsertImageRequest): Promise<InsertImageResponse>
   assignCategory(request: AssignCategoryRequest): Promise<AssignCategoryResponse>
@@ -28,7 +31,23 @@ export interface ImportedImage {
   imageId: string
 }
 
-export type NovelAiImporter = (filePath: string) => Promise<ImportedImage>
+/** The vault a download was headed for when it started. */
+export interface ImportTarget {
+  sessionId: string
+  vaultName: string
+}
+
+export type NovelAiImporter = (filePath: string, target: ImportTarget) => Promise<ImportedImage>
+
+/** The active vault as an import target, or null when none is open. */
+export function activeImportTarget(vault: NovelAiVaultPort): ImportTarget | null {
+  const session = vault.getSession()
+  return session ? { sessionId: session.id, vaultName: vaultDisplayName(session) } : null
+}
+
+export function vaultDisplayName(session: VaultSession): string {
+  return session.displayName ?? basename(session.vaultPath)
+}
 
 /**
  * Captured images get an id derived from their bytes, so the same PNG arriving twice
@@ -42,17 +61,20 @@ export function createVaultImporter(
   vault: NovelAiVaultPort,
   configFor: (session: VaultSession) => NovelAiConfig
 ): NovelAiImporter {
-  return async (filePath) => {
-    const session = vault.getSession()
-    if (!session) throw createNaiVaultError('closed_session', 'No vault is open to receive it.')
+  return async (filePath, target) => {
+    // Never fall back to whichever vault is active now: the user may have
+    // switched since the download started, and it belongs where it began.
+    const session = vault.getOpenSession(target.sessionId)
+    if (!session) {
+      throw new Error(`${target.vaultName} was closed or locked before this image could be saved.`)
+    }
     const insert = await readImportImageForInsert(filePath)
     const imageId = contentImageId(insert.image)
 
     const existing = await vault.loadThumbnailPage({
       sessionId: session.id,
       limit: 1,
-      imageIds: [imageId],
-      includeThumbnailBytes: false
+      imageIds: [imageId]
     })
     if (existing.items.length > 0) return { status: 'duplicate', imageId }
 

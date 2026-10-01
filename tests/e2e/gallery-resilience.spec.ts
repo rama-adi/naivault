@@ -33,14 +33,16 @@ test.describe('gallery under backend faults', () => {
     naivault
   }) => {
     const { gallery, faults, page } = naivault
-    await naivault.createVault()
-    await naivault.seedVault({ images: 30 })
+    // Seeding writes push vaultChanged to the page open during the seed, and its
+    // throttled trailing refresh can still be loading pages up to 250 ms later. A
+    // count-limited fault armed then would be spent on that refresh, so reload onto a
+    // settled gallery before arming it.
+    await naivault.openSeededVault({ images: 30 })
 
     await faults.inject({
       target: 'backend.loadThumbnailPage',
       action: 'reject',
       code: 'native_failure',
-      match: { includeThumbnailBytes: false },
       times: 2
     })
     await page.reload()
@@ -61,8 +63,7 @@ test.describe('gallery under backend faults', () => {
 
     const hang = await faults.inject({
       target: 'backend.loadThumbnailPage',
-      action: 'hang',
-      match: { includeThumbnailBytes: false }
+      action: 'hang'
     })
     await page.reload()
     await gallery.open('/items')

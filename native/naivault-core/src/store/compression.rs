@@ -386,7 +386,9 @@ pub(super) fn decrypt_payload(
     let encoded = cipher.decrypt_owned(encrypted)?;
     match CompressionAlgorithm::from_codec(codec)? {
         CompressionAlgorithm::None => Ok(encoded),
-        CompressionAlgorithm::Zstd | CompressionAlgorithm::ZstdMax => decode_payload(&encoded, codec),
+        CompressionAlgorithm::Zstd | CompressionAlgorithm::ZstdMax => {
+            decode_payload(&encoded, codec)
+        }
     }
 }
 
@@ -424,13 +426,8 @@ fn convert_payloads(
     target: CompressionAlgorithm,
     zstd_workers: u32,
 ) -> Result<ConvertedPayloads, StoreError> {
-    let (encrypted_image, image_original_size) = convert_payload(
-        cipher,
-        encrypted_image,
-        image_codec,
-        target,
-        zstd_workers,
-    )?;
+    let (encrypted_image, image_original_size) =
+        convert_payload(cipher, encrypted_image, image_codec, target, zstd_workers)?;
     let (encrypted_thumbnail, thumbnail_original_size) =
         convert_payload(cipher, encrypted_thumbnail, thumbnail_codec, target, 0)?;
     Ok(ConvertedPayloads {

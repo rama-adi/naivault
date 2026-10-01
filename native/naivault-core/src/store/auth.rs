@@ -93,6 +93,9 @@ impl VaultStore {
     }
 
     fn from_parts(conn: Connection, vault_key: [u8; VAULT_KEY_LEN]) -> Result<Self, StoreError> {
+        // Inserts, deletes, index patches and tag rebuilds together keep more
+        // cached statements alive than rusqlite's default of 16.
+        conn.set_prepared_statement_cache_capacity(64);
         Ok(Self {
             conn,
             cipher: crypto_helpers::VaultCipher::new(&vault_key)?,

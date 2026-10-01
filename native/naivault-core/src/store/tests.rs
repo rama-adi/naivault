@@ -1461,7 +1461,11 @@ fn summary_page_by_ids_returns_only_those_images_in_request_order() {
             .expect("insert image");
     }
 
-    let ids = ["img-c".to_string(), "missing".to_string(), "img-a".to_string()];
+    let ids = [
+        "img-c".to_string(),
+        "missing".to_string(),
+        "img-a".to_string(),
+    ];
     let page = store
         .load_thumbnail_summary_by_ids(&ids, 10, 0)
         .expect("load by ids");
@@ -1471,7 +1475,10 @@ fn summary_page_by_ids_returns_only_those_images_in_request_order() {
     let absent = store
         .load_thumbnail_summary_by_ids(&["nai_unknown".to_string()], 1, 0)
         .expect("load absent id");
-    assert!(absent.items.is_empty(), "an unknown id must not return other images");
+    assert!(
+        absent.items.is_empty(),
+        "an unknown id must not return other images"
+    );
 }
 
 #[test]
@@ -1518,7 +1525,12 @@ fn sql_image_captions(store: &VaultStore, image_id: &str) -> Vec<CaptionRow> {
     .expect("query oracle")
     .map(|row| {
         let (id, text, caption_type, created_at) = row.expect("oracle row");
-        (id, store.decrypt_string(&text).expect("decrypt"), caption_type, created_at)
+        (
+            id,
+            store.decrypt_string(&text).expect("decrypt"),
+            caption_type,
+            created_at,
+        )
     })
     .collect()
 }
@@ -1573,14 +1585,20 @@ fn sql_tag_summaries(store: &VaultStore) -> Vec<(String, String, Vec<String>)> {
                 .collect::<Result<Vec<_>, _>>()
                 .expect("id rows");
             ids.dedup();
-            (store.decrypt_string(&text).expect("decrypt"), caption_type, ids)
+            (
+                store.decrypt_string(&text).expect("decrypt"),
+                caption_type,
+                ids,
+            )
         })
         .collect()
 }
 
 fn assert_reads_match_sql(store: &VaultStore) {
     let page = store.load_thumbnails(1000, 0).expect("thumbnails");
-    let summaries = store.load_thumbnail_summary(1000, 0, None).expect("summaries");
+    let summaries = store
+        .load_thumbnail_summary(1000, 0, None)
+        .expect("summaries");
     assert_eq!(page.items.len(), summaries.items.len());
     for (item, summary) in page.items.iter().zip(&summaries.items) {
         assert_eq!(item.id, summary.id);
@@ -1588,13 +1606,28 @@ fn assert_reads_match_sql(store: &VaultStore) {
         let actual = item
             .captions
             .iter()
-            .map(|c| (c.id.clone(), c.text.clone(), c.caption_type.clone(), c.created_at))
+            .map(|c| {
+                (
+                    c.id.clone(),
+                    c.text.clone(),
+                    c.caption_type.clone(),
+                    c.created_at,
+                )
+            })
             .collect::<Vec<_>>();
         assert_eq!(actual, expected, "captions of {}", item.id);
         let categories = sql_image_categories(store, &item.id);
-        let actual = item.categories.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        let actual = item
+            .categories
+            .iter()
+            .map(|c| c.id.clone())
+            .collect::<Vec<_>>();
         assert_eq!(actual, categories, "categories of {}", item.id);
-        let actual = summary.categories.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        let actual = summary
+            .categories
+            .iter()
+            .map(|c| c.id.clone())
+            .collect::<Vec<_>>();
         assert_eq!(actual, categories, "summary categories of {}", item.id);
         let expected_primary = expected
             .iter()
@@ -1603,7 +1636,10 @@ fn assert_reads_match_sql(store: &VaultStore) {
             .map(|c| c.1.clone());
         assert_eq!(summary.primary_caption, expected_primary);
         assert_eq!(
-            store.load_image_captions(&item.id).expect("image captions").len(),
+            store
+                .load_image_captions(&item.id)
+                .expect("image captions")
+                .len(),
             expected.len()
         );
     }
@@ -1688,10 +1724,18 @@ fn link_index_reads_match_sql_through_mutations() {
 
     // Patched by this connection's own mutations.
     let added = (30..36).map(insert).collect::<Vec<_>>();
-    store.assign_image_to_category(&added[0], &categories[1]).expect("assign");
-    store.assign_image_to_category(&ids[1], &categories[3]).expect("assign");
+    store
+        .assign_image_to_category(&added[0], &categories[1])
+        .expect("assign");
+    store
+        .assign_image_to_category(&ids[1], &categories[3])
+        .expect("assign");
     assert!(store.delete_image(&ids[4]).expect("delete image"));
-    assert!(store.delete_category(&categories[2]).expect("delete category"));
+    assert!(
+        store
+            .delete_category(&categories[2])
+            .expect("delete category")
+    );
     assert!(!store.delete_image("missing").expect("delete missing"));
     assert_reads_match_sql(&store);
 
@@ -1704,7 +1748,10 @@ fn link_index_reads_match_sql_through_mutations() {
         )
         .expect("external assign");
     other
-        .execute("DELETE FROM v2_image_captions WHERE image_id = ?1", params![ids[5]])
+        .execute(
+            "DELETE FROM v2_image_captions WHERE image_id = ?1",
+            params![ids[5]],
+        )
         .expect("external unlink");
     drop(other);
     assert_reads_match_sql(&store);

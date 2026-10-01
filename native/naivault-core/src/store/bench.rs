@@ -158,7 +158,9 @@ fn all_thumbnail_pages(store: &VaultStore, page_size: usize) -> usize {
     let mut offset = 0;
     let mut seen = 0;
     loop {
-        let page = store.load_thumbnails(page_size, offset).expect("thumbnail page");
+        let page = store
+            .load_thumbnails(page_size, offset)
+            .expect("thumbnail page");
         seen += page.items.len();
         match page.next_offset {
             Some(next) => offset = next,
@@ -192,7 +194,11 @@ fn run_bench(lock_mode: LockMode) {
     let vocab = vocabulary();
 
     let category_ids = (0..CATEGORY_COUNT)
-        .map(|idx| store.add_category(&format!("Category {idx}")).expect("category"))
+        .map(|idx| {
+            store
+                .add_category(&format!("Category {idx}"))
+                .expect("category")
+        })
         .collect::<Vec<_>>();
 
     let mut image_ids = Vec::with_capacity(image_count);
@@ -278,39 +284,65 @@ fn run_bench(lock_mode: LockMode) {
         assert_eq!(all_thumbnail_pages(&store, 1000), image_count);
     }));
     timings.push(time_op("load_thumbnails_by_ids (100)", runs, || {
-        store.load_thumbnails_by_ids(&ids_100, 100, 0).expect("by ids");
-    }));
-    timings.push(time_op("load_thumbnails_by_category_id (100)", runs, || {
         store
-            .load_thumbnails_by_category_id(&category_ids[0], 100, 0)
-            .expect("by category");
+            .load_thumbnails_by_ids(&ids_100, 100, 0)
+            .expect("by ids");
     }));
+    timings.push(time_op(
+        "load_thumbnails_by_category_id (100)",
+        runs,
+        || {
+            store
+                .load_thumbnails_by_category_id(&category_ids[0], 100, 0)
+                .expect("by category");
+        },
+    ));
     timings.push(time_op("load_thumbnail_summary (100)", runs, || {
         store.load_thumbnail_summary(100, 0, None).expect("summary");
     }));
-    timings.push(time_op("load_thumbnail_summary all, pages of 1000", runs, || {
-        assert_eq!(all_summary_pages(&store, 1000), image_count);
-    }));
-    timings.push(time_op("load_thumbnail_summary by category (1000)", runs, || {
-        store
-            .load_thumbnail_summary(1000, 0, Some(&category_ids[0]))
-            .expect("summary by category");
-    }));
-    timings.push(time_op("load_thumbnail_summary_by_ids (1000)", runs, || {
-        store
-            .load_thumbnail_summary_by_ids(&ids_1000, 1000, 0)
-            .expect("summary by ids");
-    }));
-    timings.push(time_op("filtered summary: caption tag (1000)", runs, || {
-        store
-            .load_filtered_thumbnail_summary(&caption_filter, 1000, 0, None)
-            .expect("caption filter");
-    }));
-    timings.push(time_op("filtered summary: categorized+date (1000)", runs, || {
-        store
-            .load_filtered_thumbnail_summary(&categorized_filter, 1000, 0, None)
-            .expect("categorized filter");
-    }));
+    timings.push(time_op(
+        "load_thumbnail_summary all, pages of 1000",
+        runs,
+        || {
+            assert_eq!(all_summary_pages(&store, 1000), image_count);
+        },
+    ));
+    timings.push(time_op(
+        "load_thumbnail_summary by category (1000)",
+        runs,
+        || {
+            store
+                .load_thumbnail_summary(1000, 0, Some(&category_ids[0]))
+                .expect("summary by category");
+        },
+    ));
+    timings.push(time_op(
+        "load_thumbnail_summary_by_ids (1000)",
+        runs,
+        || {
+            store
+                .load_thumbnail_summary_by_ids(&ids_1000, 1000, 0)
+                .expect("summary by ids");
+        },
+    ));
+    timings.push(time_op(
+        "filtered summary: caption tag (1000)",
+        runs,
+        || {
+            store
+                .load_filtered_thumbnail_summary(&caption_filter, 1000, 0, None)
+                .expect("caption filter");
+        },
+    ));
+    timings.push(time_op(
+        "filtered summary: categorized+date (1000)",
+        runs,
+        || {
+            store
+                .load_filtered_thumbnail_summary(&categorized_filter, 1000, 0, None)
+                .expect("categorized filter");
+        },
+    ));
     timings.push(time_op("load_tag_summaries", runs, || {
         store.load_tag_summaries().expect("tags");
     }));
@@ -379,7 +411,11 @@ fn run_bench(lock_mode: LockMode) {
     let mut delete_idx = 0;
     timings.push(time_op("delete_image x5", runs, || {
         for _ in 0..5 {
-            assert!(store.delete_image(&shuffled_ids[1000 + delete_idx]).expect("delete"));
+            assert!(
+                store
+                    .delete_image(&shuffled_ids[1000 + delete_idx])
+                    .expect("delete")
+            );
             delete_idx += 1;
         }
     }));

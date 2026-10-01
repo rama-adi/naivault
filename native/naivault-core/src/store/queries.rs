@@ -1,7 +1,7 @@
 use super::compression::decrypt_payload;
 use super::link_index::LinkIndex;
-use rayon::prelude::*;
 use super::*;
+use rayon::prelude::*;
 use rusqlite::types::Value;
 
 /// Builds a comma-separated `?,?,?` list for SQL `IN (...)` clauses.
@@ -133,9 +133,10 @@ impl VaultStore {
         let sql = format!("SELECT id, created_at FROM images WHERE id IN ({marks})");
         let mut stmt = self.conn.prepare(&sql)?;
         let mut created_by_id = stmt
-            .query_map(params_from_iter(page_ids.iter().map(|id| id.as_str())), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })?
+            .query_map(
+                params_from_iter(page_ids.iter().map(|id| id.as_str())),
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )?
             .collect::<Result<HashMap<_, _>, _>>()?;
         let rows_out = page_ids
             .into_iter()

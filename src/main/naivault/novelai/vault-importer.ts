@@ -74,8 +74,7 @@ export function createVaultImporter(
     const existing = await vault.loadThumbnailPage({
       sessionId: session.id,
       limit: 1,
-      imageIds: [imageId],
-      includeThumbnailBytes: false
+      imageIds: [imageId]
     })
     if (existing.items.length > 0) return { status: 'duplicate', imageId }
 

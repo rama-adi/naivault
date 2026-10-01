@@ -30,8 +30,10 @@ import type {
   NovelAIMetadata,
   RebuildTagsResponse,
   TagSummary,
+  ThumbnailImage,
   ThumbnailPage,
   ThumbnailPageRequest,
+  ThumbnailRequest,
   VaultCompressionConfig,
   VaultSession,
   VerifyRemoteVaultResponse
@@ -52,28 +54,28 @@ interface RemoteCategory {
   image_count?: number
 }
 
-interface RemoteSummary {
-  id: string
-  created_at: number
-  primary_caption?: string
-  search_text: string
-  categories: RemoteCategory[]
-}
+/**
+ * A `/v1/items` row: id, created_at (Unix seconds), captions in the store's
+ * order as runs of one type, and category ids.
+ */
+type RemoteItem = [
+  id: string,
+  createdAt: number,
+  captions: Array<[type: string, texts: string[]]>,
+  categoryIds: string[]
+]
 
-interface RemoteThumbnail extends RemoteSummary {
-  thumbnail: Uint8Array
-  captions: RemoteCaption[]
-}
-
-interface RemotePage<T> {
-  items: T[]
+interface RemoteItemPage {
+  items: RemoteItem[]
   total: number
-  next_offset?: number
+  next_offset?: number | null
+  /** Title of every category the rows reference, by id. */
+  categories: Record<string, string>
 }
 
 interface RemoteResponse {
   headers: Headers
-  body: Uint8Array
+  body: Uint8Array<ArrayBuffer>
   status: number
 }
 
@@ -108,9 +110,22 @@ export interface RemoteVaultTransportOptions {
   retryDelayMs?: number
   /** Ask for zstd replies. Defaults to true for every host except loopback. */
   compress?: boolean
+  /** Requests in flight at once; more wait their turn. Change long polls never wait. */
+  maxConcurrentRequests?: number
 }
 
 const PROTOCOL_VERSION = 2
+/**
+ * Default cap on requests in flight per backend. Each one holds a socket and
+ * a server thread, and a scrolling gallery asks for dozens of tiles at once;
+ * past this many the vault's single store lock serializes them anyway.
+ */
+const MAX_CONCURRENT_REQUESTS = 8
+/**
+ * Ids per `/v1/items?ids=` request. Content-hash ids are 68 characters, so
+ * this keeps the query well inside the server's 64 KiB header limit.
+ */
+const IDS_PER_REQUEST = 400
 const RETRYABLE_STATUSES = new Set([408, 425, 429, 502, 503, 504])
 /** Compressing loopback replies only costs CPU, so these never ask for zstd. */
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
@@ -143,11 +158,16 @@ export class RemoteVaultBackend implements VaultBackend {
   private token: string | null = null
   private connectionGeneration = 0
   private readonly activeRequests = new Set<AbortController>()
+  private readonly requestSlots: RequestSlots
 
   constructor(
     private readonly endpoint: string,
     private readonly transport: RemoteVaultTransportOptions = {}
-  ) {}
+  ) {
+    this.requestSlots = new RequestSlots(
+      Math.max(1, transport.maxConcurrentRequests ?? MAX_CONCURRENT_REQUESTS)
+    )
+  }
 
   async connect(password?: string): Promise<VaultSession> {
     const { info } = await this.handshake(password)
@@ -231,44 +251,88 @@ export class RemoteVaultBackend implements VaultBackend {
     this.abortActiveRequests()
   }
 
+  /**
+   * One gallery page. `imageIds` pages through exactly those images (filters
+   * then do not apply); otherwise the server filters and pages, except for
+   * what it cannot do yet (free-text search, caption sorts, a caption type or
+   * text on its own), which pages over every row on this side.
+   */
   async loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage> {
-    if (request.filters) return this.loadFilteredThumbnailPage(request)
+    if (request.imageIds) return this.loadThumbnailPageByIds(request, request.imageIds)
+    const filters = request.filters ?? {}
+    if (!canFilterOnServer(filters)) return this.loadClientFilteredThumbnailPage(request)
+    const offset = request.offset ?? 0
     const params = new URLSearchParams({
       limit: String(request.limit),
-      offset: String(request.offset ?? 0)
+      offset: String(offset)
     })
     if (request.categoryId) params.set('categoryId', request.categoryId)
-    if (request.imageIds?.length) params.set('ids', request.imageIds.join(','))
-    const includeBytes = request.includeThumbnailBytes !== false
-    const page = await this.call<RemotePage<RemoteSummary | RemoteThumbnail>>(
-      `/v1/${includeBytes ? 'thumbnails' : 'summaries'}?${params}`
-    )
+    if (filters.sort) params.set('sort', filters.sort)
+    if (filters.categoryMode) params.set('categoryMode', filters.categoryMode)
+    if (filters.categoryIds?.length) params.set('categoryIds', filters.categoryIds.join(','))
+    const cutoff = createdWithinCutoff(filters.createdWithin)
+    if (cutoff) params.set('minCreatedAt', String(Math.ceil(cutoff / 1000)))
+    const captionType = filters.captionType?.trim()
+    const captionText = filters.captionText?.trim()
+    if (captionType && captionText) {
+      params.set('captionType', captionType)
+      params.set('captionText', captionText)
+    }
+    const page = await this.call<RemoteItemPage>(`/v1/items?${params}`)
     return {
-      items: page.items.map((item) => mapThumbnail(item, includeBytes)),
+      items: mapItems(page),
       limit: request.limit,
-      offset: request.offset ?? 0,
+      offset,
       total: page.total,
       nextOffset: page.next_offset ?? undefined
     }
   }
 
-  private async loadFilteredThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage> {
-    if (canFilterOnServer(request.filters ?? {})) {
-      return this.loadServerFilteredThumbnailPage(request)
-    }
-    const summaries = await this.loadAllSummaries(request.categoryId)
-    const filtered: ThumbnailPage['items'] = []
-    for (const summary of summaries) {
-      const item = mapThumbnail(summary, false)
-      if (thumbnailMatchesFilters(item, request.filters ?? {})) filtered.push(item)
-    }
-    filtered.sort((left, right) =>
-      compareThumbnails(left, right, request.filters?.sort ?? 'newest')
-    )
+  /** Pages through `imageIds` here, asking only for the current page's ids. */
+  private async loadThumbnailPageByIds(
+    request: ThumbnailPageRequest,
+    imageIds: string[]
+  ): Promise<ThumbnailPage> {
     const offset = request.offset ?? 0
-    const selected = filtered.slice(offset, offset + request.limit)
-    const includeBytes = request.includeThumbnailBytes !== false
-    const items = await this.hydrateSummaries(selected, includeBytes)
+    const pageIds = imageIds.slice(offset, offset + request.limit)
+    const chunks: string[][] = []
+    for (let start = 0; start < pageIds.length; start += IDS_PER_REQUEST) {
+      chunks.push(pageIds.slice(start, start + IDS_PER_REQUEST))
+    }
+    const pages = await Promise.all(
+      chunks.map((ids) =>
+        this.call<RemoteItemPage>(
+          `/v1/items?${new URLSearchParams({ limit: String(ids.length), ids: ids.join(',') })}`
+        )
+      )
+    )
+    const nextOffset = offset + pageIds.length
+    return {
+      items: pages.flatMap(mapItems),
+      limit: request.limit,
+      offset,
+      total: imageIds.length,
+      nextOffset: nextOffset < imageIds.length ? nextOffset : undefined
+    }
+  }
+
+  private async loadClientFilteredThumbnailPage(
+    request: ThumbnailPageRequest
+  ): Promise<ThumbnailPage> {
+    const filters = request.filters ?? {}
+    const filtered: ThumbnailPage['items'] = []
+    for (let offset: number | undefined = 0; offset !== undefined; ) {
+      const params = new URLSearchParams({ limit: '1000', offset: String(offset) })
+      if (request.categoryId) params.set('categoryId', request.categoryId)
+      const page = await this.call<RemoteItemPage>(`/v1/items?${params}`)
+      for (const item of mapItems(page)) {
+        if (thumbnailMatchesFilters(item, filters)) filtered.push(item)
+      }
+      offset = page.next_offset ?? undefined
+    }
+    filtered.sort((left, right) => compareThumbnails(left, right, filters.sort ?? 'newest'))
+    const offset = request.offset ?? 0
+    const items = filtered.slice(offset, offset + request.limit)
     const nextOffset = offset + items.length
     return {
       items,
@@ -279,68 +343,19 @@ export class RemoteVaultBackend implements VaultBackend {
     }
   }
 
-  private async loadServerFilteredThumbnailPage(
-    request: ThumbnailPageRequest
-  ): Promise<ThumbnailPage> {
-    const filters = request.filters ?? {}
-    const offset = request.offset ?? 0
-    const params = new URLSearchParams({
-      limit: String(request.limit),
-      offset: String(offset),
-      sort: filters.sort ?? 'newest',
-      categoryMode: filters.categoryMode ?? 'any'
-    })
-    if (request.categoryId) params.set('categoryId', request.categoryId)
-    if (filters.categoryIds?.length) params.set('categoryIds', filters.categoryIds.join(','))
-    const cutoff = createdWithinCutoff(filters.createdWithin)
-    if (cutoff) params.set('minCreatedAt', String(Math.ceil(cutoff / 1000)))
-    const captionType = filters.captionType?.trim()
-    const captionText = filters.captionText?.trim()
-    if (captionType && captionText) {
-      params.set('captionType', captionType)
-      params.set('captionText', captionText)
-    }
-    const page = await this.call<RemotePage<RemoteSummary>>(`/v1/filtered-summaries?${params}`)
-    const selected = page.items.map((item) => mapThumbnail(item, false))
-    const items = await this.hydrateSummaries(selected, request.includeThumbnailBytes !== false)
+  /** Raw thumbnail bytes; the server types them and never zstd-compresses images. */
+  async loadThumbnail(request: ThumbnailRequest): Promise<ThumbnailImage> {
+    const response = await this.request(
+      `/v1/images/${encodeURIComponent(request.imageId)}/thumbnail`
+    )
     return {
-      items,
-      limit: request.limit,
-      offset,
-      total: page.total,
-      nextOffset: page.next_offset ?? undefined
-    }
-  }
-
-  private async hydrateSummaries(
-    selected: ThumbnailPage['items'],
-    includeBytes: boolean
-  ): Promise<ThumbnailPage['items']> {
-    if (!includeBytes || selected.length === 0) return selected
-    const params = new URLSearchParams({
-      limit: String(selected.length),
-      ids: selected.map((item) => item.imageId).join(',')
-    })
-    const page = await this.call<RemotePage<RemoteThumbnail>>(`/v1/thumbnails?${params}`)
-    const byId = new Map(page.items.map((item) => [item.id, mapThumbnail(item, true)]))
-    return selected.map((item) => byId.get(item.imageId) ?? item)
-  }
-
-  private async loadAllSummaries(categoryId?: string): Promise<RemoteSummary[]> {
-    const items: RemoteSummary[] = []
-    let offset = 0
-    for (;;) {
-      const params = new URLSearchParams({ limit: '1000', offset: String(offset) })
-      if (categoryId) params.set('categoryId', categoryId)
-      const page = await this.call<RemotePage<RemoteSummary>>(`/v1/summaries?${params}`)
-      items.push(...page.items)
-      if (page.next_offset == null) return items
-      offset = page.next_offset
+      mimeType: response.headers.get('content-type') ?? 'application/octet-stream',
+      data: response.body
     }
   }
 
   async loadCaptions(): Promise<Caption[]> {
-    return (await this.call<RemoteCaption[]>('/v1/captions')).map((caption) => mapCaption(caption))
+    return (await this.call<RemoteCaption[]>('/v1/captions')).map(mapCaption)
   }
 
   async loadTagSummaries(): Promise<TagSummary[]> {
@@ -509,6 +524,8 @@ export class RemoteVaultBackend implements VaultBackend {
       headers.set('x-accept-zstd', '1')
     }
     const timeoutMs = requestTimeout(path, this.transport.requestTimeoutMs ?? 15_000)
+    // A parked long poll would hold its slot for up to a minute.
+    const slots = url.pathname === '/v1/changes' ? undefined : this.requestSlots
     const generation = this.connectionGeneration
     let lastRejection: Error | undefined
 
@@ -516,7 +533,15 @@ export class RemoteVaultBackend implements VaultBackend {
       if (generation !== this.connectionGeneration) throw createNaiVaultError('closed_session')
       let response: RemoteResponse
       try {
-        response = await this.fetchWithTimeout(url, { ...init, headers }, timeoutMs)
+        const queued = slots?.acquire()
+        if (queued) await queued
+        try {
+          // The vault may have closed while this request waited for a slot.
+          if (generation !== this.connectionGeneration) throw new RequestCancelledError()
+          response = await this.fetchWithTimeout(url, { ...init, headers }, timeoutMs)
+        } finally {
+          slots?.release()
+        }
       } catch (error) {
         // A rejected fetch means the address never answered at all (refused,
         // unreachable, timeout) — a different problem from the server saying
@@ -595,6 +620,30 @@ export class RemoteVaultBackend implements VaultBackend {
   }
 }
 
+/** A FIFO counting semaphore: at most `limit` holders, served in arrival order. */
+class RequestSlots {
+  private held = 0
+  private readonly waiting: Array<() => void> = []
+
+  constructor(private readonly limit: number) {}
+
+  /** Takes a free slot synchronously; only a full set of slots returns a promise to wait on. */
+  acquire(): Promise<void> | undefined {
+    if (this.held < this.limit) {
+      this.held += 1
+      return undefined
+    }
+    return new Promise<void>((resolve) => this.waiting.push(resolve))
+  }
+
+  release(): void {
+    // A waiter takes over the released slot, so `held` stays the same.
+    const next = this.waiting.shift()
+    if (next) next()
+    else this.held -= 1
+  }
+}
+
 class RequestCancelledError extends Error {}
 
 class RequestTimeoutError extends Error {
@@ -666,36 +715,43 @@ function mapCategory(row: RemoteCategory): Category {
   return { id: row.id, title: row.title, imageCount: row.image_count }
 }
 
-function mapCaption(row: RemoteCaption, imageId = row.image_id): Caption {
+function mapCaption(row: RemoteCaption): Caption {
   return {
     id: row.id,
-    imageId,
+    imageId: row.image_id,
     text: row.text,
     normalizedText: row.text.trim().toLowerCase(),
     type: row.caption_type
   }
 }
 
-function mapThumbnail(
-  row: RemoteSummary | RemoteThumbnail,
-  includeBytes: boolean
-): ThumbnailPage['items'][number] {
-  const thumbnail = 'thumbnail' in row ? new Uint8Array(row.thumbnail) : new Uint8Array()
-  const captions =
-    'captions' in row ? row.captions.map((caption) => mapCaption(caption, row.id)) : []
-  return {
-    id: row.id,
-    imageId: row.id,
-    mimeType: 'image/png',
-    width: 0,
-    height: 0,
-    thumbnail: includeBytes ? thumbnail : new Uint8Array(),
-    createdAt: new Date(row.created_at * 1000).toISOString(),
-    primaryCaption: row.primary_caption,
-    searchText: row.search_text,
-    captions,
-    categories: row.categories.map(mapCategory)
-  }
+/**
+ * Expands `/v1/items` rows into gallery thumbnails. `primaryCaption` and
+ * `searchText` are derived exactly as the store's summary rows did: the first
+ * generic caption (else the first caption), and the lowercase captions then
+ * category titles, one per line. Rows of one page share category objects.
+ */
+function mapItems(page: RemoteItemPage): ThumbnailPage['items'] {
+  const categories = new Map<string, Category>()
+  for (const [id, title] of Object.entries(page.categories)) categories.set(id, { id, title })
+  return page.items.map(([id, createdAt, runs, categoryIds]) => {
+    const captions = runs.flatMap(([type, texts]) => texts.map((text) => ({ type, text })))
+    const itemCategories = categoryIds.map(
+      (categoryId) => categories.get(categoryId) ?? { id: categoryId, title: '' }
+    )
+    const primary = captions.find((caption) => caption.type === 'generic') ?? captions[0]
+    return {
+      imageId: id,
+      createdAt: new Date(createdAt * 1000).toISOString(),
+      primaryCaption: primary?.text,
+      searchText: [
+        ...captions.map((caption) => caption.text.toLowerCase()),
+        ...itemCategories.map((category) => category.title.toLowerCase())
+      ].join('\n'),
+      captions,
+      categories: itemCategories
+    }
+  })
 }
 
 function thumbnailMatchesFilters(
@@ -722,10 +778,7 @@ function thumbnailMatchesFilters(
   return true
 }
 
-/**
- * The server pages date sorts and exact caption matches itself; free-text
- * search, caption sorts and a caption type or text on its own stay client-side.
- */
+/** What `/v1/items` can filter and page itself; see `loadThumbnailPage`. */
 function canFilterOnServer(filters: Partial<GalleryFilters>): boolean {
   const sort = filters.sort ?? 'newest'
   return (

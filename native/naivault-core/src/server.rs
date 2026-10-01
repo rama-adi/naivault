@@ -16,7 +16,7 @@ use crossbeam_channel as channel;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::ops::Deref;
@@ -896,92 +896,89 @@ fn route(request: Request, state: &ServerState, client: &str) -> Response {
             }
             cbor_response(&Assigned { assigned: true })
         }),
-        ("GET", ["v1", "summaries"]) => with_store(state, |store| {
-            let (limit, offset, category) = page_params(&request.query)?;
-            let mut page = match comma_list(&request.query, "ids") {
-                Some(ids) => store.load_thumbnail_summary_by_ids(&ids, limit, offset)?,
-                None => store.load_thumbnail_summary(limit, offset, category.as_deref())?,
-            };
-            retain_readable(
-                &state.policy(caller),
-                &mut page.items,
-                &mut page.total,
-                &mut page.next_offset,
-                |item| &item.id,
-            );
-            cbor_response(&page)
-        }),
-        ("GET", ["v1", "filtered-summaries"]) => with_store(state, |store| {
-            let (limit, offset, category) = page_params(&request.query)?;
-            let filter = summary_filter(&request.query)?;
-            let mut page = store.load_filtered_thumbnail_summary(
-                &filter,
-                limit,
-                offset,
-                category.as_deref(),
-            )?;
-            retain_readable(
-                &state.policy(caller),
-                &mut page.items,
-                &mut page.total,
-                &mut page.next_offset,
-                |item| &item.id,
-            );
-            cbor_response(&page)
-        }),
-        ("GET", ["v1", "thumbnails"]) => with_store(state, |store| {
-            let (limit, offset, category) = page_params(&request.query)?;
-            let mut page = match (comma_list(&request.query, "ids"), category) {
-                (Some(ids), _) => store.load_thumbnails_by_ids(&ids, limit, offset)?,
-                (None, Some(category)) => {
-                    store.load_thumbnails_by_category_id(&category, limit, offset)?
+        ("GET", ["v1", "items"]) => {
+            with_store(state, |store| load_items(store, &request.query)).and_then(|mut page| {
+                let policy = state.policy(caller);
+                if !policy.is_unrestricted() {
+                    retain_readable(
+                        &policy,
+                        &mut page.items,
+                        &mut page.total,
+                        &mut page.next_offset,
+                        |item| &item.0,
+                    );
+                    // Hidden rows must not leak the titles they referenced.
+                    let referenced: HashSet<&String> =
+                        page.items.iter().flat_map(|item| &item.3).collect();
+                    page.categories.retain(|id, _| referenced.contains(id));
                 }
-                (None, None) => store.load_thumbnails(limit, offset)?,
-            };
-            retain_readable(
-                &state.policy(caller),
-                &mut page.items,
-                &mut page.total,
-                &mut page.next_offset,
-                |item| &item.id,
-            );
-            cbor_response(&page)
-        }),
-        ("GET", ["v1", "categories"]) => with_store(state, |store| {
+                cbor_response(&page)
+            })
+        }
+        ("GET", ["v1", "categories"]) => {
             // Category rows currently expose aggregate counts without their
             // member IDs. Until ACL predicates move into SQL, suppress this
             // aggregate under a restrictive item policy rather than leak it.
             if state.policy(caller).is_unrestricted() {
-                cbor_response(&store.load_categories()?)
+                with_store(state, VaultStore::load_categories)
+                    .and_then(|categories| cbor_response(&categories))
             } else {
                 cbor_response(&Vec::<CategoryRecord>::new())
             }
-        }),
-        ("GET", ["v1", "tags"]) => with_store(state, |store| {
-            let mut tags = store.load_tag_summaries()?;
-            let policy = state.policy(caller);
-            for tag in &mut tags {
-                tag.image_ids
-                    .retain(|image_id| policy.permits_item(image_id, RemotePermission::Read));
-                tag.image_count = tag.image_ids.len() as u32;
-            }
-            tags.retain(|tag| !tag.image_ids.is_empty());
-            cbor_response(&tags)
-        }),
-        ("GET", ["v1", "captions"]) => with_store(state, |store| {
-            let mut captions = store.load_captions()?;
-            let policy = state.policy(caller);
-            captions
-                .retain(|caption| policy.permits_item(&caption.image_id, RemotePermission::Read));
-            cbor_response(&captions)
-        }),
+        }
+        ("GET", ["v1", "tags"]) => {
+            with_store(state, VaultStore::load_tag_summaries).and_then(|mut tags| {
+                let policy = state.policy(caller);
+                if !policy.is_unrestricted() {
+                    for tag in &mut tags {
+                        tag.image_ids.retain(|image_id| {
+                            policy.permits_item(image_id, RemotePermission::Read)
+                        });
+                        tag.image_count = tag.image_ids.len() as u32;
+                    }
+                    tags.retain(|tag| !tag.image_ids.is_empty());
+                }
+                cbor_response(&tags)
+            })
+        }
+        ("GET", ["v1", "captions"]) => {
+            with_store(state, VaultStore::load_captions).and_then(|mut captions| {
+                let policy = state.policy(caller);
+                if !policy.is_unrestricted() {
+                    captions.retain(|caption| {
+                        policy.permits_item(&caption.image_id, RemotePermission::Read)
+                    });
+                }
+                cbor_response(&captions)
+            })
+        }
         ("GET", ["v1", "changes"]) => changes_route(state, &request.query),
         ("GET", ["v1", "images", id, "metadata"]) if is_readable(state, caller, id) => {
-            with_store(state, |store| match store.load_image_metadata_json(id)? {
-                // The stored JSON text travels verbatim as a CBOR string: clients
-                // re-embed it in PNGs, so key order and spacing must survive.
-                Some(json) => cbor_response(&json),
-                None => Ok(error_response(404, "not_found")),
+            with_store(state, |store| store.load_image_metadata_json(id)).and_then(|json| {
+                match json {
+                    // The stored JSON text travels verbatim as a CBOR string: clients
+                    // re-embed it in PNGs, so key order and spacing must survive.
+                    Some(json) => cbor_response(&json),
+                    None => Ok(error_response(404, "not_found")),
+                }
+            })
+        }
+        ("GET", ["v1", "images", id, "thumbnail"]) if is_readable(state, caller, id) => {
+            // The by-id page is the cheapest store read that yields thumbnail
+            // bytes; its captions and categories are dropped here.
+            with_store(state, |store| {
+                Ok(store
+                    .load_thumbnails_by_ids(&[id.to_string()], 1, 0)?
+                    .items
+                    .pop())
+            })
+            .map(|thumbnail| match thumbnail {
+                Some(thumbnail) => (
+                    200,
+                    sniff_image_type(&thumbnail.thumbnail),
+                    thumbnail.thumbnail,
+                ),
+                None => error_response(404, "not_found"),
             })
         }
         ("GET", ["v1", "images", id, "full"]) if is_readable(state, caller, id) => {
@@ -1000,6 +997,72 @@ fn route(request: Request, state: &ServerState, client: &str) -> Response {
         Err(StoreError::InvalidMetadata(_)) => error_response(400, "bad_request"),
         Err(_) => error_response(500, "server_error"),
     }
+}
+
+/// One gallery row: id, created_at, captions and category ids. Tuples go out
+/// as CBOR arrays, so no row repeats field names. Captions keep the store's
+/// order (type first) and are grouped as (type, texts) runs, so a type name
+/// is sent once per run rather than once per caption; category titles travel
+/// once per page instead of once per row.
+type ItemRow = (String, i64, Vec<(String, Vec<String>)>, Vec<String>);
+
+#[derive(Serialize)]
+struct ItemPage {
+    items: Vec<ItemRow>,
+    total: usize,
+    next_offset: Option<usize>,
+    /// Title of every category the rows reference, by id.
+    categories: HashMap<String, String>,
+}
+
+/// `GET /v1/items`: one page of gallery rows, by `ids` (in that order) or by
+/// the date/category/caption filters, with each row's captions but no image
+/// bytes. Summary rows carry everything but the captions, which come from
+/// the in-memory link index.
+fn load_items(
+    store: &VaultStore,
+    query: &HashMap<String, String>,
+) -> std::result::Result<ItemPage, StoreError> {
+    let (limit, offset, category) = page_params(query)?;
+    let summaries = match comma_list(query, "ids") {
+        Some(ids) => store.load_thumbnail_summary_by_ids(&ids, limit, offset)?,
+        None => store.load_filtered_thumbnail_summary(
+            &summary_filter(query)?,
+            limit,
+            offset,
+            category.as_deref(),
+        )?,
+    };
+    let mut categories = HashMap::new();
+    let mut items = Vec::with_capacity(summaries.items.len());
+    for summary in summaries.items {
+        let mut captions: Vec<(String, Vec<String>)> = Vec::new();
+        for caption in store.load_image_captions(&summary.id)? {
+            match captions.last_mut() {
+                Some((caption_type, texts)) if *caption_type == caption.caption_type => {
+                    texts.push(caption.text)
+                }
+                _ => captions.push((caption.caption_type, vec![caption.text])),
+            }
+        }
+        let category_ids = summary
+            .categories
+            .into_iter()
+            .map(|category| {
+                categories
+                    .entry(category.id.clone())
+                    .or_insert(category.title);
+                category.id
+            })
+            .collect();
+        items.push((summary.id, summary.created_at, captions, category_ids));
+    }
+    Ok(ItemPage {
+        items,
+        total: summaries.total,
+        next_offset: summaries.next_offset,
+        categories,
+    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1112,6 +1175,9 @@ fn changes_route(
     cbor_response(&Changes { cursor })
 }
 
+/// Runs `action` under the store lock. Every reader in the server, and the
+/// embedder, waits on that lock, so `action` only reads the store: encoding,
+/// compression and ACL filtering happen on its result, after the lock is gone.
 fn with_store<T>(
     state: &ServerState,
     action: impl FnOnce(&VaultStore) -> std::result::Result<T, StoreError>,
@@ -1267,6 +1333,20 @@ fn content_type(mime: &str) -> &'static str {
         "image/jpeg" => "image/jpeg",
         "image/webp" => "image/webp",
         _ => "application/octet-stream",
+    }
+}
+
+/// Thumbnails are stored without a type: the app writes PNGs, but network
+/// clients may upload any image, so the magic bytes decide.
+fn sniff_image_type(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        "application/octet-stream"
     }
 }
 
@@ -1431,6 +1511,15 @@ mod tests {
             .unwrap();
 
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn thumbnail_types_come_from_their_magic_bytes() {
+        assert_eq!(sniff_image_type(b"\x89PNG\r\n\x1a\n...."), "image/png");
+        assert_eq!(sniff_image_type(&[0xFF, 0xD8, 0xFF, 0xE0]), "image/jpeg");
+        assert_eq!(sniff_image_type(b"RIFF\0\0\0\0WEBPVP8 "), "image/webp");
+        assert_eq!(sniff_image_type(b"RIFF\0\0\0\0WAVE"), "application/octet-stream");
+        assert_eq!(sniff_image_type(b""), "application/octet-stream");
     }
 
     #[test]
@@ -1615,7 +1704,7 @@ mod tests {
     }
 
     #[test]
-    fn item_acl_hides_unreadable_summary_and_full_image() {
+    fn item_acl_hides_unreadable_items_and_images() {
         let dir = tempdir().unwrap();
         let (server, port) = serve_vault(
             &dir,
@@ -1627,13 +1716,10 @@ mod tests {
             },
         );
         let client = Client::auth(port);
-        let summaries = client.get("/v1/summaries");
-        assert_eq!(summaries.status, 200);
-        assert_eq!(summaries.value()["items"], json!([]));
-        let filtered = client.get("/v1/filtered-summaries?limit=10");
-        assert_eq!(filtered.status, 200);
-        assert_eq!(filtered.value()["items"], json!([]));
-        assert_eq!(filtered.value()["total"], 0);
+        let items = client.get("/v1/items?limit=10");
+        assert_eq!(items.status, 200);
+        assert_eq!(items.value()["items"], json!([]));
+        assert_eq!(items.value()["total"], 0);
         for path in ["categories", "tags", "captions"] {
             let response = client.get(&format!("/v1/{path}"));
             assert_eq!(response.status, 200);
@@ -1643,8 +1729,9 @@ mod tests {
                 "{path} must not leak hidden item data"
             );
         }
-        assert_eq!(client.get("/v1/images/hidden/full").status, 404);
-        assert_eq!(client.get("/v1/images/hidden/metadata").status, 404);
+        for route in ["full", "thumbnail", "metadata"] {
+            assert_eq!(client.get(&format!("/v1/images/hidden/{route}")).status, 404);
+        }
         server.stop();
     }
 
@@ -1680,6 +1767,12 @@ mod tests {
         assert_eq!(full.status, 200);
         assert_eq!(full.headers["content-type"], "image/png");
         assert_eq!(&full.body, b"image-bytes");
+        // Thumbnails are raw bytes typed by their magic bytes, not CBOR.
+        let thumbnail = client.get("/v1/images/bulk-1/thumbnail");
+        assert_eq!(thumbnail.status, 200);
+        assert_eq!(thumbnail.headers["content-type"], "application/octet-stream");
+        assert_eq!(&thumbnail.body, b"thumb");
+        assert_eq!(client.get("/v1/images/missing/thumbnail").status, 404);
         let metadata = client.get("/v1/images/bulk-1/metadata");
         assert_eq!(metadata.status, 200);
         assert_eq!(metadata.headers["content-type"], CBOR);
@@ -1701,12 +1794,12 @@ mod tests {
 
         let deleted = client.send("DELETE", "/v1/images/bulk-1", &json!(null));
         assert_eq!(deleted.value(), json!({ "deleted": true }));
-        assert_eq!(client.get("/v1/summaries").value()["total"], 0);
+        assert_eq!(client.get("/v1/items").value()["total"], 0);
         server.stop();
     }
 
     #[test]
-    fn filtered_summaries_are_filtered_and_paged_in_the_store() {
+    fn items_are_filtered_and_paged_in_the_store() {
         let dir = tempdir().unwrap();
         let (server, port) = serve_vault(
             &dir,
@@ -1723,16 +1816,16 @@ mod tests {
         let client = Client::auth(port);
 
         let page =
-            client.get("/v1/filtered-summaries?categoryMode=categorized&sort=oldest&limit=1");
+            client.get("/v1/items?categoryMode=categorized&sort=oldest&limit=1");
 
         assert_eq!(page.status, 200);
         assert_eq!(page.value()["total"], 1);
-        assert_eq!(page.value()["items"][0]["id"], "categorized");
+        assert_eq!(page.value()["items"][0][0], "categorized");
         server.stop();
     }
 
     #[test]
-    fn filtered_summaries_apply_a_restrictive_policy_and_caption_filters() {
+    fn items_apply_a_restrictive_policy_and_caption_filters() {
         let dir = tempdir().unwrap();
         let (server, port) = serve_vault(
             &dir,
@@ -1754,35 +1847,163 @@ mod tests {
 
         // Restricted policies still answer, with hidden rows dropped and the
         // counters collapsed to what is visible.
-        let page = client.get("/v1/filtered-summaries?limit=1").value();
+        let page = client.get("/v1/items?limit=1").value();
         assert_eq!(page["total"], 1);
-        assert_eq!(page["items"][0]["id"], "other");
+        assert_eq!(page["items"][0][0], "other");
         assert_eq!(page["next_offset"], json!(null));
 
         let page = client
-            .get("/v1/filtered-summaries?captionType=generic&captionText=alpha")
+            .get("/v1/items?captionType=generic&captionText=alpha")
             .value();
         let ids: Vec<&str> = page["items"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|item| item["id"].as_str().unwrap())
+            .map(|item| item[0].as_str().unwrap())
             .collect();
         assert_eq!(ids, ["visible"]);
 
         // A caption type without text (or the reverse) is malformed.
         assert_eq!(
             client
-                .get("/v1/filtered-summaries?captionType=generic")
+                .get("/v1/items?captionType=generic")
                 .status,
             400
         );
         assert_eq!(
             client
-                .get("/v1/filtered-summaries?captionText=alpha")
+                .get("/v1/items?captionText=alpha")
                 .status,
             400
         );
+        server.stop();
+    }
+
+    #[test]
+    fn items_carry_captions_and_each_category_title_once_per_page() {
+        let dir = tempdir().unwrap();
+        let (server, port) = serve_vault(
+            &dir,
+            "server-items.naivl",
+            &[
+                ("a", r#"{"prompt":"blue sky, cat"}"#, 1),
+                ("b", r#"{"prompt":"cat"}"#, 2),
+                ("hidden", r#"{"prompt":"secret"}"#, 3),
+            ],
+            ServerConfig {
+                item_rules: vec![ServerAccessRule {
+                    image_id: "hidden".to_string(),
+                    access: "none".to_string(),
+                }],
+                ..ServerConfig::default()
+            },
+        );
+        let (shared, private) = with_store_result(&server, |store| {
+            let shared = store.add_category("shared").unwrap();
+            let private = store.add_category("private").unwrap();
+            for image in ["a", "b"] {
+                store.assign_image_to_category(image, &shared).unwrap();
+            }
+            store.assign_image_to_category("hidden", &private).unwrap();
+            (shared, private)
+        });
+        let owner = Client {
+            port,
+            token: server.owner_token().to_string(),
+        };
+
+        let page = owner.get("/v1/items").value();
+        assert_eq!(page["total"], 3);
+        assert_eq!(
+            page["items"][2],
+            json!(["a", 1, [["generic", ["cat", "blue sky"]]], [shared]])
+        );
+        assert_eq!(
+            page["categories"],
+            json!({ shared.as_str(): "shared", private.as_str(): "private" })
+        );
+
+        // `ids` answers in the order asked and skips unknown ids.
+        let page = owner.get("/v1/items?ids=b,missing,a").value();
+        let ids: Vec<&str> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item[0].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["b", "a"]);
+
+        // A LAN client never sees a hidden row's category title either.
+        let page = Client::auth(port).get("/v1/items").value();
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["categories"], json!({ shared.as_str(): "shared" }));
+        server.stop();
+    }
+
+    /// Clients derive `primaryCaption` and `searchText` from item rows; this
+    /// pins that derivation to what the store's summary rows computed.
+    #[test]
+    fn item_rows_reproduce_the_store_summary_fields() {
+        let dir = tempdir().unwrap();
+        let metadata = json!({
+            "prompt": "Blue Sky, ÉCOLE",
+            "v4_prompt": {
+                "caption": {
+                    "base_caption": "Blue Sky, ÉCOLE",
+                    "char_captions": [{ "char_caption": "Alpha Girl" }]
+                }
+            }
+        })
+        .to_string();
+        let (server, port) = serve_vault(
+            &dir,
+            "server-parity.naivl",
+            &[("rich", &metadata, 2), ("bare", "{}", 1)],
+            ServerConfig::default(),
+        );
+        let summaries = with_store_result(&server, |store| {
+            let category = store.add_category("Ünïcode Cat").unwrap();
+            store.assign_image_to_category("rich", &category).unwrap();
+            store.load_thumbnail_summary(10, 0, None).unwrap()
+        });
+        let page = Client::auth(port).get("/v1/items").value();
+
+        for (row, summary) in page["items"].as_array().unwrap().iter().zip(&summaries.items) {
+            let captions: Vec<(&str, &str)> = row[2]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|run| {
+                    let caption_type = run[0].as_str().unwrap();
+                    run[1]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(move |text| (caption_type, text.as_str().unwrap()))
+                })
+                .collect();
+            let primary = captions
+                .iter()
+                .find(|(caption_type, _)| *caption_type == "generic")
+                .or(captions.first())
+                .map(|(_, text)| text.to_string());
+            let search_text = captions
+                .iter()
+                .map(|(_, text)| text.to_lowercase())
+                .chain(row[3].as_array().unwrap().iter().map(|id| {
+                    page["categories"][id.as_str().unwrap()]
+                        .as_str()
+                        .unwrap()
+                        .to_lowercase()
+                }))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(row[0], summary.id.as_str());
+            assert_eq!(primary, summary.primary_caption);
+            assert_eq!(search_text, summary.search_text);
+        }
+        // The generic caption wins over the chara one that sorts first.
+        assert_eq!(summaries.items[0].primary_caption.as_deref(), Some("école"));
         server.stop();
     }
 
@@ -1915,9 +2136,9 @@ mod tests {
             port,
             token: server.owner_token().to_string(),
         };
-        let page = owner.get("/v1/summaries").value();
+        let page = owner.get("/v1/items").value();
         assert_eq!(page["total"], 1);
-        assert_eq!(page["items"][0]["id"], "hidden");
+        assert_eq!(page["items"][0][0], "hidden");
         assert_eq!(owner.get("/v1/images/hidden/full").status, 200);
         assert_eq!(owner.get("/v1/images/hidden/metadata").status, 200);
         assert_eq!(
@@ -1948,7 +2169,7 @@ mod tests {
         let mut forged = server.owner_token().to_string();
         forged.pop();
         for token in [forged.clone(), format!("{forged}x"), String::new()] {
-            let reply = request(port, &http("GET", "/v1/summaries", Some(&token), b""));
+            let reply = request(port, &http("GET", "/v1/items", Some(&token), b""));
             assert_eq!(reply.status, 401, "{token:?} must not authorize");
         }
         server.stop();
@@ -1975,9 +2196,9 @@ mod tests {
             token: server.owner_token().to_string(),
         };
 
-        let page = lan.get("/v1/summaries").value();
+        let page = lan.get("/v1/items").value();
         assert_eq!(page["total"], 1);
-        assert_eq!(page["items"][0]["id"], "visible");
+        assert_eq!(page["items"][0][0], "visible");
         assert_eq!(lan.get("/v1/images/hidden/full").status, 404);
         assert_eq!(lan.get("/v1/categories").value(), json!([]));
         let denied = lan.send("POST", "/v1/categories", &json!({ "title": "nope" }));
@@ -1991,7 +2212,7 @@ mod tests {
         let info = request(port, &http("GET", "/v1/info", None, b"")).value();
         assert_eq!(info["mode"], "read");
 
-        assert_eq!(owner.get("/v1/summaries").value()["total"], 2);
+        assert_eq!(owner.get("/v1/items").value()["total"], 2);
         let deleted = owner.send("DELETE", "/v1/images/hidden", &json!(null));
         assert_eq!(deleted.value(), json!({ "deleted": true }));
         server.stop();
@@ -2100,11 +2321,11 @@ mod tests {
             serve_vault(&dir, "server-zstd.naivl", &images, ServerConfig::default());
         let client = Client::auth(port);
 
-        let plain = client.get("/v1/summaries");
+        let plain = client.get("/v1/items");
         assert!(plain.body.len() >= ZSTD_MIN_BYTES);
         assert!(!plain.headers.contains_key("x-zstd"));
 
-        let mut wire = http("GET", "/v1/summaries", Some(&client.token), b"");
+        let mut wire = http("GET", "/v1/items", Some(&client.token), b"");
         wire.splice(wire.len() - 2..wire.len() - 2, *b"X-Accept-Zstd: 1\r\n");
         let compressed = request(port, &wire);
         assert_eq!(compressed.headers["x-zstd"], "1");
@@ -2114,7 +2335,11 @@ mod tests {
         assert_eq!(decompressed, plain.body);
 
         // Small bodies and images are never compressed.
-        for path in ["/v1/changes", "/v1/images/img-0/full"] {
+        for path in [
+            "/v1/changes",
+            "/v1/images/img-0/full",
+            "/v1/images/img-0/thumbnail",
+        ] {
             let mut wire = http("GET", path, Some(&client.token), b"");
             wire.splice(wire.len() - 2..wire.len() - 2, *b"X-Accept-Zstd: 1\r\n");
             let reply = request(port, &wire);
@@ -2155,7 +2380,11 @@ mod tests {
     }
 
     fn with_server_store(server: &ServerHandle, action: impl FnOnce(&VaultStore)) {
-        action(server.state.store.lock().unwrap().as_ref().unwrap());
+        with_store_result(server, action);
+    }
+
+    fn with_store_result<T>(server: &ServerHandle, action: impl FnOnce(&VaultStore) -> T) -> T {
+        action(server.state.store.lock().unwrap().as_ref().unwrap())
     }
 
     fn cbor(value: &impl Serialize) -> Vec<u8> {

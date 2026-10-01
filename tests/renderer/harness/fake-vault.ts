@@ -355,14 +355,9 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     data.categories.find((category) => category.id === id)?.title ?? id
 
   const toThumbnail = (data: VaultData, image: DummyImage): Thumbnail => ({
-    id: `thumb-${image.imageId}`,
     imageId: image.imageId,
-    mimeType: 'image/png',
-    width: image.width ?? 256,
-    height: image.height ?? 256,
-    thumbnail: new Uint8Array([137, 80, 78, 71]),
     createdAt: image.createdAt,
-    captions: toCaptions(image),
+    captions: image.captions.map(({ type, text }) => ({ type, text })),
     categories: image.categoryIds.map((id) => ({ id, title: categoryTitle(data, id) }))
   })
 

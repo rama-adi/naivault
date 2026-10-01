@@ -238,15 +238,11 @@ export function ensureGalleryCache(
   const request = options.request
     ? {
         limit: options.request.limit ?? HYDRATE_PAGE_SIZE,
-        includeThumbnailBytes: options.request.includeThumbnailBytes ?? false,
         categoryId: options.request.categoryId,
         imageIds: options.request.imageIds,
         filters: options.request.filters
       }
-    : (state.request ?? {
-        limit: HYDRATE_PAGE_SIZE,
-        includeThumbnailBytes: false
-      })
+    : (state.request ?? { limit: HYDRATE_PAGE_SIZE })
 
   // A forced reload of a populated cache revalidates in the background: the current
   // items stay on screen (keeping scroll position and selection) and the fresh result
@@ -500,7 +496,6 @@ async function hydrateThumbnailCache(
         sessionId: request.sessionId,
         limit: request.limit || HYDRATE_PAGE_SIZE,
         offset,
-        includeThumbnailBytes: request.includeThumbnailBytes,
         categoryId: request.categoryId,
         imageIds: request.imageIds,
         filters: request.filters
@@ -591,7 +586,6 @@ async function revalidateThumbnailCache(
         sessionId: request.sessionId,
         limit: request.limit || HYDRATE_PAGE_SIZE,
         offset,
-        includeThumbnailBytes: request.includeThumbnailBytes,
         categoryId: request.categoryId,
         imageIds: request.imageIds,
         filters: request.filters
@@ -657,14 +651,10 @@ function preserveUnchangedItems(
 
 function sameThumbnail(a: Thumbnail, b: Thumbnail): boolean {
   if (
-    a.id !== b.id ||
+    a.imageId !== b.imageId ||
     a.createdAt !== b.createdAt ||
     a.primaryCaption !== b.primaryCaption ||
     a.searchText !== b.searchText ||
-    a.width !== b.width ||
-    a.height !== b.height ||
-    a.mimeType !== b.mimeType ||
-    a.thumbnail.byteLength !== b.thumbnail.byteLength ||
     a.categories.length !== b.categories.length ||
     a.captions.length !== b.captions.length
   ) {
@@ -692,9 +682,7 @@ function sameRouteRequest(
 ): boolean {
   if (!current) return true
   return (
-    current.categoryId === next.categoryId &&
-    (current.imageIds ?? null) === (next.imageIds ?? null) &&
-    current.includeThumbnailBytes === next.includeThumbnailBytes
+    current.categoryId === next.categoryId && (current.imageIds ?? null) === (next.imageIds ?? null)
   )
 }
 
@@ -870,9 +858,7 @@ function matchesCompiled(item: Thumbnail, compiled: CompiledFilter): boolean {
     const tagText = compiled.tagText
     if (
       !item.captions.some(
-        (caption) =>
-          caption.type === tagType &&
-          (caption.normalizedText || caption.text.trim().toLowerCase()) === tagText
+        (caption) => caption.type === tagType && caption.text.trim().toLowerCase() === tagText
       )
     ) {
       return false
@@ -942,14 +928,13 @@ function appendMatchingIds(
 function thumbnailMatchesQuery(item: Thumbnail, query: string): boolean {
   if (item.searchText?.includes(query)) return true
   if (item.imageId.toLowerCase().includes(query)) return true
+  // Categories assigned since the last fetch are not in `searchText` yet.
   for (const category of item.categories) {
     if (category.title.toLowerCase().includes(query)) return true
   }
-  for (const caption of item.captions) {
-    const normalized = caption.normalizedText || caption.text.trim().toLowerCase()
-    if (normalized.includes(query)) return true
-  }
-  return false
+  // `searchText` already holds every caption; scanning them again per keystroke is waste.
+  if (item.searchText !== undefined) return false
+  return item.captions.some((caption) => caption.text.toLowerCase().includes(query))
 }
 
 const captionCollator = new Intl.Collator()

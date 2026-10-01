@@ -30,17 +30,21 @@ export interface GalleryFilters {
   captionText?: string
 }
 
+/** One caption of a gallery item, as the gallery shows and filters it. */
+export type ThumbnailCaption = Pick<Caption, 'type' | 'text'>
+
+/**
+ * One gallery item. Every open vault's list crosses main → renderer IPC on
+ * each refresh, so it carries only what the renderer reads; the image itself
+ * loads through the `naivault-image://` protocol.
+ */
 export interface Thumbnail {
-  id: string
   imageId: string
-  mimeType: string
-  width: number
-  height: number
-  thumbnail: Uint8Array
   createdAt: string
   primaryCaption?: string
+  /** Lowercase captions and category titles, one per line, for substring search. */
   searchText?: string
-  captions: Caption[]
+  captions: ThumbnailCaption[]
   categories: Category[]
 }
 
@@ -51,7 +55,6 @@ export interface ThumbnailPageRequest {
   categoryId?: string
   imageIds?: string[]
   filters?: Partial<GalleryFilters>
-  includeThumbnailBytes?: boolean
 }
 
 export interface ThumbnailPage {

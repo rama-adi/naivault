@@ -1,11 +1,15 @@
+import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
+import { promisify } from 'node:util'
+import { serialize } from 'node:v8'
 import { describe, expect, it } from 'vitest'
 import { NativeVaultBackend } from '../../src/main/naivault/backend'
 import { RemoteVaultBackend } from '../../src/main/naivault/backend/remote-vault-backend'
+import type { ThumbnailPageRequest } from '../../src/shared/types'
 
 /**
  * End-to-end transport benchmark over the real native server. Opt-in:
@@ -14,6 +18,12 @@ import { RemoteVaultBackend } from '../../src/main/naivault/backend/remote-vault
  *
  * NAIVAULT_BENCH_IMAGES sets the vault size (default 2000) and
  * NAIVAULT_BENCH_OUT a JSON file for the results, so runs can be compared.
+ *
+ * Everything runs in this one process, as in the app's main process: the
+ * native store is a worker_thread, and the Rust server's accept loop,
+ * per-connection threads and rayon pool are threads of the same process.
+ * So CPU time (process.cpuUsage covers every thread), RSS and the OS thread
+ * count of this process cover the whole transport, client and server.
  */
 const enabled = Boolean(process.env.NAIVAULT_BENCH)
 const imageCount = Number(process.env.NAIVAULT_BENCH_IMAGES ?? 2000)
@@ -23,6 +33,40 @@ interface Result {
   medianMs: number
   p90Ms: number
   bytes: number
+  /** Process CPU time (user + system, all threads) per run. */
+  cpuMs?: number
+  /** Structured-clone size of one run's result: what main → renderer IPC carries. */
+  ipcBytes?: number
+  peakRssMb?: number
+  peakThreads?: number
+  childProcesses?: number
+}
+
+const run = promisify(execFile)
+
+/** OS threads of this process: `ps -M` prints a header plus one line per thread. */
+async function threadCount(): Promise<number> {
+  const { stdout } = await run('ps', ['-M', '-p', String(process.pid)])
+  return stdout.trim().split('\n').length - 1
+}
+
+/** Samples RSS and thread count every 20 ms until the returned stop function runs. */
+function sampleResources(): () => Promise<{ peakRssMb: number; peakThreads: number }> {
+  let peakRss = process.memoryUsage.rss()
+  let peakThreads = 0
+  let sampling: Promise<void> = Promise.resolve()
+  const timer = setInterval(() => {
+    peakRss = Math.max(peakRss, process.memoryUsage.rss())
+    sampling = sampling.then(async () => {
+      peakThreads = Math.max(peakThreads, await threadCount())
+    })
+  }, 20)
+  return async () => {
+    clearInterval(timer)
+    await sampling
+    peakThreads = Math.max(peakThreads, await threadCount())
+    return { peakRssMb: round(peakRss / 2 ** 20), peakThreads }
+  }
 }
 
 // Wire bytes per operation, read from each response's content-length.
@@ -69,22 +113,36 @@ function metadata(index: number): string {
 async function measure(
   name: string,
   runs: number,
-  action: () => Promise<unknown>
+  action: () => Promise<unknown>,
+  options: { ipc?: boolean; resources?: boolean } = {}
 ): Promise<Result> {
-  await action() // warm-up
+  const warm = await action()
   const samples: number[] = []
   wireBytes = 0
-  for (let run = 0; run < runs; run += 1) {
+  const cpu = process.cpuUsage()
+  for (let index = 0; index < runs; index += 1) {
     const started = performance.now()
     await action()
     samples.push(performance.now() - started)
   }
+  const cpuUsed = process.cpuUsage(cpu)
+  const bytes = Math.round(wireBytes / runs)
   samples.sort((left, right) => left - right)
+  // Sampling spawns `ps`, which costs CPU here too, so it gets its own pass.
+  let resources: { peakRssMb: number; peakThreads: number } | undefined
+  if (options.resources) {
+    const stopSampling = sampleResources()
+    for (let index = 0; index < runs; index += 1) await action()
+    resources = await stopSampling()
+  }
   return {
     name,
     medianMs: round(samples[Math.floor(samples.length / 2)]),
     p90Ms: round(samples[Math.floor(samples.length * 0.9)]),
-    bytes: Math.round(wireBytes / runs)
+    bytes,
+    cpuMs: round((cpuUsed.user + cpuUsed.system) / 1000 / runs),
+    ...(options.ipc ? { ipcBytes: serialize(warm).byteLength } : {}),
+    ...resources
   }
 }
 
@@ -128,66 +186,105 @@ describe.skipIf(!enabled)('transport benchmark', () => {
           }
         }
         const insertMs = (performance.now() - seedStarted) / imageCount
-        const { thumbnails } = await backend
-          .loadThumbnailPage({ sessionId, limit: 1, includeThumbnailBytes: false })
-          .then((page) => ({ thumbnails: page }))
-        const sampleId = thumbnails.items[0].imageId
+        // The ids the gallery shows first: what a scrolled-in grid asks tiles for.
+        const tileIds = (await backend.loadThumbnailPage({ sessionId, limit: 200 })).items.map(
+          (item) => item.imageId
+        )
+        const sampleId = tileIds[0]
 
         const server = await backend.getVaultServer()
         const address = server.localAddress
         expect(address).toBeTruthy()
 
         const results: Result[] = [
-          { name: 'seed_insert_per_image', medianMs: round(insertMs), p90Ms: 0, bytes: 0 }
+          { name: 'seed_insert_per_image', medianMs: round(insertMs), p90Ms: 0, bytes: 0 },
+          {
+            name: 'resident_after_seed',
+            medianMs: 0,
+            p90Ms: 0,
+            bytes: 0,
+            peakRssMb: round(process.memoryUsage.rss() / 2 ** 20),
+            peakThreads: await threadCount(),
+            // Everything above lives in this process; this stays 0 unless that changes.
+            childProcesses: (
+              await run('pgrep', ['-P', String(process.pid)]).catch(() => ({ stdout: '' }))
+            ).stdout
+              .trim()
+              .split('\n')
+              .filter(Boolean).length
+          }
         ]
+        // Tiles first, while RSS still reflects little more than the seeded vault.
+        for (const compress of [false, true]) {
+          const reader = new RemoteVaultBackend(String(address), { compress })
+          await reader.connect()
+          // The call the naivault-image://thumbnail protocol makes for one tile.
+          const tile = (imageId: string): Promise<unknown> =>
+            reader.loadThumbnail({ sessionId, imageId })
+          const tiles = async (): Promise<void> => {
+            const queue = [...tileIds]
+            const workers = Array.from({ length: 16 }, async () => {
+              for (let id = queue.shift(); id !== undefined; id = queue.shift()) {
+                await tile(id)
+              }
+            })
+            await Promise.all(workers)
+          }
+          const suffix = compress ? ':zstd' : ':loopback'
+          results.push(await measure(`tiles_200_x16${suffix}`, 5, tiles, { resources: true }))
+          // The same tiles while another client pulls the tag index, which
+          // holds the store lock for as long as the server works under it.
+          results.push(
+            await measure(`tiles_during_tags${suffix}`, 5, () =>
+              Promise.all([reader.loadTagSummaries(), tiles()])
+            )
+          )
+          await reader.closeVault()
+        }
         for (const compress of [false, true]) {
           const reader = new RemoteVaultBackend(String(address), { compress })
           await reader.connect()
           const suffix = compress ? ':zstd' : ':loopback'
+          // How the renderer's gallery cache asks for list pages: no thumbnail bytes.
           const page = (
             limit: number,
             offset = 0,
-            includeThumbnailBytes = true
+            filters?: ThumbnailPageRequest['filters']
           ): ReturnType<typeof reader.loadThumbnailPage> =>
-            reader.loadThumbnailPage({ sessionId, limit, offset, includeThumbnailBytes })
+            reader.loadThumbnailPage({
+              sessionId,
+              limit,
+              offset,
+              filters
+            })
 
-          results.push(await measure(`first_page_100${suffix}`, 15, () => page(100)))
+          results.push(await measure(`first_page_100${suffix}`, 15, () => page(100), { ipc: true }))
           results.push(
-            await measure(`all_summaries${suffix}`, 5, async () => {
-              for (let offset = 0; offset < imageCount; offset += 1000) {
-                await page(1000, offset, false)
-              }
-            })
-          )
-          results.push(
-            await measure(`all_thumbnails_x4${suffix}`, 3, async () => {
-              const offsets: number[] = []
-              for (let offset = 0; offset < imageCount; offset += 100) offsets.push(offset)
-              const workers = Array.from({ length: 4 }, async () => {
-                for (let offset = offsets.shift(); offset !== undefined; offset = offsets.shift()) {
-                  await page(100, offset)
+            await measure(
+              `all_summaries${suffix}`,
+              5,
+              async () => {
+                const pages: unknown[] = []
+                for (let offset = 0; offset < imageCount; offset += 1000) {
+                  pages.push(await page(1000, offset))
                 }
-              })
-              await Promise.all(workers)
+                return pages
+              },
+              { ipc: true }
+            )
+          )
+          results.push(
+            await measure(
+              `filtered_category${suffix}`,
+              10,
+              () => page(100, 0, { categoryMode: 'selected_any', categoryIds: [categoryIds[0]] }),
+              { ipc: true }
+            )
+          )
+          results.push(
+            await measure(`search_text${suffix}`, 5, () => page(100, 0, { search: 'tag_1_word' }), {
+              ipc: true
             })
-          )
-          results.push(
-            await measure(`filtered_category${suffix}`, 10, () =>
-              reader.loadThumbnailPage({
-                sessionId,
-                limit: 100,
-                filters: { categoryMode: 'selected_any', categoryIds: [categoryIds[0]] }
-              })
-            )
-          )
-          results.push(
-            await measure(`search_text${suffix}`, 5, () =>
-              reader.loadThumbnailPage({
-                sessionId,
-                limit: 100,
-                filters: { search: 'tag_1_word' }
-              })
-            )
           )
           results.push(await measure(`tags${suffix}`, 5, () => reader.loadTagSummaries()))
           results.push(await measure(`captions${suffix}`, 5, () => reader.loadCaptions()))
@@ -228,7 +325,25 @@ describe.skipIf(!enabled)('transport benchmark', () => {
           writes.push(wrote)
           cursor = update.cursor
         }
+
+        // Idle cost: one parked change watcher (as the app always has) and
+        // whatever kept-alive server threads are still around from the work above.
+        const idleCursor = cursor
+        const parked = watcher.waitForChanges(idleCursor, 10_000).catch(() => undefined)
+        const idleCpu = process.cpuUsage()
+        await new Promise((resolve) => setTimeout(resolve, 3_000))
+        const idleCpuUsed = process.cpuUsage(idleCpu)
+        results.push({
+          name: 'idle_3s_parked_watcher',
+          medianMs: 0,
+          p90Ms: 0,
+          bytes: 0,
+          cpuMs: round((idleCpuUsed.user + idleCpuUsed.system) / 1000),
+          peakRssMb: round(process.memoryUsage.rss() / 2 ** 20),
+          peakThreads: await threadCount()
+        })
         await watcher.closeVault()
+        await parked
         const median = (values: number[]): number =>
           round([...values].sort((left, right) => left - right)[Math.floor(values.length / 2)])
         results.push({ name: 'host_write', medianMs: median(writes), p90Ms: 0, bytes: 0 })
@@ -239,6 +354,10 @@ describe.skipIf(!enabled)('transport benchmark', () => {
           bytes: 0
         })
 
+        const { stdout: children } = await run('pgrep', ['-P', String(process.pid)]).catch(() => ({
+          stdout: ''
+        }))
+        console.log(`bench pid ${process.pid}; child processes: ${children.trim() || 'none'}`)
         console.table(results)
         if (process.env.NAIVAULT_BENCH_OUT) {
           await writeFile(process.env.NAIVAULT_BENCH_OUT, JSON.stringify(results, null, 2))

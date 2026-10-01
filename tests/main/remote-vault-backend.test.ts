@@ -442,17 +442,179 @@ describe('RemoteVaultBackend wire format', () => {
   })
 })
 
-describe('RemoteVaultBackend filtered summaries', () => {
+describe('RemoteVaultBackend request cap', () => {
   afterEach(() => vi.unstubAllGlobals())
 
-  const summaryPage = {
-    items: [{ id: 'page-item', created_at: 10, search_text: '', categories: [] }],
-    total: 20,
-    next_offset: 6
+  /** A fake server that holds every thumbnail reply until released. */
+  function heldTiles(): {
+    fetchMock: ReturnType<typeof vi.fn<typeof fetch>>
+    inFlight: () => number
+    peak: () => number
+    releaseAll: () => void
+  } {
+    const held: Array<() => void> = []
+    let inFlight = 0
+    let peak = 0
+    const fetchMock = stubServer((url, init) => {
+      if (url.pathname === '/v1/changes') return new Promise<Response>(() => undefined)
+      inFlight += 1
+      peak = Math.max(peak, inFlight)
+      return new Promise<Response>((resolve, reject) => {
+        const settle = (): void => {
+          inFlight -= 1
+          held.splice(held.indexOf(reply), 1)
+        }
+        const reply = (): void => {
+          settle()
+          resolve(new Response(new Uint8Array([1]), { headers: { 'content-type': 'image/png' } }))
+        }
+        held.push(reply)
+        init?.signal?.addEventListener('abort', () => {
+          settle()
+          reject(init.signal?.reason)
+        })
+      })
+    })
+    return {
+      fetchMock,
+      inFlight: () => inFlight,
+      peak: () => peak,
+      releaseAll: () => {
+        for (const release of [...held]) release()
+      }
+    }
   }
 
+  it('keeps at most the configured number of requests in flight, first come first served', async () => {
+    const server = heldTiles()
+    const backend = new RemoteVaultBackend('http://vault.test', { maxConcurrentRequests: 3 })
+    await backend.connect()
+
+    const loads = Array.from({ length: 7 }, (_, index) =>
+      backend.loadThumbnail({ sessionId: 'session', imageId: `t${index}` })
+    )
+    await vi.waitFor(() => expect(server.inFlight()).toBe(3))
+    while (server.inFlight() > 0) {
+      server.releaseAll()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    }
+    await Promise.all(loads)
+
+    expect(server.peak()).toBe(3)
+    const order = requestUrls(server.fetchMock)
+      .slice(2)
+      .map((url) => new URL(url).pathname.split('/')[3])
+    expect(order).toEqual(['t0', 't1', 't2', 't3', 't4', 't5', 't6'])
+  })
+
+  it('never makes a parked change long poll wait for, or hold, a slot', async () => {
+    const server = heldTiles()
+    const backend = new RemoteVaultBackend('http://vault.test', { maxConcurrentRequests: 1 })
+    await backend.connect()
+
+    void backend.waitForChanges(1, 60_000).catch(() => undefined)
+    void backend.waitForChanges(1, 60_000).catch(() => undefined)
+    const tile = backend.loadThumbnail({ sessionId: 'session', imageId: 't' })
+    await vi.waitFor(() => expect(server.inFlight()).toBe(1))
+    server.releaseAll()
+
+    await expect(tile).resolves.toMatchObject({ mimeType: 'image/png' })
+    await backend.closeVault()
+  })
+
+  it('fails queued requests as closed once the vault closes', async () => {
+    const server = heldTiles()
+    const backend = new RemoteVaultBackend('http://vault.test', { maxConcurrentRequests: 1 })
+    await backend.connect()
+
+    const first = backend.loadThumbnail({ sessionId: 'session', imageId: 'a' })
+    const queued = backend.loadThumbnail({ sessionId: 'session', imageId: 'b' })
+    await vi.waitFor(() => expect(server.inFlight()).toBe(1))
+    await backend.closeVault()
+
+    await expect(first).rejects.toMatchObject({ code: 'closed_session' })
+    await expect(queued).rejects.toMatchObject({ code: 'closed_session' })
+    expect(requestUrls(server.fetchMock).some((url) => url.endsWith('/b/thumbnail'))).toBe(false)
+  })
+})
+
+describe('RemoteVaultBackend thumbnails', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('loads one raw thumbnail typed by the server, without CBOR or zstd', async () => {
+    const fetchMock = stubServer(
+      () => new Response(new Uint8Array([7, 8]), { headers: { 'content-type': 'image/png' } })
+    )
+    const backend = new RemoteVaultBackend('http://vault.test')
+    await backend.connect()
+
+    await expect(backend.loadThumbnail({ sessionId: 'session', imageId: 'a b' })).resolves.toEqual({
+      mimeType: 'image/png',
+      data: new Uint8Array([7, 8])
+    })
+    expect(requestUrls(fetchMock)[2]).toBe('http://vault.test/v1/images/a%20b/thumbnail')
+  })
+})
+
+describe('RemoteVaultBackend item pages', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  const itemPage = {
+    items: [
+      [
+        'page-item',
+        10,
+        [
+          ['chara', ['Alpha Girl']],
+          ['generic', ['Blue Sky ', 'cat']]
+        ],
+        ['c1']
+      ]
+    ],
+    total: 20,
+    next_offset: 6,
+    categories: { c1: 'Favorites' }
+  }
+
+  it('expands tuple rows and derives the summary fields the store used to send', async () => {
+    stubServer(() => cborResponse(itemPage))
+    const backend = new RemoteVaultBackend('http://vault.test')
+    await backend.connect()
+
+    const page = await backend.loadThumbnailPage({ sessionId: 'session', limit: 5 })
+
+    expect(page).toMatchObject({ total: 20, nextOffset: 6, offset: 0, limit: 5 })
+    expect(page.items).toEqual([
+      {
+        imageId: 'page-item',
+        createdAt: new Date(10_000).toISOString(),
+        // The first generic caption, not simply the first caption.
+        primaryCaption: 'Blue Sky ',
+        // Lowercase captions, then category titles, one per line (untrimmed, as the store did).
+        searchText: 'alpha girl\nblue sky \ncat\nfavorites',
+        captions: [
+          { type: 'chara', text: 'Alpha Girl' },
+          { type: 'generic', text: 'Blue Sky ' },
+          { type: 'generic', text: 'cat' }
+        ],
+        categories: [{ id: 'c1', title: 'Favorites' }]
+      }
+    ])
+  })
+
+  it('falls back to the first caption when no caption is generic', async () => {
+    stubServer(() =>
+      cborResponse({ items: [['x', 1, [['chara', ['Solo']]], []]], total: 1, categories: {} })
+    )
+    const backend = new RemoteVaultBackend('http://vault.test')
+    await backend.connect()
+
+    const [item] = (await backend.loadThumbnailPage({ sessionId: 'session', limit: 5 })).items
+    expect(item).toMatchObject({ primaryCaption: 'Solo', searchText: 'solo', categories: [] })
+  })
+
   it('pages date-sorted filters on the server', async () => {
-    const fetchMock = stubServer(() => cborResponse(summaryPage))
+    const fetchMock = stubServer(() => cborResponse(itemPage))
     const backend = new RemoteVaultBackend('http://vault.test')
     await backend.connect()
 
@@ -460,32 +622,33 @@ describe('RemoteVaultBackend filtered summaries', () => {
       sessionId: 'session',
       limit: 5,
       offset: 1,
-      includeThumbnailBytes: false,
       filters: { sort: 'oldest', categoryMode: 'categorized', createdWithin: '7d' }
     })
 
     expect(page).toMatchObject({ total: 20, nextOffset: 6 })
-    const filteredUrl = requestUrls(fetchMock)[2]
-    expect(filteredUrl).toContain('/v1/filtered-summaries?')
-    expect(filteredUrl).toContain('limit=5')
-    expect(filteredUrl).toContain('offset=1')
-    expect(filteredUrl).not.toContain('caption')
+    const url = new URL(requestUrls(fetchMock)[2] ?? '')
+    expect(url.pathname).toBe('/v1/items')
+    expect(url.searchParams.get('limit')).toBe('5')
+    expect(url.searchParams.get('offset')).toBe('1')
+    expect(url.searchParams.get('sort')).toBe('oldest')
+    expect(url.searchParams.get('categoryMode')).toBe('categorized')
+    expect(Number(url.searchParams.get('minCreatedAt'))).toBeGreaterThan(0)
+    expect(url.search).not.toContain('caption')
   })
 
   it('passes an exact caption match to the server', async () => {
-    const fetchMock = stubServer(() => cborResponse(summaryPage))
+    const fetchMock = stubServer(() => cborResponse(itemPage))
     const backend = new RemoteVaultBackend('http://vault.test')
     await backend.connect()
 
     await backend.loadThumbnailPage({
       sessionId: 'session',
       limit: 5,
-      includeThumbnailBytes: false,
       filters: { captionType: 'generic', captionText: 'blue sky' }
     })
 
     const url = new URL(requestUrls(fetchMock)[2] ?? '')
-    expect(url.pathname).toBe('/v1/filtered-summaries')
+    expect(url.pathname).toBe('/v1/items')
     expect(url.searchParams.get('captionType')).toBe('generic')
     expect(url.searchParams.get('captionText')).toBe('blue sky')
   })
@@ -496,17 +659,43 @@ describe('RemoteVaultBackend filtered summaries', () => {
     { captionText: 'blue sky' },
     { captionType: 'generic' }
   ])('filters %o on the client', async (filters) => {
-    const fetchMock = stubServer(() => cborResponse({ items: [], total: 0 }))
+    const fetchMock = stubServer(() => cborResponse({ items: [], total: 0, categories: {} }))
     const backend = new RemoteVaultBackend('http://vault.test')
     await backend.connect()
 
-    await backend.loadThumbnailPage({
+    await backend.loadThumbnailPage({ sessionId: 'session', limit: 5, filters })
+
+    const url = new URL(requestUrls(fetchMock)[2] ?? '')
+    expect(url.pathname).toBe('/v1/items')
+    expect([...url.searchParams.keys()]).toEqual(['limit', 'offset'])
+  })
+
+  it('pages through image ids itself, sending only the current page in bounded chunks', async () => {
+    const ids = Array.from({ length: 1500 }, (_, index) => `nai_${String(index).padStart(64, '0')}`)
+    const fetchMock = stubServer((url) => {
+      const asked = url.searchParams.get('ids')?.split(',') ?? []
+      return cborResponse({
+        items: asked.map((id) => [id, 1, [], []]),
+        total: asked.length,
+        categories: {}
+      })
+    })
+    const backend = new RemoteVaultBackend('http://vault.test')
+    await backend.connect()
+
+    const page = await backend.loadThumbnailPage({
       sessionId: 'session',
-      limit: 5,
-      includeThumbnailBytes: false,
-      filters
+      limit: 1000,
+      offset: 400,
+      imageIds: ids
     })
 
-    expect(requestUrls(fetchMock)[2]).toContain('/v1/summaries?')
+    expect(page.items.map((item) => item.imageId)).toEqual(ids.slice(400, 1400))
+    expect(page).toMatchObject({ total: 1500, nextOffset: 1400 })
+    const asked = requestUrls(fetchMock)
+      .slice(2)
+      .map((url) => new URL(url).searchParams.get('ids')?.split(',').length)
+    expect(asked).toEqual([400, 400, 200])
+    for (const url of requestUrls(fetchMock).slice(2)) expect(url.length).toBeLessThan(32 * 1024)
   })
 })

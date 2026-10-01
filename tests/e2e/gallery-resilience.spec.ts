@@ -43,7 +43,6 @@ test.describe('gallery under backend faults', () => {
       target: 'backend.loadThumbnailPage',
       action: 'reject',
       code: 'native_failure',
-      match: { includeThumbnailBytes: false },
       times: 2
     })
     await page.reload()
@@ -64,8 +63,7 @@ test.describe('gallery under backend faults', () => {
 
     const hang = await faults.inject({
       target: 'backend.loadThumbnailPage',
-      action: 'hang',
-      match: { includeThumbnailBytes: false }
+      action: 'hang'
     })
     await page.reload()
     await gallery.open('/items')

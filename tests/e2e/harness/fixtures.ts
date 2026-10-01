@@ -275,8 +275,7 @@ export class NaiVaultApp {
       if (!session) throw new Error('No active session')
       const page = await window.naivault.loadThumbnailPage({
         sessionId: session.id,
-        limit: 1,
-        includeThumbnailBytes: false
+        limit: 1
       })
       return page.total ?? page.items.length
     })
@@ -292,8 +291,7 @@ export class NaiVaultApp {
         const page = await window.naivault.loadThumbnailPage({
           sessionId: session.id,
           categoryId: category.id,
-          limit: 1,
-          includeThumbnailBytes: false
+          limit: 1
         })
         counts[category.title] = page.total ?? page.items.length
       }

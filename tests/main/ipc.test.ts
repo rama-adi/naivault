@@ -130,6 +130,7 @@ function createBackend(session: VaultSession): VaultBackend {
     loadThumbnailPage: vi.fn(async (): Promise<ThumbnailPage> => {
       return { items: [], limit: 50, offset: 0 }
     }),
+    loadThumbnail: vi.fn(async () => ({ mimeType: 'image/webp', data: new Uint8Array([1, 2, 3]) })),
     loadCaptions: vi.fn(async (): Promise<Caption[]> => []),
     loadTagSummaries: vi.fn(async (): Promise<TagSummary[]> => []),
     loadCategories: vi.fn(async (): Promise<Category[]> => []),
@@ -774,5 +775,33 @@ describe('per-vault change feeds and image URLs', () => {
     })
     await service.openVault({ vaultPath: '/tmp/image.naivl' })
     expect((await serveVaultImage(service, { url })).status).toBe(502)
+  })
+
+  it('serves raw thumbnails with their own type and caches them for good', async () => {
+    const backend = createBackend({
+      id: 'tile-session',
+      vaultPath: '/tmp/tile.naivl',
+      lockMode: 'open',
+      openedAt: '2026-10-01T00:00:00.000Z'
+    })
+    const service = new NaiVaultSessionService(() => backend)
+    await service.openVault({ vaultPath: '/tmp/tile.naivl' })
+    const url = 'naivault-image://thumbnail?sessionId=tile-session&imageId=image-1&v=1'
+
+    const served = await serveVaultImage(service, { url })
+    expect(served.status).toBe(200)
+    expect(served.headers.get('content-type')).toBe('image/webp')
+    expect(served.headers.get('cache-control')).toBe('private, max-age=31536000, immutable')
+    expect(new Uint8Array(await served.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3]))
+    expect(backend.loadThumbnail).toHaveBeenCalledWith({
+      sessionId: 'tile-session',
+      imageId: 'image-1'
+    })
+    expect(backend.loadThumbnailPage).not.toHaveBeenCalled()
+
+    backend.loadThumbnail = vi.fn(async () => {
+      throw createNaiVaultError('invalid_vault')
+    })
+    expect((await serveVaultImage(service, { url })).status).toBe(404)
   })
 })

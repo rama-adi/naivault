@@ -34,8 +34,10 @@ import type {
   StartVaultServerRequest,
   TagRebuildProgressEvent,
   TagSummary,
+  ThumbnailImage,
   ThumbnailPage,
   ThumbnailPageRequest,
+  ThumbnailRequest,
   UpdateVaultServerAccessRequest,
   VaultCompressionConfig,
   VaultServerInfo,
@@ -62,6 +64,7 @@ type BackendRequest =
   | ScanRemoteVaultsRequest
   | StartVaultServerRequest
   | ThumbnailPageRequest
+  | ThumbnailRequest
   | UpdateVaultServerAccessRequest
   | VaultSession
 
@@ -196,6 +199,10 @@ export class FaultInjectingVaultBackend implements VaultBackend {
 
   loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage> {
     return this.run('loadThumbnailPage', request, () => this.inner.loadThumbnailPage(request))
+  }
+
+  loadThumbnail(request: ThumbnailRequest): Promise<ThumbnailImage> {
+    return this.run('loadThumbnail', request, () => this.inner.loadThumbnail(request))
   }
 
   loadCaptions(sessionId: string): Promise<Caption[]> {

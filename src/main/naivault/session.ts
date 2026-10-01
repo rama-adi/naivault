@@ -55,6 +55,8 @@ import type {
   AssignCategoryResponse,
   ThumbnailPage,
   ThumbnailPageRequest,
+  ThumbnailImage,
+  ThumbnailRequest,
   VaultCompressionConfig,
   VaultSession,
   LockVaultServerRequest,
@@ -753,6 +755,10 @@ export class NaiVaultSessionService {
 
   async loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage> {
     return this.requireSession(request?.sessionId).backend.loadThumbnailPage(request)
+  }
+
+  async loadThumbnail(request: ThumbnailRequest): Promise<ThumbnailImage> {
+    return this.requireSession(request?.sessionId).backend.loadThumbnail(request)
   }
 
   async loadCaptions(sessionId: string): Promise<Caption[]> {

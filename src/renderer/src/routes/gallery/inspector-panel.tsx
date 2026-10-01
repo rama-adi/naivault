@@ -237,8 +237,8 @@ export const InspectorPanel = memo(function InspectorPanel({
                 <div className="grid grid-cols-2 gap-2 text-xs">
                   <MetadataValue label="Seed" value={displayMetadata.seed} />
                   <MetadataValue label="Steps" value={displayMetadata.steps} />
-                  <MetadataValue label="Width" value={displayMetadata.width ?? item.width} />
-                  <MetadataValue label="Height" value={displayMetadata.height ?? item.height} />
+                  <MetadataValue label="Width" value={displayMetadata.width} />
+                  <MetadataValue label="Height" value={displayMetadata.height} />
                   <MetadataValue label="Sampler" value={displayMetadata.sampler} />
                   <MetadataValue
                     label="CFG scale"

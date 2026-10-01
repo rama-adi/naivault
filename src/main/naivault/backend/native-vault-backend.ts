@@ -55,8 +55,10 @@ import type {
   RebuildTagsResponse,
   TagRebuildProgressEvent,
   TagSummary,
+  ThumbnailImage,
   ThumbnailPage,
   ThumbnailPageRequest,
+  ThumbnailRequest,
   VaultCompressionConfig,
   VaultSession,
   StartVaultServerRequest,
@@ -98,6 +100,10 @@ export class PlaceholderVaultBackend implements VaultBackend {
   }
 
   async loadThumbnailPage(): Promise<ThumbnailPage> {
+    throw createNaiVaultError('not_implemented')
+  }
+
+  async loadThumbnail(): Promise<ThumbnailImage> {
     throw createNaiVaultError('not_implemented')
   }
 
@@ -813,6 +819,10 @@ export class NativeVaultBackend implements VaultBackend {
 
   async loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage> {
     return this.local((client) => client.loadThumbnailPage(request))
+  }
+
+  async loadThumbnail(request: ThumbnailRequest): Promise<ThumbnailImage> {
+    return this.local((client) => client.loadThumbnail(request))
   }
 
   /** Long-polls the hosted server's change feed via the host client. */

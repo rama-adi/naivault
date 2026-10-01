@@ -31,8 +31,10 @@ import type {
   RebuildTagsResponse,
   TagRebuildProgressEvent,
   TagSummary,
+  ThumbnailImage,
   ThumbnailPage,
   ThumbnailPageRequest,
+  ThumbnailRequest,
   VaultCompressionConfig,
   VaultSession,
   StartVaultServerRequest,
@@ -60,6 +62,7 @@ export interface VaultBackend {
     onProgress?: (event: TagRebuildProgressEvent) => void
   ): Promise<RebuildTagsResponse>
   loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage>
+  loadThumbnail(request: ThumbnailRequest): Promise<ThumbnailImage>
   loadCaptions(sessionId: string): Promise<Caption[]>
   loadTagSummaries(sessionId: string): Promise<TagSummary[]>
   loadCategories(sessionId: string): Promise<Category[]>

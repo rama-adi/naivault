@@ -128,7 +128,9 @@ describe('NativeVaultBackend temp vault slice', () => {
 
     const page = await backend.loadThumbnailPage({ sessionId: session.id, limit: 1 })
     expect(page.total).toBe(1)
-    expect(page.items[0]?.thumbnail).toEqual(new Uint8Array([9, 8, 7]))
+    await expect(
+      backend.loadThumbnail({ sessionId: session.id, imageId: 'image-1' })
+    ).resolves.toEqual({ mimeType: 'application/octet-stream', data: new Uint8Array([9, 8, 7]) })
     expect(page.items[0]?.captions.map((caption) => caption.text).sort()).toEqual([
       'blue sky',
       'cat',
@@ -223,10 +225,12 @@ describe('NativeVaultBackend temp vault slice', () => {
       createdAt: 10
     })
 
-    const page = await backend.loadThumbnailPage({ sessionId: session.id, limit: 1 })
-    expect(
-      extractNovelAiMetadataJson(parsePng(page.items[0]?.thumbnail ?? new Uint8Array()).text)
-    ).toBeNull()
+    const thumbnail = await backend.loadThumbnail({
+      sessionId: session.id,
+      imageId: 'preview-fast-path'
+    })
+    expect(thumbnail.mimeType).toBe('image/png')
+    expect(extractNovelAiMetadataJson(parsePng(thumbnail.data).text)).toBeNull()
 
     const preview = await backend.loadFullImage({
       sessionId: session.id,
@@ -242,7 +246,7 @@ describe('NativeVaultBackend temp vault slice', () => {
     expect(extractNovelAiMetadataJson(parsePng(withMetadata.data).text)).toBe(metadataJson)
   })
 
-  it('loads gallery metadata without returning thumbnail bytes', async () => {
+  it('lists gallery rows with their captions but no thumbnail bytes', async () => {
     const vaultPath = await tempVaultPath()
     const backend = new NativeVaultBackend()
     const session = await backend.createVault({ vaultPath, lockMode: 'open' })
@@ -257,21 +261,20 @@ describe('NativeVaultBackend temp vault slice', () => {
       createdAt: 10
     })
 
-    const metadataPage = await backend.loadThumbnailPage({
-      sessionId: session.id,
-      limit: 1,
-      includeThumbnailBytes: false
-    })
+    const metadataPage = await backend.loadThumbnailPage({ sessionId: session.id, limit: 1 })
     expect(metadataPage.items[0]).toMatchObject({
       imageId: 'metadata-only',
       primaryCaption: 'blue sky',
       searchText: expect.stringContaining('blue sky'),
-      captions: []
+      captions: expect.arrayContaining([{ type: 'generic', text: 'blue sky' }])
     })
-    expect(metadataPage.items[0]?.thumbnail.byteLength).toBe(0)
+    expect(metadataPage.items[0]).not.toHaveProperty('thumbnail')
 
-    const thumbnailPage = await backend.loadThumbnailPage({ sessionId: session.id, limit: 1 })
-    expect(thumbnailPage.items[0]?.thumbnail.byteLength).toBeGreaterThan(0)
+    const thumbnail = await backend.loadThumbnail({
+      sessionId: session.id,
+      imageId: 'metadata-only'
+    })
+    expect(thumbnail.data).toEqual(new Uint8Array([2, 3, 4]))
   })
 
   it('does not serve stale cached category assignments for image-id thumbnail loads', async () => {
@@ -383,12 +386,11 @@ describe('NativeVaultBackend temp vault slice', () => {
         sessionId: session.id,
         limit: 1,
         offset: 0,
-        filters: { search: 'distant-match', sort: 'newest' },
-        includeThumbnailBytes: false
+        filters: { search: 'distant-match', sort: 'newest' }
       })
     ).resolves.toMatchObject({
       total: 1,
-      items: [{ imageId: 'later-page', captions: [] }]
+      items: [{ imageId: 'later-page' }]
     })
 
     await expect(
@@ -396,12 +398,11 @@ describe('NativeVaultBackend temp vault slice', () => {
         sessionId: session.id,
         limit: 1,
         offset: 0,
-        filters: { captionText: 'distant-match', sort: 'newest' },
-        includeThumbnailBytes: false
+        filters: { captionText: 'distant-match', sort: 'newest' }
       })
     ).resolves.toMatchObject({
       total: 1,
-      items: [{ imageId: 'later-page', captions: [] }]
+      items: [{ imageId: 'later-page' }]
     })
 
     await expect(
@@ -413,12 +414,11 @@ describe('NativeVaultBackend temp vault slice', () => {
           captionType: 'generic',
           captionText: 'distant-match',
           sort: 'newest'
-        },
-        includeThumbnailBytes: false
+        }
       })
     ).resolves.toMatchObject({
       total: 1,
-      items: [{ imageId: 'later-page', captions: [] }]
+      items: [{ imageId: 'later-page' }]
     })
 
     await expect(
@@ -426,12 +426,11 @@ describe('NativeVaultBackend temp vault slice', () => {
         sessionId: session.id,
         limit: 1,
         offset: 0,
-        filters: { sort: 'caption_asc' },
-        includeThumbnailBytes: false
+        filters: { sort: 'caption_asc' }
       })
     ).resolves.toMatchObject({
       total: 2,
-      items: [{ imageId: 'later-page', captions: [] }],
+      items: [{ imageId: 'later-page' }],
       nextOffset: 1
     })
   })
@@ -529,8 +528,8 @@ describe('NativeVaultBackend temp vault slice', () => {
       backend.loadFullImage({ sessionId: session.id, imageId: 'compress-0' })
     ).resolves.toMatchObject({ data: image })
     await expect(
-      backend.loadThumbnailPage({ sessionId: session.id, imageIds: ['compress-0'], limit: 1 })
-    ).resolves.toMatchObject({ items: [{ thumbnail }] })
+      backend.loadThumbnail({ sessionId: session.id, imageId: 'compress-0' })
+    ).resolves.toMatchObject({ data: thumbnail })
   })
 })
 

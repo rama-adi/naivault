@@ -1,4 +1,6 @@
+use super::compression::decrypt_payload;
 use super::link_index::LinkIndex;
+use rayon::prelude::*;
 use super::*;
 use rusqlite::types::Value;
 
@@ -509,11 +511,14 @@ impl VaultStore {
         total: usize,
         offset: usize,
     ) -> Result<ThumbnailPage, StoreError> {
+        // Decrypting thumbnails and copying ~60 captions per row is pure CPU
+        // work on data already in memory, so spread it over the rayon pool.
+        let cipher = &self.cipher;
         let items = self.with_link_index(|index| {
-            rows.into_iter()
+            rows.into_par_iter()
                 .map(|(id, thumbnail_encrypted, created_at, thumbnail_codec)| {
                     Ok(ThumbnailRecord {
-                        thumbnail: self.decrypt_payload(thumbnail_encrypted, thumbnail_codec)?,
+                        thumbnail: decrypt_payload(cipher, thumbnail_encrypted, thumbnail_codec)?,
                         created_at,
                         captions: index
                             .image_captions(&id)

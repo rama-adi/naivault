@@ -90,20 +90,12 @@ impl VaultStore {
         encode_payload(bytes, algorithm)
     }
 
-    pub(super) fn decode_payload(&self, bytes: &[u8], codec: i64) -> Result<Vec<u8>, StoreError> {
-        decode_payload(bytes, codec)
-    }
-
     pub(super) fn decrypt_payload(
         &self,
         encrypted: Vec<u8>,
         codec: i64,
     ) -> Result<Vec<u8>, StoreError> {
-        let encoded = self.cipher.decrypt_owned(encrypted)?;
-        match CompressionAlgorithm::from_codec(codec)? {
-            CompressionAlgorithm::None => Ok(encoded),
-            _ => self.decode_payload(&encoded, codec),
-        }
+        decrypt_payload(&self.cipher, encrypted, codec)
     }
 
     pub fn compression_config(&self) -> Result<CompressionConfig, StoreError> {
@@ -383,6 +375,19 @@ fn compress_with_cached_context(
             .compress(bytes)
             .map_err(|_| StoreError::InvalidMetadata("payload compress"))
     })
+}
+
+/// Decrypts a stored image/thumbnail payload in place and undoes its codec.
+pub(super) fn decrypt_payload(
+    cipher: &VaultCipher,
+    encrypted: Vec<u8>,
+    codec: i64,
+) -> Result<Vec<u8>, StoreError> {
+    let encoded = cipher.decrypt_owned(encrypted)?;
+    match CompressionAlgorithm::from_codec(codec)? {
+        CompressionAlgorithm::None => Ok(encoded),
+        CompressionAlgorithm::Zstd | CompressionAlgorithm::ZstdMax => decode_payload(&encoded, codec),
+    }
 }
 
 fn decode_payload(bytes: &[u8], codec: i64) -> Result<Vec<u8>, StoreError> {

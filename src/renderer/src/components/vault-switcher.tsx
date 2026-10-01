@@ -19,8 +19,6 @@ import { cn } from '../lib/utils'
 import { vaultAccent, vaultLabel, vaultSubtitle } from '../lib/vault-identity'
 import { useOpenVaults } from '../routes/session'
 import { openNetworkVaultsDialog } from '../stores/network-vaults-dialog'
-import { usePrivacyMode } from '../stores/privacy-mode'
-import { PrivacyText } from './privacy-text'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -51,7 +49,6 @@ export function VaultSwitcher({
   placement?: 'sidebar' | 'rail'
 }): React.JSX.Element {
   const { sessions, activeSession, closeAllVaults } = useOpenVaults()
-  const [privacyMode] = usePrivacyMode()
   const [menuOpen, setMenuOpen] = useState(false)
   const [addOpen, setAddOpen] = useState(false)
   const [unlockTarget, setUnlockTarget] = useState<VaultSession | null>(null)
@@ -84,12 +81,11 @@ export function VaultSwitcher({
                 placement={placement}
                 session={activeSession}
                 openCount={sessions.length}
-                privacyMode={privacyMode}
               />
             </PopoverTrigger>
           </TooltipTrigger>
           <TooltipContent side={rail ? 'right' : 'top'} className="max-w-md break-all">
-            {switcherTooltip(rail, activeSession, sessions.length, privacyMode)}
+            {switcherTooltip(rail, activeSession, sessions.length)}
           </TooltipContent>
         </Tooltip>
         <PopoverContent
@@ -162,7 +158,6 @@ type SwitcherTriggerProps = ComponentProps<'button'> & {
   placement: 'sidebar' | 'rail'
   session: VaultSession | null
   openCount: number
-  privacyMode: boolean
 }
 
 /** The button that opens the list; Radix's triggers pass their props and ref through. */
@@ -170,7 +165,6 @@ function SwitcherTrigger({
   placement,
   session,
   openCount,
-  privacyMode,
   ...props
 }: SwitcherTriggerProps): React.JSX.Element {
   if (placement === 'rail') {
@@ -201,7 +195,7 @@ function SwitcherTrigger({
       {...props}
     >
       {session && <VaultTile session={session} className="size-7" />}
-      <SwitcherCardText session={session} privacyMode={privacyMode} />
+      <SwitcherCardText session={session} />
       {openCount > 1 && (
         <span className="shrink-0 text-[10px] font-medium tabular-nums text-muted-foreground">
           +{openCount - 1} open
@@ -216,35 +210,20 @@ function SwitcherTrigger({
 }
 
 /** The rail tile names the vault and the count; the card shows where the vault lives. */
-function switcherTooltip(
-  rail: boolean,
-  session: VaultSession | null,
-  openCount: number,
-  privacyMode: boolean
-): string {
+function switcherTooltip(rail: boolean, session: VaultSession | null, openCount: number): string {
   const count = openCount > 1 ? `${openCount} vaults open` : 'Switch vault'
-  if (rail) return session && !privacyMode ? `${vaultLabel(session)} · ${count}` : count
-  if (privacyMode) return 'Vault location hidden'
+  if (rail) return session ? `${vaultLabel(session)} · ${count}` : count
   if (!session) return ''
   return session.source === 'remote' ? (session.remoteHost ?? session.vaultPath) : session.vaultPath
 }
 
-function SwitcherCardText({
-  session,
-  privacyMode
-}: {
-  session: VaultSession | null
-  privacyMode: boolean
-}): React.JSX.Element {
+function SwitcherCardText({ session }: { session: VaultSession | null }): React.JSX.Element {
   return (
     <div className="min-w-0 flex-1">
-      <PrivacyText
-        hidden={privacyMode}
-        className="block truncate text-xs font-medium text-sidebar-foreground"
-      >
+      <span className="block max-w-full truncate text-xs font-medium text-sidebar-foreground">
         {session ? vaultLabel(session) : 'No vault'}
-      </PrivacyText>
-      {session && <VaultStatusLine session={session} privacyMode={privacyMode} />}
+      </span>
+      {session && <VaultStatusLine session={session} />}
     </div>
   )
 }
@@ -263,7 +242,6 @@ function VaultSwitcherMenu({
   onLockAll: () => void
 }): React.JSX.Element {
   const { sessions, activeSessionId, switchVault, closeVault } = useOpenVaults()
-  const [privacyMode] = usePrivacyMode()
   const platform = usePlatform()
   const labelId = useId()
   const unlockedIds = sessions.filter((session) => !session.locked).map(({ id }) => id)
@@ -287,20 +265,18 @@ function VaultSwitcherMenu({
         Open vaults
       </p>
       <ul aria-labelledby={labelId} className="flex flex-col gap-0.5">
-        {sessions.map((session, index) => {
+        {sessions.map((session) => {
           const slot = unlockedIds.indexOf(session.id)
           return (
             <VaultRow
               key={session.id}
               session={session}
-              ordinal={index + 1}
               active={session.id === activeSessionId}
               shortcut={
                 slot >= 0 && slot < SHORTCUT_SLOTS
                   ? modifierShortcutHint(String(slot + 1), platform)
                   : null
               }
-              privacyMode={privacyMode}
               onSelect={() => select(session)}
               onClose={() => closeVault(session.id).catch(showError)}
             />
@@ -317,23 +293,18 @@ function VaultSwitcherMenu({
 
 function VaultRow({
   session,
-  ordinal,
   active,
   shortcut,
-  privacyMode,
   onSelect,
   onClose
 }: {
   session: VaultSession
-  ordinal: number
   active: boolean
   shortcut: string | null
-  privacyMode: boolean
   onSelect: () => void
   onClose: () => void
 }): React.JSX.Element {
   const label = vaultLabel(session)
-  const name = privacyMode ? `vault ${ordinal}` : label
   const locked = Boolean(session.locked)
   const ActionIcon = locked ? XIcon : LockIcon
 
@@ -343,7 +314,6 @@ function VaultRow({
         type="button"
         data-switcher-item
         aria-current={active ? 'true' : undefined}
-        aria-label={privacyMode ? `Vault ${ordinal}` : undefined}
         onClick={onSelect}
         className={cn(
           'flex w-full min-w-0 items-center gap-2 rounded-md px-1.5 py-1.5 text-left outline-hidden transition-[background-color] duration-150 ease-soft hover:bg-sidebar-accent focus-visible:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-sidebar-ring',
@@ -352,16 +322,16 @@ function VaultRow({
       >
         <VaultTile session={session} className="size-7" />
         <span className="min-w-0 flex-1">
-          <PrivacyText hidden={privacyMode} className="block truncate text-xs font-medium">
+          <span className="block max-w-full truncate text-xs font-medium" title={label}>
             {label}
-          </PrivacyText>
+          </span>
           <span className="flex min-w-0 items-center text-[10px] text-muted-foreground">
             {locked ? (
               <span className="truncate">Locked · Hosted</span>
             ) : (
-              <PrivacyText hidden={privacyMode} className="block truncate">
+              <span className="block max-w-full truncate" title={vaultSubtitle(session)}>
                 {vaultSubtitle(session)}
-              </PrivacyText>
+              </span>
             )}
           </span>
         </span>
@@ -376,7 +346,7 @@ function VaultRow({
       </button>
       <button
         type="button"
-        aria-label={locked ? `Close ${name}` : `Lock ${name}`}
+        aria-label={locked ? `Close ${label}` : `Lock ${label}`}
         title={locked ? 'Close this vault' : 'Lock this vault'}
         onClick={(event) => {
           // The row behind switches vaults; this only locks (or closes) this one.
@@ -421,13 +391,7 @@ function MenuAction({
 }
 
 /** The status line under the vault name: `Unlocked · Local` or `Connected · Desk-PC · Read-only`. */
-function VaultStatusLine({
-  session,
-  privacyMode
-}: {
-  session: VaultSession
-  privacyMode: boolean
-}): React.JSX.Element {
+function VaultStatusLine({ session }: { session: VaultSession }): React.JSX.Element {
   const remote = session.source === 'remote'
   const computerName = session.remoteComputerName?.trim()
   return (
@@ -437,16 +401,7 @@ function VaultStatusLine({
         className="size-1.5 shrink-0 rounded-full bg-secondary shadow-[0_0_0_2px_color-mix(in_srgb,var(--secondary)_22%,transparent)]"
       />
       <span className="min-w-0 truncate">
-        {remote ? 'Connected' : 'Unlocked'} ·{' '}
-        {!remote ? (
-          'Local'
-        ) : computerName ? (
-          <PrivacyText hidden={privacyMode} className="align-bottom">
-            {computerName}
-          </PrivacyText>
-        ) : (
-          'Remote'
-        )}
+        {remote ? 'Connected' : 'Unlocked'} · {remote ? computerName || 'Remote' : 'Local'}
         {remote && session.remoteAccess === 'read' && ' · Read-only'}
       </span>
     </p>

@@ -2,7 +2,6 @@ import { Loader2Icon } from 'lucide-react'
 import { FormEvent, useEffect, useState } from 'react'
 import { errorMessage, vaultName, type CaughtError } from '../../lib/session-utils'
 import { useVaultSession } from '../../routes/session'
-import { usePrivacyMode } from '../../stores/privacy-mode'
 import { Button } from '../ui/button'
 import {
   Dialog,
@@ -28,7 +27,6 @@ export function RecentVaultPasswordDialog({
   onOpened?: (needsMigration?: boolean) => void
 }): React.JSX.Element {
   const { openVault } = useVaultSession()
-  const [privacyMode] = usePrivacyMode()
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -61,7 +59,7 @@ export function RecentVaultPasswordDialog({
     }
   }
 
-  const displayName = vaultPath && !privacyMode ? vaultName(vaultPath) : ''
+  const displayName = vaultPath ? vaultName(vaultPath) : ''
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>

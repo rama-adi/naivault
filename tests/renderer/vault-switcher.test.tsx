@@ -174,17 +174,21 @@ describe('vault switcher', () => {
     expect(api.closeAllVaults).toHaveBeenCalledTimes(1)
   })
 
-  it('hides vault names and locations in privacy mode', async () => {
+  it('keeps vault names and locations visible in privacy mode', async () => {
+    // Privacy mode only covers image content; vault identity is never hidden.
     setPrivacyMode(true)
     const { user } = renderApp('/items', { vault: twoVaults() })
     await findGrid()
 
-    expect(switcher()).not.toHaveTextContent('main.naivl')
+    expect(switcher()).toHaveTextContent('main.naivl')
+    expect(within(switcher()).getByText('main.naivl')).not.toHaveAttribute('aria-hidden')
     const menu = await openSwitcher(user)
-    expect(menu).not.toHaveTextContent('Ideas')
-    // The folder under each name is hidden too.
-    expect(rows(menu)[1]).not.toHaveTextContent('vaults')
-    expect(within(menu).getByRole('button', { name: 'Lock vault 2' })).toBeInTheDocument()
+    const [main, ideas] = rows(menu)
+    expect(main).toHaveTextContent('main.naivl')
+    expect(ideas).toHaveTextContent('Ideas')
+    expect(ideas).toHaveTextContent('vaults')
+    expect(within(menu).getByRole('button', { name: 'Lock Ideas' })).toBeInTheDocument()
+    expect(within(menu).queryByRole('button', { name: /vault 2/i })).toBeNull()
   })
 })
 

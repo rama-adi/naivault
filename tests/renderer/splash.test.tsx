@@ -10,6 +10,7 @@ import {
 import { screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import { defaultVaultPath } from '../../src/renderer/src/lib/session-utils'
+import { setPrivacyMode } from '../../src/renderer/src/stores/privacy-mode'
 import { naivaultErrorMessages } from '../../src/shared'
 
 function lockedVault(options: { vaultPassword?: string; hosted?: boolean } = {}): FakeVault {
@@ -167,6 +168,25 @@ describe('splash: open vault', () => {
       vaultPath: '/vaults/recent.naivl',
       password: 'hunter2'
     })
+  })
+
+  it('keeps recent vault names and paths visible in privacy mode', async () => {
+    // Privacy mode only covers image content; vault identity is never hidden.
+    setPrivacyMode(true)
+    window.localStorage.setItem(
+      'naivault.recentVaults',
+      JSON.stringify([{ vaultPath: '/vaults/recent.naivl', lockMode: 'password', openedAt: '' }])
+    )
+    const { user } = renderApp('/', { vault: lockedVault({ vaultPassword: 'hunter2' }) })
+
+    const entry = await screen.findByRole('button', { name: /recent\.naivl/ })
+    expect(entry).not.toHaveAttribute('aria-label')
+    expect(within(entry).getByText('recent.naivl')).not.toHaveAttribute('aria-hidden')
+    expect(within(entry).getByText('/vaults/recent.naivl')).not.toHaveAttribute('aria-hidden')
+
+    await user.click(entry)
+    const dialog = await screen.findByRole('dialog', { name: 'Unlock Vault' })
+    expect(dialog).toHaveTextContent('Enter the master password for recent.naivl.')
   })
 })
 

@@ -26,8 +26,6 @@ import { errorMessage, naivaultErrorCode, type CaughtError } from '../lib/sessio
 import { cn } from '../lib/utils'
 import { useOpenVaults } from '../routes/session'
 import { closeNetworkVaultsDialog, useNetworkVaultsDialog } from '../stores/network-vaults-dialog'
-import { usePrivacyMode } from '../stores/privacy-mode'
-import { PrivacyText } from './privacy-text'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
 import { Checkbox } from './ui/checkbox'
@@ -132,7 +130,6 @@ function NetworkVaultsPanel({
   onDone: () => void
 }): React.JSX.Element {
   const { sessions, connectRemote, switchVault } = useOpenVaults()
-  const [privacyMode] = usePrivacyMode()
   const [rows, setRows] = useState<NetworkVaultRow[]>([])
   const [scan, setScan] = useState<ScanState>({ kind: 'scanning' })
   const [opening, setOpening] = useState(false)
@@ -275,14 +272,13 @@ function NetworkVaultsPanel({
         ) : (
           <div className="flex flex-col gap-3">
             {groups.map((group) => (
-              <NetworkVaultGroup key={group.name} name={group.name} privacyMode={privacyMode}>
+              <NetworkVaultGroup key={group.name} name={group.name}>
                 {group.rows.map((row) => (
                   <NetworkVaultRowItem
                     key={row.key}
                     row={row}
                     alreadyOpen={isOpen(row)}
                     ready={isReady(row)}
-                    privacyMode={privacyMode}
                     busy={opening}
                     checkboxRef={(element) => keepElement(checkboxes, row.key, element)}
                     passwordRef={(element) => keepElement(passwordInputs, row.key, element)}
@@ -359,11 +355,9 @@ function EmptyNetworkList({ scanning }: { scanning: boolean }): React.JSX.Elemen
 
 function NetworkVaultGroup({
   name,
-  privacyMode,
   children
 }: {
   name: string
-  privacyMode: boolean
   children: React.ReactNode
 }): React.JSX.Element {
   const headingId = useId()
@@ -373,11 +367,9 @@ function NetworkVaultGroup({
         id={headingId}
         className="flex min-w-0 items-center gap-1.5 px-1 font-sans text-[11px] font-medium uppercase tracking-wide text-muted-foreground"
       >
-        {privacyMode ? (
-          <PrivacyText hidden>{name}</PrivacyText>
-        ) : (
-          <span className="min-w-0 truncate">{name}</span>
-        )}
+        <span className="min-w-0 truncate" title={name}>
+          {name}
+        </span>
       </h3>
       <ul className="flex flex-col gap-1.5">{children}</ul>
     </section>
@@ -388,7 +380,6 @@ function NetworkVaultRowItem({
   row,
   alreadyOpen,
   ready,
-  privacyMode,
   busy,
   checkboxRef,
   passwordRef,
@@ -399,7 +390,6 @@ function NetworkVaultRowItem({
   row: NetworkVaultRow
   alreadyOpen: boolean
   ready: boolean
-  privacyMode: boolean
   busy: boolean
   checkboxRef: (element: HTMLButtonElement | null) => void
   passwordRef: (element: HTMLInputElement | null) => void
@@ -426,7 +416,6 @@ function NetworkVaultRowItem({
             checked={row.selected}
             disabled={busy}
             onCheckedChange={(checked) => onToggle(checked === true)}
-            aria-label={privacyMode ? 'Select this vault' : undefined}
           />
         ) : (
           <span aria-hidden className="size-4 shrink-0" />
@@ -436,7 +425,6 @@ function NetworkVaultRowItem({
           name={view.name}
           address={view.address}
           labelFor={view.selectable ? checkboxId : undefined}
-          privacyMode={privacyMode}
           showPasswordBadge={view.needsPassword}
         />
         <RowStatus
@@ -450,7 +438,7 @@ function NetworkVaultRowItem({
         <RowPasswordField
           row={row}
           busy={busy}
-          accessibleName={privacyMode ? 'this vault' : view.name}
+          accessibleName={view.name}
           passwordRef={passwordRef}
           onPasswordChange={onPasswordChange}
           onCheck={onCheck}
@@ -517,14 +505,12 @@ function RowSummary({
   name,
   address,
   labelFor,
-  privacyMode,
   showPasswordBadge
 }: {
   row: NetworkVaultRow
   name: string
   address: string
   labelFor: string | undefined
-  privacyMode: boolean
   showPasswordBadge: boolean
 }): React.JSX.Element {
   return (
@@ -536,13 +522,13 @@ function RowSummary({
         <ServerIcon className="size-3.5" />
       </span>
       <label htmlFor={labelFor} className="min-w-0 flex-1">
-        <PrivacyText hidden={privacyMode} className="block text-sm font-medium">
+        <span className="block max-w-full truncate text-sm font-medium" title={name}>
           {name}
-        </PrivacyText>
+        </span>
         {address !== name && (
-          <PrivacyText hidden={privacyMode} className="block text-xs text-muted-foreground">
+          <span className="block max-w-full truncate text-xs text-muted-foreground" title={address}>
             {address}
-          </PrivacyText>
+          </span>
         )}
       </label>
       {row.manual && <Badge variant="outline">Added</Badge>}

@@ -14,7 +14,6 @@ import {
 import { useEffect, useState } from 'react'
 import { Navigate, Outlet, useNavigate } from 'react-router-dom'
 import type { VaultSession } from '../../../shared'
-import { PrivacyText } from '../components/privacy-text'
 import { Button } from '../components/ui/button'
 import { Card, CardDescription, CardTitle } from '../components/ui/card'
 import {
@@ -34,7 +33,6 @@ import { UnlockHostedDialog } from '../components/vault-dialogs/unlock-hosted-di
 import { useRecentVaultOpener } from '../components/vault-dialogs/use-recent-vault-opener'
 import { vaultLabel } from '../lib/vault-identity'
 import { openNetworkVaultsDialog } from '../stores/network-vaults-dialog'
-import { usePrivacyMode } from '../stores/privacy-mode'
 import {
   clearRecentRemoteClients,
   loadRecentRemoteClients,
@@ -125,7 +123,6 @@ interface HostedUnlockState {
 
 export function LockedSplash(): React.JSX.Element {
   const { sessions } = useOpenVaults()
-  const [privacyMode] = usePrivacyMode()
   const navigate = useNavigate()
   const [showWelcome, setShowWelcome] = useState(() => {
     if (!('window' in globalThis)) return false
@@ -214,9 +211,12 @@ export function LockedSplash(): React.JSX.Element {
                   description={
                     session ? (
                       <>
-                        <PrivacyText hidden={privacyMode} className="font-medium text-foreground">
+                        <span
+                          className="inline-block max-w-full truncate align-bottom font-medium text-foreground"
+                          title={vaultLabel(session)}
+                        >
                           {vaultLabel(session)}
-                        </PrivacyText>{' '}
+                        </span>{' '}
                         is locked in this app. Unlock it to use it again.
                       </>
                     ) : (
@@ -307,7 +307,6 @@ function RecentRemoteClientsList({
   onSelect: (host: string) => void
 }): React.JSX.Element | null {
   const [recent, setRecent] = useState<RecentRemoteClient[]>(() => loadRecentRemoteClients())
-  const [privacyMode] = usePrivacyMode()
   if (recent.length === 0) return null
 
   const clear = (): void => {
@@ -339,25 +338,24 @@ function RecentRemoteClientsList({
             <li key={entry.host}>
               <button
                 type="button"
-                aria-label={privacyMode ? 'Recent server' : undefined}
                 className="flex w-full items-center justify-between gap-3 rounded-md border bg-card px-3 py-2 text-left text-sm transition-[background-color] duration-200 ease-soft hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
                 onClick={() => onSelect(entry.host)}
               >
                 <span className="flex min-w-0 items-center gap-2">
                   <NetworkIcon className="size-4 shrink-0 text-muted-foreground" />
-                  <PrivacyText hidden={privacyMode} className="min-w-0 font-medium">
+                  <span
+                    className="inline-block min-w-0 max-w-full truncate align-bottom font-medium"
+                    title={label ?? entry.host}
+                  >
                     {label ?? entry.host}
-                  </PrivacyText>
+                  </span>
                 </span>
                 {label && (
-                  <PrivacyText
-                    hidden={privacyMode}
-                    className="hidden min-w-0 text-xs text-muted-foreground sm:inline-block"
-                  >
+                  <span className="hidden min-w-0 max-w-full truncate align-bottom text-xs text-muted-foreground sm:inline-block">
                     {entry.computerName && entry.displayName
                       ? `${entry.computerName} · ${entry.host}`
                       : entry.host}
-                  </PrivacyText>
+                  </span>
                 )}
               </button>
             </li>

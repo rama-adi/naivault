@@ -36,8 +36,6 @@ import {
   useNovelAiPage,
   useNovelAiUnseenCount
 } from '../../stores/novelai'
-import { PrivacyText } from '../../components/privacy-text'
-import { usePrivacyMode } from '../../stores/privacy-mode'
 import { useOpenVaults, useVaultSession } from '../session'
 
 /**
@@ -125,7 +123,6 @@ function DownloadsTray(): React.JSX.Element {
   const downloads = useNovelAiDownloads()
   const unseen = useNovelAiUnseenCount()
   const { sessions, activeSessionId } = useOpenVaults()
-  const [privacyMode] = usePrivacyMode()
   const severalVaultsOpen = sessions.length > 1
   const [open, setOpen] = useState(false)
   const active = downloads.some(isInFlight)
@@ -189,7 +186,6 @@ function DownloadsTray(): React.JSX.Element {
                   severalVaultsOpen ||
                   (download.sessionId !== undefined && download.sessionId !== activeSessionId)
                 }
-                privacyMode={privacyMode}
               />
             ))}
           </ul>
@@ -201,12 +197,10 @@ function DownloadsTray(): React.JSX.Element {
 
 function DownloadRow({
   download,
-  showVault,
-  privacyMode
+  showVault
 }: {
   download: NovelAiDownload
   showVault: boolean
-  privacyMode: boolean
 }): React.JSX.Element {
   const KindIcon = download.kind === 'archive' ? FileArchiveIcon : ImageIcon
   const progress = downloadProgress(download)
@@ -238,9 +232,9 @@ function DownloadRow({
         {vaultName && (
           <p className="flex min-w-0 items-center gap-1 text-[11px] text-muted-foreground/80">
             <span className="shrink-0">To</span>
-            <PrivacyText hidden={privacyMode} className="min-w-0 font-medium">
+            <span className="min-w-0 truncate font-medium" title={vaultName}>
               {vaultName}
-            </PrivacyText>
+            </span>
           </p>
         )}
       </div>

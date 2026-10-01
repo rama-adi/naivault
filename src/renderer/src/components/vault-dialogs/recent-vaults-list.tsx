@@ -8,8 +8,6 @@ import {
   persistRecentVaults,
   type RecentVault
 } from '../../routes/session'
-import { usePrivacyMode } from '../../stores/privacy-mode'
-import { PrivacyText } from '../privacy-text'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -44,7 +42,6 @@ export function RecentVaultsList({
   className?: string
 }): React.JSX.Element | null {
   const [recent, setRecent] = useState<RecentVault[]>(() => loadRecentVaults())
-  const [privacyMode] = usePrivacyMode()
 
   useEffect(() => {
     if (recent.length === 0) return
@@ -121,7 +118,6 @@ export function RecentVaultsList({
               <button
                 type="button"
                 disabled={pendingVaultPath !== null}
-                aria-label={privacyMode ? 'Recent vault' : undefined}
                 className="flex w-full items-center justify-between gap-3 rounded-md border bg-card px-3 py-2 text-left text-sm transition-[background-color] duration-200 ease-soft hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 disabled:cursor-not-allowed disabled:opacity-70"
                 onClick={() => void onSelect(entry.vaultPath)}
               >
@@ -133,18 +129,21 @@ export function RecentVaultsList({
                   ) : (
                     <FolderOpenIcon className="size-4 shrink-0 text-muted-foreground" />
                   )}
-                  <PrivacyText hidden={privacyMode} className="min-w-0 font-medium">
+                  <span
+                    className="inline-block min-w-0 max-w-full truncate align-bottom font-medium"
+                    title={vaultName(entry.vaultPath)}
+                  >
                     {vaultName(entry.vaultPath)}
-                  </PrivacyText>
+                  </span>
                   {openState === 'open' && <Badge variant="secondary">Open</Badge>}
                   {openState === 'locked' && <Badge variant="outline">Locked</Badge>}
                 </span>
-                <PrivacyText
-                  hidden={privacyMode}
-                  className="hidden min-w-0 text-xs text-muted-foreground sm:inline-block"
+                <span
+                  className="hidden min-w-0 max-w-full truncate align-bottom text-xs text-muted-foreground sm:inline-block"
+                  title={entry.vaultPath}
                 >
                   {entry.vaultPath}
-                </PrivacyText>
+                </span>
               </button>
             </li>
           )

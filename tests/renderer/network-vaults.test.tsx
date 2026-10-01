@@ -9,6 +9,7 @@ import {
 } from './harness'
 import { screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
+import { setPrivacyMode } from '../../src/renderer/src/stores/privacy-mode'
 import { naivaultErrorMessages } from '../../src/shared'
 
 const DESK: FakeLanVault = {
@@ -93,6 +94,26 @@ describe('network vaults dialog: scanning', () => {
       'aria-expanded',
       'false'
     )
+  })
+
+  it('keeps computer names, vault names and addresses visible in privacy mode', async () => {
+    // Privacy mode only covers image content; vault identity is never hidden.
+    setPrivacyMode(true)
+    const { user } = renderApp('/', { vault: splashVault([DESK, DESK_PRIVATE]) })
+    const dialog = await openFromSplash(user)
+    await scanned(dialog)
+
+    const groups = within(dialog)
+      .getAllByRole('heading', { level: 3 })
+      .map((heading) => heading.textContent)
+    expect(groups).toEqual(['Desk-PC'])
+    const archive = row(dialog, 'archive.naivl')
+    expect(within(archive).getByText('archive.naivl')).not.toHaveAttribute('aria-hidden')
+    expect(archive).toHaveTextContent('192.168.1.20:45823')
+    expect(within(archive).getByRole('checkbox', { name: /archive\.naivl/ })).toBeChecked()
+    expect(
+      within(row(dialog, 'private.naivl')).getByLabelText('Password for private.naivl')
+    ).toBeInTheDocument()
   })
 })
 

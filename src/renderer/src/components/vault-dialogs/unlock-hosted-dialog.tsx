@@ -5,7 +5,6 @@ import type { VaultSession } from '../../../../shared'
 import { errorMessage, naivaultErrorCode, type CaughtError } from '../../lib/session-utils'
 import { vaultLabel } from '../../lib/vault-identity'
 import { useOpenVaults, useVaultSession } from '../../routes/session'
-import { usePrivacyMode } from '../../stores/privacy-mode'
 import { Button } from '../ui/button'
 import {
   Dialog,
@@ -33,8 +32,7 @@ export function UnlockHostedDialog({
   session: VaultSession | null
   onUnlocked?: () => void
 }): React.JSX.Element {
-  const [privacyMode] = usePrivacyMode()
-  const name = session && !privacyMode ? vaultLabel(session) : null
+  const name = session ? vaultLabel(session) : null
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>

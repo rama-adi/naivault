@@ -3,7 +3,6 @@ import { ReactNode, useState } from 'react'
 import { errorMessage, lockVaultDescription, type CaughtError } from '../lib/session-utils'
 import { vaultLabel } from '../lib/vault-identity'
 import { useOpenVaults, useVaultSession } from '../routes/session'
-import { usePrivacyMode } from '../stores/privacy-mode'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -40,7 +39,6 @@ export function LockConfirmDialog({
 }): React.JSX.Element {
   const { lockVault } = useVaultSession()
   const { sessions, activeSession, closeAllVaults } = useOpenVaults()
-  const [privacyMode] = usePrivacyMode()
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -50,9 +48,7 @@ export function LockConfirmDialog({
   const offerLockAll = defaultCopy && others > 0
   const shownTitle =
     title ??
-    (others > 0 && activeSession && !privacyMode
-      ? `Lock ${vaultLabel(activeSession)}?`
-      : 'Lock this vault?')
+    (others > 0 && activeSession ? `Lock ${vaultLabel(activeSession)}?` : 'Lock this vault?')
   const shownDescription = description ?? lockVaultDescription(others)
 
   async function run(action: () => Promise<void>): Promise<void> {

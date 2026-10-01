@@ -32,9 +32,9 @@ import {
   type CaughtError,
   formatDate,
   lockModeLabel,
-  lockVaultDescription,
-  vaultName
+  lockVaultDescription
 } from '../lib/session-utils'
+import { vaultLabel } from '../lib/vault-identity'
 import { refreshGalleryCache } from '../stores/gallery-cache'
 import { usePrivacyMode } from '../stores/privacy-mode'
 import { UiSlot } from '../components/ui-slots'
@@ -141,7 +141,7 @@ export function SettingsPage(): React.JSX.Element {
               <dt className="font-bold">Name</dt>
               <dd className="min-w-0 font-medium">
                 <PrivacyText hidden={privacyMode} className="select-text">
-                  {vaultName(session?.vaultPath)}
+                  {session ? vaultLabel(session) : 'No vault'}
                 </PrivacyText>
               </dd>
               <dt className="font-bold">Location</dt>

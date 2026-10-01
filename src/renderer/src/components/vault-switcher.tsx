@@ -9,7 +9,7 @@ import {
   XIcon,
   type LucideIcon
 } from 'lucide-react'
-import { useId, useState, type CSSProperties, type KeyboardEvent } from 'react'
+import { useId, useState, type ComponentProps, type CSSProperties, type KeyboardEvent } from 'react'
 import { toast } from 'sonner'
 import type { VaultSession } from '../../../shared'
 import { usePlatform } from '../hooks/use-platform'
@@ -40,10 +40,16 @@ import { UnlockHostedDialog } from './vault-dialogs/unlock-hosted-dialog'
 const SHORTCUT_SLOTS = 9
 
 /**
- * The vault card at the bottom of the detail sidebar. It shows the active vault and opens a
- * list of every open vault to switch between, lock one, or add another.
+ * The active vault, opening a list of every open vault to switch between, lock one, or add
+ * another. `sidebar` is the card at the bottom of the detail sidebar; `rail` is the compact
+ * tile at the top of the icon rail, which stays visible on pages that hide the sidebar
+ * (NovelAI, where captures import into the active vault).
  */
-export function VaultSwitcher(): React.JSX.Element {
+export function VaultSwitcher({
+  placement = 'sidebar'
+}: {
+  placement?: 'sidebar' | 'rail'
+}): React.JSX.Element {
   const { sessions, activeSession, closeAllVaults } = useOpenVaults()
   const [privacyMode] = usePrivacyMode()
   const [menuOpen, setMenuOpen] = useState(false)
@@ -66,13 +72,7 @@ export function VaultSwitcher(): React.JSX.Element {
     }
   }
 
-  const others = sessions.filter((session) => session.id !== activeSession?.id).length
-  const location = activeSession
-    ? activeSession.source === 'remote'
-      ? (activeSession.remoteHost ?? activeSession.vaultPath)
-      : activeSession.vaultPath
-    : ''
-
+  const rail = placement === 'rail'
   return (
     <>
       <Popover open={menuOpen} onOpenChange={setMenuOpen}>
@@ -80,45 +80,27 @@ export function VaultSwitcher(): React.JSX.Element {
         <Tooltip open={menuOpen ? false : undefined}>
           <TooltipTrigger asChild>
             <PopoverTrigger asChild>
-              <button
-                type="button"
-                aria-label="Switch vault"
-                className="group/switcher flex w-full min-w-0 items-center gap-2 rounded-item bg-sidebar-accent/50 px-2 py-1.5 text-left outline-hidden transition-[background-color,box-shadow] duration-200 ease-soft hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-sidebar-ring data-[state=open]:bg-sidebar-accent"
-              >
-                {activeSession && <VaultTile session={activeSession} className="size-7" />}
-                <div className="min-w-0 flex-1">
-                  <PrivacyText
-                    hidden={privacyMode}
-                    className="block truncate text-xs font-medium text-sidebar-foreground"
-                  >
-                    {activeSession ? vaultLabel(activeSession) : 'No vault'}
-                  </PrivacyText>
-                  {activeSession && (
-                    <VaultStatusLine session={activeSession} privacyMode={privacyMode} />
-                  )}
-                </div>
-                {others > 0 && (
-                  <span className="shrink-0 text-[10px] font-medium tabular-nums text-muted-foreground">
-                    +{others} open
-                  </span>
-                )}
-                <ChevronsUpDownIcon
-                  aria-hidden
-                  className="size-3.5 shrink-0 text-muted-foreground transition-colors duration-200 ease-soft group-hover/switcher:text-sidebar-foreground"
-                />
-              </button>
+              <SwitcherTrigger
+                placement={placement}
+                session={activeSession}
+                openCount={sessions.length}
+                privacyMode={privacyMode}
+              />
             </PopoverTrigger>
           </TooltipTrigger>
-          <TooltipContent side="top" className="max-w-md break-all">
-            {privacyMode ? 'Vault location hidden' : location}
+          <TooltipContent side={rail ? 'right' : 'top'} className="max-w-md break-all">
+            {switcherTooltip(rail, activeSession, sessions.length, privacyMode)}
           </TooltipContent>
         </Tooltip>
         <PopoverContent
-          side="top"
+          side={rail ? 'right' : 'top'}
           align="start"
-          sideOffset={6}
+          sideOffset={rail ? 10 : 6}
           aria-label="Open vaults"
-          className="w-(--radix-popover-trigger-width) min-w-56 border-0 bg-sidebar p-1 text-sidebar-foreground ring-sidebar-border"
+          className={cn(
+            'min-w-56 border-0 bg-sidebar p-1 text-sidebar-foreground ring-sidebar-border',
+            rail ? 'w-60' : 'w-(--radix-popover-trigger-width)'
+          )}
           onKeyDown={moveFocusWithArrows}
           onOpenAutoFocus={(event) => {
             // Start on the active vault rather than the first row.
@@ -173,6 +155,97 @@ export function VaultSwitcher(): React.JSX.Element {
         </AlertDialogContent>
       </AlertDialog>
     </>
+  )
+}
+
+type SwitcherTriggerProps = ComponentProps<'button'> & {
+  placement: 'sidebar' | 'rail'
+  session: VaultSession | null
+  openCount: number
+  privacyMode: boolean
+}
+
+/** The button that opens the list; Radix's triggers pass their props and ref through. */
+function SwitcherTrigger({
+  placement,
+  session,
+  openCount,
+  privacyMode,
+  ...props
+}: SwitcherTriggerProps): React.JSX.Element {
+  if (placement === 'rail') {
+    return (
+      <button
+        type="button"
+        aria-label="Vault switcher"
+        className="app-no-drag relative mb-1 flex size-9 items-center justify-center rounded-item outline-hidden transition-transform duration-200 ease-soft hover:scale-105 focus-visible:ring-2 focus-visible:ring-sidebar-ring active:scale-95"
+        {...props}
+      >
+        {session && <VaultTile session={session} className="size-8" />}
+        {openCount > 1 && (
+          <span
+            aria-hidden
+            className="absolute -top-0.5 -right-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-secondary px-0.5 text-[9px] font-bold tabular-nums text-secondary-foreground ring-2 ring-sidebar"
+          >
+            {openCount}
+          </span>
+        )}
+      </button>
+    )
+  }
+  return (
+    <button
+      type="button"
+      aria-label="Switch vault"
+      className="group/switcher flex w-full min-w-0 items-center gap-2 rounded-item bg-sidebar-accent/50 px-2 py-1.5 text-left outline-hidden transition-[background-color,box-shadow] duration-200 ease-soft hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-sidebar-ring data-[state=open]:bg-sidebar-accent"
+      {...props}
+    >
+      {session && <VaultTile session={session} className="size-7" />}
+      <SwitcherCardText session={session} privacyMode={privacyMode} />
+      {openCount > 1 && (
+        <span className="shrink-0 text-[10px] font-medium tabular-nums text-muted-foreground">
+          +{openCount - 1} open
+        </span>
+      )}
+      <ChevronsUpDownIcon
+        aria-hidden
+        className="size-3.5 shrink-0 text-muted-foreground transition-colors duration-200 ease-soft group-hover/switcher:text-sidebar-foreground"
+      />
+    </button>
+  )
+}
+
+/** The rail tile names the vault and the count; the card shows where the vault lives. */
+function switcherTooltip(
+  rail: boolean,
+  session: VaultSession | null,
+  openCount: number,
+  privacyMode: boolean
+): string {
+  const count = openCount > 1 ? `${openCount} vaults open` : 'Switch vault'
+  if (rail) return session && !privacyMode ? `${vaultLabel(session)} · ${count}` : count
+  if (privacyMode) return 'Vault location hidden'
+  if (!session) return ''
+  return session.source === 'remote' ? (session.remoteHost ?? session.vaultPath) : session.vaultPath
+}
+
+function SwitcherCardText({
+  session,
+  privacyMode
+}: {
+  session: VaultSession | null
+  privacyMode: boolean
+}): React.JSX.Element {
+  return (
+    <div className="min-w-0 flex-1">
+      <PrivacyText
+        hidden={privacyMode}
+        className="block truncate text-xs font-medium text-sidebar-foreground"
+      >
+        {session ? vaultLabel(session) : 'No vault'}
+      </PrivacyText>
+      {session && <VaultStatusLine session={session} privacyMode={privacyMode} />}
+    </div>
   )
 }
 

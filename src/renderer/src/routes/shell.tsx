@@ -1,5 +1,4 @@
 import {
-  ArchiveIcon,
   ArrowUpCircleIcon,
   BoxesIcon,
   FolderIcon,
@@ -194,9 +193,9 @@ function IconRail(): React.JSX.Element {
       aria-label="Sections"
       className="flex w-14 shrink-0 select-none flex-col items-center gap-1 pb-2"
     >
-      <span aria-hidden className="mb-1 flex size-9 items-center justify-center text-secondary">
-        <ArchiveIcon className="size-5" />
-      </span>
+      {/* Always visible, unlike the sidebar card: NovelAI hides the sidebar, and its captures
+          land in whichever vault is active. */}
+      <VaultSwitcher placement="rail" />
       <RailLink to="/items" label="Library" icon={LibraryIcon} active={libraryMatch} />
       <RailLink to="/tags" label="All Tags" icon={TagsIcon} />
       <RailLink to="/categories" label="Manage Categories" icon={BoxesIcon} />

@@ -64,6 +64,8 @@ pub struct VaultStore {
     conn: Connection,
     vault_key: [u8; VAULT_KEY_LEN],
     cipher: crypto_helpers::VaultCipher,
+    /// Lazily built plaintext caption/category links; see `link_index`.
+    link_index: std::cell::RefCell<Option<link_index::LinkIndex>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -197,6 +199,7 @@ mod categories;
 mod compression;
 mod crypto_helpers;
 mod images;
+mod link_index;
 mod migration;
 mod queries;
 mod tag_rebuild;

@@ -97,6 +97,7 @@ impl VaultStore {
             conn,
             cipher: crypto_helpers::VaultCipher::new(&vault_key)?,
             vault_key,
+            link_index: Default::default(),
         })
     }
 }

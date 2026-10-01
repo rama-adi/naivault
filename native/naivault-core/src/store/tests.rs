@@ -1492,3 +1492,237 @@ fn vault_cipher_is_wire_compatible_with_crypto_module() {
     }
     assert!(cipher.decrypt(&[0_u8; 5]).is_err());
 }
+
+type CaptionRow = (String, String, String, i64);
+
+/// The per-image caption read the link index replaced, kept as an oracle.
+fn sql_image_captions(store: &VaultStore, image_id: &str) -> Vec<CaptionRow> {
+    let mut stmt = store
+        .conn
+        .prepare(
+            "SELECT DISTINCT c.id, c.text, c.type, c.created_at, c.rowid
+             FROM v2_image_captions ic
+             INNER JOIN v2_captions c ON c.id = ic.caption_id
+             WHERE ic.image_id = ?1
+             ORDER BY c.type ASC, c.created_at DESC, c.rowid DESC",
+        )
+        .expect("prepare oracle");
+    stmt.query_map(params![image_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Vec<u8>>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })
+    .expect("query oracle")
+    .map(|row| {
+        let (id, text, caption_type, created_at) = row.expect("oracle row");
+        (id, store.decrypt_string(&text).expect("decrypt"), caption_type, created_at)
+    })
+    .collect()
+}
+
+fn sql_image_categories(store: &VaultStore, image_id: &str) -> Vec<String> {
+    let mut stmt = store
+        .conn
+        .prepare(
+            "SELECT cat.id FROM category_images ci
+             INNER JOIN categories cat ON cat.id = ci.category_id
+             WHERE ci.image_id = ?1
+             ORDER BY cat.created_at DESC, cat.rowid DESC",
+        )
+        .expect("prepare oracle");
+    stmt.query_map(params![image_id], |row| row.get(0))
+        .expect("query oracle")
+        .collect::<Result<_, _>>()
+        .expect("oracle rows")
+}
+
+fn sql_tag_summaries(store: &VaultStore) -> Vec<(String, String, Vec<String>)> {
+    let mut stmt = store
+        .conn
+        .prepare(
+            "SELECT c.id, c.text, c.type FROM v2_captions c
+             WHERE EXISTS (SELECT 1 FROM v2_image_captions ic WHERE ic.caption_id = c.id)
+             ORDER BY c.type ASC, c.created_at DESC, c.rowid DESC",
+        )
+        .expect("prepare oracle");
+    let tags = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .expect("query oracle")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("oracle rows");
+    tags.into_iter()
+        .map(|(id, text, caption_type)| {
+            let mut ids = store
+                .conn
+                .prepare(
+                    "SELECT DISTINCT image_id FROM v2_image_captions
+                     WHERE caption_id = ?1 ORDER BY image_id",
+                )
+                .expect("prepare ids")
+                .query_map(params![id], |row| row.get::<_, String>(0))
+                .expect("query ids")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("id rows");
+            ids.dedup();
+            (store.decrypt_string(&text).expect("decrypt"), caption_type, ids)
+        })
+        .collect()
+}
+
+fn assert_reads_match_sql(store: &VaultStore) {
+    let page = store.load_thumbnails(1000, 0).expect("thumbnails");
+    let summaries = store.load_thumbnail_summary(1000, 0, None).expect("summaries");
+    assert_eq!(page.items.len(), summaries.items.len());
+    for (item, summary) in page.items.iter().zip(&summaries.items) {
+        assert_eq!(item.id, summary.id);
+        let expected = sql_image_captions(store, &item.id);
+        let actual = item
+            .captions
+            .iter()
+            .map(|c| (c.id.clone(), c.text.clone(), c.caption_type.clone(), c.created_at))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected, "captions of {}", item.id);
+        let categories = sql_image_categories(store, &item.id);
+        let actual = item.categories.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        assert_eq!(actual, categories, "categories of {}", item.id);
+        let actual = summary.categories.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        assert_eq!(actual, categories, "summary categories of {}", item.id);
+        let expected_primary = expected
+            .iter()
+            .find(|c| c.2 == "generic")
+            .or(expected.first())
+            .map(|c| c.1.clone());
+        assert_eq!(summary.primary_caption, expected_primary);
+        assert_eq!(
+            store.load_image_captions(&item.id).expect("image captions").len(),
+            expected.len()
+        );
+    }
+
+    let tags = store
+        .load_tag_summaries()
+        .expect("tags")
+        .into_iter()
+        .map(|t| {
+            assert_eq!(t.image_count as usize, t.image_ids.len());
+            (t.text, t.caption_type, t.image_ids)
+        })
+        .collect::<Vec<_>>();
+    let expected_tags = sql_tag_summaries(store);
+    assert_eq!(tags, expected_tags);
+    let captions = store.load_captions().expect("captions");
+    let expected_captions = expected_tags
+        .iter()
+        .flat_map(|(text, caption_type, ids)| {
+            ids.iter()
+                .map(move |id| (text.clone(), caption_type.clone(), id.clone()))
+        })
+        .collect::<Vec<_>>();
+    let captions = captions
+        .into_iter()
+        .map(|c| (c.text, c.caption_type, c.image_id))
+        .collect::<Vec<_>>();
+    assert_eq!(captions, expected_captions);
+}
+
+fn tagged_metadata(seed: usize) -> String {
+    let tags = (0..12)
+        .map(|n| format!("Tag {}", (seed * 7 + n * n) % 23))
+        .collect::<Vec<_>>()
+        .join(", ");
+    serde_json::json!({
+        "prompt": tags,
+        "uc": "lowres, bad hands",
+        "v4_prompt": { "caption": {
+            "base_caption": tags,
+            "char_captions": [
+                { "char_caption": format!("Tag {}, solo", seed % 5) },
+                { "char_caption": format!("Tag {}, solo", seed % 3) }
+            ]
+        } },
+        "v4_negative_prompt": { "caption": {
+            "base_caption": "lowres, bad hands",
+            "char_captions": [{ "char_caption": "extra arms" }]
+        } }
+    })
+    .to_string()
+}
+
+#[test]
+fn link_index_reads_match_sql_through_mutations() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("index.naivl");
+    let store = VaultStore::create(Connection::open(&path).expect("open"), LockMode::Open, None)
+        .expect("create");
+    let categories = (0..4)
+        .map(|n| store.add_category(&format!("Cat {n}")).expect("category"))
+        .collect::<Vec<_>>();
+    let insert = |seed: usize| {
+        store
+            .insert_image(ImageInput {
+                id: None,
+                metadata_comment_json: &tagged_metadata(seed),
+                image_type: "png",
+                image_bytes: b"image",
+                thumbnail_bytes: b"thumb",
+                created_at: Some(100 + (seed as i64 / 3)),
+            })
+            .expect("insert")
+    };
+    let ids = (0..30).map(insert).collect::<Vec<_>>();
+    for (n, id) in ids.iter().enumerate().step_by(2) {
+        store
+            .assign_image_to_category(id, &categories[n % categories.len()])
+            .expect("assign");
+    }
+    assert_reads_match_sql(&store);
+
+    // Patched by this connection's own mutations.
+    let added = (30..36).map(insert).collect::<Vec<_>>();
+    store.assign_image_to_category(&added[0], &categories[1]).expect("assign");
+    store.assign_image_to_category(&ids[1], &categories[3]).expect("assign");
+    assert!(store.delete_image(&ids[4]).expect("delete image"));
+    assert!(store.delete_category(&categories[2]).expect("delete category"));
+    assert!(!store.delete_image("missing").expect("delete missing"));
+    assert_reads_match_sql(&store);
+
+    // A commit from another connection is noticed through data_version.
+    let other = Connection::open(&path).expect("second connection");
+    other
+        .execute(
+            "INSERT INTO category_images (image_id, category_id) VALUES (?1, ?2)",
+            params![ids[3], categories[0]],
+        )
+        .expect("external assign");
+    other
+        .execute("DELETE FROM v2_image_captions WHERE image_id = ?1", params![ids[5]])
+        .expect("external unlink");
+    drop(other);
+    assert_reads_match_sql(&store);
+
+    // A failed mutation must not leave a stale index behind.
+    store.add_category("Cat new").expect("category");
+    let error = store.insert_image(ImageInput {
+        id: Some(&ids[0]),
+        metadata_comment_json: &tagged_metadata(99),
+        image_type: "png",
+        image_bytes: b"image",
+        thumbnail_bytes: b"thumb",
+        created_at: None,
+    });
+    assert!(error.is_err());
+    assert_reads_match_sql(&store);
+
+    // Tag rebuild rewrites the caption tables wholesale.
+    while !store.rebuild_tags_batch(7).expect("rebuild").finalized {}
+    assert_reads_match_sql(&store);
+}

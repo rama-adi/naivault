@@ -2,6 +2,13 @@ use super::*;
 
 impl VaultStore {
     pub fn insert_image(&self, input: ImageInput<'_>) -> Result<String, StoreError> {
+        self.mutate_links(
+            || self.insert_image_rows(input),
+            |index, store, image_id| index.refresh_image(store, image_id),
+        )
+    }
+
+    fn insert_image_rows(&self, input: ImageInput<'_>) -> Result<String, StoreError> {
         self.ensure_tag_rebuild_not_active()?;
         let parsed: CommentMetadata = serde_json::from_str(input.metadata_comment_json)?;
         let image_id = match input.id {
@@ -158,6 +165,16 @@ impl VaultStore {
     }
 
     pub fn delete_image(&self, image_id: &str) -> Result<bool, StoreError> {
+        self.mutate_links(
+            || self.delete_image_rows(image_id),
+            |index, _, _| {
+                index.forget_image(image_id);
+                Ok(())
+            },
+        )
+    }
+
+    fn delete_image_rows(&self, image_id: &str) -> Result<bool, StoreError> {
         self.ensure_tag_rebuild_not_active()?;
         // Imported v1 vaults may predate foreign-key cascades. Remove their
         // links explicitly before deleting the image.

@@ -287,6 +287,8 @@ impl VaultStore {
         )?;
         let finalized = remaining == 0;
         if finalized {
+            // VACUUM may renumber caption rowids, which order the link index.
+            self.invalidate_link_index();
             self.conn.execute_batch("VACUUM")?;
         }
         Ok(CompressionBatch {

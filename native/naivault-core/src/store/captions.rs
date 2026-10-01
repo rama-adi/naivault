@@ -38,6 +38,8 @@ impl VaultStore {
     }
 
     pub(super) fn discard_legacy_v1_metadata(&self) -> Result<(), StoreError> {
+        // VACUUM may renumber caption rowids, which order the link index.
+        self.invalidate_link_index();
         let encrypted_base = self.encrypt_string("")?;
         let encrypted_chara = self.encrypt_string("[]")?;
         self.conn.execute(

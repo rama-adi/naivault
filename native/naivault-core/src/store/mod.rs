@@ -93,6 +93,8 @@ pub struct CategoryRecord {
 #[derive(Debug, Clone, Serialize)]
 pub struct ThumbnailRecord {
     pub id: String,
+    /// A CBOR byte string on the wire, not an integer array (about 2x smaller).
+    #[serde(with = "serde_bytes")]
     pub thumbnail: Vec<u8>,
     pub created_at: i64,
     pub captions: Vec<CaptionRecord>,

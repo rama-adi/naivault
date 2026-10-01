@@ -57,7 +57,7 @@ interface RemoteSummary {
 }
 
 interface RemoteThumbnail extends RemoteSummary {
-  thumbnail: Uint8Array | number[]
+  thumbnail: Uint8Array
   captions: RemoteCaption[]
 }
 
@@ -102,6 +102,8 @@ export interface RemoteVaultTransportOptions {
   /** Total attempts for idempotent reads, including the first request. */
   readAttempts?: number
   retryDelayMs?: number
+  /** Ask for zstd replies. Defaults to true for every host except loopback. */
+  compress?: boolean
 }
 
 const PROTOCOL_VERSION = 2
@@ -479,7 +481,9 @@ export class RemoteVaultBackend implements VaultBackend {
       method === 'GET' || method === 'HEAD' ? readAttempts(this.transport.readAttempts) : 1
     const url = new URL(path, `${this.endpoint}/`)
     // Custom headers rather than Content-Encoding so fetch never decodes on its own.
-    if (!LOOPBACK_HOSTS.has(url.hostname)) headers.set('x-accept-zstd', '1')
+    if (this.transport.compress ?? !LOOPBACK_HOSTS.has(url.hostname)) {
+      headers.set('x-accept-zstd', '1')
+    }
     const timeoutMs = requestTimeout(path, this.transport.requestTimeoutMs ?? 15_000)
     const generation = this.connectionGeneration
     let lastRejection: Error | undefined

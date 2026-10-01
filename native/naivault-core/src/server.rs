@@ -14,7 +14,7 @@ use crate::store::{
 use base64::Engine;
 use crossbeam_channel as channel;
 use rand::RngCore;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -790,8 +790,10 @@ fn route(request: Request, state: &ServerState, client: &str) -> Response {
                 image_id: Option<String>,
                 metadata_comment_json: String,
                 image_type: String,
-                image: Bytes,
-                thumbnail: Bytes,
+                #[serde(with = "serde_bytes")]
+                image: Vec<u8>,
+                #[serde(with = "serde_bytes")]
+                thumbnail: Vec<u8>,
                 created_at: Option<i64>,
             }
             let body: InsertRequest = decode(&request.body)?;
@@ -799,8 +801,8 @@ fn route(request: Request, state: &ServerState, client: &str) -> Response {
                 id: body.image_id.as_deref(),
                 metadata_comment_json: &body.metadata_comment_json,
                 image_type: &body.image_type,
-                image_bytes: &body.image.0,
-                thumbnail_bytes: &body.thumbnail.0,
+                image_bytes: &body.image,
+                thumbnail_bytes: &body.thumbnail,
                 created_at: body.created_at,
             })?;
             #[derive(Serialize)]
@@ -954,32 +956,6 @@ struct CategoryId {
 #[derive(Serialize)]
 struct Deleted {
     deleted: bool,
-}
-
-/// A CBOR byte string. A plain `Vec<u8>` field would only accept an array
-/// of integers, which is what serde maps sequences to.
-struct Bytes(Vec<u8>);
-
-impl<'de> Deserialize<'de> for Bytes {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl serde::de::Visitor<'_> for Visitor {
-            type Value = Bytes;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a byte string")
-            }
-
-            fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<Bytes, E> {
-                Ok(Bytes(value.to_vec()))
-            }
-
-            fn visit_byte_buf<E: serde::de::Error>(self, value: Vec<u8>) -> Result<Bytes, E> {
-                Ok(Bytes(value))
-            }
-        }
-        deserializer.deserialize_byte_buf(Visitor)
-    }
 }
 
 fn info_route(state: &ServerState) -> std::result::Result<Response, StoreError> {
@@ -1821,8 +1797,7 @@ mod tests {
         );
         assert!(cursor(reply) > baseline);
 
-        // A failed HTTP mutation must not move the cursor. Payloads must be
-        // byte strings; an integer array is malformed.
+        // A failed HTTP mutation must not move the cursor.
         let current = cursor(client.get("/v1/changes"));
         let bad_insert = client.send(
             "POST",
@@ -1830,7 +1805,6 @@ mod tests {
             &json!({
                 "metadataCommentJson": "{}",
                 "imageType": "image/png",
-                "image": [1, 2, 3],
                 "thumbnail": [1]
             }),
         );

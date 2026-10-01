@@ -990,24 +990,30 @@ function primaryCaption(item: Thumbnail): string | null {
  * Realtime cache invalidation: the main process long-polls the vault's change
  * feed and pushes `vaultChanged` when anything mutates — whether the write
  * came from this app or from a connected client over the network. Refreshes
- * are debounced so a bulk import lands as one refetch, not one per image.
+ * are throttled: a change after a quiet spell refreshes at once, and changes
+ * inside the following 250 ms coalesce into one trailing refresh, so single
+ * edits show up instantly and a bulk import does not refetch once per image.
  */
 function installVaultChangeListener(): void {
   if (!globalThis.window?.naivault?.onVaultChanged) return
-  // Every open vault reports its own changes; debounce each one separately.
-  const pending = new Map<string, ReturnType<typeof setTimeout>>()
+  // Every open vault reports its own changes; throttle each one separately.
+  const throttles = new Map<string, { trailing: boolean }>()
+  const refresh = (sessionId: string): void => {
+    // Each refresh opens the window later changes coalesce into.
+    const throttle = { trailing: false }
+    throttles.set(sessionId, throttle)
+    setTimeout(() => {
+      throttles.delete(sessionId)
+      if (throttle.trailing) refresh(sessionId)
+    }, 250)
+    invalidateTagsCache(sessionId)
+    if (useGalleryStore.getState().sessionId === sessionId) void refreshGalleryCache(sessionId)
+    else markGallerySessionStale(sessionId)
+  }
   window.naivault.onVaultChanged(({ sessionId }) => {
-    const previous = pending.get(sessionId)
-    if (previous) clearTimeout(previous)
-    pending.set(
-      sessionId,
-      setTimeout(() => {
-        pending.delete(sessionId)
-        invalidateTagsCache(sessionId)
-        if (useGalleryStore.getState().sessionId === sessionId) void refreshGalleryCache(sessionId)
-        else markGallerySessionStale(sessionId)
-      }, 250)
-    )
+    const throttle = throttles.get(sessionId)
+    if (throttle) throttle.trailing = true
+    else refresh(sessionId)
   })
 }
 

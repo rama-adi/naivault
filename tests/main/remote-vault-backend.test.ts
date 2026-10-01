@@ -1,5 +1,6 @@
 import { createServer, type Server } from 'node:net'
-import { encode } from 'cbor-x'
+import { zstdCompressSync } from 'node:zlib'
+import { decode, encode } from 'cbor-x'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { RemoteVaultBackend } from '../../src/main/naivault/backend/remote-vault-backend'
 import { naivaultErrorMessages } from '../../src/shared/errors'
@@ -20,6 +21,45 @@ async function grabAndReleasePort(): Promise<number> {
     server.close(() => resolve())
   })
   return port
+}
+
+/** What the fake servers answer with: the plain CBOR data model. */
+type WireValue =
+  | string
+  | number
+  | boolean
+  | null
+  | Uint8Array
+  | WireValue[]
+  | { [key: string]: WireValue }
+
+function cborResponse(value: WireValue, init: ResponseInit = {}): Response {
+  return new Response(new Uint8Array(encode(value)), {
+    ...init,
+    headers: { 'content-type': 'application/cbor', ...init.headers }
+  })
+}
+
+const readInfo = { protocolVersion: 2, authRequired: false, mode: 'read', computerName: 'host' }
+const writeInfo = { ...readInfo, mode: 'write' }
+
+/** A fake server answering by path; `/v1/info` and `/v1/auth` are pre-wired. */
+function stubServer(
+  route: (url: URL, init: RequestInit | undefined) => Response | Promise<Response>,
+  info: typeof readInfo = writeInfo
+): ReturnType<typeof vi.fn<typeof fetch>> {
+  const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+    const url = new URL(String(input))
+    if (url.pathname === '/v1/info') return cborResponse(info)
+    if (url.pathname === '/v1/auth') return cborResponse({ token: 'token' })
+    return route(url, init)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  return fetchMock
+}
+
+function requestUrls(fetchMock: ReturnType<typeof vi.fn<typeof fetch>>): string[] {
+  return fetchMock.mock.calls.map(([input]) => String(input))
 }
 
 describe('RemoteVaultBackend transport failures', () => {
@@ -80,10 +120,8 @@ describe('RemoteVaultBackend transport failures', () => {
     const fetchMock = vi
       .fn<typeof fetch>()
       .mockRejectedValueOnce(Object.assign(new Error('socket reset'), { code: 'ECONNRESET' }))
-      .mockResolvedValueOnce(
-        Response.json({ protocolVersion: 1, authRequired: false, mode: 'read' })
-      )
-      .mockResolvedValueOnce(Response.json({ token: 'test-token' }))
+      .mockResolvedValueOnce(cborResponse(readInfo))
+      .mockResolvedValueOnce(cborResponse({ token: 'test-token' }))
     vi.stubGlobal('fetch', fetchMock)
 
     const backend = new RemoteVaultBackend('http://vault.test', { retryDelayMs: 0 })
@@ -95,10 +133,8 @@ describe('RemoteVaultBackend transport failures', () => {
     const fetchMock = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(new Response('busy', { status: 503, headers: { 'retry-after': '0' } }))
-      .mockResolvedValueOnce(
-        Response.json({ protocolVersion: 1, authRequired: false, mode: 'read' })
-      )
-      .mockResolvedValueOnce(Response.json({ token: 'test-token' }))
+      .mockResolvedValueOnce(cborResponse(readInfo))
+      .mockResolvedValueOnce(cborResponse({ token: 'test-token' }))
     vi.stubGlobal('fetch', fetchMock)
 
     const backend = new RemoteVaultBackend('http://vault.test')
@@ -109,10 +145,8 @@ describe('RemoteVaultBackend transport failures', () => {
   it('does not retry a write whose response is lost', async () => {
     const fetchMock = vi
       .fn<typeof fetch>()
-      .mockResolvedValueOnce(
-        Response.json({ protocolVersion: 1, authRequired: false, mode: 'write' })
-      )
-      .mockResolvedValueOnce(Response.json({ token: 'test-token' }))
+      .mockResolvedValueOnce(cborResponse(writeInfo))
+      .mockResolvedValueOnce(cborResponse({ token: 'test-token' }))
       .mockRejectedValueOnce(new Error('connection closed after upload'))
     vi.stubGlobal('fetch', fetchMock)
 
@@ -178,7 +212,7 @@ describe('RemoteVaultBackend transport failures', () => {
     const backend = new RemoteVaultBackend('http://vault.test')
     const connecting = backend.connect()
     await backend.closeVault()
-    finishInfo?.(Response.json({ protocolVersion: 1, authRequired: false, mode: 'read' }))
+    finishInfo?.(cborResponse(readInfo))
 
     await expect(connecting).rejects.toMatchObject({ code: 'closed_session' })
     await expect(backend.loadCategories()).rejects.toMatchObject({ code: 'closed_session' })
@@ -199,40 +233,174 @@ describe('RemoteVaultBackend transport failures', () => {
   })
 })
 
+describe('RemoteVaultBackend wire format', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it.each(['http://127.0.0.1:47474', 'http://localhost:47474', 'http://[::1]:47474'])(
+    'never asks the loopback endpoint %s for zstd',
+    async (endpoint) => {
+      const fetchMock = stubServer(() => cborResponse([]))
+      const backend = new RemoteVaultBackend(endpoint)
+      await backend.connect()
+      await backend.loadCategories()
+
+      for (const [, init] of fetchMock.mock.calls) {
+        expect(new Headers(init?.headers).has('x-accept-zstd')).toBe(false)
+      }
+    }
+  )
+
+  it('asks a network endpoint for zstd on every request', async () => {
+    const fetchMock = stubServer(() => cborResponse([]))
+    const backend = new RemoteVaultBackend('http://192.168.1.10:47474')
+    await backend.connect()
+    await backend.loadCategories()
+
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    for (const [, init] of fetchMock.mock.calls) {
+      expect(new Headers(init?.headers).get('x-accept-zstd')).toBe('1')
+    }
+  })
+
+  it('inflates x-zstd responses before decoding them', async () => {
+    stubServer(
+      () =>
+        new Response(
+          zstdCompressSync(encode([{ id: 'c1', title: 'landscapes', image_count: 3 }])),
+          {
+            headers: { 'content-type': 'application/cbor', 'x-zstd': '1' }
+          }
+        )
+    )
+    const backend = new RemoteVaultBackend('http://vault.test')
+    await backend.connect()
+
+    await expect(backend.loadCategories()).resolves.toEqual([
+      { id: 'c1', title: 'landscapes', imageCount: 3 }
+    ])
+  })
+
+  it('sends CBOR bodies with an explicit length and leaves out unset fields', async () => {
+    const fetchMock = stubServer(() => cborResponse({ token: 'token' }))
+    const backend = new RemoteVaultBackend('http://vault.test')
+    await backend.connect()
+
+    const [, authInit] = fetchMock.mock.calls[1] ?? []
+    const headers = new Headers(authInit?.headers)
+    expect(headers.get('content-type')).toBe('application/cbor')
+    // SAFETY: the client always sends request bodies as byte arrays.
+    const body = authInit?.body as Uint8Array
+    expect(headers.get('content-length')).toBe(String(body.byteLength))
+    expect(decode(body)).toEqual({})
+  })
+
+  it('inserts images as raw CBOR byte strings', async () => {
+    let sent: WireValue | undefined
+    const fetchMock = stubServer((_url, init) => {
+      // SAFETY: the client always sends request bodies as byte arrays.
+      sent = decode(init?.body as Uint8Array)
+      return cborResponse({ imageId: 'new-image' })
+    })
+    const backend = new RemoteVaultBackend('http://vault.test')
+    await backend.connect()
+
+    await expect(
+      backend.insertImage({
+        sessionId: 'session',
+        metadataCommentJson: '{}',
+        imageType: 'image/png',
+        image: new Uint8Array([1, 2, 3]),
+        thumbnail: new Uint8Array([4, 5])
+      })
+    ).resolves.toEqual({ imageId: 'new-image' })
+
+    expect(requestUrls(fetchMock)[2]).toBe('http://vault.test/v1/images')
+    expect(sent).toEqual({
+      metadataCommentJson: '{}',
+      imageType: 'image/png',
+      image: Buffer.from([1, 2, 3]),
+      thumbnail: Buffer.from([4, 5])
+    })
+  })
+
+  it('assigns a category by id in a CBOR body', async () => {
+    let sent: WireValue | undefined
+    const fetchMock = stubServer((_url, init) => {
+      // SAFETY: the client always sends request bodies as byte arrays.
+      sent = decode(init?.body as Uint8Array)
+      return cborResponse({ assigned: true })
+    })
+    const backend = new RemoteVaultBackend('http://vault.test')
+    await backend.connect()
+
+    await backend.assignCategory({ sessionId: 'session', imageId: 'a b', categoryId: 'c1' })
+
+    expect(requestUrls(fetchMock)[2]).toBe('http://vault.test/v1/images/a%20b/categories')
+    expect(sent).toEqual({ categoryId: 'c1' })
+  })
+
+  it('derives changed from the cursor the change feed reports', async () => {
+    let cursor = 3
+    const fetchMock = stubServer(() => cborResponse({ cursor }))
+    const backend = new RemoteVaultBackend('http://vault.test')
+    await backend.connect()
+
+    await expect(backend.waitForChanges()).resolves.toEqual({ changed: false, cursor: 3 })
+    await expect(backend.waitForChanges(3, 10)).resolves.toEqual({ changed: false, cursor: 3 })
+    cursor = 5
+    await expect(backend.waitForChanges(3, 10)).resolves.toEqual({ changed: true, cursor: 5 })
+    expect(requestUrls(fetchMock)[3]).toContain('/v1/changes?timeoutMs=10&since=3')
+  })
+
+  it('rejects a server speaking another protocol version', async () => {
+    stubServer(() => cborResponse([]), { ...readInfo, protocolVersion: 1 })
+    const backend = new RemoteVaultBackend('http://vault.test')
+
+    await expect(backend.connect()).rejects.toMatchObject({ code: 'invalid_vault' })
+  })
+
+  it('fetches a full image and its metadata in parallel', async () => {
+    let finishFull: ((response: Response) => void) | undefined
+    const fetchMock = stubServer((url) => {
+      if (url.pathname.endsWith('/full')) {
+        return new Promise<Response>((resolve) => {
+          finishFull = resolve
+        })
+      }
+      return cborResponse('{"prompt":"a cat"}')
+    })
+    const backend = new RemoteVaultBackend('http://vault.test')
+    await backend.connect()
+
+    const loading = backend.loadFullImage({
+      sessionId: 'session',
+      imageId: 'image-1',
+      includeMetadata: true
+    })
+    await vi.waitFor(() =>
+      expect(requestUrls(fetchMock).some((url) => url.endsWith('/metadata'))).toBe(true)
+    )
+    expect(finishFull).toBeDefined()
+    finishFull?.(new Response(new Uint8Array([9]), { headers: { 'content-type': 'image/webp' } }))
+
+    await expect(loading).resolves.toMatchObject({
+      mimeType: 'image/webp',
+      data: new Uint8Array([9])
+    })
+  })
+})
+
 describe('RemoteVaultBackend filtered summaries', () => {
   afterEach(() => vi.unstubAllGlobals())
 
-  it('pages eligible filters on a capable server', async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockImplementation((input) => {
-      const url = String(input)
-      if (url.endsWith('/v1/info'))
-        return Promise.resolve(
-          Response.json({
-            protocolVersion: 1,
-            authRequired: false,
-            mode: 'read',
-            filteredSummaries: true
-          })
-        )
-      if (url.endsWith('/v1/auth')) return Promise.resolve(Response.json({ token: 'token' }))
-      return Promise.resolve(
-        new Response(
-          encode({
-            items: [
-              {
-                id: 'page-item',
-                created_at: 10,
-                search_text: '',
-                categories: []
-              }
-            ],
-            total: 20,
-            next_offset: 6
-          })
-        )
-      )
-    })
-    vi.stubGlobal('fetch', fetchMock)
+  const summaryPage = {
+    items: [{ id: 'page-item', created_at: 10, search_text: '', categories: [] }],
+    total: 20,
+    next_offset: 6
+  }
+
+  it('pages date-sorted filters on the server', async () => {
+    const fetchMock = stubServer(() => cborResponse(summaryPage))
     const backend = new RemoteVaultBackend('http://vault.test')
     await backend.connect()
 
@@ -245,21 +413,15 @@ describe('RemoteVaultBackend filtered summaries', () => {
     })
 
     expect(page).toMatchObject({ total: 20, nextOffset: 6 })
-    const filteredUrl = String(fetchMock.mock.calls[2]?.[0])
+    const filteredUrl = requestUrls(fetchMock)[2]
     expect(filteredUrl).toContain('/v1/filtered-summaries?')
     expect(filteredUrl).toContain('limit=5')
     expect(filteredUrl).toContain('offset=1')
+    expect(filteredUrl).not.toContain('caption')
   })
 
-  it('falls back to client filtering for older peers', async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockImplementation((input) => {
-      const url = String(input)
-      if (url.endsWith('/v1/info'))
-        return Promise.resolve(Response.json({ protocolVersion: 1, authRequired: false }))
-      if (url.endsWith('/v1/auth')) return Promise.resolve(Response.json({ token: 'token' }))
-      return Promise.resolve(new Response(encode({ items: [], total: 0 })))
-    })
-    vi.stubGlobal('fetch', fetchMock)
+  it('passes an exact caption match to the server', async () => {
+    const fetchMock = stubServer(() => cborResponse(summaryPage))
     const backend = new RemoteVaultBackend('http://vault.test')
     await backend.connect()
 
@@ -267,29 +429,22 @@ describe('RemoteVaultBackend filtered summaries', () => {
       sessionId: 'session',
       limit: 5,
       includeThumbnailBytes: false,
-      filters: { categoryMode: 'categorized' }
+      filters: { captionType: 'generic', captionText: 'blue sky' }
     })
 
-    expect(String(fetchMock.mock.calls[2]?.[0])).toContain('/v1/summaries?')
+    const url = new URL(requestUrls(fetchMock)[2] ?? '')
+    expect(url.pathname).toBe('/v1/filtered-summaries')
+    expect(url.searchParams.get('captionType')).toBe('generic')
+    expect(url.searchParams.get('captionText')).toBe('blue sky')
   })
 
-  it('falls back when a running server tightens its access policy', async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockImplementation((input) => {
-      const url = String(input)
-      if (url.endsWith('/v1/info'))
-        return Promise.resolve(
-          Response.json({
-            protocolVersion: 1,
-            authRequired: false,
-            filteredSummaries: true
-          })
-        )
-      if (url.endsWith('/v1/auth')) return Promise.resolve(Response.json({ token: 'token' }))
-      if (url.includes('/v1/filtered-summaries?'))
-        return Promise.resolve(new Response(encode({ unsupported: true })))
-      return Promise.resolve(new Response(encode({ items: [], total: 0 })))
-    })
-    vi.stubGlobal('fetch', fetchMock)
+  it.each([
+    { search: 'cat' },
+    { sort: 'caption_asc' as const },
+    { captionText: 'blue sky' },
+    { captionType: 'generic' }
+  ])('filters %o on the client', async (filters) => {
+    const fetchMock = stubServer(() => cborResponse({ items: [], total: 0 }))
     const backend = new RemoteVaultBackend('http://vault.test')
     await backend.connect()
 
@@ -297,10 +452,9 @@ describe('RemoteVaultBackend filtered summaries', () => {
       sessionId: 'session',
       limit: 5,
       includeThumbnailBytes: false,
-      filters: { categoryMode: 'categorized' }
+      filters
     })
 
-    expect(String(fetchMock.mock.calls[2]?.[0])).toContain('/v1/filtered-summaries?')
-    expect(String(fetchMock.mock.calls[3]?.[0])).toContain('/v1/summaries?')
+    expect(requestUrls(fetchMock)[2]).toContain('/v1/summaries?')
   })
 })

@@ -14,16 +14,15 @@ use crate::store::{
 use base64::Engine;
 use crossbeam_channel as channel;
 use rand::RngCore;
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use subtle::ConstantTimeEq;
 
 #[derive(Debug, Clone, Default)]
@@ -128,32 +127,19 @@ impl ChangeFeed {
         *cursor
     }
 
-    /// Waits until the cursor moves past `since`. `None` means the timeout
-    /// elapsed with no change; the caller answers with an unchanged reply so
-    /// the client can simply poll again.
-    fn wait_after(&self, since: u64, timeout: Duration) -> Option<u64> {
-        let mut cursor = self
+    /// Waits until the cursor moves past `since` or the timeout elapses, and
+    /// returns the cursor either way; an unchanged cursor tells the client
+    /// to simply poll again.
+    fn wait_after(&self, since: u64, timeout: Duration) -> u64 {
+        let cursor = self
             .cursor
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *cursor > since {
-            return Some(*cursor);
-        }
-        let deadline = Instant::now() + timeout;
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            let (guard, _) = self
-                .signal
-                .wait_timeout(cursor, deadline - now)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            cursor = guard;
-            if *cursor > since {
-                return Some(*cursor);
-            }
-        }
+        let (cursor, _) = self
+            .signal
+            .wait_timeout_while(cursor, timeout, |cursor| *cursor <= since)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *cursor
     }
 }
 
@@ -177,25 +163,31 @@ pub struct ServerInfo {
 }
 
 /// Wire protocol version shared with the UDP discovery payloads.
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 
 const MAX_REQUEST_BYTES: usize = 128 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+/// How long a kept-alive connection may sit between requests (and how long
+/// any single read inside a request may stall) before the thread gives up.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+/// CBOR bodies below this size are sent as-is; zstd framing would eat most
+/// of the saving and the round trip dominates anyway.
+const ZSTD_MIN_BYTES: usize = 1024;
+const CBOR: &str = "application/cbor";
 
 type Response = (u16, &'static str, Vec<u8>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Reserved for the write route/ACL rollout after read-only v1.
 pub(crate) enum RemotePermission {
     None,
     Read,
     Write,
 }
 
-/// The read path is intentionally centralized here.  The v1 policy is
-/// default-allow for reads; later client/item ACL records can replace this
-/// implementation without changing routes.
+/// The access path is intentionally centralized here: the default applies to
+/// every item without a specific rule, and `Write` on the reserved vault
+/// pseudo-item gates the mutation routes.
 #[derive(Debug, Clone)]
 pub(crate) struct AccessPolicy {
     pub default_permission: RemotePermission,
@@ -244,9 +236,8 @@ impl AccessPolicy {
     }
 
     fn is_unrestricted(&self) -> bool {
-        // `write` is reserved for a future mutation route, but it already
-        // grants read access to every item. It must not trigger conservative
-        // category suppression for otherwise unrestricted LAN clients.
+        // `write` grants read access to every item too, so it must not
+        // trigger conservative suppression for otherwise unrestricted clients.
         matches!(
             self.default_permission,
             RemotePermission::Read | RemotePermission::Write
@@ -271,6 +262,9 @@ pub struct ServerHandle {
     /// The HTTP accept loop, plus the discovery responder when the server is
     /// LAN-visible. All threads observe the same shutdown flag.
     joins: Vec<JoinHandle<()>>,
+    /// Open client sockets, closed on drop so kept-alive connections do not
+    /// keep answering after the server is gone.
+    connections: Arc<Connections>,
     pub(crate) info: ServerInfo,
 }
 
@@ -322,6 +316,10 @@ impl Drop for ServerHandle {
         for join in self.joins.drain(..) {
             let _ = join.join();
         }
+        // The accept loop is gone, so no socket can register after this.
+        // Idle connections parked in a read wake up immediately; pooled
+        // clients see the close instead of reusing a dead server's socket.
+        self.connections.close_all();
     }
 }
 
@@ -429,11 +427,13 @@ pub fn start(
         computer_name: computer_name(),
     });
     let shutdown = Arc::new(AtomicBool::new(false));
+    let connections = Arc::new(Connections::default());
     let loop_shutdown = shutdown.clone();
     let serve_state = state.clone();
+    let serve_connections = connections.clone();
     let join = thread::Builder::new()
         .name("naivault-http-server".to_string())
-        .spawn(move || serve(listener, serve_state, loop_shutdown))
+        .spawn(move || serve(listener, serve_state, serve_connections, loop_shutdown))
         .map_err(StoreError::server)?;
     let mut joins = vec![join];
 
@@ -465,6 +465,7 @@ pub fn start(
         shutdown,
         state,
         joins,
+        connections,
         info: ServerInfo {
             running: true,
             port: Some(bound_port),
@@ -477,16 +478,19 @@ pub fn start(
     })
 }
 
-fn serve(listener: TcpListener, state: Arc<ServerState>, shutdown: Arc<AtomicBool>) {
-    let active_connections = Arc::new(AtomicUsize::new(0));
+fn serve(
+    listener: TcpListener,
+    state: Arc<ServerState>,
+    connections: Arc<Connections>,
+    shutdown: Arc<AtomicBool>,
+) {
     while !shutdown.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                let Some(connection) = ConnectionGuard::try_acquire(active_connections.clone())
-                else {
+                let Some(connection) = connections.try_register(&stream) else {
                     reject_overloaded(stream);
                     continue;
                 };
@@ -501,80 +505,132 @@ fn serve(listener: TcpListener, state: Arc<ServerState>, shutdown: Arc<AtomicBoo
     }
 }
 
-/// Keeps slow or malicious peers from creating an unbounded number of OS
-/// threads. The guard releases its slot even when request handling returns
-/// early after a parse or socket error.
-struct ConnectionGuard {
-    active: Arc<AtomicUsize>,
+/// Registry of open client sockets. It caps concurrent connections so slow
+/// or malicious peers cannot create an unbounded number of OS threads, and
+/// lets shutdown close sockets that are idling between kept-alive requests.
+#[derive(Default)]
+struct Connections {
+    open: Mutex<HashMap<u64, TcpStream>>,
+    next_id: AtomicU64,
 }
 
-impl ConnectionGuard {
-    fn try_acquire(active: Arc<AtomicUsize>) -> Option<Self> {
-        active
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < MAX_CONCURRENT_CONNECTIONS).then_some(count + 1)
-            })
-            .ok()
-            .map(|_| Self { active })
+impl Connections {
+    fn open(&self) -> std::sync::MutexGuard<'_, HashMap<u64, TcpStream>> {
+        self.open
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    fn try_register(self: &Arc<Self>, stream: &TcpStream) -> Option<ConnectionGuard> {
+        let mut open = self.open();
+        if open.len() >= MAX_CONCURRENT_CONNECTIONS {
+            return None;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        open.insert(id, stream.try_clone().ok()?);
+        Some(ConnectionGuard {
+            connections: self.clone(),
+            id,
+        })
+    }
+
+    fn close_all(&self) {
+        for stream in self.open().values() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// Releases its connection slot even when request handling returns early
+/// after a parse or socket error.
+struct ConnectionGuard {
+    connections: Arc<Connections>,
+    id: u64,
 }
 
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::Release);
+        self.connections.open().remove(&self.id);
     }
 }
 
 fn reject_overloaded(mut stream: TcpStream) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-    let _ = write_response(
-        &mut stream,
-        503,
-        "application/json",
-        br#"{"error":"server_busy"}"#,
-    );
+    let (status, content_type, body) = error_response(503, "server_busy");
+    let _ = write_response(&mut stream, status, content_type, &body, false, false);
 }
 
 fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    // Without TCP_NODELAY, Nagle plus the peer's delayed ACK stalls every
+    // small response on a reused connection by tens of milliseconds.
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(IDLE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     let client = stream
         .peer_addr()
         .map(|address| address.to_string())
         .unwrap_or_else(|_| "unknown".to_string());
-    let request = match read_request(&mut stream) {
-        Ok(request) => request,
-        Err(_) => {
-            let response = (400, "text/plain", b"Bad Request".to_vec());
-            emit(
-                &state,
-                ServerEvent::Request {
-                    method: String::new(),
-                    path: String::new(),
-                    status: 400,
-                    bytes: 0,
-                    client,
-                },
-            );
-            let _ = write_response(&mut stream, response.0, response.1, &response.2);
+    // Bytes read past the end of one request belong to the next one.
+    let mut buffer = Vec::new();
+    loop {
+        let request = match read_request(&mut stream, &mut buffer) {
+            Ok(Some(request)) => request,
+            // The peer closed or idled out between requests: nothing to answer.
+            Ok(None) => return,
+            Err(_) => {
+                emit(
+                    &state,
+                    ServerEvent::Request {
+                        method: String::new(),
+                        path: String::new(),
+                        status: 400,
+                        bytes: 0,
+                        client,
+                    },
+                );
+                let (status, content_type, body) = error_response(400, "bad_request");
+                let _ = write_response(&mut stream, status, content_type, &body, false, false);
+                return;
+            }
+        };
+        let keep_alive = request.keep_alive;
+        let accepts_zstd = request
+            .headers
+            .get("x-accept-zstd")
+            .is_some_and(|value| value == "1");
+        let method = request.method.clone();
+        let path = request.path.clone();
+        let (status, content_type, body) = route(request, &state, &client);
+        let (body, zstd) = compress(content_type, body, accepts_zstd);
+        emit(
+            &state,
+            ServerEvent::Request {
+                method,
+                path,
+                status,
+                bytes: body.len() as u64,
+                client: client.clone(),
+            },
+        );
+        if write_response(&mut stream, status, content_type, &body, zstd, keep_alive).is_err()
+            || !keep_alive
+        {
             return;
         }
-    };
-    let method = request.method.clone();
-    let path = request.path.clone();
-    let response = route(request, &state, &client);
-    let (status, content_type, body) = &response;
-    emit(
-        &state,
-        ServerEvent::Request {
-            method,
-            path,
-            status: *status,
-            bytes: body.len() as u64,
-            client,
-        },
-    );
-    let _ = write_response(&mut stream, *status, content_type, body);
+    }
+}
+
+/// Applies the optional zstd response encoding (header `x-zstd: 1`). Only
+/// CBOR is eligible: image bytes are already compressed. The compressed body
+/// is kept only when it actually comes out smaller.
+fn compress(content_type: &str, body: Vec<u8>, accepts_zstd: bool) -> (Vec<u8>, bool) {
+    if !accepts_zstd || content_type != CBOR || body.len() < ZSTD_MIN_BYTES {
+        return (body, false);
+    }
+    match zstd::bulk::compress(&body, 3) {
+        Ok(compressed) if compressed.len() < body.len() => (compressed, true),
+        _ => (body, false),
+    }
 }
 
 struct Request {
@@ -583,51 +639,64 @@ struct Request {
     query: HashMap<String, String>,
     headers: HashMap<String, String>,
     body: Vec<u8>,
+    /// HTTP/1.1 keeps the connection open unless the client sends
+    /// `Connection: close`; HTTP/1.0 only when it asks for keep-alive.
+    keep_alive: bool,
 }
 
-fn read_request(stream: &mut impl Read) -> std::io::Result<Request> {
-    let mut bytes = Vec::with_capacity(4096);
+fn invalid(message: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+}
+
+/// Reads the next request off a kept-alive connection. `buffer` carries bytes
+/// across calls, so anything read past this request's end is kept for the
+/// next one. `Ok(None)` means the peer closed or idled out cleanly before
+/// sending another request.
+fn read_request(stream: &mut impl Read, buffer: &mut Vec<u8>) -> std::io::Result<Option<Request>> {
     let mut chunk = [0_u8; 4096];
-    let header_end;
     let mut search_from = 0;
-    loop {
-        let count = stream.read(&mut chunk)?;
-        if count == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "headers",
-            ));
-        }
-        bytes.extend_from_slice(&chunk[..count]);
-        if let Some(index) = bytes[search_from..]
+    let header_end = loop {
+        if let Some(index) = buffer[search_from..]
             .windows(4)
             .position(|value| value == b"\r\n\r\n")
         {
-            header_end = search_from + index + 4;
-            if header_end > MAX_HEADER_BYTES {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "headers too large",
-                ));
-            }
-            break;
+            break search_from + index + 4;
         }
-        if bytes.len() > MAX_HEADER_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "headers too large",
-            ));
+        if buffer.len() > MAX_HEADER_BYTES {
+            return Err(invalid("headers too large"));
         }
         // The delimiter can straddle two reads, so retain the final three
         // bytes in the next search while avoiding a quadratic full rescan.
-        search_from = bytes.len().saturating_sub(3);
+        search_from = buffer.len().saturating_sub(3);
+        let count = match stream.read(&mut chunk) {
+            Ok(0) if buffer.is_empty() => return Ok(None),
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "headers",
+                ));
+            }
+            Ok(count) => count,
+            Err(error)
+                if buffer.is_empty()
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        buffer.extend_from_slice(&chunk[..count]);
+    };
+    if header_end > MAX_HEADER_BYTES {
+        return Err(invalid("headers too large"));
     }
-    let header_text = std::str::from_utf8(&bytes[..header_end])
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "header utf8"))?;
+    let header_text =
+        std::str::from_utf8(&buffer[..header_end]).map_err(|_| invalid("header utf8"))?;
     let mut lines = header_text.split("\r\n");
-    let start = lines
-        .next()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "request line"))?;
+    let start = lines.next().ok_or_else(|| invalid("request line"))?;
     let mut start_parts = start.split_whitespace();
     let method = start_parts.next().unwrap_or_default().to_string();
     let target = start_parts.next().unwrap_or_default().to_string();
@@ -637,72 +706,70 @@ fn read_request(stream: &mut impl Read) -> std::io::Result<Request> {
         || !version.starts_with("HTTP/")
         || start_parts.next().is_some()
     {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "request line",
-        ));
+        return Err(invalid("request line"));
     }
+    let http_10 = version == "HTTP/1.0";
     let mut headers = HashMap::new();
     for line in lines.filter(|line| !line.is_empty()) {
         let Some((name, value)) = line.split_once(':') else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "malformed header",
-            ));
+            return Err(invalid("malformed header"));
         };
         let name = name.trim().to_ascii_lowercase();
         if name.is_empty() || (name == "content-length" && headers.contains_key(&name)) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "duplicate or empty header",
-            ));
+            return Err(invalid("duplicate or empty header"));
         }
         headers.insert(name, value.trim().to_string());
     }
     if headers.contains_key("transfer-encoding") {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "transfer encoding unsupported",
-        ));
+        return Err(invalid("transfer encoding unsupported"));
     }
     let content_length = headers
         .get("content-length")
         .map(|value| value.parse::<usize>())
         .transpose()
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "content length"))?
+        .map_err(|_| invalid("content length"))?
         .unwrap_or(0);
     let request_length = header_end
         .checked_add(content_length)
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "request too large"))?;
+        .ok_or_else(|| invalid("request too large"))?;
     if request_length > MAX_REQUEST_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "too large",
-        ));
+        return Err(invalid("too large"));
     }
-    while bytes.len() < request_length {
-        let count = stream.read(&mut chunk)?;
-        if count == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "body",
-            ));
-        }
-        bytes.extend_from_slice(&chunk[..count]);
+    let has_token = |token: &str| {
+        headers.get("connection").is_some_and(|value| {
+            value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case(token))
+        })
+    };
+    let keep_alive = if http_10 {
+        has_token("keep-alive")
+    } else {
+        !has_token("close")
+    };
+    // Read the rest of the body straight into place; reading exactly this
+    // much never swallows the start of a pipelined next request.
+    if buffer.len() < request_length {
+        let filled = buffer.len();
+        buffer.resize(request_length, 0);
+        stream.read_exact(&mut buffer[filled..])?;
     }
+    let body = buffer[header_end..request_length].to_vec();
+    buffer.drain(..request_length);
     let (path, raw_query) = target.split_once('?').unwrap_or((&target, ""));
-    Ok(Request {
+    Ok(Some(Request {
         method,
         path: path.to_string(),
         query: parse_query(raw_query),
         headers,
-        body: bytes[header_end..header_end + content_length].to_vec(),
-    })
+        body,
+        keep_alive,
+    }))
 }
 
-/// The comma-separated `ids` query parameter, when present.
-fn id_list(query: &HashMap<String, String>) -> Option<Vec<String>> {
-    query.get("ids").map(|raw| {
+/// A comma-separated query parameter, when present.
+fn comma_list(query: &HashMap<String, String>, key: &str) -> Option<Vec<String>> {
+    query.get(key).map(|raw| {
         raw.split(',')
             .filter(|id| !id.is_empty())
             .map(ToOwned::to_owned)
@@ -711,160 +778,129 @@ fn id_list(query: &HashMap<String, String>) -> Option<Vec<String>> {
 }
 
 fn route(request: Request, state: &ServerState, client: &str) -> Response {
-    if request.method == "GET" && request.path == "/v1/info" {
-        let mode = if state
-            .policy()
-            .permits_item("__vault_write__", RemotePermission::Write)
-        {
-            "write"
-        } else {
-            "read-only"
-        };
-        // `fileName` and `computerName` are newer additions; clients must
-        // tolerate their absence when talking to older servers.
-        let mut info = json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "authRequired": state.password_hash.is_some(),
-            "mode": mode,
-            "filteredSummaries": state.policy().is_unrestricted(),
-            "computerName": state.computer_name
-        });
-        if let Some(file_name) = &state.vault_file_name {
-            info["fileName"] = json!(file_name);
-        }
-        return json_response(info);
-    }
-    if request.method == "POST" && request.path == "/v1/auth" {
-        return authenticate(&request.body, state, client);
-    }
-    if !is_authorized(&request, state) {
-        return json_error(401, "unauthorized");
-    }
-
-    let result = match (request.method.as_str(), request.path.as_str()) {
-        ("POST", "/v1/images") => write_route(state, |store| {
+    let segments: Vec<&str> = request.path.trim_start_matches('/').split('/').collect();
+    let result = match (request.method.as_str(), segments.as_slice()) {
+        ("GET", ["v1", "info"]) => info_route(state),
+        ("POST", ["v1", "auth"]) => authenticate(&request.body, state, client),
+        _ if !is_authorized(&request, state) => Ok(error_response(401, "unauthorized")),
+        ("POST", ["v1", "images"]) => write_route(state, |store| {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
             struct InsertRequest {
                 image_id: Option<String>,
                 metadata_comment_json: String,
                 image_type: String,
-                image_base64: String,
-                thumbnail_base64: String,
+                image: Bytes,
+                thumbnail: Bytes,
                 created_at: Option<i64>,
             }
-            let body: InsertRequest = serde_json::from_slice(&request.body)
-                .map_err(|_| StoreError::InvalidMetadata("insert request"))?;
-            let image = base64::engine::general_purpose::STANDARD
-                .decode(body.image_base64)
-                .map_err(|_| StoreError::InvalidMetadata("image payload"))?;
-            let thumbnail = base64::engine::general_purpose::STANDARD
-                .decode(body.thumbnail_base64)
-                .map_err(|_| StoreError::InvalidMetadata("thumbnail payload"))?;
-            let id = store.insert_image(ImageInput {
+            let body: InsertRequest = decode(&request.body)?;
+            let image_id = store.insert_image(ImageInput {
                 id: body.image_id.as_deref(),
                 metadata_comment_json: &body.metadata_comment_json,
                 image_type: &body.image_type,
-                image_bytes: &image,
-                thumbnail_bytes: &thumbnail,
+                image_bytes: &body.image.0,
+                thumbnail_bytes: &body.thumbnail.0,
                 created_at: body.created_at,
             })?;
-            Ok(json_response(json!({"imageId": id})))
+            #[derive(Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Inserted {
+                image_id: String,
+            }
+            cbor_response(&Inserted { image_id })
         }),
-        ("POST", "/v1/categories") => write_route(state, |store| {
+        ("POST", ["v1", "categories"]) => write_route(state, |store| {
             #[derive(Deserialize)]
             struct CategoryRequest {
                 title: String,
             }
-            let body: CategoryRequest = serde_json::from_slice(&request.body)
-                .map_err(|_| StoreError::InvalidMetadata("category request"))?;
-            Ok(json_response(
-                json!({"categoryId": store.add_category(&body.title)?}),
-            ))
-        }),
-        ("DELETE", path) if path.starts_with("/v1/images/") => write_route(state, |store| {
-            Ok(json_response(
-                json!({"deleted": store.delete_image(path.trim_start_matches("/v1/images/"))?}),
-            ))
-        }),
-        ("DELETE", path) if path.starts_with("/v1/categories/") => write_route(state, |store| {
-            Ok(json_response(
-                json!({"deleted": store.delete_category(path.trim_start_matches("/v1/categories/"))?}),
-            ))
-        }),
-        ("POST", path) if path.starts_with("/v1/images/") && path.ends_with("/categories/") => {
-            write_route(state, |store| {
-                let image_id = path
-                    .trim_start_matches("/v1/images/")
-                    .trim_end_matches("/categories/");
-                let category_id = std::str::from_utf8(&request.body)
-                    .map_err(|_| StoreError::InvalidMetadata("category id"))?;
-                store.assign_image_to_category(image_id, category_id)?;
-                Ok(json_response(json!({"assigned": true})))
+            let body: CategoryRequest = decode(&request.body)?;
+            cbor_response(&CategoryId {
+                category_id: store.add_category(&body.title)?,
             })
-        }
-        ("GET", "/v1/summaries") => with_store(state, |store| {
+        }),
+        ("DELETE", ["v1", "images", id]) => write_route(state, |store| {
+            cbor_response(&Deleted {
+                deleted: store.delete_image(id)?,
+            })
+        }),
+        ("DELETE", ["v1", "categories", id]) => write_route(state, |store| {
+            cbor_response(&Deleted {
+                deleted: store.delete_category(id)?,
+            })
+        }),
+        ("POST", ["v1", "images", image_id, "categories"]) => write_route(state, |store| {
+            let body: CategoryId = decode(&request.body)?;
+            store.assign_image_to_category(image_id, &body.category_id)?;
+            #[derive(Serialize)]
+            struct Assigned {
+                assigned: bool,
+            }
+            cbor_response(&Assigned { assigned: true })
+        }),
+        ("GET", ["v1", "summaries"]) => with_store(state, |store| {
             let (limit, offset, category) = page_params(&request.query)?;
-            // `ids` narrows the page exactly as it does for /v1/thumbnails; ignoring it made
-            // id lookups (tag galleries, import dedupe) return an unrelated first page.
-            let mut page = match id_list(&request.query) {
+            let mut page = match comma_list(&request.query, "ids") {
                 Some(ids) => store.load_thumbnail_summary_by_ids(&ids, limit, offset)?,
                 None => store.load_thumbnail_summary(limit, offset, category.as_deref())?,
             };
-            let policy = state.policy();
-            if !policy.is_unrestricted() {
-                page.items
-                    .retain(|item| policy.permits_item(&item.id, RemotePermission::Read));
-                // We deliberately avoid reporting hidden rows. A later SQL ACL
-                // table will make the filtered total/page cursor exact.
-                page.total = page.items.len();
-                page.next_offset = None;
-            }
+            retain_readable(
+                &state.policy(),
+                &mut page.items,
+                &mut page.total,
+                &mut page.next_offset,
+                |item| &item.id,
+            );
             cbor_response(&page)
         }),
-        ("GET", "/v1/filtered-summaries") => with_store(state, |store| {
-            if !state.policy().is_unrestricted() {
-                return cbor_response(&json!({ "unsupported": true }));
-            }
+        ("GET", ["v1", "filtered-summaries"]) => with_store(state, |store| {
             let (limit, offset, category) = page_params(&request.query)?;
             let filter = summary_filter(&request.query)?;
-            let page = store.load_filtered_thumbnail_summary(
+            let mut page = store.load_filtered_thumbnail_summary(
                 &filter,
                 limit,
                 offset,
                 category.as_deref(),
             )?;
+            retain_readable(
+                &state.policy(),
+                &mut page.items,
+                &mut page.total,
+                &mut page.next_offset,
+                |item| &item.id,
+            );
             cbor_response(&page)
         }),
-        ("GET", "/v1/thumbnails") => with_store(state, |store| {
+        ("GET", ["v1", "thumbnails"]) => with_store(state, |store| {
             let (limit, offset, category) = page_params(&request.query)?;
-            let mut page = match (id_list(&request.query), category) {
+            let mut page = match (comma_list(&request.query, "ids"), category) {
                 (Some(ids), _) => store.load_thumbnails_by_ids(&ids, limit, offset)?,
                 (None, Some(category)) => {
                     store.load_thumbnails_by_category_id(&category, limit, offset)?
                 }
                 (None, None) => store.load_thumbnails(limit, offset)?,
             };
-            let policy = state.policy();
-            if !policy.is_unrestricted() {
-                page.items
-                    .retain(|item| policy.permits_item(&item.id, RemotePermission::Read));
-                page.total = page.items.len();
-                page.next_offset = None;
-            }
+            retain_readable(
+                &state.policy(),
+                &mut page.items,
+                &mut page.total,
+                &mut page.next_offset,
+                |item| &item.id,
+            );
             cbor_response(&page)
         }),
-        ("GET", "/v1/categories") => with_store(state, |store| {
+        ("GET", ["v1", "categories"]) => with_store(state, |store| {
             // Category rows currently expose aggregate counts without their
             // member IDs. Until ACL predicates move into SQL, suppress this
             // aggregate under a restrictive item policy rather than leak it.
             if state.policy().is_unrestricted() {
-                Ok(json_response(store.load_categories()?))
+                cbor_response(&store.load_categories()?)
             } else {
-                Ok(json_response(Vec::<CategoryRecord>::new()))
+                cbor_response(&Vec::<CategoryRecord>::new())
             }
         }),
-        ("GET", "/v1/tags") => with_store(state, |store| {
+        ("GET", ["v1", "tags"]) => with_store(state, |store| {
             let mut tags = store.load_tag_summaries()?;
             let policy = state.policy();
             for tag in &mut tags {
@@ -873,29 +909,122 @@ fn route(request: Request, state: &ServerState, client: &str) -> Response {
                 tag.image_count = tag.image_ids.len() as u32;
             }
             tags.retain(|tag| !tag.image_ids.is_empty());
-            Ok(json_response(tags))
+            cbor_response(&tags)
         }),
-        ("GET", "/v1/captions") => with_store(state, |store| {
+        ("GET", ["v1", "captions"]) => with_store(state, |store| {
             let mut captions = store.load_captions()?;
             let policy = state.policy();
             captions
                 .retain(|caption| policy.permits_item(&caption.image_id, RemotePermission::Read));
-            Ok(json_response(captions))
+            cbor_response(&captions)
         }),
-        ("GET", "/v1/changes") => changes_route(state, &request.query),
-        _ if request.method == "GET" && request.path.starts_with("/v1/images/") => {
-            image_route(&request.path, state)
+        ("GET", ["v1", "changes"]) => changes_route(state, &request.query),
+        ("GET", ["v1", "images", id, "metadata"]) if is_readable(state, id) => {
+            with_store(state, |store| match store.load_image_metadata_json(id)? {
+                // The stored JSON text travels verbatim as a CBOR string: clients
+                // re-embed it in PNGs, so key order and spacing must survive.
+                Some(json) => cbor_response(&json),
+                None => Ok(error_response(404, "not_found")),
+            })
         }
-        _ => Ok(json_error(404, "not_found")),
+        ("GET", ["v1", "images", id, "full"]) if is_readable(state, id) => {
+            with_store(state, |store| {
+                let (mime, bytes, _) = store.load_full_image_bytes(id)?;
+                Ok((200, content_type(&mime), bytes))
+            })
+        }
+        _ => Ok(error_response(404, "not_found")),
     };
     match result {
         Ok(response) => response,
         // Client faults get distinct statuses so remote backends can show
         // actionable messages instead of a generic server error.
-        Err(StoreError::WriteDenied) => json_error(403, "forbidden"),
-        Err(StoreError::InvalidMetadata(_)) => json_error(400, "bad_request"),
-        Err(_) => json_error(500, "server_error"),
+        Err(StoreError::WriteDenied) => error_response(403, "forbidden"),
+        Err(StoreError::InvalidMetadata(_)) => error_response(400, "bad_request"),
+        Err(_) => error_response(500, "server_error"),
     }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CategoryId {
+    category_id: String,
+}
+
+#[derive(Serialize)]
+struct Deleted {
+    deleted: bool,
+}
+
+/// A CBOR byte string. A plain `Vec<u8>` field would only accept an array
+/// of integers, which is what serde maps sequences to.
+struct Bytes(Vec<u8>);
+
+impl<'de> Deserialize<'de> for Bytes {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = Bytes;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a byte string")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<Bytes, E> {
+                Ok(Bytes(value.to_vec()))
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(self, value: Vec<u8>) -> Result<Bytes, E> {
+                Ok(Bytes(value))
+            }
+        }
+        deserializer.deserialize_byte_buf(Visitor)
+    }
+}
+
+fn info_route(state: &ServerState) -> std::result::Result<Response, StoreError> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Info<'a> {
+        protocol_version: u8,
+        auth_required: bool,
+        mode: &'static str,
+        computer_name: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        file_name: Option<&'a str>,
+    }
+    let writable = state
+        .policy()
+        .permits_item("__vault_write__", RemotePermission::Write);
+    cbor_response(&Info {
+        protocol_version: PROTOCOL_VERSION,
+        auth_required: state.password_hash.is_some(),
+        mode: if writable { "write" } else { "read" },
+        computer_name: &state.computer_name,
+        file_name: state.vault_file_name.as_deref(),
+    })
+}
+
+/// Drops rows the item policy hides from a page. We deliberately avoid
+/// reporting hidden rows, so the total collapses to what is visible and
+/// paging stops; a later SQL ACL table will make the counters exact.
+fn retain_readable<T>(
+    policy: &AccessPolicy,
+    items: &mut Vec<T>,
+    total: &mut usize,
+    next_offset: &mut Option<usize>,
+    id: impl Fn(&T) -> &str,
+) {
+    if policy.is_unrestricted() {
+        return;
+    }
+    items.retain(|item| policy.permits_item(id(item), RemotePermission::Read));
+    *total = items.len();
+    *next_offset = None;
+}
+
+fn is_readable(state: &ServerState, id: &str) -> bool {
+    !id.is_empty() && state.policy().permits_item(id, RemotePermission::Read)
 }
 
 /// Gates mutation routes behind the vault-level write permission, which only
@@ -928,48 +1057,23 @@ fn changes_route(
     query: &HashMap<String, String>,
 ) -> std::result::Result<Response, StoreError> {
     const MAX_POLL_MS: u64 = 60_000;
+    #[derive(Serialize)]
+    struct Changes {
+        cursor: u64,
+    }
     let since = query.get("since").and_then(|raw| raw.parse::<u64>().ok());
     let timeout_ms = query
         .get("timeoutMs")
         .and_then(|raw| raw.parse::<u64>().ok())
         .unwrap_or(25_000)
         .min(MAX_POLL_MS);
-    let changed = match since {
-        // No baseline yet: answer immediately so the client can start polling.
-        None => false,
+    let cursor = match since {
+        None => state.changes.current(),
         Some(since) => state
             .changes
-            .wait_after(since, Duration::from_millis(timeout_ms))
-            .is_some(),
+            .wait_after(since, Duration::from_millis(timeout_ms)),
     };
-    Ok(json_response(json!({
-        "changed": changed,
-        "cursor": state.changes.current()
-    })))
-}
-
-fn image_route(path: &str, state: &ServerState) -> std::result::Result<Response, StoreError> {
-    let suffix = &path["/v1/images/".len()..];
-    let (id, action) = suffix
-        .rsplit_once('/')
-        .ok_or(StoreError::InvalidMetadata("image route"))?;
-    if id.is_empty() || !state.policy().permits_item(id, RemotePermission::Read) {
-        return Ok(json_error(404, "not_found"));
-    }
-    match action {
-        "metadata" => with_store(state, |store| {
-            let metadata = store.load_image_metadata_json(id)?;
-            Ok(match metadata {
-                Some(value) => (200, "application/json", value.into_bytes()),
-                None => json_error(404, "not_found"),
-            })
-        }),
-        "full" => with_store(state, |store| {
-            let (mime, bytes, _) = store.load_full_image_bytes(id)?;
-            Ok((200, content_type(&mime), bytes))
-        }),
-        _ => Ok(json_error(404, "not_found")),
-    }
+    cbor_response(&Changes { cursor })
 }
 
 fn with_store<T>(
@@ -984,12 +1088,22 @@ fn with_store<T>(
     action(store)
 }
 
-fn authenticate(body: &[u8], state: &ServerState, client: &str) -> Response {
+fn authenticate(
+    body: &[u8],
+    state: &ServerState,
+    client: &str,
+) -> std::result::Result<Response, StoreError> {
     #[derive(Deserialize)]
     struct AuthRequest {
         password: Option<String>,
     }
-    let submitted = serde_json::from_slice::<AuthRequest>(body)
+    #[derive(Serialize)]
+    struct Token<'a> {
+        token: &'a str,
+    }
+    // An empty or malformed body is an attempt without a password, which
+    // only an open vault accepts.
+    let submitted = serde_cbor::from_slice::<AuthRequest>(body)
         .ok()
         .and_then(|value| value.password);
     let allowed = match (&state.password_hash, submitted) {
@@ -999,17 +1113,18 @@ fn authenticate(body: &[u8], state: &ServerState, client: &str) -> Response {
         }
         _ => false,
     };
-    if allowed {
-        emit(
-            state,
-            ServerEvent::Authenticated {
-                client: client.to_string(),
-            },
-        );
-        json_response(json!({ "token": state.bearer_token }))
-    } else {
-        json_error(401, "unauthorized")
+    if !allowed {
+        return Ok(error_response(401, "unauthorized"));
     }
+    emit(
+        state,
+        ServerEvent::Authenticated {
+            client: client.to_string(),
+        },
+    );
+    cbor_response(&Token {
+        token: &state.bearer_token,
+    })
 }
 
 fn is_authorized(request: &Request, state: &ServerState) -> bool {
@@ -1036,6 +1151,8 @@ fn page_params(
     ))
 }
 
+/// The store rejects a caption type without text (or the reverse) as
+/// invalid, which answers 400 like any other malformed filter.
 fn summary_filter(
     query: &HashMap<String, String>,
 ) -> std::result::Result<ThumbnailSummaryFilter, StoreError> {
@@ -1061,46 +1178,36 @@ fn summary_filter(
         .map(|value| value.parse::<i64>())
         .transpose()
         .map_err(|_| StoreError::InvalidMetadata("summary minimum date"))?;
-    let category_ids = query
-        .get("categoryIds")
-        .map(|ids| {
-            ids.split(',')
-                .filter(|id| !id.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
     Ok(ThumbnailSummaryFilter {
         min_created_at,
         sort,
         category_mode,
-        category_ids,
-        caption_type: None,
-        caption_text: None,
+        category_ids: comma_list(query, "categoryIds").unwrap_or_default(),
+        caption_type: query.get("captionType").cloned(),
+        caption_text: query.get("captionText").cloned(),
     })
 }
 
-fn cbor_response(value: &impl serde::Serialize) -> std::result::Result<Response, StoreError> {
+fn decode<'de, T: Deserialize<'de>>(body: &'de [u8]) -> std::result::Result<T, StoreError> {
+    serde_cbor::from_slice(body).map_err(|_| StoreError::InvalidMetadata("request body"))
+}
+
+fn cbor_response(value: &impl Serialize) -> std::result::Result<Response, StoreError> {
     serde_cbor::to_vec(value)
-        .map(|bytes| (200, "application/cbor", bytes))
+        .map(|bytes| (200, CBOR, bytes))
         .map_err(|_| StoreError::Internal("cbor encode"))
 }
 
-fn json_response(value: impl serde::Serialize) -> Response {
-    match serde_json::to_vec(&value) {
-        Ok(bytes) => (200, "application/json", bytes),
-        Err(_) => json_error(500, "server_error"),
+fn error_response(status: u16, code: &str) -> Response {
+    #[derive(Serialize)]
+    struct Error<'a> {
+        error: &'a str,
     }
-}
-
-fn json_error(status: u16, code: &str) -> Response {
-    // Serialization of a plain map cannot fail; keep a static fallback so an
-    // allocation failure still yields a well-formed error body.
+    // Encoding a one-field struct into a Vec cannot fail.
     (
         status,
-        "application/json",
-        serde_json::to_vec(&json!({ "error": code }))
-            .unwrap_or_else(|_| br#"{"error":"server_error"}"#.to_vec()),
+        CBOR,
+        serde_cbor::to_vec(&Error { error: code }).unwrap_or_default(),
     )
 }
 
@@ -1113,11 +1220,15 @@ fn content_type(mime: &str) -> &'static str {
     }
 }
 
+/// Writes the status line, headers, and body as one buffer: with Nagle off,
+/// separate writes would leave as separate segments.
 fn write_response(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     status: u16,
     content_type: &str,
     body: &[u8],
+    zstd: bool,
+    keep_alive: bool,
 ) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
@@ -1128,12 +1239,16 @@ fn write_response(
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
-    write!(
-        stream,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    let connection = if keep_alive { "keep-alive" } else { "close" };
+    let encoding = if zstd { "x-zstd: 1\r\n" } else { "" };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {connection}\r\n{encoding}\r\n",
         body.len()
-    )?;
-    stream.write_all(body)
+    );
+    let mut wire = Vec::with_capacity(head.len() + body.len());
+    wire.extend_from_slice(head.as_bytes());
+    wire.extend_from_slice(body);
+    stream.write_all(&wire)
 }
 
 fn parse_query(query: &str) -> HashMap<String, String> {
@@ -1200,7 +1315,9 @@ mod tests {
     use super::*;
     use crate::store::LockMode;
     use rusqlite::Connection;
+    use serde_json::json;
     use std::io::Cursor;
+    use std::time::Instant;
     use tempfile::tempdir;
 
     #[test]
@@ -1210,7 +1327,9 @@ mod tests {
             "POST /v1/auth?source=test HTTP/1.1\r\nX-Padding: {padding}\r\nContent-Length: 2\r\n\r\n{{}}"
         );
 
-        let request = read_request(&mut Cursor::new(wire)).unwrap();
+        let request = read_request(&mut Cursor::new(wire), &mut Vec::new())
+            .unwrap()
+            .unwrap();
 
         assert_eq!(request.body, b"{}");
         assert_eq!(
@@ -1220,10 +1339,32 @@ mod tests {
     }
 
     #[test]
+    fn request_parser_keeps_pipelined_bytes_for_the_next_request() {
+        let wire = b"POST /v1/a HTTP/1.1\r\nContent-Length: 3\r\n\r\nabcGET /v1/b HTTP/1.1\r\nConnection: close\r\n\r\n";
+        let mut stream = Cursor::new(wire);
+        let mut buffer = Vec::new();
+
+        let first = read_request(&mut stream, &mut buffer).unwrap().unwrap();
+        let second = read_request(&mut stream, &mut buffer).unwrap().unwrap();
+
+        assert_eq!(
+            (first.path.as_str(), first.body.as_slice()),
+            ("/v1/a", &b"abc"[..])
+        );
+        assert!(first.keep_alive);
+        assert_eq!(second.path, "/v1/b");
+        assert!(!second.keep_alive);
+        // A clean EOF between requests is not a parse error.
+        assert!(read_request(&mut stream, &mut buffer).unwrap().is_none());
+    }
+
+    #[test]
     fn request_parser_rejects_conflicting_message_framing() {
         let wire = b"POST /v1/auth HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}";
 
-        let error = read_request(&mut Cursor::new(wire)).err().unwrap();
+        let error = read_request(&mut Cursor::new(wire), &mut Vec::new())
+            .err()
+            .unwrap();
 
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
@@ -1235,23 +1376,29 @@ mod tests {
             MAX_REQUEST_BYTES
         );
 
-        let error = read_request(&mut Cursor::new(wire)).err().unwrap();
+        let error = read_request(&mut Cursor::new(wire), &mut Vec::new())
+            .err()
+            .unwrap();
 
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]
-    fn connection_guard_caps_and_releases_request_slots() {
-        let active = Arc::new(AtomicUsize::new(MAX_CONCURRENT_CONNECTIONS - 1));
-        let guard = ConnectionGuard::try_acquire(active.clone()).unwrap();
+    fn connection_registry_caps_and_releases_slots() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let connections = Arc::new(Connections::default());
+        for id in 0..MAX_CONCURRENT_CONNECTIONS as u64 - 1 {
+            connections
+                .open()
+                .insert(u64::MAX - id, stream.try_clone().unwrap());
+        }
+        let guard = connections.try_register(&stream).unwrap();
 
-        assert!(ConnectionGuard::try_acquire(active.clone()).is_none());
+        assert!(connections.try_register(&stream).is_none());
         drop(guard);
 
-        assert_eq!(
-            active.load(Ordering::Acquire),
-            MAX_CONCURRENT_CONNECTIONS - 1
-        );
+        assert_eq!(connections.open().len(), MAX_CONCURRENT_CONNECTIONS - 1);
     }
 
     #[test]
@@ -1338,46 +1485,48 @@ mod tests {
             vault_file_name: None,
             computer_name: "test-host".to_string(),
         };
-        assert_eq!(
-            authenticate(br#"{"password":"wrong"}"#, &state, "127.0.0.1:9").0,
-            401
-        );
-        assert_eq!(
-            authenticate(br#"{"password":"gate"}"#, &state, "127.0.0.1:9").0,
-            200
-        );
+        let attempt = |password: &str| {
+            authenticate(
+                &cbor(&json!({ "password": password })),
+                &state,
+                "127.0.0.1:9",
+            )
+            .unwrap()
+            .0
+        };
+        assert_eq!(attempt("wrong"), 401);
+        assert_eq!(attempt("gate"), 200);
+        assert_eq!(authenticate(b"", &state, "127.0.0.1:9").unwrap().0, 401);
     }
 
     #[test]
     fn info_reports_vault_labels_without_authentication() {
         let dir = tempdir().unwrap();
-        let connection = Connection::open(dir.path().join("server-info.naivl")).unwrap();
-        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
-        let server = start(
-            Arc::new(Mutex::new(Some(store))),
+        let (server, port) = serve_vault(
+            &dir,
+            "server-info.naivl",
+            &[],
             ServerConfig {
                 password: Some("gate".to_string()),
                 vault_file_name: Some("archive.naivl".to_string()),
                 ..ServerConfig::default()
             },
-        )
-        .unwrap();
-        let port = server.info.port.unwrap();
-        let (status, body) = request(port, "GET /v1/info HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        assert_eq!(status, 200);
-        let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        );
+        let reply = request(port, &http("GET", "/v1/info", None, b""));
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.headers["content-type"], CBOR);
+        let info = reply.value();
+        assert_eq!(info["protocolVersion"], 2);
         assert_eq!(info["fileName"], "archive.naivl");
         assert_eq!(info["computerName"], computer_name());
         assert_eq!(info["authRequired"], true);
+        assert_eq!(info["mode"], "read");
+        assert!(info.get("filteredSummaries").is_none());
         server.stop();
 
         // Without a configured file name the field is omitted, not null.
-        let connection = Connection::open(dir.path().join("server-info-2.naivl")).unwrap();
-        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
-        let server = start(Arc::new(Mutex::new(Some(store))), ServerConfig::default()).unwrap();
-        let port = server.info.port.unwrap();
-        let (_, body) = request(port, "GET /v1/info HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let (server, port) = serve_vault(&dir, "server-info-2.naivl", &[], ServerConfig::default());
+        let info = request(port, &http("GET", "/v1/info", None, b"")).value();
         assert!(info.get("fileName").is_none());
         server.stop();
     }
@@ -1385,222 +1534,203 @@ mod tests {
     #[test]
     fn live_server_requires_a_bearer_token_after_authentication() {
         let dir = tempdir().unwrap();
-        let connection = Connection::open(dir.path().join("server-auth.naivl")).unwrap();
-        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
-        let server = start(
-            Arc::new(Mutex::new(Some(store))),
+        let (server, port) = serve_vault(
+            &dir,
+            "server-auth.naivl",
+            &[],
             ServerConfig {
                 password: Some("gate".to_string()),
                 ..ServerConfig::default()
             },
-        )
-        .unwrap();
-        let port = server.info.port.unwrap();
-        assert_eq!(
-            request(
-                port,
-                "GET /v1/categories HTTP/1.1\r\nHost: localhost\r\n\r\n"
-            )
-            .0,
-            401
         );
+        let denied = request(port, &http("GET", "/v1/categories", None, b""));
+        assert_eq!(denied.status, 401);
+        assert_eq!(denied.value()["error"], "unauthorized");
         let auth = request(
             port,
-            "POST /v1/auth HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 19\r\n\r\n{\"password\":\"gate\"}",
-        );
-        assert_eq!(auth.0, 200);
-        let body: serde_json::Value = serde_json::from_slice(&auth.1).unwrap();
-        let token = body["token"].as_str().unwrap();
-        let categories = request(
-            port,
-            &format!(
-                "GET /v1/categories HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+            &http(
+                "POST",
+                "/v1/auth",
+                None,
+                &cbor(&json!({ "password": "gate" })),
             ),
         );
-        assert_eq!(categories.0, 200);
+        assert_eq!(auth.status, 200);
+        let token = auth.value()["token"].as_str().unwrap().to_string();
+        let categories = request(port, &http("GET", "/v1/categories", Some(&token), b""));
+        assert_eq!(categories.status, 200);
+        assert_eq!(categories.value(), json!([]));
         server.stop();
     }
 
     #[test]
     fn item_acl_hides_unreadable_summary_and_full_image() {
         let dir = tempdir().unwrap();
-        let connection = Connection::open(dir.path().join("server-acl.naivl")).unwrap();
-        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
-        store
-            .insert_image(crate::metadata::ImageInput {
-                id: Some("hidden"),
-                metadata_comment_json: r#"{"prompt":"hidden"}"#,
-                image_type: "image/png",
-                image_bytes: b"image",
-                thumbnail_bytes: b"thumb",
-                created_at: Some(1),
-            })
-            .unwrap();
-        let server = start(
-            Arc::new(Mutex::new(Some(store))),
+        let (server, port) = serve_vault(
+            &dir,
+            "server-acl.naivl",
+            &[("hidden", r#"{"prompt":"hidden"}"#, 1)],
             ServerConfig {
                 default_access: Some("none".to_string()),
                 ..ServerConfig::default()
             },
-        )
-        .unwrap();
-        let port = server.info.port.unwrap();
-        let auth = request(
-            port,
-            "POST /v1/auth HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
         );
-        let token = serde_json::from_slice::<serde_json::Value>(&auth.1).unwrap()["token"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let summaries = request(
-            port,
-            &format!(
-                "GET /v1/summaries HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
-            ),
-        );
-        assert_eq!(summaries.0, 200);
-        let page: serde_cbor::Value = serde_cbor::from_slice(&summaries.1).unwrap();
-        let serde_cbor::Value::Map(fields) = page else {
-            panic!("summary response must be a map")
-        };
-        let items = fields
-            .get(&serde_cbor::Value::Text("items".to_string()))
-            .unwrap();
-        assert!(matches!(items, serde_cbor::Value::Array(values) if values.is_empty()));
-        let filtered = request(
-            port,
-            &format!(
-                "GET /v1/filtered-summaries?limit=10 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
-            ),
-        );
-        let response: serde_cbor::Value = serde_cbor::from_slice(&filtered.1).unwrap();
-        let serde_cbor::Value::Map(fields) = response else {
-            panic!("restricted filtered response must be a map")
-        };
-        assert_eq!(
-            fields.get(&serde_cbor::Value::Text("unsupported".into())),
-            Some(&serde_cbor::Value::Bool(true))
-        );
+        let client = Client::auth(port);
+        let summaries = client.get("/v1/summaries");
+        assert_eq!(summaries.status, 200);
+        assert_eq!(summaries.value()["items"], json!([]));
+        let filtered = client.get("/v1/filtered-summaries?limit=10");
+        assert_eq!(filtered.status, 200);
+        assert_eq!(filtered.value()["items"], json!([]));
+        assert_eq!(filtered.value()["total"], 0);
         for path in ["categories", "tags", "captions"] {
-            let response = request(
-                port,
-                &format!(
-                    "GET /v1/{path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
-                ),
+            let response = client.get(&format!("/v1/{path}"));
+            assert_eq!(response.status, 200);
+            assert_eq!(
+                response.value(),
+                json!([]),
+                "{path} must not leak hidden item data"
             );
-            assert_eq!(response.0, 200);
-            let rows: Vec<serde_json::Value> = serde_json::from_slice(&response.1).unwrap();
-            assert!(rows.is_empty(), "{path} must not leak hidden item data");
         }
-        let full = request(
-            port,
-            &format!(
-                "GET /v1/images/hidden/full HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
-            ),
-        );
-        assert_eq!(full.0, 404);
+        assert_eq!(client.get("/v1/images/hidden/full").status, 404);
+        assert_eq!(client.get("/v1/images/hidden/metadata").status, 404);
         server.stop();
     }
 
     #[test]
     fn remote_insert_roundtrip_works_when_the_policy_grants_writes() {
         let dir = tempdir().unwrap();
-        let connection = Connection::open(dir.path().join("server-write.naivl")).unwrap();
-        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
-        let server = start(
-            Arc::new(Mutex::new(Some(store))),
+        let (server, port) = serve_vault(
+            &dir,
+            "server-write.naivl",
+            &[],
             ServerConfig {
                 default_access: Some("write".to_string()),
                 ..ServerConfig::default()
             },
-        )
-        .unwrap();
-        let port = server.info.port.unwrap();
-
-        // Exactly what RemoteVaultBackend.send: authenticate, then POST a
-        // camelCase JSON insert with base64 payloads.
-        let auth = request(
-            port,
-            "POST /v1/auth HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
         );
-        assert_eq!(auth.0, 200);
-        let token = serde_json::from_slice::<serde_json::Value>(&auth.1).unwrap()["token"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let client = Client::auth(port);
 
-        let body = r#"{"imageId":"bulk-1","metadataCommentJson":"{\"prompt\":\"test\"}","imageType":"image/png","imageBase64":"aW1hZ2UtYnl0ZXM=","thumbnailBase64":"dGh1bWI=","createdAt":42}"#;
-        let response = request(
-            port,
-            &format!(
-                "POST /v1/images HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            ),
+        // Exactly what RemoteVaultBackend sends: a CBOR map whose payloads
+        // are byte strings, not base64 text.
+        let response = client.send(
+            "POST",
+            "/v1/images",
+            &insert_body(Some("bulk-1"), r#"{"prompt":"test"}"#, b"image-bytes"),
         );
-        assert_eq!(response.0, 200, "insert must succeed under write policy");
-        let inserted: serde_json::Value = serde_json::from_slice(&response.1).unwrap();
-        assert_eq!(inserted["imageId"], "bulk-1");
+        assert_eq!(
+            response.status, 200,
+            "insert must succeed under write policy"
+        );
+        assert_eq!(response.value(), json!({ "imageId": "bulk-1" }));
 
         // The inserted image must be readable back through the item routes.
-        let full = request(
-            port,
-            &format!(
-                "GET /v1/images/bulk-1/full HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
-            ),
+        let full = client.get("/v1/images/bulk-1/full");
+        assert_eq!(full.status, 200);
+        assert_eq!(full.headers["content-type"], "image/png");
+        assert_eq!(&full.body, b"image-bytes");
+        let metadata = client.get("/v1/images/bulk-1/metadata");
+        assert_eq!(metadata.status, 200);
+        assert_eq!(metadata.headers["content-type"], CBOR);
+        assert_eq!(metadata.value(), json!(r#"{"prompt":"test"}"#));
+        assert_eq!(client.get("/v1/images/missing/metadata").status, 404);
+
+        // Category assignment takes a CBOR body on the slash-free path.
+        let category = client.send("POST", "/v1/categories", &json!({ "title": "picked" }));
+        let category_id = category.value()["categoryId"].as_str().unwrap().to_string();
+        let assigned = client.send(
+            "POST",
+            "/v1/images/bulk-1/categories",
+            &json!({ "categoryId": category_id }),
         );
-        assert_eq!(full.0, 200);
-        assert_eq!(&full.1, b"image-bytes");
+        assert_eq!(assigned.status, 200);
+        assert_eq!(assigned.value(), json!({ "assigned": true }));
+        let categories = client.get("/v1/categories").value();
+        assert_eq!(categories[0]["image_count"], 1);
+
+        let deleted = client.send("DELETE", "/v1/images/bulk-1", &json!(null));
+        assert_eq!(deleted.value(), json!({ "deleted": true }));
+        assert_eq!(client.get("/v1/summaries").value()["total"], 0);
         server.stop();
     }
 
     #[test]
     fn filtered_summaries_are_filtered_and_paged_in_the_store() {
         let dir = tempdir().unwrap();
-        let connection = Connection::open(dir.path().join("server-filter.naivl")).unwrap();
-        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
-        for (id, created_at) in [("old", 1), ("categorized", 2), ("new", 3)] {
+        let (server, port) = serve_vault(
+            &dir,
+            "server-filter.naivl",
+            &[("old", "{}", 1), ("categorized", "{}", 2), ("new", "{}", 3)],
+            ServerConfig::default(),
+        );
+        with_server_store(&server, |store| {
+            let category = store.add_category("selected").unwrap();
             store
-                .insert_image(crate::metadata::ImageInput {
-                    id: Some(id),
-                    metadata_comment_json: "{}",
-                    image_type: "image/png",
-                    image_bytes: b"image",
-                    thumbnail_bytes: b"thumb",
-                    created_at: Some(created_at),
-                })
+                .assign_image_to_category("categorized", &category)
                 .unwrap();
-        }
-        let category = store.add_category("selected").unwrap();
-        store
-            .assign_image_to_category("categorized", &category)
-            .unwrap();
-        let server = start(Arc::new(Mutex::new(Some(store))), ServerConfig::default()).unwrap();
-        let port = server.info.port.unwrap();
-        let auth = request(
-            port,
-            "POST /v1/auth HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+        });
+        let client = Client::auth(port);
+
+        let page =
+            client.get("/v1/filtered-summaries?categoryMode=categorized&sort=oldest&limit=1");
+
+        assert_eq!(page.status, 200);
+        assert_eq!(page.value()["total"], 1);
+        assert_eq!(page.value()["items"][0]["id"], "categorized");
+        server.stop();
+    }
+
+    #[test]
+    fn filtered_summaries_apply_a_restrictive_policy_and_caption_filters() {
+        let dir = tempdir().unwrap();
+        let (server, port) = serve_vault(
+            &dir,
+            "server-filter-acl.naivl",
+            &[
+                ("visible", r#"{"prompt":"alpha"}"#, 1),
+                ("hidden", r#"{"prompt":"alpha"}"#, 2),
+                ("other", r#"{"prompt":"beta"}"#, 3),
+            ],
+            ServerConfig {
+                item_rules: vec![ServerAccessRule {
+                    image_id: "hidden".to_string(),
+                    access: "none".to_string(),
+                }],
+                ..ServerConfig::default()
+            },
         );
-        let token = serde_json::from_slice::<serde_json::Value>(&auth.1).unwrap()["token"]
-            .as_str()
+        let client = Client::auth(port);
+
+        // Restricted policies still answer, with hidden rows dropped and the
+        // counters collapsed to what is visible.
+        let page = client.get("/v1/filtered-summaries?limit=1").value();
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["items"][0]["id"], "other");
+        assert_eq!(page["next_offset"], json!(null));
+
+        let page = client
+            .get("/v1/filtered-summaries?captionType=generic&captionText=alpha")
+            .value();
+        let ids: Vec<&str> = page["items"]
+            .as_array()
             .unwrap()
-            .to_string();
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["visible"]);
 
-        let page = request(
-            port,
-            &format!(
-                "GET /v1/filtered-summaries?categoryMode=categorized&sort=oldest&limit=1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
-            ),
-        );
-
-        assert_eq!(page.0, 200);
-        let page: serde_cbor::Value = serde_cbor::from_slice(&page.1).unwrap();
-        let serde_cbor::Value::Map(fields) = page else {
-            panic!("filtered response must be a map")
-        };
+        // A caption type without text (or the reverse) is malformed.
         assert_eq!(
-            fields.get(&serde_cbor::Value::Text("total".into())),
-            Some(&serde_cbor::Value::Integer(1))
+            client
+                .get("/v1/filtered-summaries?captionType=generic")
+                .status,
+            400
+        );
+        assert_eq!(
+            client
+                .get("/v1/filtered-summaries?captionText=alpha")
+                .status,
+            400
         );
         server.stop();
     }
@@ -1608,85 +1738,40 @@ mod tests {
     #[test]
     fn remote_insert_is_rejected_without_write_access() {
         let dir = tempdir().unwrap();
-        let connection = Connection::open(dir.path().join("server-readonly.naivl")).unwrap();
-        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
-        let server = start(
-            Arc::new(Mutex::new(Some(store))),
+        let (server, port) = serve_vault(
+            &dir,
+            "server-readonly.naivl",
+            &[],
             ServerConfig::default(), // defaults to read
-        )
-        .unwrap();
-        let port = server.info.port.unwrap();
-        let auth = request(
-            port,
-            "POST /v1/auth HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
         );
-        let token = serde_json::from_slice::<serde_json::Value>(&auth.1).unwrap()["token"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let body = r#"{"imageType":"image/png","imageBase64":"aQ==","thumbnailBase64":"aQ=="}"#;
-        let response = request(
-            port,
-            &format!(
-                "POST /v1/images HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            ),
-        );
+        let client = Client::auth(port);
+        let response = client.send("POST", "/v1/images", &insert_body(None, "{}", b"i"));
         // Denials must be explicit so remote clients can show an actionable
         // message instead of a generic server failure.
-        assert_eq!(response.0, 403);
-        let body: serde_json::Value = serde_json::from_slice(&response.1).unwrap();
-        assert_eq!(body["error"], "forbidden");
+        assert_eq!(response.status, 403);
+        assert_eq!(response.value()["error"], "forbidden");
         server.stop();
     }
 
     #[test]
     fn update_access_tightens_a_running_server_without_restarting() {
         let dir = tempdir().unwrap();
-        let connection = Connection::open(dir.path().join("server-hot-acl.naivl")).unwrap();
-        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
-        store
-            .insert_image(crate::metadata::ImageInput {
-                id: Some("pic"),
-                metadata_comment_json: r#"{"prompt":"x"}"#,
-                image_type: "image/png",
-                image_bytes: b"image",
-                thumbnail_bytes: b"thumb",
-                created_at: Some(1),
-            })
-            .unwrap();
-        let server = start(
-            Arc::new(Mutex::new(Some(store))),
+        let (server, port) = serve_vault(
+            &dir,
+            "server-hot-acl.naivl",
+            &[("pic", r#"{"prompt":"x"}"#, 1)],
             ServerConfig::default(), // default read access
-        )
-        .unwrap();
-        let port = server.info.port.unwrap();
-        let auth = request(
-            port,
-            "POST /v1/auth HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
         );
-        assert_eq!(auth.0, 200);
-        let token = serde_json::from_slice::<serde_json::Value>(&auth.1).unwrap()["token"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let authorized = |path: &str| {
-            request(
-                port,
-                &format!(
-                    "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
-                ),
-            )
-        };
-        assert_eq!(authorized("/v1/images/pic/full").0, 200);
+        let client = Client::auth(port);
+        assert_eq!(client.get("/v1/images/pic/full").status, 200);
 
         // Tighten to no access; the SAME bearer token must immediately lose
         // reach to items — no restart, so the port stays put too.
         server
             .update_access("none", &[])
             .expect("policy update must apply");
-        assert_eq!(authorized("/v1/images/pic/full").0, 404);
-        assert_eq!(authorized("/v1/categories").0, 200);
+        assert_eq!(client.get("/v1/images/pic/full").status, 404);
+        assert_eq!(client.get("/v1/categories").status, 200);
 
         server.stop();
     }
@@ -1694,138 +1779,320 @@ mod tests {
     #[test]
     fn changes_route_pushes_mutations_to_long_poll_watchers() {
         let dir = tempdir().unwrap();
-        let connection = Connection::open(dir.path().join("server-changes.naivl")).unwrap();
-        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
-        let server = start(
-            Arc::new(Mutex::new(Some(store))),
+        let (server, port) = serve_vault(
+            &dir,
+            "server-changes.naivl",
+            &[],
             ServerConfig {
                 default_access: Some("write".into()),
                 ..ServerConfig::default()
             },
-        )
-        .unwrap();
-        let port = server.info.port.unwrap();
-        let auth = request(
-            port,
-            "POST /v1/auth HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
         );
-        assert_eq!(auth.0, 200);
-        let token = serde_json::from_slice::<serde_json::Value>(&auth.1).unwrap()["token"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let client = Client::auth(port);
+        let cursor = |reply: Reply| {
+            let value = reply.value();
+            assert_eq!(
+                value.as_object().unwrap().len(),
+                1,
+                "only the cursor: {value}"
+            );
+            value["cursor"].as_u64().unwrap()
+        };
 
         // Baseline: no `since` answers immediately with the current cursor.
-        let authorized = |path: &str| {
-            request(
-                port,
-                &format!(
-                    "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
-                ),
-            )
-        };
-        let baseline = authorized("/v1/changes");
-        assert_eq!(baseline.0, 200);
-        let baseline_cursor =
-            serde_json::from_slice::<serde_json::Value>(&baseline.1).unwrap()["cursor"]
-                .as_u64()
-                .unwrap();
+        let baseline = cursor(client.get("/v1/changes"));
 
         // An embedder-side mutation (host app writes bypass HTTP) wakes the
         // parked poll long before its timeout.
-        let watcher_port = port;
-        let watcher_token = token.clone();
-        let since = baseline_cursor;
-        let watcher = thread::spawn(move || {
-            let started = Instant::now();
-            let response = request(
-                watcher_port,
-                &format!(
-                    "GET /v1/changes?since={since}&timeoutMs=10000 HTTP/1.1\r\nHost: localhost\r\n\
-                     Authorization: Bearer {watcher_token}\r\n\r\n"
-                ),
-            );
-            (started.elapsed(), response)
-        });
+        let watcher = {
+            let client = client.clone();
+            thread::spawn(move || {
+                let started = Instant::now();
+                let reply = client.get(&format!("/v1/changes?since={baseline}&timeoutMs=10000"));
+                (started.elapsed(), reply)
+            })
+        };
         thread::sleep(Duration::from_millis(150));
         server.notify_change();
-        let (elapsed, response) = watcher.join().unwrap();
+        let (elapsed, reply) = watcher.join().unwrap();
         assert!(
             elapsed < Duration::from_secs(5),
             "poll woke late: {elapsed:?}"
         );
-        assert_eq!(response.0, 200);
-        let body = serde_json::from_slice::<serde_json::Value>(&response.1).unwrap();
-        assert_eq!(body["changed"], json!(true));
-        assert!(body["cursor"].as_u64().unwrap() > baseline_cursor);
+        assert!(cursor(reply) > baseline);
 
-        // A failed HTTP mutation must not move the cursor.
-        let current = authorized("/v1/changes");
-        let current_cursor =
-            serde_json::from_slice::<serde_json::Value>(&current.1).unwrap()["cursor"]
-                .as_u64()
-                .unwrap();
-        let bad_payload = json!({
-            "metadataCommentJson": "{}",
-            "imageType": "image/png",
-            "imageBase64": "!!!",
-            "thumbnailBase64": "dGh1bWI="
-        })
-        .to_string();
-        let bad_insert = request(
-            port,
-            &format!(
-                "POST /v1/images HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\
-                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_payload}",
-                bad_payload.len()
-            ),
+        // A failed HTTP mutation must not move the cursor. Payloads must be
+        // byte strings; an integer array is malformed.
+        let current = cursor(client.get("/v1/changes"));
+        let bad_insert = client.send(
+            "POST",
+            "/v1/images",
+            &json!({
+                "metadataCommentJson": "{}",
+                "imageType": "image/png",
+                "image": [1, 2, 3],
+                "thumbnail": [1]
+            }),
         );
-        assert_eq!(bad_insert.0, 400);
-        let unchanged = authorized(&format!("/v1/changes?since={current_cursor}&timeoutMs=200"));
-        let body = serde_json::from_slice::<serde_json::Value>(&unchanged.1).unwrap();
-        assert_eq!(body["changed"], json!(false));
+        assert_eq!(bad_insert.status, 400);
+        let unchanged = cursor(client.get(&format!("/v1/changes?since={current}&timeoutMs=200")));
+        assert_eq!(unchanged, current);
 
-        let payload = json!({
-            "metadataCommentJson": "{}",
-            "imageType": "image/png",
-            "imageBase64": "aW1hZ2U=",
-            "thumbnailBase64": "dGh1bWI="
-        })
-        .to_string();
-        let insert = request(
-            port,
-            &format!(
-                "POST /v1/images HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\
-                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
-                payload.len()
-            ),
-        );
-        assert_eq!(insert.0, 200);
-        let after_insert = authorized("/v1/changes?since=0&timeoutMs=200");
-        let body = serde_json::from_slice::<serde_json::Value>(&after_insert.1).unwrap();
-        assert_eq!(body["changed"], json!(true));
+        let insert = client.send("POST", "/v1/images", &insert_body(None, "{}", b"image"));
+        assert_eq!(insert.status, 200);
+        let after_insert =
+            cursor(client.get(&format!("/v1/changes?since={current}&timeoutMs=200")));
+        assert!(after_insert > current);
 
         server.stop();
     }
 
-    fn request(port: u16, request: &str) -> (u16, Vec<u8>) {
+    #[test]
+    fn one_connection_serves_requests_until_the_client_asks_to_close() {
+        let dir = tempdir().unwrap();
+        let (server, port) =
+            serve_vault(&dir, "server-keepalive.naivl", &[], ServerConfig::default());
+        let token = Client::auth(port).token;
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-        stream.write_all(request.as_bytes()).unwrap();
-        stream.shutdown(std::net::Shutdown::Write).unwrap();
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response).unwrap();
-        let header_end = response
-            .windows(4)
-            .position(|bytes| bytes == b"\r\n\r\n")
-            .unwrap()
-            + 4;
-        let status = std::str::from_utf8(&response[..header_end])
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        for _ in 0..2 {
+            stream
+                .write_all(&http("GET", "/v1/changes", Some(&token), b""))
+                .unwrap();
+            let reply = read_reply(&mut stream);
+            assert_eq!(reply.status, 200);
+            assert_eq!(reply.headers["connection"], "keep-alive");
+        }
+
+        let mut closing = http("GET", "/v1/categories", Some(&token), b"");
+        closing.splice(
+            closing.len() - 2..closing.len() - 2,
+            *b"Connection: close\r\n",
+        );
+        stream.write_all(&closing).unwrap();
+        let reply = read_reply(&mut stream);
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.headers["connection"], "close");
+        assert_eq!(stream.read(&mut [0_u8; 1]).unwrap(), 0, "server must close");
+        server.stop();
+    }
+
+    #[test]
+    fn dropping_the_server_closes_idle_kept_alive_connections() {
+        let dir = tempdir().unwrap();
+        let (server, port) = serve_vault(&dir, "server-idle.naivl", &[], ServerConfig::default());
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(&http("GET", "/v1/info", None, b""))
+            .unwrap();
+        assert_eq!(read_reply(&mut stream).status, 200);
+
+        let started = Instant::now();
+        drop(server);
+
+        // The idle socket closes right away instead of after IDLE_TIMEOUT.
+        assert_eq!(stream.read(&mut [0_u8; 1]).unwrap_or(0), 0);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn zstd_is_applied_only_when_the_client_accepts_it() {
+        let dir = tempdir().unwrap();
+        let prompt = json!({ "prompt": "a long and repetitive prompt ".repeat(20) }).to_string();
+        let images: Vec<(String, i64)> = (0..20)
+            .map(|index| (format!("img-{index}"), index))
+            .collect();
+        let images: Vec<(&str, &str, i64)> = images
+            .iter()
+            .map(|(id, created_at)| (id.as_str(), prompt.as_str(), *created_at))
+            .collect();
+        let (server, port) =
+            serve_vault(&dir, "server-zstd.naivl", &images, ServerConfig::default());
+        let client = Client::auth(port);
+
+        let plain = client.get("/v1/summaries");
+        assert!(plain.body.len() >= ZSTD_MIN_BYTES);
+        assert!(!plain.headers.contains_key("x-zstd"));
+
+        let mut wire = http("GET", "/v1/summaries", Some(&client.token), b"");
+        wire.splice(wire.len() - 2..wire.len() - 2, *b"X-Accept-Zstd: 1\r\n");
+        let compressed = request(port, &wire);
+        assert_eq!(compressed.headers["x-zstd"], "1");
+        assert_eq!(compressed.headers["content-type"], CBOR);
+        assert!(compressed.body.len() < plain.body.len());
+        let decompressed = zstd::bulk::decompress(&compressed.body, 16 * 1024 * 1024).unwrap();
+        assert_eq!(decompressed, plain.body);
+
+        // Small bodies and images are never compressed.
+        for path in ["/v1/changes", "/v1/images/img-0/full"] {
+            let mut wire = http("GET", path, Some(&client.token), b"");
+            wire.splice(wire.len() - 2..wire.len() - 2, *b"X-Accept-Zstd: 1\r\n");
+            let reply = request(port, &wire);
+            assert_eq!(reply.status, 200);
+            assert!(
+                !reply.headers.contains_key("x-zstd"),
+                "{path} must stay raw"
+            );
+        }
+        server.stop();
+    }
+
+    /// Creates an open vault with the given `(id, metadata, created_at)`
+    /// images and serves it.
+    fn serve_vault(
+        dir: &tempfile::TempDir,
+        file: &str,
+        images: &[(&str, &str, i64)],
+        config: ServerConfig,
+    ) -> (ServerHandle, u16) {
+        let connection = Connection::open(dir.path().join(file)).unwrap();
+        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
+        for (id, metadata, created_at) in images {
+            store
+                .insert_image(ImageInput {
+                    id: Some(id),
+                    metadata_comment_json: metadata,
+                    image_type: "image/png",
+                    image_bytes: b"image",
+                    thumbnail_bytes: b"thumb",
+                    created_at: Some(*created_at),
+                })
+                .unwrap();
+        }
+        let server = start(Arc::new(Mutex::new(Some(store))), config).unwrap();
+        let port = server.info.port.unwrap();
+        (server, port)
+    }
+
+    fn with_server_store(server: &ServerHandle, action: impl FnOnce(&VaultStore)) {
+        action(server.state.store.lock().unwrap().as_ref().unwrap());
+    }
+
+    fn cbor(value: &impl Serialize) -> Vec<u8> {
+        serde_cbor::to_vec(value).unwrap()
+    }
+
+    /// An insert body with real CBOR byte strings for both payloads.
+    fn insert_body(id: Option<&str>, metadata: &str, image: &[u8]) -> serde_cbor::Value {
+        use serde_cbor::Value;
+        let mut fields = std::collections::BTreeMap::from([
+            (
+                Value::Text("metadataCommentJson".into()),
+                Value::Text(metadata.into()),
+            ),
+            (
+                Value::Text("imageType".into()),
+                Value::Text("image/png".into()),
+            ),
+            (Value::Text("image".into()), Value::Bytes(image.to_vec())),
+            (
+                Value::Text("thumbnail".into()),
+                Value::Bytes(b"thumb".to_vec()),
+            ),
+            (Value::Text("createdAt".into()), Value::Integer(42)),
+        ]);
+        if let Some(id) = id {
+            fields.insert(Value::Text("imageId".into()), Value::Text(id.into()));
+        }
+        Value::Map(fields)
+    }
+
+    fn http(method: &str, path: &str, token: Option<&str>, body: &[u8]) -> Vec<u8> {
+        let authorization = token
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        let mut wire = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{authorization}Content-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        wire.extend_from_slice(body);
+        wire
+    }
+
+    struct Reply {
+        status: u16,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    impl Reply {
+        /// Decodes the CBOR body; a JSON value is just a convenient tree to
+        /// index into for assertions.
+        fn value(&self) -> serde_json::Value {
+            serde_cbor::from_slice(&self.body).unwrap()
+        }
+    }
+
+    #[derive(Clone)]
+    struct Client {
+        port: u16,
+        token: String,
+    }
+
+    impl Client {
+        /// Claims a token with an empty body, which open vaults accept.
+        fn auth(port: u16) -> Self {
+            let reply = request(port, &http("POST", "/v1/auth", None, b""));
+            assert_eq!(reply.status, 200);
+            let token = reply.value()["token"].as_str().unwrap().to_string();
+            Self { port, token }
+        }
+
+        fn get(&self, path: &str) -> Reply {
+            request(self.port, &http("GET", path, Some(&self.token), b""))
+        }
+
+        fn send(&self, method: &str, path: &str, body: &impl Serialize) -> Reply {
+            request(
+                self.port,
+                &http(method, path, Some(&self.token), &cbor(body)),
+            )
+        }
+    }
+
+    /// Sends one request on a fresh connection.
+    fn request(port: u16, wire: &[u8]) -> Reply {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        stream.write_all(wire).unwrap();
+        read_reply(&mut stream)
+    }
+
+    /// Reads exactly one Content-Length framed response, leaving the
+    /// connection usable for the next request.
+    fn read_reply(stream: &mut impl Read) -> Reply {
+        let mut head = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).unwrap();
+        let mut lines = head.split("\r\n");
+        let status = lines
+            .next()
             .unwrap()
             .split_whitespace()
             .nth(1)
             .unwrap()
             .parse()
             .unwrap();
-        (status, response[header_end..].to_vec())
+        let headers: HashMap<String, String> = lines
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
+            .collect();
+        let mut body = vec![0_u8; headers["content-length"].parse().unwrap()];
+        stream.read_exact(&mut body).unwrap();
+        Reply {
+            status,
+            headers,
+            body,
+        }
     }
 }

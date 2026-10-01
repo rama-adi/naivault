@@ -163,7 +163,7 @@ const stoppedServer: VaultServerInfo = {
   requiresPassword: false,
   defaultAccess: 'read',
   itemRules: [],
-  protocolVersion: 1
+  protocolVersion: 2
 }
 
 async function invoke<T>(
@@ -300,7 +300,7 @@ describe('NaiVault main IPC contract', () => {
       requiresPassword: true,
       defaultAccess: 'read' as const,
       itemRules: [],
-      protocolVersion: 1 as const
+      protocolVersion: 2 as const
     }
     backend.getVaultServer = vi.fn(async () =>
       lanOn ? runningServer : { ...runningServer, state: 'stopped' as const, lanEnabled: false }
@@ -519,7 +519,7 @@ describe('NaiVault main IPC contract', () => {
         authRequired: true,
         computerName: 'Ramas-MacBook',
         fileName: 'scan.naivl',
-        protocolVersion: 1
+        protocolVersion: 2
       }
     ]
     backend.scanRemoteVaults = vi.fn(async () => discovered)

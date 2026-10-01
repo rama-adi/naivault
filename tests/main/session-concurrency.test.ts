@@ -37,7 +37,7 @@ const runningServer: VaultServerInfo = {
   requiresPassword: true,
   defaultAccess: 'read',
   itemRules: [],
-  protocolVersion: 1
+  protocolVersion: 2
 }
 
 /**

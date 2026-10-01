@@ -1193,7 +1193,7 @@ function mapServerInfo(
     discoverableAs: info.discoverableAs,
     defaultAccess: access.defaultAccess,
     itemRules: access.itemRules,
-    protocolVersion: 1
+    protocolVersion: 2
   }
 }
 
@@ -1207,6 +1207,6 @@ function stoppedServerInfo(
     requiresPassword: false,
     defaultAccess: access.defaultAccess,
     itemRules: access.itemRules,
-    protocolVersion: 1
+    protocolVersion: 2
   }
 }

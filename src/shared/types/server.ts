@@ -19,7 +19,7 @@ export interface VaultServerInfo {
   discoverableAs?: string
   defaultAccess: RemoteAccess
   itemRules: ItemAccessRule[]
-  protocolVersion: 1
+  protocolVersion: 2
 }
 
 export interface StartVaultServerRequest {

@@ -964,6 +964,6 @@ function stoppedServerInfo(): VaultServerInfo {
     requiresPassword: false,
     defaultAccess: 'read',
     itemRules: [],
-    protocolVersion: 1
+    protocolVersion: 2
   }
 }

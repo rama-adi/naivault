@@ -333,7 +333,7 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     requiresPassword: false,
     defaultAccess: 'read',
     itemRules: [],
-    protocolVersion: 1,
+    protocolVersion: 2,
     ...seed.server
   }
   let nextImportId = 1
@@ -629,7 +629,7 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
         authRequired: lanVault.password !== undefined,
         computerName: lanVault.computerName,
         fileName: lanVault.fileName,
-        protocolVersion: 1
+        protocolVersion: 2
       }))
     },
     async getVaultServer() {

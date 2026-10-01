@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import { decode } from 'cbor-x'
+import { zstdDecompressSync } from 'node:zlib'
+import { Encoder, type Options } from 'cbor-x'
 import { createNaiVaultError } from '../../../shared/errors'
-import { attachNovelAiMetadataToPng, parseNovelAiMetadata, type JsonValue } from '../import-support'
+import { attachNovelAiMetadataToPng, parseNovelAiMetadata } from '../import-support'
 import type {
   AddCategoryResponse,
   AddCategoryRequest,
@@ -66,34 +67,33 @@ interface RemotePage<T> {
   next_offset?: number
 }
 
-interface UnsupportedRemotePage {
-  unsupported: true
-}
-
 interface RemoteResponse {
   headers: Headers
   body: Uint8Array
   status: number
 }
 
-/** `GET /v1/info` as older and newer servers send it; every field is optional on the wire. */
+/** `GET /v1/info`. It is unauthenticated, so no field is trusted until parsed. */
 interface RemoteInfoPayload {
-  protocolVersion?: number
-  authRequired?: boolean
-  mode?: string
-  filteredSummaries?: boolean
-  /** Added with multi-vault support; absent on older headless servers. */
+  protocolVersion: number
+  authRequired: boolean
+  mode: string
+  computerName: string
+  fileName?: string
+}
+
+interface RemoteVaultInfo {
+  authRequired: boolean
+  mode: 'read' | 'write'
   fileName?: string
   computerName?: string
 }
 
-interface RemoteVaultInfo {
-  protocolVersion: number | undefined
-  authRequired: boolean
-  mode: 'read' | 'write'
-  filteredSummaries: boolean
-  fileName?: string
-  computerName?: string
+interface CallOptions {
+  method?: 'GET' | 'POST' | 'DELETE'
+  /** CBOR-encoded request body; `undefined` fields are left out. */
+  body?: object
+  authenticated?: boolean
 }
 
 export interface RemoteVaultTransportOptions {
@@ -104,26 +104,37 @@ export interface RemoteVaultTransportOptions {
   retryDelayMs?: number
 }
 
+const PROTOCOL_VERSION = 2
 const RETRYABLE_STATUSES = new Set([408, 425, 429, 502, 503, 504])
+/** Compressing loopback replies only costs CPU, so these never ask for zstd. */
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
 
-/** Body sent to `POST /v1/images`. */
+/**
+ * Plain CBOR as the Rust server's serde reads and writes it: maps instead of
+ * cbor-x records, untagged byte strings for Uint8Arrays, and 64-bit integers
+ * (cursors, timestamps, metadata numbers) as numbers rather than bigints.
+ */
+const cborOptions: Options & { int64AsNumber: boolean } = {
+  useRecords: false,
+  tagUint8Array: false,
+  variableMapSize: true,
+  // Honoured by the decoder but missing from cbor-x's Options typings.
+  int64AsNumber: true
+}
+const cbor = new Encoder(cborOptions)
+
+/** Body sent to `POST /v1/images`; image bytes travel as CBOR byte strings. */
 interface RemoteInsertImagePayload {
   imageId?: string
   metadataCommentJson: string
   imageType: string
-  imageBase64: string
-  thumbnailBase64: string
+  image: Uint8Array
+  thumbnail: Uint8Array
   createdAt?: number
-}
-
-/** Body sent to `POST /v1/categories`. */
-interface RemoteAddCategoryPayload {
-  title: string
 }
 
 export class RemoteVaultBackend implements VaultBackend {
   private token: string | null = null
-  private supportsFilteredSummaries = false
   private connectionGeneration = 0
   private readonly activeRequests = new Set<AbortController>()
 
@@ -171,21 +182,18 @@ export class RemoteVaultBackend implements VaultBackend {
     this.abortActiveRequests()
     const generation = ++this.connectionGeneration
     this.token = null
-    this.supportsFilteredSummaries = false
-    const info = parseRemoteInfo(await this.requestJson<RemoteInfoPayload>('/v1/info', false))
+    const payload = await this.call<Partial<RemoteInfoPayload> | null>('/v1/info', {
+      authenticated: false
+    })
     if (generation !== this.connectionGeneration) throw createNaiVaultError('closed_session')
-    if (info.protocolVersion !== 1) throw createNaiVaultError('invalid_vault', 'Protocol mismatch')
-    this.supportsFilteredSummaries = info.filteredSummaries
-    const authBody = JSON.stringify({ password })
-    const auth = await this.requestJson<{ token: string }>('/v1/auth', false, {
+    if (payload?.protocolVersion !== PROTOCOL_VERSION) {
+      throw createNaiVaultError('invalid_vault', 'Protocol mismatch')
+    }
+    const info = parseRemoteInfo(payload)
+    const auth = await this.call<{ token: string }>('/v1/auth', {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        // The compact Rust HTTP reader deliberately accepts fixed-length
-        // requests only; explicit length also avoids fetch choosing chunked.
-        'content-length': String(Buffer.byteLength(authBody))
-      },
-      body: authBody
+      body: { password },
+      authenticated: false
     })
     if (generation !== this.connectionGeneration) throw createNaiVaultError('closed_session')
     this.token = auth.token
@@ -203,7 +211,6 @@ export class RemoteVaultBackend implements VaultBackend {
   async closeVault(): Promise<void> {
     this.connectionGeneration += 1
     this.token = null
-    this.supportsFilteredSummaries = false
     this.abortActiveRequests()
   }
 
@@ -216,7 +223,7 @@ export class RemoteVaultBackend implements VaultBackend {
     if (request.categoryId) params.set('categoryId', request.categoryId)
     if (request.imageIds?.length) params.set('ids', request.imageIds.join(','))
     const includeBytes = request.includeThumbnailBytes !== false
-    const page = await this.requestCbor<RemotePage<RemoteSummary | RemoteThumbnail>>(
+    const page = await this.call<RemotePage<RemoteSummary | RemoteThumbnail>>(
       `/v1/${includeBytes ? 'thumbnails' : 'summaries'}?${params}`
     )
     return {
@@ -229,7 +236,7 @@ export class RemoteVaultBackend implements VaultBackend {
   }
 
   private async loadFilteredThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage> {
-    if (this.supportsFilteredSummaries && canFilterOnServer(request.filters ?? {})) {
+    if (canFilterOnServer(request.filters ?? {})) {
       return this.loadServerFilteredThumbnailPage(request)
     }
     const summaries = await this.loadAllSummaries(request.categoryId)
@@ -270,13 +277,13 @@ export class RemoteVaultBackend implements VaultBackend {
     if (filters.categoryIds?.length) params.set('categoryIds', filters.categoryIds.join(','))
     const cutoff = createdWithinCutoff(filters.createdWithin)
     if (cutoff) params.set('minCreatedAt', String(Math.ceil(cutoff / 1000)))
-    const page = await this.requestCbor<RemotePage<RemoteSummary> | UnsupportedRemotePage>(
-      `/v1/filtered-summaries?${params}`
-    )
-    if ('unsupported' in page) {
-      this.supportsFilteredSummaries = false
-      return this.loadFilteredThumbnailPage(request)
+    const captionType = filters.captionType?.trim()
+    const captionText = filters.captionText?.trim()
+    if (captionType && captionText) {
+      params.set('captionType', captionType)
+      params.set('captionText', captionText)
     }
+    const page = await this.call<RemotePage<RemoteSummary>>(`/v1/filtered-summaries?${params}`)
     const selected = page.items.map((item) => mapThumbnail(item, false))
     const items = await this.hydrateSummaries(selected, request.includeThumbnailBytes !== false)
     return {
@@ -297,7 +304,7 @@ export class RemoteVaultBackend implements VaultBackend {
       limit: String(selected.length),
       ids: selected.map((item) => item.imageId).join(',')
     })
-    const page = await this.requestCbor<RemotePage<RemoteThumbnail>>(`/v1/thumbnails?${params}`)
+    const page = await this.call<RemotePage<RemoteThumbnail>>(`/v1/thumbnails?${params}`)
     const byId = new Map(page.items.map((item) => [item.id, mapThumbnail(item, true)]))
     return selected.map((item) => byId.get(item.imageId) ?? item)
   }
@@ -308,7 +315,7 @@ export class RemoteVaultBackend implements VaultBackend {
     for (;;) {
       const params = new URLSearchParams({ limit: '1000', offset: String(offset) })
       if (categoryId) params.set('categoryId', categoryId)
-      const page = await this.requestCbor<RemotePage<RemoteSummary>>(`/v1/summaries?${params}`)
+      const page = await this.call<RemotePage<RemoteSummary>>(`/v1/summaries?${params}`)
       items.push(...page.items)
       if (page.next_offset == null) return items
       offset = page.next_offset
@@ -316,14 +323,12 @@ export class RemoteVaultBackend implements VaultBackend {
   }
 
   async loadCaptions(): Promise<Caption[]> {
-    return (await this.requestJson<RemoteCaption[]>('/v1/captions')).map((caption) =>
-      mapCaption(caption)
-    )
+    return (await this.call<RemoteCaption[]>('/v1/captions')).map((caption) => mapCaption(caption))
   }
 
   async loadTagSummaries(): Promise<TagSummary[]> {
     const rows =
-      await this.requestJson<
+      await this.call<
         Array<{ text: string; caption_type: string; image_count: number; image_ids: string[] }>
       >('/v1/tags')
     return rows.map((row) => ({
@@ -336,31 +341,38 @@ export class RemoteVaultBackend implements VaultBackend {
   }
 
   async loadCategories(): Promise<Category[]> {
-    return (await this.requestJson<RemoteCategory[]>('/v1/categories')).map(mapCategory)
+    return (await this.call<RemoteCategory[]>('/v1/categories')).map(mapCategory)
   }
 
   async loadFullImage(request: FullImageRequest): Promise<FullImage> {
+    // Both requests start together; only PNGs carry metadata, so the metadata
+    // outcome is ignored (never left unhandled) for any other format.
+    const metadataRequest = request.includeMetadata
+      ? this.loadMetadataJson(request.imageId)
+      : undefined
+    void metadataRequest?.catch(() => undefined)
     const response = await this.request(`/v1/images/${encodeURIComponent(request.imageId)}/full`)
     const mimeType = response.headers.get('content-type') ?? 'application/octet-stream'
     const data = response.body
-    if (!request.includeMetadata || mimeType !== 'image/png') {
+    if (!metadataRequest || mimeType !== 'image/png') {
       return { imageId: request.imageId, mimeType, data }
     }
-    const metadata = await this.requestJson<Record<string, JsonValue> | null>(
-      `/v1/images/${encodeURIComponent(request.imageId)}/metadata`
-    )
+    const metadata = await metadataRequest
     return {
       imageId: request.imageId,
       mimeType,
-      data: metadata ? attachNovelAiMetadataToPng(data, JSON.stringify(metadata)) : data
+      data: metadata ? attachNovelAiMetadataToPng(data, metadata) : data
     }
   }
 
   async loadImageMetadata(request: ImageMetadataRequest): Promise<NovelAIMetadata | null> {
-    const metadata = await this.requestJson<Record<string, JsonValue> | null>(
-      `/v1/images/${encodeURIComponent(request.imageId)}/metadata`
-    )
-    return metadata ? parseNovelAiMetadata(JSON.stringify(metadata)) : null
+    const metadata = await this.loadMetadataJson(request.imageId)
+    return metadata ? parseNovelAiMetadata(metadata) : null
+  }
+
+  /** The stored NovelAI comment JSON, verbatim. */
+  private async loadMetadataJson(imageId: string): Promise<string | null> {
+    return this.call(`/v1/images/${encodeURIComponent(imageId)}/metadata`)
   }
 
   async getVaultCompression(): Promise<VaultCompressionConfig> {
@@ -376,60 +388,35 @@ export class RemoteVaultBackend implements VaultBackend {
     throw createNaiVaultError('not_implemented')
   }
   async insertImage(request: InsertImageRequest): Promise<InsertImageResponse> {
-    return this.writeJson('/v1/images', {
+    const body: RemoteInsertImagePayload = {
       imageId: request.imageId,
       metadataCommentJson: request.metadataCommentJson,
       imageType: request.imageType,
-      imageBase64: Buffer.from(request.image).toString('base64'),
-      thumbnailBase64: Buffer.from(request.thumbnail).toString('base64'),
+      image: request.image,
+      thumbnail: request.thumbnail,
       createdAt: request.createdAt
-    })
+    }
+    return this.call('/v1/images', { method: 'POST', body })
   }
   async deleteImage(request: DeleteImageRequest): Promise<DeleteImageResponse> {
-    return this.requestJson(`/v1/images/${encodeURIComponent(request.imageId)}`, true, {
-      method: 'DELETE'
-    })
+    return this.call(`/v1/images/${encodeURIComponent(request.imageId)}`, { method: 'DELETE' })
   }
   async addCategory(request: AddCategoryRequest): Promise<AddCategoryResponse> {
-    return this.writeJson('/v1/categories', { title: request.title })
+    return this.call('/v1/categories', { method: 'POST', body: { title: request.title } })
   }
   async deleteCategory(request: DeleteCategoryRequest): Promise<DeleteCategoryResponse> {
-    return this.requestJson(`/v1/categories/${encodeURIComponent(request.categoryId)}`, true, {
+    return this.call(`/v1/categories/${encodeURIComponent(request.categoryId)}`, {
       method: 'DELETE'
     })
   }
   async assignCategory(request: AssignCategoryRequest): Promise<AssignCategoryResponse> {
-    return this.requestJson(`/v1/images/${encodeURIComponent(request.imageId)}/categories/`, true, {
+    return this.call(`/v1/images/${encodeURIComponent(request.imageId)}/categories`, {
       method: 'POST',
-      body: request.categoryId,
-      headers: { 'content-length': String(Buffer.byteLength(request.categoryId)) }
+      body: { categoryId: request.categoryId }
     })
   }
   async previewImport(): Promise<ImportPreview> {
     throw createNaiVaultError('not_implemented')
-  }
-
-  private async requestJson<T>(path: string, authenticated = true, init?: RequestInit): Promise<T> {
-    const response = await this.request(path, authenticated, init)
-    // SAFETY: callers pass the documented response contract for each endpoint
-    // (RemotePage, RemoteCaption, Record<string, JsonValue>, ...); the server
-    // replies with JSON bodies by protocol.
-    return JSON.parse(new TextDecoder().decode(response.body)) as T
-  }
-
-  private async writeJson<T>(
-    path: string,
-    payload: RemoteInsertImagePayload | RemoteAddCategoryPayload
-  ): Promise<T> {
-    const body = JSON.stringify(payload)
-    return this.requestJson(path, true, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'content-length': String(Buffer.byteLength(body))
-      },
-      body
-    })
   }
 
   /**
@@ -444,14 +431,37 @@ export class RemoteVaultBackend implements VaultBackend {
   ): Promise<{ changed: boolean; cursor: number }> {
     const params = new URLSearchParams({ timeoutMs: String(timeoutMs) })
     if (since !== undefined) params.set('since', String(since))
-    return this.requestJson(`/v1/changes?${params}`, true)
+    const { cursor } = await this.call<{ cursor: number }>(`/v1/changes?${params}`)
+    return { changed: since !== undefined && cursor !== since, cursor }
   }
 
-  private async requestCbor<T>(path: string): Promise<T> {
-    const response = await this.request(path)
-    // SAFETY: callers pass the documented CBOR contract for each endpoint;
-    // cbor-x decode yields the plain data model those contracts describe.
-    return decode(response.body) as T
+  /**
+   * One CBOR round trip. The body goes out as a fixed-length byte array: the
+   * compact Rust HTTP reader deliberately accepts Content-Length framing only,
+   * and an explicit length keeps fetch from choosing chunked encoding.
+   */
+  private async call<T>(path: string, options: CallOptions = {}): Promise<T> {
+    const { method = 'GET', body, authenticated = true } = options
+    const init: RequestInit = { method }
+    if (body) {
+      const bytes = cbor.encode(
+        Object.fromEntries(Object.entries(body).filter(([, value]) => value !== undefined))
+      )
+      // SAFETY: cbor-x writes into Buffer.allocUnsafeSlow memory, which is a
+      // plain ArrayBuffer, never a SharedArrayBuffer.
+      init.body = bytes as Uint8Array<ArrayBuffer>
+      init.headers = {
+        'content-type': 'application/cbor',
+        'content-length': String(bytes.byteLength)
+      }
+    }
+    const response = await this.request(path, authenticated, init)
+    const payload =
+      response.headers.get('x-zstd') === '1' ? zstdDecompressSync(response.body) : response.body
+    // SAFETY: callers pass the documented CBOR contract for each endpoint
+    // (RemotePage, RemoteCaption, metadata JSON text, ...); the codec
+    // yields the plain data model those contracts describe.
+    return cbor.decode(payload) as T
   }
 
   private async request(
@@ -468,6 +478,8 @@ export class RemoteVaultBackend implements VaultBackend {
     const attempts =
       method === 'GET' || method === 'HEAD' ? readAttempts(this.transport.readAttempts) : 1
     const url = new URL(path, `${this.endpoint}/`)
+    // Custom headers rather than Content-Encoding so fetch never decodes on its own.
+    if (!LOOPBACK_HOSTS.has(url.hostname)) headers.set('x-accept-zstd', '1')
     const timeoutMs = requestTimeout(path, this.transport.requestTimeoutMs ?? 15_000)
     const generation = this.connectionGeneration
     let lastRejection: Error | undefined
@@ -587,14 +599,12 @@ async function retryDelay(baseMs: number, attempt: number, headers?: Headers): P
   if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs))
 }
 
-function parseRemoteInfo(payload: RemoteInfoPayload | null): RemoteVaultInfo {
+function parseRemoteInfo(payload: Partial<RemoteInfoPayload>): RemoteVaultInfo {
   return {
-    protocolVersion: payload?.protocolVersion,
-    authRequired: payload?.authRequired === true,
-    mode: payload?.mode === 'write' ? 'write' : 'read',
-    filteredSummaries: payload?.filteredSummaries === true,
-    fileName: parseLabel(payload?.fileName),
-    computerName: parseLabel(payload?.computerName)
+    authRequired: payload.authRequired === true,
+    mode: payload.mode === 'write' ? 'write' : 'read',
+    fileName: parseLabel(payload.fileName),
+    computerName: parseLabel(payload.computerName)
   }
 }
 
@@ -684,13 +694,16 @@ function thumbnailMatchesFilters(
   return true
 }
 
+/**
+ * The server pages date sorts and exact caption matches itself; free-text
+ * search, caption sorts and a caption type or text on its own stay client-side.
+ */
 function canFilterOnServer(filters: Partial<GalleryFilters>): boolean {
   const sort = filters.sort ?? 'newest'
   return (
     (sort === 'newest' || sort === 'oldest') &&
     !filters.search?.trim() &&
-    !filters.captionText?.trim() &&
-    !filters.captionType?.trim()
+    !filters.captionType?.trim() === !filters.captionText?.trim()
   )
 }
 

@@ -1,4 +1,4 @@
-import { mkdtemp, rm, stat } from 'node:fs/promises'
+import { chmod, mkdtemp, rm, stat } from 'node:fs/promises'
 import { Buffer } from 'node:buffer'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -7,7 +7,7 @@ import { deflateSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 import { NativeVaultBackend } from '../../src/main/naivault/backend'
 import { RemoteVaultBackend } from '../../src/main/naivault/backend/remote-vault-backend'
-import type { InsertImageRequest } from '../../src/shared'
+import { naivaultErrorMessages, type InsertImageRequest } from '../../src/shared'
 import { extractNovelAiMetadataJson, parsePng } from '../../src/main/naivault/import-support'
 
 const tempDirs: string[] = []
@@ -61,9 +61,9 @@ async function tempVaultPath(): Promise<string> {
 }
 
 /**
- * Rewrites a closed schema 3 vault into the schema 2 layout (thumbnails back
- * in `images.thumbnail`, the indexes v3 dropped recreated), mirroring the
- * engine's own `downgrade_to_v2_layout` test helper.
+ * Rewrites a closed schema 3 vault into the schema 2 layout: thumbnails back
+ * in `images.thumbnail`, no `image_thumbnails` table or v3 index, and the
+ * indexes v3 dropped recreated (like the engine's `downgrade_to_v2_layout`).
  */
 function downgradeToSchema2(vaultPath: string): void {
   const db = new DatabaseSync(vaultPath)
@@ -74,7 +74,8 @@ function downgradeToSchema2(vaultPath: string): void {
         thumbnail_codec = (SELECT t.codec FROM image_thumbnails t WHERE t.image_id = images.id),
         thumbnail_original_size =
           (SELECT t.original_size FROM image_thumbnails t WHERE t.image_id = images.id);
-      DELETE FROM image_thumbnails;
+      DROP TABLE image_thumbnails;
+      DROP INDEX idx_images_id_created_at;
       CREATE INDEX idx_images_created_at ON images(created_at DESC);
       CREATE INDEX idx_captions_created_at ON captions(created_at DESC);
       CREATE INDEX idx_v2_captions_created_at ON v2_captions(created_at DESC);
@@ -560,6 +561,28 @@ describe('NativeVaultBackend temp vault slice', () => {
     await expectThumbnails(reopened.id)
     await backend.closeVault(reopened)
   })
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'reports a read-only schema 2 vault as read_only_vault, not a native failure',
+    async () => {
+      const vaultPath = await tempVaultPath()
+      const backend = new NativeVaultBackend()
+      await backend.closeVault(await backend.createVault({ vaultPath, lockMode: 'open' }))
+      downgradeToSchema2(vaultPath)
+      await chmod(vaultPath, 0o444)
+
+      await expect(backend.openVault({ vaultPath })).rejects.toMatchObject({
+        code: 'read_only_vault',
+        message: naivaultErrorMessages.read_only_vault
+      })
+      await chmod(vaultPath, 0o644)
+      await expect(backend.openVault({ vaultPath })).resolves.toMatchObject({
+        schemaVersion: 2,
+        needsMigration: true
+      })
+      await backend.closeVault()
+    }
+  )
 
   it('counts commits still in the write-ahead log in the open vault size', async () => {
     const vaultPath = await tempVaultPath()

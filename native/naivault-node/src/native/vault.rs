@@ -16,7 +16,7 @@ use super::{
     NativeFullImage, NativeMigrationBatch, NativeServerAccessRule, NativeServerConfig,
     NativeServerInfo, NativeTagRebuildBatch, NativeTagSummary, NativeThumbnailFilter,
     NativeThumbnailPage, NativeThumbnailSummaryPage, code_error, js_server_config,
-    map_db_open_error, map_replace_error, map_store_error, native_category, native_thumbnail_page,
+    map_db_create_error, map_db_open_error, map_replace_error, map_store_error, native_category, native_thumbnail_page,
     native_thumbnail_summary_page, page_caption, parse_lock_mode, parse_thumbnail_filter,
 };
 
@@ -40,8 +40,8 @@ impl NativeVaultStore {
     ) -> Result<Self> {
         let mode = parse_lock_mode(&lock_mode)?;
         core::remove_vault_files(Path::new(&vault_path)).map_err(map_replace_error)?;
-        let conn = Connection::open(vault_path).map_err(map_db_open_error)?;
-        core::configure_connection(&conn).map_err(map_db_open_error)?;
+        let conn = Connection::open(vault_path).map_err(map_db_create_error)?;
+        core::configure_connection(&conn).map_err(map_db_create_error)?;
         let store =
             core::VaultStore::create(conn, mode, password.as_deref()).map_err(map_store_error)?;
         Ok(Self::new(store))

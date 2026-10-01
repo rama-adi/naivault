@@ -1110,6 +1110,7 @@ function mapNativeError(error: NativeStoreError | NaiVaultError): NaiVaultError 
   if (isNativeCode(error, 'wrong_password')) return createNaiVaultError('wrong_password', error)
   if (isNativeCode(error, 'missing_file')) return createNaiVaultError('missing_file', error)
   if (isNativeCode(error, 'invalid_vault')) return createNaiVaultError('invalid_vault', error)
+  if (isNativeCode(error, 'read_only_vault')) return createNaiVaultError('read_only_vault', error)
   if (isNativeCode(error, 'not_implemented')) return createNaiVaultError('not_implemented', error)
   return createNaiVaultError('native_failure', error)
 }

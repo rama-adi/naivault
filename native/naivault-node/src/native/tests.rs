@@ -78,6 +78,48 @@ fn create_over_an_existing_vault_replaces_it_with_an_empty_one() {
     reopened.close().unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn read_only_vaults_fail_with_read_only_vault() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let path = seeded_vault_path(&dir);
+    // A schema 2 vault: opening it creates the schema 3 thumbnail table.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "UPDATE images SET thumbnail = (SELECT t.thumbnail FROM image_thumbnails t
+                                        WHERE t.image_id = images.id);
+         DROP TABLE image_thumbnails;
+         UPDATE vault_metadata SET value = CAST('2' AS BLOB) WHERE key = 'schema_version';",
+    )
+    .unwrap();
+    drop(conn);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+        return; // Running as root: permissions are not enforced.
+    }
+
+    let error = match NativeVaultStore::open_vault(path.clone(), None) {
+        Ok(_) => panic!("a read-only schema 2 vault opened"),
+        Err(error) => error,
+    };
+    assert!(error.reason.starts_with("read_only_vault:"), "{}", error.reason);
+
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let error = match NativeVaultStore::create_vault(
+        locked.join("new.naivl").to_string_lossy().to_string(),
+        "open".to_string(),
+        None,
+    ) {
+        Ok(_) => panic!("created a vault in a read-only folder"),
+        Err(error) => error,
+    };
+    assert!(error.reason.starts_with("read_only_vault:"), "{}", error.reason);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// Writes go over HTTP now, so the fixture is seeded straight through the
 /// core store, as the server's write routes would.
 fn seeded_vault_path(dir: &tempfile::TempDir) -> String {

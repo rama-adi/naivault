@@ -8,7 +8,10 @@ import { promisify } from 'node:util'
 import { serialize } from 'node:v8'
 import { describe, expect, it } from 'vitest'
 import { NativeVaultBackend } from '../../src/main/naivault/backend'
-import { RemoteVaultBackend } from '../../src/main/naivault/backend/remote-vault-backend'
+import {
+  RemoteVaultBackend,
+  type RemoteVaultBackendOptions
+} from '../../src/main/naivault/backend/remote-vault-backend'
 import type { ThumbnailPageRequest } from '../../src/shared/types'
 
 /**
@@ -69,12 +72,11 @@ function sampleResources(): () => Promise<{ peakRssMb: number; peakThreads: numb
   }
 }
 
-// Wire bytes per operation, read from each response's content-length.
+// Wire bytes per operation: every response body the readers receive.
 let wireBytes = 0
-const realFetch = globalThis.fetch
-globalThis.fetch = async (...args: Parameters<typeof fetch>) => {
-  const response = await realFetch(...args)
-  wireBytes += Number(response.headers.get('content-length') ?? 0)
+const countBytes: RemoteVaultBackendOptions['http'] = (base) => async (request) => {
+  const response = await base(request)
+  wireBytes += response.body.byteLength
   return response
 }
 
@@ -216,7 +218,7 @@ describe.skipIf(!enabled)('transport benchmark', () => {
         ]
         // Tiles first, while RSS still reflects little more than the seeded vault.
         for (const compress of [false, true]) {
-          const reader = new RemoteVaultBackend(String(address), { compress })
+          const reader = new RemoteVaultBackend(String(address), { compress, http: countBytes })
           await reader.connect()
           // The call the naivault-image://thumbnail protocol makes for one tile.
           const tile = (imageId: string): Promise<unknown> =>
@@ -242,7 +244,7 @@ describe.skipIf(!enabled)('transport benchmark', () => {
           await reader.closeVault()
         }
         for (const compress of [false, true]) {
-          const reader = new RemoteVaultBackend(String(address), { compress })
+          const reader = new RemoteVaultBackend(String(address), { compress, http: countBytes })
           await reader.connect()
           const suffix = compress ? ':zstd' : ':loopback'
           // How the renderer's gallery cache asks for list pages: no thumbnail bytes.
@@ -323,7 +325,7 @@ describe.skipIf(!enabled)('transport benchmark', () => {
         }
 
         // Change latency: host write → a parked long-poll on another client wakes.
-        const watcher = new RemoteVaultBackend(String(address))
+        const watcher = new RemoteVaultBackend(String(address), { http: countBytes })
         await watcher.connect()
         let { cursor } = await watcher.waitForChanges()
         const latencies: number[] = []

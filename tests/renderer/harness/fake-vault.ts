@@ -15,6 +15,9 @@ import {
   type NovelAiDownload,
   type NovelAiFileChooser,
   type OpenVaultsState,
+  type PairedDevice,
+  type PairingStatus,
+  type ServerAuthMode,
   type SessionLostEvent,
   type TagRebuildProgressEvent,
   type TagSummary,
@@ -91,11 +94,23 @@ export interface FakeVaultSeed {
   files?: DummyFile[]
   /** When set, opening a vault requires this password. */
   vaultPassword?: string
+  /** The hosted vault's server; `authMode` defaults from `vaultPassword`. */
   server?: Partial<VaultServerInfo>
+  /** The hosted vault's "Require pairing code" switch, current code and paired devices. */
+  pairing?: FakePairingSeed
   /** More vaults besides the primary one, for multi-vault tests. */
   vaults?: FakeVaultFile[]
   /** Vault servers the LAN scan finds (and verify/connect answer for). */
   lan?: FakeLanVault[]
+}
+
+export interface FakePairingSeed {
+  required?: boolean
+  /** The code shown while pairing is on and the server runs. Defaults to `482915`. */
+  code?: string
+  /** Defaults to 60 s. */
+  expiresInMs?: number
+  devices?: PairedDevice[]
 }
 
 /** A vault server on the fake LAN. */
@@ -106,6 +121,13 @@ export interface FakeLanVault {
   fileName?: string
   /** When set, verify and connect require exactly this password. */
   password?: string
+  /**
+   * An open vault with pairing on: until this device has paired, verify and connect answer
+   * `pairing_required`, and accept exactly this code once.
+   */
+  pairingCode?: string
+  /** This device already holds a device key for the vault (main remembers it). */
+  paired?: boolean
   /** Addresses that never answer (`unreachable_host`), like a VPN or VM-bridge address. */
   unreachable?: string[]
 }
@@ -160,6 +182,20 @@ export interface FakeVaultInspector {
   readonly trashedPaths: string[]
 }
 
+/** The hosted vault's pairing state, as the host's native server would change it. */
+export interface FakePairingControls {
+  readonly required: boolean
+  /** The server rotated its code (a minute passed, a device paired, or too many wrong tries). */
+  setCode(code: string, expiresInMs?: number): void
+  /** The countdown moved on without a new code. */
+  setExpiresInMs(expiresInMs: number): void
+  /** A LAN device paired with the code. */
+  addDevice(device: PairedDevice): void
+  devices(): PairedDevice[]
+  /** LAN vaults this device has paired with, by instance id (device keys stay in main). */
+  readonly pairedLanVaults: string[]
+}
+
 export interface FakeExternalEdits {
   addImage(image: DummyImage): void
   deleteImage(imageId: string): void
@@ -177,6 +213,7 @@ export interface FakeVault {
   externalFor(vault: string): FakeExternalEdits
   /** Image ids of any vault by path or session id, newest first. */
   vaultState(vault: string): { imageIds(): string[]; categories(): Category[] }
+  pairing: FakePairingControls
   /** Queue results for native dialogs; an empty queue means the user cancelled. */
   dialogs: {
     selectImportFiles: string[][]
@@ -325,16 +362,37 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
   const folders = new Map<string, BulkIngestFolder>()
   const cleanedFolders: string[] = []
   const trashedPaths: string[] = []
+  const passwordMode = seed.vaultPassword !== undefined
   let server: VaultServerInfo = {
     state: 'stopped',
     networkAddresses: [],
     lanEnabled: false,
-    requiresPassword: false,
+    requiresPassword: passwordMode,
+    authMode: passwordMode ? 'password' : seed.pairing?.required ? 'pairing' : 'open',
     defaultAccess: 'read',
     itemRules: [],
-    protocolVersion: 2,
+    protocolVersion: 3,
     ...seed.server
   }
+  const pairing = {
+    required: seed.pairing?.required ?? false,
+    code: seed.pairing?.code ?? '482915',
+    expiresInMs: seed.pairing?.expiresInMs ?? 60_000,
+    devices: [...(seed.pairing?.devices ?? [])]
+  }
+  const pairingStatus = (): PairingStatus => {
+    const available = server.authMode !== 'password'
+    const status: PairingStatus = { required: available && pairing.required, available }
+    if (status.required && server.state === 'running') {
+      status.code = pairing.code
+      status.expiresInMs = pairing.expiresInMs
+    }
+    return status
+  }
+  /** LAN vaults this device holds a device key for, by instance id. */
+  const pairedLanVaults = new Set(
+    (seed.lan ?? []).filter((lanVault) => lanVault.paired).map((lanVault) => lanVault.instanceId)
+  )
   let nextImportId = 1
   let nextFolderId = 1
   const faults = new Faults()
@@ -511,8 +569,15 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     return { ...session }
   }
 
-  /** The LAN vault at `host`, after checking it answers and accepts `password`. */
-  const checkLanVault = (host: string, password: string | undefined): FakeLanVault | undefined => {
+  /**
+   * The LAN vault at `host`, after checking it answers and accepts the login. A correct
+   * pairing code pairs this device, so later logins need no code.
+   */
+  const checkLanVault = (
+    host: string,
+    login: { password?: string; pairingCode?: string }
+  ): FakeLanVault | undefined => {
+    const { password, pairingCode } = login
     const endpoint = fakeEndpoint(host)
     const lanVault = (seed.lan ?? []).find((candidate) =>
       candidate.addresses.some((address) => fakeEndpoint(address) === endpoint)
@@ -523,6 +588,11 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     }
     if (lanVault.password !== undefined && password !== lanVault.password) {
       throw vaultError(password ? 'wrong_password' : 'missing_password')
+    }
+    if (lanVault.pairingCode !== undefined && !pairedLanVaults.has(lanVault.instanceId)) {
+      if (!pairingCode) throw vaultError('pairing_required')
+      if (pairingCode !== lanVault.pairingCode) throw vaultError('wrong_code')
+      pairedLanVaults.add(lanVault.instanceId)
     }
     return lanVault
   }
@@ -588,7 +658,7 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
       return listState()
     },
     async connectRemoteVault(request) {
-      checkLanVault(request.host, request.password)
+      checkLanVault(request.host, request)
       const vaultPath = `remote://${request.host}`
       const data = vaultForPath(vaultPath, true)
       const session: VaultSession = {
@@ -605,11 +675,12 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     },
     async verifyRemoteVault(request) {
       const endpoint = fakeEndpoint(request.host)
-      const lanVault = checkLanVault(request.host, request.password)
+      const lanVault = checkLanVault(request.host, request)
       if (lanVault) {
         return {
           endpoint,
           authRequired: lanVault.password !== undefined,
+          authMode: lanAuthMode(lanVault),
           mode: 'read',
           fileName: lanVault.fileName,
           computerName: lanVault.computerName
@@ -621,6 +692,7 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
       return {
         endpoint,
         authRequired: seed.vaultPassword !== undefined,
+        authMode: seed.vaultPassword !== undefined ? 'password' : 'open',
         mode: 'read'
       }
     },
@@ -632,7 +704,7 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
         authRequired: lanVault.password !== undefined,
         computerName: lanVault.computerName,
         fileName: lanVault.fileName,
-        protocolVersion: 2
+        protocolVersion: 3
       }))
     },
     async getVaultServer() {
@@ -657,6 +729,27 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     async updateVaultServerAccess(request) {
       server = { ...server, defaultAccess: request.defaultAccess, itemRules: request.itemRules }
       return server
+    },
+    async getPairingStatus(request) {
+      requireSession(request?.sessionId)
+      return pairingStatus()
+    },
+    async setPairingRequired(request) {
+      requireSession(request.sessionId)
+      if (server.authMode === 'password') throw vaultError('not_implemented')
+      pairing.required = request.required
+      server = { ...server, authMode: request.required ? 'pairing' : 'open' }
+      return pairingStatus()
+    },
+    async listPairedDevices(request) {
+      requireSession(request?.sessionId)
+      return pairing.devices.map((device) => ({ ...device }))
+    },
+    async removePairedDevice(request) {
+      requireSession(request.sessionId)
+      const before = pairing.devices.length
+      pairing.devices = pairing.devices.filter((device) => device.id !== request.deviceId)
+      return { removed: pairing.devices.length < before }
     },
     async lockVaultServer(request) {
       requireSession(request.sessionId)
@@ -936,6 +1029,10 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     updateVaultServerAccess: wrap('updateVaultServerAccess'),
     lockVaultServer: wrap('lockVaultServer'),
     unlockVaultServer: wrap('unlockVaultServer'),
+    getPairingStatus: wrap('getPairingStatus'),
+    setPairingRequired: wrap('setPairingRequired'),
+    listPairedDevices: wrap('listPairedDevices'),
+    removePairedDevice: wrap('removePairedDevice'),
     getVaultCompression: wrap('getVaultCompression'),
     compressVault: wrap('compressVault'),
     migrateVaultSchema: wrap('migrateVaultSchema'),
@@ -995,6 +1092,25 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     api,
     faults,
     dialogs,
+    pairing: {
+      get required() {
+        return pairing.required
+      },
+      setCode(code, expiresInMs = 60_000) {
+        pairing.code = code
+        pairing.expiresInMs = expiresInMs
+      },
+      setExpiresInMs(expiresInMs) {
+        pairing.expiresInMs = expiresInMs
+      },
+      addDevice(device) {
+        pairing.devices.push({ ...device })
+      },
+      devices: () => pairing.devices.map((device) => ({ ...device })),
+      get pairedLanVaults() {
+        return [...pairedLanVaults]
+      }
+    },
     state: {
       imageIds: () => sortedImages().map((image) => image.imageId),
       image: (imageId) => {
@@ -1044,6 +1160,11 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
       openVaultsChanged: broadcast
     }
   }
+}
+
+function lanAuthMode(lanVault: FakeLanVault): ServerAuthMode {
+  if (lanVault.password !== undefined) return 'password'
+  return lanVault.pairingCode !== undefined ? 'pairing' : 'open'
 }
 
 /** `http://host:port` for a typed or announced address, the way main normalizes endpoints. */

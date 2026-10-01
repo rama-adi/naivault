@@ -162,7 +162,8 @@ impl Session {
 
     /// Seals `wire[from..]` in place as the response to `counter`.
     pub(crate) fn seal_response(&self, counter: u64, wire: &mut Vec<u8>, from: usize) {
-        self.s2c.seal_in_place(counter, self.id.as_bytes(), wire, from);
+        self.s2c
+            .seal_in_place(counter, self.id.as_bytes(), wire, from);
     }
 }
 
@@ -319,7 +320,11 @@ pub(crate) struct Auth {
 }
 
 impl Auth {
-    pub(crate) fn new(instance_id: String, password: Option<String>, pairing_required: bool) -> Self {
+    pub(crate) fn new(
+        instance_id: String,
+        password: Option<String>,
+        pairing_required: bool,
+    ) -> Self {
         let epoch = Instant::now();
         let mut owner_key = Zeroizing::new([0_u8; KEY_LEN]);
         rand::thread_rng().fill_bytes(owner_key.as_mut());
@@ -345,6 +350,10 @@ impl Auth {
             owner_credentials: Mutex::new(Some((owner_id, owner_key))),
             epoch,
         }
+    }
+
+    pub(crate) fn password_protected(&self) -> bool {
+        self.password.is_some()
     }
 
     pub(crate) fn mode(&self) -> AuthMode {
@@ -405,15 +414,14 @@ impl Auth {
     }
 
     /// Ends every client session (the owner's stays) and every pending
-    /// handshake, e.g. when the host starts requiring pairing codes.
+    /// handshake, e.g. when the host starts requiring pairing codes; or,
+    /// given a device, only that device's sessions and handshakes.
     fn revoke_clients(&self, device_id: Option<&str>) {
+        let kept = |owner: Option<&str>| device_id.is_some_and(|device| owner != Some(device));
         write(&self.sessions).retain(|_, session| {
-            session.caller == Caller::Owner
-                || device_id.is_some_and(|device| session.device_id.as_deref() != Some(device))
+            session.caller == Caller::Owner || kept(session.device_id.as_deref())
         });
-        if device_id.is_none() {
-            lock(&self.pending).clear();
-        }
+        lock(&self.pending).retain(|_, pending| kept(pending.device_id.as_deref()));
     }
 
     pub(crate) fn pairing_status(&self, now: Instant) -> PairingStatus {
@@ -526,7 +534,12 @@ fn handshake_at(state: &ServerState, body: &[u8], ip: IpAddr, now: Instant) -> P
         HandshakeMode::Open => Zeroizing::new(Vec::new()),
         HandshakeMode::Pairing => {
             auth.pairing_attempts.fail((), now);
-            Zeroizing::new(lock(&auth.pairing).code_for_attempt(now).as_bytes().to_vec())
+            Zeroizing::new(
+                lock(&auth.pairing)
+                    .code_for_attempt(now)
+                    .as_bytes()
+                    .to_vec(),
+            )
         }
         HandshakeMode::Device => {
             let id = device_id.as_deref().unwrap_or_default();
@@ -646,11 +659,21 @@ fn confirm_at(
     let Ok(request) = serde_cbor::from_slice::<ConfirmRequest>(body) else {
         return plain_error(400, "bad_request");
     };
-    let Some(pending) = lock(&auth.pending).remove(&request.session_id) else {
+    let pending = {
+        let mut pending = lock(&auth.pending);
+        // Another address cannot cancel a handshake it did not start.
+        if pending
+            .get(&request.session_id)
+            .is_none_or(|entry| entry.ip != ip)
+        {
+            return plain_error(401, "handshake");
+        }
+        pending.remove(&request.session_id)
+    };
+    let Some(pending) = pending else {
         return plain_error(401, "handshake");
     };
-    if pending.ip != ip
-        || now.duration_since(pending.created) >= PENDING_TTL
+    if now.duration_since(pending.created) >= PENDING_TTL
         || !confirmation_matches(&pending.keys.client_confirmation(), &request.confirm)
     {
         // The attempt stays charged.
@@ -697,13 +720,11 @@ fn confirm_at(
                 })
                 .unwrap_or_default(),
             );
-            device = Some(
-                EnvelopeKey::new(&pending.keys.s2c, S2C_NONCE_PREFIX).seal(
-                    HANDSHAKE_COUNTER,
-                    session.id.as_bytes(),
-                    &credentials,
-                ),
-            );
+            device = Some(EnvelopeKey::new(&pending.keys.s2c, S2C_NONCE_PREFIX).seal(
+                HANDSHAKE_COUNTER,
+                session.id.as_bytes(),
+                &credentials,
+            ));
             let session = Session {
                 device_id: Some(device_id),
                 ..session
@@ -763,7 +784,9 @@ pub(crate) fn random_id() -> String {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
@@ -771,7 +794,8 @@ fn read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
 }
 
 fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
-    lock.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+    lock.write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(test)]
@@ -815,7 +839,11 @@ mod tests {
         for _ in 0..4 {
             limiter.fail(99, start + Duration::from_secs(1));
         }
-        assert!(limiter.retry_after(99, start + Duration::from_secs(1)).is_some());
+        assert!(
+            limiter
+                .retry_after(99, start + Duration::from_secs(1))
+                .is_some()
+        );
     }
 
     #[test]
@@ -846,6 +874,9 @@ mod tests {
     fn device_names_are_single_line_and_bounded() {
         assert_eq!(device_name("  Rama's\nMacBook\u{7} "), "Rama'sMacBook");
         assert_eq!(device_name("\n\t"), "Unnamed device");
-        assert_eq!(device_name(&"x".repeat(500)).chars().count(), MAX_DEVICE_NAME_CHARS);
+        assert_eq!(
+            device_name(&"x".repeat(500)).chars().count(),
+            MAX_DEVICE_NAME_CHARS
+        );
     }
 }

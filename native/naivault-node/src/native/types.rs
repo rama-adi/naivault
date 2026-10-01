@@ -3,6 +3,7 @@
 
 use super::*;
 use naivault_core as core;
+use napi::bindgen_prelude::Buffer;
 
 #[napi(object)]
 pub struct NativeTagSummary {
@@ -108,6 +109,9 @@ pub struct NativeServerConfig {
     /// Vault file name (e.g. `archive.naivl`) shown to LAN scanners that
     /// discover this server. Cosmetic only.
     pub vault_file_name: Option<String>,
+    /// Open vaults: require a pairing code for new devices. Omitted keeps
+    /// the setting stored in the vault.
+    pub pairing_required: Option<bool>,
 }
 
 #[napi(object)]
@@ -123,14 +127,20 @@ pub struct NativeServerInfo {
     pub local_address: Option<String>,
     pub network_addresses: Vec<String>,
     pub lan_enabled: bool,
+    /// Whether clients log in with the vault password.
     pub auth_required: bool,
+    /// How clients log in: `password`, `pairing` or `open`.
+    pub auth_mode: String,
     /// The exact name LAN devices see when scanning, set while the server is
     /// running with LAN discovery enabled.
     pub discoverable_as: Option<String>,
-    /// Bearer token the host app itself uses against this server: full read
-    /// and write, exempt from the LAN access policy. Set while running; never
+    /// The owner session the host app itself uses against this server: full
+    /// read and write, exempt from the LAN access policy, no handshake.
+    /// Returned only by the `startServer` call that started the server; never
     /// served over HTTP, so it must not leave the host process either.
-    pub owner_token: Option<String>,
+    pub owner_session_id: Option<String>,
+    /// The owner session's 32-byte key; see `ownerSessionKeys`.
+    pub owner_key: Option<Buffer>,
 }
 
 impl From<core::server::ServerInfo> for NativeServerInfo {
@@ -142,17 +152,63 @@ impl From<core::server::ServerInfo> for NativeServerInfo {
             network_addresses: info.network_addresses,
             lan_enabled: info.lan_enabled,
             auth_required: info.auth_required,
+            auth_mode: info.auth_mode.as_str().to_string(),
             discoverable_as: info.discoverable_as,
-            owner_token: None,
+            owner_session_id: None,
+            owner_key: None,
         }
     }
 }
 
 impl From<&core::server::ServerHandle> for NativeServerInfo {
     fn from(handle: &core::server::ServerHandle) -> Self {
+        core::server::ServerInfo::from(handle).into()
+    }
+}
+
+/// The "Require pairing code" switch and, while it is on, the current code.
+#[napi(object)]
+pub struct NativePairingStatus {
+    pub required: bool,
+    /// Pairing applies only to open vaults; password vaults use the password.
+    pub available: bool,
+    /// The 6-digit code new devices enter, while pairing is required and the
+    /// server runs.
+    pub code: Option<String>,
+    /// Milliseconds until the code is replaced.
+    pub expires_in_ms: Option<u32>,
+}
+
+impl From<core::server::PairingStatus> for NativePairingStatus {
+    fn from(status: core::server::PairingStatus) -> Self {
         Self {
-            owner_token: Some(handle.owner_token().to_string()),
-            ..core::server::ServerInfo::from(handle).into()
+            required: status.required,
+            available: status.available,
+            code: status.code,
+            expires_in_ms: status
+                .expires_in
+                .map(|left| u32::try_from(left.as_millis()).unwrap_or(u32::MAX)),
+        }
+    }
+}
+
+#[napi(object)]
+pub struct NativePairedDevice {
+    pub id: String,
+    pub name: String,
+    /// Unix seconds.
+    pub created_at: i64,
+    /// Unix seconds of the last login with this device's key.
+    pub last_seen: Option<i64>,
+}
+
+impl From<core::PairedDeviceRecord> for NativePairedDevice {
+    fn from(device: core::PairedDeviceRecord) -> Self {
+        Self {
+            id: device.id,
+            name: device.name,
+            created_at: device.created_at,
+            last_seen: device.last_seen,
         }
     }
 }
@@ -167,6 +223,7 @@ pub struct NativeVaultScanResult {
     pub port: u32,
     /// Stable for one server run; dedupe scan results with it.
     pub instance_id: String,
+    /// Whether the server's vault is password protected.
     pub auth_required: bool,
     /// Advertised computer name, e.g. `Ramas-MacBook`.
     pub computer_name: String,

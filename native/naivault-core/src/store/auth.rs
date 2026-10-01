@@ -116,6 +116,15 @@ impl VaultStore {
         })
     }
 
+    /// How this vault unlocks: open, or with its master password.
+    pub fn lock_mode(&self) -> Result<LockMode, StoreError> {
+        let raw = get_meta(&self.conn, "lock_mode")?
+            .ok_or(StoreError::InvalidMetadata("lock_mode missing"))?;
+        LockMode::parse(
+            std::str::from_utf8(&raw).map_err(|_| StoreError::InvalidMetadata("lock_mode utf8"))?,
+        )
+    }
+
     fn from_parts(
         conn: Connection,
         vault_key: [u8; VAULT_KEY_LEN],

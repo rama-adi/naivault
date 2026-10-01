@@ -34,6 +34,7 @@ export {
   type DummyImage,
   type FakeLanVault,
   type FakeNaiVaultApi,
+  type FakePairingSeed,
   type FakeVault,
   type FakeVaultSeed
 } from './fake-vault'

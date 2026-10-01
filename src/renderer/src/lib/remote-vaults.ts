@@ -1,4 +1,8 @@
-import type { VaultSession, VerifyRemoteVaultResponse } from '../../../shared'
+import type {
+  VaultSession,
+  VerifyRemoteVaultRequest,
+  VerifyRemoteVaultResponse
+} from '../../../shared'
 import { naivaultErrorCode, type CaughtError } from './session-utils'
 import { normalizeEndpoint, vaultKey } from './vault-identity'
 
@@ -25,14 +29,31 @@ export async function tryEachAddress<Result>(
   throw lastError ?? new Error('No address to try.')
 }
 
-/** Checks a remote vault's password on the first of its addresses that answers. */
+/** What a vault asks for at login: its password, or (first time on a pairing vault) the host's code. */
+export interface RemoteVaultLogin {
+  password?: string
+  pairingCode?: string
+}
+
+/**
+ * Checks a remote vault's password on the first of its addresses that answers. With a pairing
+ * code it also pairs this device; main keeps the device key, so later connects need no code.
+ */
 export function verifyRemoteVault(
   addresses: readonly string[],
-  password?: string
+  login: RemoteVaultLogin = {}
 ): Promise<VerifyRemoteVaultResponse> {
-  return tryEachAddress(addresses, (host) =>
-    window.naivault.verifyRemoteVault(password ? { host, password } : { host })
-  )
+  return tryEachAddress(addresses, (host) => {
+    const request: VerifyRemoteVaultRequest = { host }
+    if (login.password) request.password = login.password
+    if (login.pairingCode) request.pairingCode = login.pairingCode
+    return window.naivault.verifyRemoteVault(request)
+  })
+}
+
+/** Keeps only digits, at most six: what a pairing code field accepts as the user types or pastes. */
+export function pairingCodeDigits(value: string): string {
+  return value.replace(/\D/g, '').slice(0, 6)
 }
 
 /** The open remote session serving any of these addresses, if one is open. */

@@ -11,10 +11,10 @@ use rusqlite::Connection;
 use naivault_core as core;
 
 use super::{
-    NativeCompressionBatch, NativeCompressionConfig, NativeMigrationBatch, NativeServerAccessRule,
-    NativeServerConfig, NativeServerInfo, NativeTagRebuildBatch, NativeTagSummary, code_error,
-    js_server_config, map_db_create_error, map_db_open_error, map_replace_error, map_store_error,
-    parse_lock_mode,
+    NativeCompressionBatch, NativeCompressionConfig, NativeMigrationBatch, NativePairedDevice,
+    NativePairingStatus, NativeServerAccessRule, NativeServerConfig, NativeServerInfo,
+    NativeTagRebuildBatch, NativeTagSummary, code_error, js_server_config, map_db_create_error,
+    map_db_open_error, map_replace_error, map_store_error, parse_lock_mode,
 };
 
 #[napi]
@@ -86,9 +86,64 @@ impl NativeVaultStore {
         }
         let handle = core::server::start(self.inner.clone(), js_server_config(config)?)
             .map_err(map_store_error)?;
-        let info = NativeServerInfo::from(&handle);
+        let mut info = NativeServerInfo::from(&handle);
+        if let Some((session_id, key)) = handle.take_owner_credentials() {
+            info.owner_session_id = Some(session_id);
+            info.owner_key = Some(key.to_vec().into());
+        }
         *server = Some(handle);
         Ok(info)
+    }
+
+    /// The pairing switch, and the current code while the server runs with
+    /// pairing on. Reading it may rotate an expired code.
+    #[napi(js_name = "pairingStatus")]
+    pub fn pairing_status(&self) -> Result<NativePairingStatus> {
+        if let Some(handle) = self.server()?.as_ref() {
+            return Ok(handle.pairing_status().into());
+        }
+        self.with_store(|store| {
+            Ok(NativePairingStatus {
+                required: store.pairing_required()?,
+                available: store.lock_mode()? == core::LockMode::Open,
+                code: None,
+                expires_in_ms: None,
+            })
+        })
+    }
+
+    /// Turns "require pairing code" on or off; stored in the vault. Turning
+    /// it on ends every client session of the running server.
+    #[napi(js_name = "setPairingRequired")]
+    pub fn set_pairing_required(&self, required: bool) -> Result<NativePairingStatus> {
+        {
+            let server = self.server()?;
+            match server.as_ref() {
+                Some(handle) => handle
+                    .set_pairing_required(required)
+                    .map_err(map_store_error)?,
+                None => self.with_store(|store| store.set_pairing_required(required))?,
+            }
+        }
+        self.pairing_status()
+    }
+
+    #[napi(js_name = "listPairedDevices")]
+    pub fn list_paired_devices(&self) -> Result<Vec<NativePairedDevice>> {
+        let devices = self.with_store(|store| store.list_paired_devices())?;
+        Ok(devices.into_iter().map(Into::into).collect())
+    }
+
+    /// Forgets a paired device; its sessions on the running server end at once.
+    #[napi(js_name = "removePairedDevice")]
+    pub fn remove_paired_device(&self, device_id: String) -> Result<bool> {
+        let server = self.server()?;
+        match server.as_ref() {
+            Some(handle) => handle
+                .remove_paired_device(&device_id)
+                .map_err(map_store_error),
+            None => self.with_store(|store| store.remove_paired_device(&device_id)),
+        }
     }
 
     #[napi(js_name = "stopServer")]
@@ -106,7 +161,7 @@ impl NativeVaultStore {
     }
 
     /// Applies a new access policy to the running server in place: same port,
-    /// same discovery announcement, same bearer token — no restart.
+    /// same discovery announcement, same sessions — no restart.
     #[napi(js_name = "updateServerAccess")]
     pub fn update_server_access(
         &self,
@@ -149,6 +204,7 @@ impl NativeVaultStore {
                 network_addresses: Vec::new(),
                 lan_enabled: false,
                 auth_required: false,
+                auth_mode: core::server::AuthMode::Open,
                 discoverable_as: None,
             }
             .into(),
@@ -243,6 +299,12 @@ impl NativeVaultStore {
             inner: Arc::new(Mutex::new(Some(store))),
             server: Mutex::new(None),
         }
+    }
+
+    fn server(&self) -> Result<std::sync::MutexGuard<'_, Option<core::server::ServerHandle>>> {
+        self.server
+            .lock()
+            .map_err(|_| code_error("native_failure", "server mutex poisoned"))
     }
 
     fn with_store<T>(

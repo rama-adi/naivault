@@ -19,11 +19,13 @@ import type {
 import {
   displayAddress,
   openSessionForAddresses,
+  pairingCodeDigits,
   tryEachAddress,
   verifyRemoteVault
 } from '../lib/remote-vaults'
 import { errorMessage, naivaultErrorCode, type CaughtError } from '../lib/session-utils'
 import { cn } from '../lib/utils'
+import { normalizeEndpoint } from '../lib/vault-identity'
 import { useOpenVaults } from '../routes/session'
 import { closeNetworkVaultsDialog, useNetworkVaultsDialog } from '../stores/network-vaults-dialog'
 import { Badge } from './ui/badge'
@@ -43,11 +45,13 @@ import { Input } from './ui/input'
 /** How long a LAN scan listens for announcements. */
 const SCAN_TIMEOUT_MS = 2500
 
-type PasswordCheck =
+/** Where a row's password or pairing code check stands. */
+type LoginCheck =
   | { kind: 'idle' }
   | { kind: 'checking' }
   | { kind: 'verified'; endpoint: string }
   | { kind: 'wrong' }
+  | { kind: 'rate-limited' }
   | { kind: 'unreachable' }
   | { kind: 'failed'; message: string }
 
@@ -56,6 +60,11 @@ type ConnectProgress =
   | { kind: 'connecting' }
   | { kind: 'opened'; sessionId: string }
   | { kind: 'failed'; message: string }
+
+/** A connect can also learn that the vault wants this device paired first. */
+type ConnectOutcome = ConnectProgress | { kind: 'needs-code' }
+
+const PAIRING_CODE_LENGTH = 6
 
 /** One vault in the list: found by the LAN scan, or entered by address. */
 interface NetworkVaultRow {
@@ -66,11 +75,18 @@ interface NetworkVaultRow {
   computerName: string
   fileName?: string
   authRequired: boolean
+  /**
+   * The vault answered `pairing_required`: pairing is on and this device has no key for it yet.
+   * Scans cannot tell; a connect or address check finds out.
+   */
+  pairing: boolean
   manual: boolean
   selected: boolean
   /** Held in memory only while the dialog is open; never persisted. */
   password: string
-  check: PasswordCheck
+  /** The host's 6-digit code, in memory only; single use, so cleared once it pairs. */
+  code: string
+  check: LoginCheck
   connect: ConnectProgress
 }
 
@@ -133,7 +149,8 @@ function NetworkVaultsPanel({
   const [rows, setRows] = useState<NetworkVaultRow[]>([])
   const [scan, setScan] = useState<ScanState>({ kind: 'scanning' })
   const [opening, setOpening] = useState(false)
-  const passwordInputs = useRef(new Map<string, HTMLInputElement>())
+  /** Each row's password or pairing code field; a row shows at most one. */
+  const loginInputs = useRef(new Map<string, HTMLInputElement>())
   const checkboxes = useRef(new Map<string, HTMLButtonElement>())
   const openButton = useRef<HTMLButtonElement>(null)
   const scanToken = useRef(0)
@@ -178,33 +195,41 @@ function NetworkVaultsPanel({
     setRows((current) => current.map((row) => (row.key === key ? change(row) : row)))
   }
 
-  async function checkPassword(row: NetworkVaultRow, advanceFocus: boolean): Promise<void> {
-    if (row.check.kind === 'checking' || !row.password) return
+  /**
+   * Checks a row's password, or pairs this device with the host's code. Main keeps the device
+   * key it gets, so opening the vault afterwards (now or any later time) needs no code.
+   */
+  async function checkLogin(row: NetworkVaultRow, advanceFocus: boolean): Promise<void> {
+    if (row.check.kind === 'checking' || !loginComplete(row)) return
     updateRow(row.key, (current) => ({ ...current, check: { kind: 'checking' } }))
     try {
-      const verified = await verifyRemoteVault(row.addresses, row.password)
+      const verified = await verifyRemoteVault(
+        row.addresses,
+        row.pairing ? { pairingCode: row.code } : { password: row.password }
+      )
       const next = advanceFocus ? nextUnverifiedRow(ordered, row.key, isOpen) : undefined
       flushSync(() =>
         updateRow(row.key, (current) => ({
           ...current,
           selected: true,
+          code: '',
           fileName: current.fileName ?? verified.fileName,
           computerName: current.computerName || verified.computerName || '',
           check: { kind: 'verified', endpoint: verified.endpoint }
         }))
       )
-      // The password field is gone now; keep focus somewhere useful instead of on <body>.
+      // The field is gone now; keep focus somewhere useful instead of on <body>.
       const target = next
-        ? passwordInputs.current.get(next.key)
+        ? loginInputs.current.get(next.key)
         : advanceFocus
           ? openButton.current
           : checkboxes.current.get(row.key)
       target?.focus()
     } catch (caught) {
       // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
-      const check = passwordCheckFailure(caught as CaughtError)
+      const check = loginCheckFailure(caught as CaughtError)
       flushSync(() => updateRow(row.key, (current) => ({ ...current, check })))
-      const input = passwordInputs.current.get(row.key)
+      const input = loginInputs.current.get(row.key)
       input?.focus()
       input?.select()
     }
@@ -212,16 +237,18 @@ function NetworkVaultsPanel({
 
   function toggleRow(row: NetworkVaultRow, selected: boolean): void {
     flushSync(() => updateRow(row.key, (current) => ({ ...current, selected })))
-    // Picking a vault that still needs its password leads straight to the password field.
-    if (selected && row.authRequired && row.check.kind !== 'verified') {
-      passwordInputs.current.get(row.key)?.focus()
+    // Picking a vault that still needs its password or code leads straight to that field.
+    if (selected && needsLogin(row) && row.check.kind !== 'verified') {
+      loginInputs.current.get(row.key)?.focus()
     }
   }
 
   function addManualRow(added: NetworkVaultRow): void {
     const next = withManualRow(rows, added)
     flushSync(() => setRows(next.rows))
-    checkboxes.current.get(next.key)?.focus()
+    // A vault that wants pairing goes straight to its code field.
+    const target = added.pairing ? loginInputs.current.get(next.key) : undefined
+    ;(target ?? checkboxes.current.get(next.key))?.focus()
   }
 
   async function openSelected(): Promise<void> {
@@ -237,12 +264,25 @@ function NetworkVaultsPanel({
     // Started together (main queues them); each row reports its own outcome as it lands.
     const outcomes = await Promise.all(
       toOpen.map(async (row) => {
-        const connect = await connectRow(row, connectRemote)
-        updateRow(row.key, (current) => ({ ...current, connect }))
-        return connect
+        const outcome = await connectRow(row, connectRemote)
+        updateRow(row.key, (current) =>
+          outcome.kind === 'needs-code'
+            ? // Ask for the host's code in the row; the vault opens once it pairs.
+              {
+                ...current,
+                pairing: true,
+                code: '',
+                check: { kind: 'idle' },
+                connect: { kind: 'idle' }
+              }
+            : { ...current, connect: outcome }
+        )
+        return outcome
       })
     )
-    setOpening(false)
+    flushSync(() => setOpening(false))
+    const pairingRow = toOpen.find((_row, index) => outcomes[index]?.kind === 'needs-code')
+    if (pairingRow) loginInputs.current.get(pairingRow.key)?.focus()
     const first = outcomes.find((outcome) => outcome.kind === 'opened')
     if (first?.kind === 'opened') {
       try {
@@ -281,16 +321,16 @@ function NetworkVaultsPanel({
                     ready={isReady(row)}
                     busy={opening}
                     checkboxRef={(element) => keepElement(checkboxes, row.key, element)}
-                    passwordRef={(element) => keepElement(passwordInputs, row.key, element)}
+                    loginRef={(element) => keepElement(loginInputs, row.key, element)}
                     onToggle={(selected) => toggleRow(row, selected)}
-                    onPasswordChange={(password) =>
+                    onLoginChange={(value) =>
                       updateRow(row.key, (current) => ({
                         ...current,
-                        password,
+                        ...(current.pairing ? { code: value } : { password: value }),
                         check: current.check.kind === 'checking' ? current.check : { kind: 'idle' }
                       }))
                     }
-                    onCheck={(advanceFocus) => void checkPassword(row, advanceFocus)}
+                    onCheck={(advanceFocus) => void checkLogin(row, advanceFocus)}
                   />
                 ))}
               </NetworkVaultGroup>
@@ -382,9 +422,9 @@ function NetworkVaultRowItem({
   ready,
   busy,
   checkboxRef,
-  passwordRef,
+  loginRef,
   onToggle,
-  onPasswordChange,
+  onLoginChange,
   onCheck
 }: {
   row: NetworkVaultRow
@@ -392,9 +432,10 @@ function NetworkVaultRowItem({
   ready: boolean
   busy: boolean
   checkboxRef: (element: HTMLButtonElement | null) => void
-  passwordRef: (element: HTMLInputElement | null) => void
+  loginRef: (element: HTMLInputElement | null) => void
   onToggle: (selected: boolean) => void
-  onPasswordChange: (password: string) => void
+  /** The typed password, or the code's digits for a vault that wants pairing. */
+  onLoginChange: (value: string) => void
   onCheck: (advanceFocus: boolean) => void
 }): React.JSX.Element {
   const checkboxId = useId()
@@ -425,7 +466,7 @@ function NetworkVaultRowItem({
           name={view.name}
           address={view.address}
           labelFor={view.selectable ? checkboxId : undefined}
-          showPasswordBadge={view.needsPassword}
+          showPasswordBadge={view.needsLogin && row.authRequired}
         />
         <RowStatus
           alreadyOpen={alreadyOpen}
@@ -434,13 +475,13 @@ function NetworkVaultRowItem({
           ready={ready}
         />
       </div>
-      {view.needsPassword && (
-        <RowPasswordField
+      {view.needsLogin && (
+        <RowLoginField
           row={row}
           busy={busy}
           accessibleName={view.name}
-          passwordRef={passwordRef}
-          onPasswordChange={onPasswordChange}
+          inputRef={loginRef}
+          onChange={onLoginChange}
           onCheck={onCheck}
         />
       )}
@@ -455,7 +496,8 @@ interface RowView {
   opened: boolean
   /** Can be picked: not open already, here or before this dialog. */
   selectable: boolean
-  needsPassword: boolean
+  /** Shows the password field, or the code field for a vault that wants pairing. */
+  needsLogin: boolean
   showVerified: boolean
 }
 
@@ -469,12 +511,12 @@ function rowView(row: NetworkVaultRow, alreadyOpen: boolean): RowView {
     name: row.fileName || row.computerName || address,
     opened,
     selectable,
-    needsPassword: selectable && row.authRequired && !verified,
-    showVerified: selectable && row.authRequired && verified
+    needsLogin: selectable && needsLogin(row) && !verified,
+    showVerified: selectable && needsLogin(row) && verified
   }
 }
 
-/** "Password correct" once checked, and why opening this vault failed. */
+/** "Password correct" or "Paired" once checked, and why opening this vault failed. */
 function RowNotes({
   row,
   showVerified
@@ -487,7 +529,7 @@ function RowNotes({
       {showVerified && (
         <p className="flex items-center gap-1.5 pl-7 text-xs text-secondary">
           <CheckCircle2Icon aria-hidden className="size-3.5" />
-          Password correct
+          {row.pairing ? 'Paired with this device' : 'Password correct'}
         </p>
       )}
       {row.connect.kind === 'failed' && (
@@ -542,38 +584,57 @@ function RowSummary({
   )
 }
 
-/** The inline password check for a vault that needs one. */
-function RowPasswordField({
+/** The inline password check, or the pairing code entry for a vault that wants this device paired. */
+function RowLoginField({
   row,
   busy,
   accessibleName,
-  passwordRef,
-  onPasswordChange,
+  inputRef,
+  onChange,
   onCheck
 }: {
   row: NetworkVaultRow
   busy: boolean
   accessibleName: string
-  passwordRef: (element: HTMLInputElement | null) => void
-  onPasswordChange: (password: string) => void
+  inputRef: (element: HTMLInputElement | null) => void
+  onChange: (value: string) => void
   onCheck: (advanceFocus: boolean) => void
 }): React.JSX.Element {
   const helperId = useId()
   const checking = row.check.kind === 'checking'
+  const complete = loginComplete(row)
+  const field = row.pairing
+    ? ({
+        value: row.code,
+        type: 'text',
+        inputMode: 'numeric',
+        autoComplete: 'one-time-code',
+        maxLength: PAIRING_CODE_LENGTH,
+        className: 'font-mono tracking-[0.2em]',
+        'aria-label': `Pairing code for ${accessibleName}`,
+        placeholder: '6-digit code'
+      } as const)
+    : ({
+        value: row.password,
+        type: 'password',
+        autoComplete: 'off',
+        'aria-label': `Password for ${accessibleName}`,
+        placeholder: 'Vault password'
+      } as const)
+  // A code row always explains where the code comes from.
+  const described = row.pairing || row.check.kind !== 'idle'
   return (
     <div className="flex flex-col gap-1 pl-7">
       <div className="flex items-center gap-2">
         <Input
-          ref={passwordRef}
-          type="password"
-          autoComplete="off"
-          aria-label={`Password for ${accessibleName}`}
+          ref={inputRef}
+          {...field}
           aria-invalid={row.check.kind === 'wrong' ? true : undefined}
-          aria-describedby={row.check.kind === 'idle' ? undefined : helperId}
-          placeholder="Vault password"
-          value={row.password}
+          aria-describedby={described ? helperId : undefined}
           readOnly={checking || busy}
-          onChange={(event) => onPasswordChange(event.target.value)}
+          onChange={(event) =>
+            onChange(row.pairing ? pairingCodeDigits(event.target.value) : event.target.value)
+          }
           onKeyDown={(event) => {
             if (event.key !== 'Enter') return
             event.preventDefault()
@@ -584,14 +645,19 @@ function RowPasswordField({
           type="button"
           variant="outline"
           size="icon"
-          aria-label="Check password"
-          disabled={busy || row.password.length === 0}
+          aria-label={row.pairing ? 'Check code' : 'Check password'}
+          disabled={busy || !complete}
           onClick={() => (checking ? undefined : onCheck(false))}
         >
           {checking ? <Loader2Icon className="animate-spin" /> : <CheckIcon />}
         </Button>
       </div>
-      <PasswordHelper id={helperId} check={row.check} onRetry={() => onCheck(false)} />
+      <LoginHelper
+        id={helperId}
+        check={row.check}
+        pairing={row.pairing}
+        onRetry={() => onCheck(false)}
+      />
     </div>
   )
 }
@@ -628,20 +694,30 @@ function RowStatus({
   return null
 }
 
-function PasswordHelper({
+function LoginHelper({
   id,
   check,
+  pairing,
   onRetry
 }: {
   id: string
-  check: PasswordCheck
+  check: LoginCheck
+  pairing: boolean
   onRetry: () => void
 }): React.JSX.Element | null {
   switch (check.kind) {
     case 'wrong':
       return (
         <p id={id} className="text-xs text-destructive">
-          Wrong password
+          {pairing
+            ? 'Wrong code. It changes every minute and after each use, so enter the one the host shows now.'
+            : 'Wrong password'}
+        </p>
+      )
+    case 'rate-limited':
+      return (
+        <p id={id} className="text-xs text-destructive">
+          Too many tries. Wait a moment, then try again.
         </p>
       )
     case 'unreachable':
@@ -666,7 +742,12 @@ function PasswordHelper({
         </p>
       )
     default:
-      return null
+      return pairing ? (
+        <p id={id} className="text-xs text-muted-foreground">
+          This vault needs pairing. Enter the 6-digit code shown on the host under Settings → LAN
+          Access.
+        </p>
+      ) : null
   }
 }
 
@@ -697,16 +778,18 @@ function ManualAddressSection({
     setError(null)
     setPasswordInvalid(false)
     try {
-      const verified = await verifyRemoteVault([trimmed], password || undefined)
+      const verified = await verifyRemoteVault([trimmed], { password })
       onAdd({
         key: `manual:${verified.endpoint}`,
         addresses: [verified.endpoint],
         computerName: verified.computerName ?? '',
         fileName: verified.fileName,
         authRequired: verified.authRequired,
+        pairing: false,
         manual: true,
         selected: true,
         password: verified.authRequired ? password : '',
+        code: '',
         check: verified.authRequired
           ? { kind: 'verified', endpoint: verified.endpoint }
           : { kind: 'idle' },
@@ -718,7 +801,25 @@ function ManualAddressSection({
       // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
       const failure = caught as CaughtError
       const code = naivaultErrorCode(failure)
-      if (code === 'missing_password' || code === 'wrong_password') {
+      if (code === 'pairing_required') {
+        // It answered: list it with a code field, where the user pairs like any listed vault.
+        const endpoint = normalizeEndpoint(trimmed)
+        onAdd({
+          key: `manual:${endpoint}`,
+          addresses: [endpoint],
+          computerName: '',
+          authRequired: false,
+          pairing: true,
+          manual: true,
+          selected: true,
+          password: '',
+          code: '',
+          check: { kind: 'idle' },
+          connect: { kind: 'idle' }
+        })
+        setHost('')
+        setPassword('')
+      } else if (code === 'missing_password' || code === 'wrong_password') {
         flushSync(() => {
           setPasswordInvalid(true)
           setError(code === 'missing_password' ? 'This vault needs a password.' : 'Wrong password')
@@ -813,7 +914,8 @@ function mergeScan(rows: NetworkVaultRow[], found: DiscoveredRemoteVault[]): Net
         addresses: vault.addresses,
         computerName: vault.computerName,
         fileName: vault.fileName,
-        authRequired: vault.authRequired
+        authRequired: vault.authRequired,
+        pairing: next[index].pairing && !vault.authRequired
       }
       continue
     }
@@ -827,10 +929,13 @@ function mergeScan(rows: NetworkVaultRow[], found: DiscoveredRemoteVault[]): Net
       computerName: vault.computerName,
       fileName: vault.fileName,
       authRequired: vault.authRequired,
+      // Scans do not say whether pairing is on; opening the vault finds out.
+      pairing: false,
       manual: false,
       // A vault without a password is ready as found; pick it by default.
       selected: !vault.authRequired,
       password: '',
+      code: '',
       check: { kind: 'idle' },
       connect: { kind: 'idle' }
     })
@@ -918,13 +1023,23 @@ function isOpenElsewhere(row: NetworkVaultRow, sessions: readonly VaultSession[]
   return openSessionForAddresses(sessions, rowEndpoints(row)) !== undefined
 }
 
-/** Can be opened now: not open yet, and its password (if any) checked. */
+/** Can be opened now: not open yet, and its password checked or this device paired. */
 function isRowReady(row: NetworkVaultRow, sessions: readonly VaultSession[]): boolean {
   if (row.connect.kind === 'opened' || isOpenElsewhere(row, sessions)) return false
-  return !row.authRequired || row.check.kind === 'verified'
+  return !needsLogin(row) || row.check.kind === 'verified'
 }
 
-/** The next row after `key` (wrapping around) that still needs its password checked. */
+/** Needs a password, or the host's pairing code, before it can open. */
+function needsLogin(row: NetworkVaultRow): boolean {
+  return row.authRequired || row.pairing
+}
+
+/** Enough typed to check: any password, or all six code digits. */
+function loginComplete(row: NetworkVaultRow): boolean {
+  return row.pairing ? row.code.length === PAIRING_CODE_LENGTH : row.password.length > 0
+}
+
+/** The next row after `key` (wrapping around) that still needs its password or code checked. */
 function nextUnverifiedRow(
   ordered: NetworkVaultRow[],
   key: string,
@@ -934,16 +1049,19 @@ function nextUnverifiedRow(
   const after = [...ordered.slice(index + 1), ...ordered.slice(0, Math.max(index, 0))]
   return after.find(
     (row) =>
-      row.authRequired &&
+      needsLogin(row) &&
       row.check.kind !== 'verified' &&
       row.connect.kind !== 'opened' &&
       !isOpen(row)
   )
 }
 
-function passwordCheckFailure(failure: CaughtError): PasswordCheck {
+function loginCheckFailure(failure: CaughtError): LoginCheck {
   const code = naivaultErrorCode(failure)
-  if (code === 'wrong_password' || code === 'missing_password') return { kind: 'wrong' }
+  if (code === 'wrong_password' || code === 'missing_password' || code === 'wrong_code') {
+    return { kind: 'wrong' }
+  }
+  if (code === 'rate_limited') return { kind: 'rate-limited' }
   if (code === 'unreachable_host') return { kind: 'unreachable' }
   return { kind: 'failed', message: errorMessage(failure) }
 }
@@ -965,8 +1083,10 @@ function withManualRow(rows: NetworkVaultRow[], added: NetworkVaultRow): ManualR
   const updated: NetworkVaultRow = {
     ...existing,
     selected: true,
+    pairing: added.pairing || existing.pairing,
     password: added.password || existing.password,
-    check: added.check.kind === 'verified' ? added.check : existing.check,
+    // A vault that now wants pairing has to pair again, whatever was checked before.
+    check: added.check.kind === 'verified' || added.pairing ? added.check : existing.check,
     connect: existing.connect.kind === 'failed' ? { kind: 'idle' } : existing.connect
   }
   return {
@@ -975,11 +1095,14 @@ function withManualRow(rows: NetworkVaultRow[], added: NetworkVaultRow): ManualR
   }
 }
 
-/** Opens one row's vault in the background, on its checked endpoint or any announced address. */
+/**
+ * Opens one row's vault in the background, on its checked endpoint or any announced address.
+ * A paired device logs in with the key main stored, so no code is sent here.
+ */
 async function connectRow(
   row: NetworkVaultRow,
   connectRemote: (request: ConnectRemoteVaultRequest) => Promise<VaultSession>
-): Promise<ConnectProgress> {
+): Promise<ConnectOutcome> {
   const addresses = row.check.kind === 'verified' ? [row.check.endpoint] : row.addresses
   try {
     const session = await tryEachAddress(addresses, (host) =>
@@ -994,6 +1117,8 @@ async function connectRow(
     return { kind: 'opened', sessionId: session.id }
   } catch (caught) {
     // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
-    return { kind: 'failed', message: connectFailureMessage(caught as CaughtError) }
+    const failure = caught as CaughtError
+    if (naivaultErrorCode(failure) === 'pairing_required') return { kind: 'needs-code' }
+    return { kind: 'failed', message: connectFailureMessage(failure) }
   }
 }

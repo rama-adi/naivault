@@ -783,7 +783,7 @@ describe('NativeVaultBackend as a client of its own server', () => {
     // password and is held to the access policy (read-only by default).
     const { localAddress } = await backend.getVaultServer()
     const lan = new RemoteVaultBackend(String(localAddress))
-    await lan.connect('pw')
+    await lan.connect({ password: 'pw' })
     return { backend, sessionId: session.id, lan }
   }
 
@@ -844,7 +844,7 @@ describe('NativeVaultBackend as a client of its own server', () => {
     await backend.closeVault({ sessionId })
   })
 
-  it('reconnects with the new owner token when the server restarts', async () => {
+  it('reconnects with the new owner session when the server restarts', async () => {
     const { backend, sessionId, lan } = await hostedVault()
     await lan.closeVault()
 

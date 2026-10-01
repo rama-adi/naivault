@@ -317,6 +317,7 @@ async function connectRemoteRequest(request: ConnectRemoteVaultRequest): Promise
     host: request.host.trim(),
     password: request.password || undefined
   }
+  if (request.pairingCode) payload.pairingCode = request.pairingCode
   if (request.activate !== undefined) payload.activate = request.activate
   if (request.displayName) payload.displayName = request.displayName
   if (request.computerName) payload.computerName = request.computerName

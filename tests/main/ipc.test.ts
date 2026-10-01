@@ -1,5 +1,5 @@
 import type { IpcMain, IpcMainInvokeEvent } from 'electron'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi, type Mock } from 'vitest'
 
 import type { VaultBackend } from '../../src/main/naivault/backend'
 import { registerNaiVaultIpcHandlers } from '../../src/main/naivault/ipc'
@@ -7,6 +7,7 @@ import type { NaiVaultIpcOptions } from '../../src/main/naivault/ipc/register'
 import { serveVaultImage } from '../../src/main/naivault/protocols/full-image-protocol'
 import { NaiVaultSessionService } from '../../src/main/naivault/session'
 import type {
+  PairingStatus,
   ThumbnailCaption,
   Category,
   CompressionProgressEvent,
@@ -21,7 +22,8 @@ import type {
   TagSummary,
   ThumbnailPage,
   VaultServerInfo,
-  VaultSession
+  VaultSession,
+  VerifyRemoteVaultResponse
 } from '../../src/shared'
 import { createNaiVaultError } from '../../src/shared/errors'
 import { naivaultIpcChannels } from '../../src/shared'
@@ -163,9 +165,10 @@ const stoppedServer: VaultServerInfo = {
   networkAddresses: [],
   lanEnabled: false,
   requiresPassword: false,
+  authMode: 'open',
   defaultAccess: 'read',
   itemRules: [],
-  protocolVersion: 2
+  protocolVersion: 3
 }
 
 async function invoke<T>(
@@ -300,9 +303,10 @@ describe('NaiVault main IPC contract', () => {
       networkAddresses: ['http://192.168.1.4:43123'],
       lanEnabled: true,
       requiresPassword: true,
+      authMode: 'password' as const,
       defaultAccess: 'read' as const,
       itemRules: [],
-      protocolVersion: 2 as const
+      protocolVersion: 3 as const
     }
     backend.getVaultServer = vi.fn(async () =>
       lanOn ? runningServer : { ...runningServer, state: 'stopped' as const, lanEnabled: false }
@@ -521,7 +525,7 @@ describe('NaiVault main IPC contract', () => {
         authRequired: true,
         computerName: 'Ramas-MacBook',
         fileName: 'scan.naivl',
-        protocolVersion: 2
+        protocolVersion: 3
       }
     ]
     backend.scanRemoteVaults = vi.fn(async () => discovered)
@@ -710,6 +714,215 @@ describe('NaiVault main IPC contract', () => {
     await expect(invoke(handlers, naivaultIpcChannels.selectOpenVaultPath)).resolves.toEqual({
       ok: true,
       value: { vaultPath: null }
+    })
+  })
+})
+
+describe('pairing and remote logins (protocol v3)', () => {
+  const hostSession: VaultSession = {
+    id: 'host-session',
+    vaultPath: '/tmp/pairing-host.naivl',
+    lockMode: 'open',
+    openedAt: '2026-10-01T00:00:00.000Z'
+  }
+  const remoteSession: VaultSession = {
+    id: 'remote-session',
+    vaultPath: 'http://192.168.1.20:47474',
+    lockMode: 'open',
+    openedAt: '2026-10-01T00:00:00.000Z',
+    source: 'remote',
+    remoteHost: 'http://192.168.1.20:47474'
+  }
+  const verified: VerifyRemoteVaultResponse = {
+    endpoint: 'http://192.168.1.20:47474',
+    authRequired: false,
+    authMode: 'pairing',
+    mode: 'read'
+  }
+
+  interface PairingHarness {
+    handlers: Map<string, IpcHandleListener>
+    /** The hosted vault's backend, with the native pairing calls. */
+    backend: VaultBackend
+    /** The remote client main makes for each connect or verify. */
+    remote: { connect: Mock; verify: Mock }
+    createRemoteBackend: Mock
+  }
+
+  function pairingHarness(): PairingHarness {
+    let status: PairingStatus = { required: false, available: true }
+    const backend = createBackend(hostSession)
+    backend.getPairingStatus = vi.fn(async () => status)
+    backend.setPairingRequired = vi.fn(async (required: boolean) => {
+      status = required
+        ? { required, available: true, code: '482915', expiresInMs: 41_000 }
+        : { required, available: true }
+      return status
+    })
+    backend.listPairedDevices = vi.fn(async () => [
+      { id: 'device-1', name: 'Laptop', pairedAt: '2026-10-01T10:00:00.000Z' }
+    ])
+    backend.removePairedDevice = vi.fn(async (deviceId: string) => deviceId === 'device-1')
+    const remote = {
+      ...createBackend(remoteSession),
+      connect: vi.fn(async () => remoteSession),
+      verify: vi.fn(async () => verified)
+    }
+    const createRemoteBackend = vi.fn(() => remote)
+    const handlers = createIpcHarness(backend, { createRemoteBackend })
+    return { handlers, backend, remote, createRemoteBackend }
+  }
+
+  it('hands the pairing code to the remote client and reports the auth mode', async () => {
+    const { handlers, remote, createRemoteBackend } = pairingHarness()
+
+    await expect(
+      invoke(handlers, naivaultIpcChannels.verifyRemoteVault, {
+        host: '192.168.1.20:47474',
+        pairingCode: '482 915'
+      })
+    ).resolves.toEqual({ ok: true, value: verified })
+    expect(remote.verify).toHaveBeenCalledWith({ pairingCode: '482915' })
+
+    // Paired: main holds the device key, so the connect carries no code at all.
+    await expect(
+      invoke(handlers, naivaultIpcChannels.connectRemoteVault, { host: '192.168.1.20:47474' })
+    ).resolves.toMatchObject({ ok: true, value: { id: remoteSession.id } })
+    expect(remote.connect).toHaveBeenCalledWith({})
+    await invoke(handlers, naivaultIpcChannels.closeVault, { sessionId: remoteSession.id })
+
+    await invoke(handlers, naivaultIpcChannels.connectRemoteVault, {
+      host: '192.168.1.20:47474',
+      password: 'pw',
+      pairingCode: '123456'
+    })
+    expect(remote.connect).toHaveBeenLastCalledWith({ password: 'pw', pairingCode: '123456' })
+    expect(createRemoteBackend).toHaveBeenCalledTimes(3)
+  })
+
+  it('rejects malformed logins before any remote client is made', async () => {
+    const { handlers, createRemoteBackend } = pairingHarness()
+
+    for (const pairingCode of ['12345', '1234567', 'abcdef']) {
+      await expect(
+        invoke(handlers, naivaultIpcChannels.connectRemoteVault, {
+          host: '192.168.1.20:47474',
+          pairingCode
+        })
+      ).resolves.toMatchObject({ ok: false, error: { code: 'wrong_code' } })
+      await expect(
+        invoke(handlers, naivaultIpcChannels.verifyRemoteVault, {
+          host: '192.168.1.20:47474',
+          pairingCode
+        })
+      ).resolves.toMatchObject({ ok: false, error: { code: 'wrong_code' } })
+    }
+    expect(createRemoteBackend).not.toHaveBeenCalled()
+  })
+
+  it('passes only string credentials to the remote client', async () => {
+    const { handlers, remote } = pairingHarness()
+
+    await invoke(handlers, naivaultIpcChannels.verifyRemoteVault, {
+      host: '192.168.1.20:47474',
+      password: 42,
+      pairingCode: { digits: '123456' }
+    })
+    expect(remote.verify).toHaveBeenCalledWith({})
+  })
+
+  it('manages the hosted vault pairing switch and paired devices through IPC', async () => {
+    const { handlers, backend } = pairingHarness()
+    await invoke(handlers, naivaultIpcChannels.openVault, { vaultPath: hostSession.vaultPath })
+
+    // Omitted session ids mean the active vault.
+    await expect(invoke(handlers, naivaultIpcChannels.getPairingStatus)).resolves.toEqual({
+      ok: true,
+      value: { required: false, available: true }
+    })
+    await expect(
+      invoke(handlers, naivaultIpcChannels.setPairingRequired, {
+        sessionId: hostSession.id,
+        required: true
+      })
+    ).resolves.toEqual({
+      ok: true,
+      value: { required: true, available: true, code: '482915', expiresInMs: 41_000 }
+    })
+    expect(backend.setPairingRequired).toHaveBeenCalledWith(true)
+    await expect(
+      invoke(handlers, naivaultIpcChannels.getPairingStatus, { sessionId: hostSession.id })
+    ).resolves.toMatchObject({ ok: true, value: { required: true, code: '482915' } })
+    await expect(
+      invoke(handlers, naivaultIpcChannels.listPairedDevices, { sessionId: hostSession.id })
+    ).resolves.toEqual({
+      ok: true,
+      value: [{ id: 'device-1', name: 'Laptop', pairedAt: '2026-10-01T10:00:00.000Z' }]
+    })
+    await expect(
+      invoke(handlers, naivaultIpcChannels.removePairedDevice, {
+        sessionId: hostSession.id,
+        deviceId: 'device-1'
+      })
+    ).resolves.toEqual({ ok: true, value: { removed: true } })
+    expect(backend.removePairedDevice).toHaveBeenCalledWith('device-1')
+  })
+
+  it('never lets malformed pairing requests reach the backend', async () => {
+    const { handlers, backend } = pairingHarness()
+    await invoke(handlers, naivaultIpcChannels.openVault, { vaultPath: hostSession.vaultPath })
+
+    // A mistyped flag must not switch pairing off (or on) by accident.
+    for (const required of [undefined, null, 'true', 1, 0, {}]) {
+      await expect(
+        invoke(handlers, naivaultIpcChannels.setPairingRequired, {
+          sessionId: hostSession.id,
+          required
+        })
+      ).resolves.toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    }
+    for (const deviceId of [undefined, '', '   ', 42, ['device-1']]) {
+      await expect(
+        invoke(handlers, naivaultIpcChannels.removePairedDevice, {
+          sessionId: hostSession.id,
+          deviceId
+        })
+      ).resolves.toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+    }
+    for (const channel of [
+      naivaultIpcChannels.getPairingStatus,
+      naivaultIpcChannels.listPairedDevices
+    ]) {
+      await expect(
+        invoke(handlers, channel, { sessionId: 'stale-session' })
+      ).resolves.toMatchObject({ ok: false, error: { code: 'closed_session' } })
+    }
+    expect(backend.setPairingRequired).not.toHaveBeenCalled()
+    expect(backend.removePairedDevice).not.toHaveBeenCalled()
+    expect(backend.getPairingStatus).not.toHaveBeenCalled()
+  })
+
+  it('answers not_implemented for remote sessions and backends without pairing', async () => {
+    const { handlers } = pairingHarness()
+    await invoke(handlers, naivaultIpcChannels.connectRemoteVault, { host: '192.168.1.20:47474' })
+
+    for (const [channel, request] of [
+      [naivaultIpcChannels.getPairingStatus, { sessionId: remoteSession.id }],
+      [naivaultIpcChannels.setPairingRequired, { sessionId: remoteSession.id, required: true }],
+      [naivaultIpcChannels.listPairedDevices, { sessionId: remoteSession.id }],
+      [naivaultIpcChannels.removePairedDevice, { sessionId: remoteSession.id, deviceId: 'd' }]
+    ] as const) {
+      await expect(invoke(handlers, channel, request)).resolves.toMatchObject({
+        ok: false,
+        error: { code: 'not_implemented' }
+      })
+    }
+
+    const plain = createIpcHarness(createBackend(hostSession))
+    await invoke(plain, naivaultIpcChannels.openVault, { vaultPath: hostSession.vaultPath })
+    await expect(invoke(plain, naivaultIpcChannels.getPairingStatus)).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'not_implemented' }
     })
   })
 })

@@ -6,12 +6,14 @@ import {
   ipcMain,
   nativeTheme,
   protocol,
+  safeStorage,
   session
 } from 'electron'
 import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
 import { createMainDependencies } from './composition'
+import { createFileDeviceCredentialStore } from './naivault/device-credentials'
 import { registerNaiVaultIpcHandlers } from './naivault/ipc'
 import { NovelAiConfigStore } from './naivault/novelai/config-store'
 import { NovelAiController } from './naivault/novelai/controller'
@@ -20,7 +22,8 @@ import {
   configureNovelAiSession,
   hardenWebviewAttach
 } from './naivault/novelai/guest-policy'
-import { NOVELAI_PARTITION, naivaultIpcChannels } from '../shared/types'
+import { naivaultIpcChannels } from '../shared/types/ipc'
+import { NOVELAI_PARTITION } from '../shared/types/novelai-embed'
 import {
   FULL_IMAGE_PROTOCOL,
   registerFullImageProtocol
@@ -150,7 +153,15 @@ app.whenReady().then(async () => {
     ipcMain,
     dependencies.createLocalBackend,
     dependencies.nativeApis,
-    { novelai, broadcast }
+    {
+      novelai,
+      broadcast,
+      // Device keys from pairing with remote vaults, encrypted with the OS keychain.
+      deviceCredentials: createFileDeviceCredentialStore(
+        join(app.getPath('userData'), 'remote-devices.json'),
+        safeStorage
+      )
+    }
   )
   dependencies.bindSessions?.(service)
   novelai.bindVault(service)

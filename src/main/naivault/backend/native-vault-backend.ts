@@ -11,6 +11,7 @@ import {
 } from '../../../shared/errors'
 import { nativeModuleCandidates } from '../native-module'
 import type {
+  NativePairingStatus,
   NativeServerInfo,
   VaultBackend,
   WorkerMigrationRequest,
@@ -67,7 +68,10 @@ import type {
   UpdateVaultServerAccessRequest,
   ScanRemoteVaultsRequest,
   DiscoveredRemoteVault,
-  VaultServerInfo
+  VaultServerInfo,
+  PairingStatus,
+  PairedDevice,
+  ServerAuthMode
 } from '../../../shared/types'
 
 export type { VaultBackend } from './types'
@@ -325,8 +329,9 @@ export class NativeVaultBackend implements VaultBackend {
   private maintenancePromise: Promise<void> | null = null
   /**
    * The app's own client of the hosted server. Every data call (reads and
-   * writes) goes through it over loopback HTTP, exactly like a network
-   * client's, but with the owner token: full access, exempt from the LAN policy.
+   * writes) goes through it over loopback HTTP, in the same encrypted
+   * envelope as a network client's, but on the owner session: full access,
+   * exempt from the LAN policy.
    */
   private localVaultClient: RemoteVaultBackend | null = null
   private serverAccess: Pick<VaultServerInfo, 'defaultAccess' | 'itemRules'> = {
@@ -914,7 +919,7 @@ export class NativeVaultBackend implements VaultBackend {
     const previous = await this.worker().call('serverStatus')
     if (!previous.running) return stoppedServerInfo(this.serverAccess)
     // Apply the policy to the live server: same port, same announcement, same
-    // bearer token — connected clients keep working without a reconnect.
+    // sessions — connected clients keep working without a reconnect.
     const info = await this.worker().call(
       'updateServerAccess',
       request.defaultAccess,
@@ -929,6 +934,51 @@ export class NativeVaultBackend implements VaultBackend {
     const expected = Buffer.from(this.password)
     const candidate = Buffer.from(password)
     return expected.byteLength === candidate.byteLength && timingSafeEqual(expected, candidate)
+  }
+
+  async getPairingStatus(): Promise<PairingStatus> {
+    return this.store(async (worker) => mapPairingStatus(await worker.call('pairingStatus')))
+  }
+
+  /** Turning pairing on ends every client session; the owner session stays. */
+  async setPairingRequired(required: boolean): Promise<PairingStatus> {
+    return this.store(async (worker) =>
+      mapPairingStatus(await worker.call('setPairingRequired', required))
+    )
+  }
+
+  async listPairedDevices(): Promise<PairedDevice[]> {
+    return this.store(async (worker) =>
+      (await worker.call('listPairedDevices')).map((device) => ({
+        id: device.id,
+        name: device.name,
+        pairedAt: new Date(device.createdAt * 1000).toISOString(),
+        lastSeenAt:
+          device.lastSeen === undefined ? undefined : new Date(device.lastSeen * 1000).toISOString()
+      }))
+    )
+  }
+
+  /** Forgets a paired device; its sessions on the running server end at once. */
+  async removePairedDevice(deviceId: string): Promise<boolean> {
+    return this.store((worker) => worker.call('removePairedDevice', deviceId))
+  }
+
+  /**
+   * One call on the open vault's store. It waits out maintenance, when the
+   * maintenance worker owns the vault file and this handle is closed.
+   */
+  private async store<T>(operation: (worker: NativeStoreWorkerClient) => Promise<T>): Promise<T> {
+    try {
+      await this.waitForMaintenance()
+      this.requireNativeOpen()
+      return await operation(this.worker())
+    } catch (error) {
+      // SAFETY: errors rejected across the worker RPC are Errors whose vault
+      // code travels on `code` or as a `<code>:` message prefix; local guards
+      // throw NaiVault envelopes.
+      throw mapNativeError(error as NativeStoreError | NaiVaultError)
+    }
   }
 
   /**
@@ -1010,7 +1060,7 @@ export class NativeVaultBackend implements VaultBackend {
 
   /**
    * Restarts the hosted server (LAN on or off) and points the host client at
-   * the new port and owner token. It runs as exclusive maintenance from the
+   * the new port and owner session. It runs as exclusive maintenance from the
    * first call on, so data calls made meanwhile wait for the new client
    * instead of hitting the closing port; calls already in flight fail like
    * any network client's would when its host restarts.
@@ -1028,6 +1078,7 @@ export class NativeVaultBackend implements VaultBackend {
     })
   }
 
+  /** `pairingRequired` is left out: the switch the vault stores applies. */
   private async startNativeServer(lanEnabled: boolean, port?: number): Promise<NativeServerInfo> {
     return this.worker().call('startServer', {
       port,
@@ -1040,16 +1091,20 @@ export class NativeVaultBackend implements VaultBackend {
   }
 
   /**
-   * Swaps in a host client for a freshly started server. No `/v1/auth`
-   * handshake: the owner token is the credential, and the vault is already
-   * unlocked, password or not.
+   * Swaps in a host client for a freshly started server. No handshake: the
+   * owner session is the credential, and the vault is already unlocked,
+   * password or not. Only the call that started the server gets it, so a
+   * start that returned none (the server was already running) fails here.
    */
   private async connectLocalClient(info: NativeServerInfo): Promise<void> {
-    if (!info.localAddress || !info.ownerToken) {
+    if (!info.localAddress) {
       throw createNaiVaultError('native_failure', 'Local server has no address')
     }
+    if (!info.ownerSessionId || !info.ownerKey) {
+      throw createNaiVaultError('native_failure', 'Local server returned no owner session')
+    }
     const client = new RemoteVaultBackend(info.localAddress)
-    client.connectWithToken(info.ownerToken)
+    client.connectWithOwnerSession(info.ownerSessionId, info.ownerKey)
     await this.localVaultClient?.closeVault()
     this.localVaultClient = client
   }
@@ -1150,10 +1205,11 @@ function mapServerInfo(
     networkAddresses: info.networkAddresses,
     lanEnabled: info.lanEnabled,
     requiresPassword: info.authRequired,
+    authMode: parseAuthMode(info.authMode, info.authRequired),
     discoverableAs: info.discoverableAs,
     defaultAccess: access.defaultAccess,
     itemRules: access.itemRules,
-    protocolVersion: 2
+    protocolVersion: 3
   }
 }
 
@@ -1165,8 +1221,24 @@ function stoppedServerInfo(
     networkAddresses: [],
     lanEnabled: false,
     requiresPassword: false,
+    authMode: 'open',
     defaultAccess: access.defaultAccess,
     itemRules: access.itemRules,
-    protocolVersion: 2
+    protocolVersion: 3
+  }
+}
+
+/** The addon reports a plain string; anything unknown falls back on the password flag. */
+function parseAuthMode(authMode: string, authRequired: boolean): ServerAuthMode {
+  if (authMode === 'password' || authMode === 'pairing' || authMode === 'open') return authMode
+  return authRequired ? 'password' : 'open'
+}
+
+function mapPairingStatus(status: NativePairingStatus): PairingStatus {
+  return {
+    required: status.required,
+    available: status.available,
+    code: status.code,
+    expiresInMs: status.expiresInMs
   }
 }

@@ -89,9 +89,16 @@ import type {
 import type {
   ConnectRemoteVaultRequest,
   DiscoveredRemoteVault,
+  GetPairingStatusRequest,
   GetVaultServerRequest,
+  ListPairedDevicesRequest,
   LockVaultServerRequest,
+  PairedDevice,
+  PairingStatus,
+  RemovePairedDeviceRequest,
+  RemovePairedDeviceResponse,
   ScanRemoteVaultsRequest,
+  SetPairingRequiredRequest,
   StartVaultServerRequest,
   StopVaultServerRequest,
   UnlockVaultServerRequest,
@@ -121,6 +128,12 @@ export interface NaiVaultApi {
   updateVaultServerAccess(request: UpdateVaultServerAccessRequest): Promise<VaultServerInfo>
   lockVaultServer(request: LockVaultServerRequest): Promise<void>
   unlockVaultServer(request: UnlockVaultServerRequest): Promise<VaultSession>
+  /** Hosted (local) vaults only; remote sessions reject with `not_implemented`. */
+  getPairingStatus(request?: GetPairingStatusRequest): Promise<PairingStatus>
+  /** Turning pairing on ends every client session on the vault's server. */
+  setPairingRequired(request: SetPairingRequiredRequest): Promise<PairingStatus>
+  listPairedDevices(request?: ListPairedDevicesRequest): Promise<PairedDevice[]>
+  removePairedDevice(request: RemovePairedDeviceRequest): Promise<RemovePairedDeviceResponse>
   getVaultCompression(request: GetVaultCompressionRequest): Promise<VaultCompressionConfig>
   compressVault(request: CompressVaultRequest): Promise<CompressVaultResponse>
   onCompressionProgress(listener: (event: CompressionProgressEvent) => void): () => void

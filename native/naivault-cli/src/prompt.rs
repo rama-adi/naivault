@@ -1,5 +1,5 @@
 //! Interactive fallbacks for anything the caller left out. Questions follow
-//! the product order: vault path, client ACL, port.
+//! the product order: vault path, client ACL, port, pairing.
 
 use std::io::{BufRead, Write};
 
@@ -21,7 +21,11 @@ pub fn ask_acl() -> Result<Acl, String> {
         "" | "read" | "r" => Acl::Read,
         "none" | "n" => Acl::None,
         "write" | "w" | "rw" => Acl::Write,
-        other => return Err(format!("invalid access {other:?}; use none, read, or write")),
+        other => {
+            return Err(format!(
+                "invalid access {other:?}; use none, read, or write"
+            ));
+        }
     })
 }
 
@@ -33,9 +37,23 @@ pub fn ask_port() -> Result<Option<u16>, String> {
     }
 }
 
+/// `None` (the default) keeps the setting stored in the vault.
+pub fn ask_pairing() -> Result<Option<bool>, String> {
+    let answer =
+        ask("Require a pairing code from new devices (open vaults) [yes/no/keep] (keep): ")?;
+    Ok(match answer.trim().to_ascii_lowercase().as_str() {
+        "" | "keep" | "k" => None,
+        "yes" | "y" => Some(true),
+        "no" | "n" => Some(false),
+        other => return Err(format!("invalid answer {other:?}; use yes, no, or keep")),
+    })
+}
+
 fn ask(question: &str) -> Result<String, String> {
     print!("{question}");
-    std::io::stdout().flush().map_err(|error| error.to_string())?;
+    std::io::stdout()
+        .flush()
+        .map_err(|error| error.to_string())?;
     let mut line = String::new();
     std::io::stdin()
         .lock()

@@ -11,10 +11,23 @@ export declare class NativeVaultStore {
   static openVault(vaultPath: string, password?: string | undefined | null): NativeVaultStore
   close(): void
   startServer(config: NativeServerConfig): NativeServerInfo
+  /**
+   * The pairing switch, and the current code while the server runs with
+   * pairing on. Reading it may rotate an expired code.
+   */
+  pairingStatus(): NativePairingStatus
+  /**
+   * Turns "require pairing code" on or off; stored in the vault. Turning
+   * it on ends every client session of the running server.
+   */
+  setPairingRequired(required: boolean): NativePairingStatus
+  listPairedDevices(): Array<NativePairedDevice>
+  /** Forgets a paired device; its sessions on the running server end at once. */
+  removePairedDevice(deviceId: string): boolean
   stopServer(): boolean
   /**
    * Applies a new access policy to the running server in place: same port,
-   * same discovery announcement, same bearer token — no restart.
+   * same discovery announcement, same sessions — no restart.
    */
   updateServerAccess(defaultAccess: string, itemRules?: Array<NativeServerAccessRule> | undefined | null): NativeServerInfo
   serverStatus(): NativeServerInfo
@@ -28,6 +41,23 @@ export declare class NativeVaultStore {
   compressionConfig(): NativeCompressionConfig
   compressVaultBatch(algorithm: string, originalVaultSize: number | undefined | null, maxRows: number, queueByteBudget: number): NativeCompressionBatch
   loadTagSummaries(): Array<NativeTagSummary>
+}
+
+/** The client half of one SPAKE2 handshake. Single use: `finish` consumes it. */
+export declare class Spake2Client {
+  /**
+   * Starts a handshake with `secret` (vault password, pairing code, device
+   * key, or empty for open vaults) against the server run `instanceId`.
+   */
+  static start(secret: Buffer, instanceId: string): Spake2Client
+  /** The message for `POST /v1/handshake`. */
+  message(): Buffer
+  /**
+   * Derives the session keys and checks the server's confirmation first.
+   * A different secret fails here with `wrong_secret`, before the client
+   * proves anything to the server.
+   */
+  finish(transcript: NativeHandshakeTranscript, serverConfirmation: Buffer): NativeSessionKeys
 }
 
 export declare function generateThumbnailPayload(image: Buffer, width: number, height: number, maxEdge: number, maxBytes: number): Buffer
@@ -51,12 +81,47 @@ export interface NativeCompressionConfig {
   storedPayloadBytes: number
 }
 
+/** What the client must hash exactly as the server did. */
+export interface NativeHandshakeTranscript {
+  /** `password`, `pairing`, `device` or `open`. */
+  mode: string
+  /** Device logins only. */
+  deviceId?: string
+  zstd: boolean
+  instanceId: string
+  sessionId: string
+  serverMessage: Buffer
+}
+
 export interface NativeMigrationBatch {
   schemaVersion: number
   processed: number
   remaining: number
   total: number
   finalized: boolean
+}
+
+export interface NativePairedDevice {
+  id: string
+  name: string
+  /** Unix seconds. */
+  createdAt: number
+  /** Unix seconds of the last login with this device's key. */
+  lastSeen?: number
+}
+
+/** The "Require pairing code" switch and, while it is on, the current code. */
+export interface NativePairingStatus {
+  required: boolean
+  /** Pairing applies only to open vaults; password vaults use the password. */
+  available: boolean
+  /**
+   * The 6-digit code new devices enter, while pairing is required and the
+   * server runs.
+   */
+  code?: string
+  /** Milliseconds until the code is replaced. */
+  expiresInMs?: number
 }
 
 export interface NativeServerAccessRule {
@@ -81,6 +146,11 @@ export interface NativeServerConfig {
    * discover this server. Cosmetic only.
    */
   vaultFileName?: string
+  /**
+   * Open vaults: require a pairing code for new devices. Omitted keeps
+   * the setting stored in the vault.
+   */
+  pairingRequired?: boolean
 }
 
 export interface NativeServerInfo {
@@ -89,18 +159,34 @@ export interface NativeServerInfo {
   localAddress?: string
   networkAddresses: Array<string>
   lanEnabled: boolean
+  /** Whether clients log in with the vault password. */
   authRequired: boolean
+  /** How clients log in: `password`, `pairing` or `open`. */
+  authMode: string
   /**
    * The exact name LAN devices see when scanning, set while the server is
    * running with LAN discovery enabled.
    */
   discoverableAs?: string
   /**
-   * Bearer token the host app itself uses against this server: full read
-   * and write, exempt from the LAN access policy. Set while running; never
+   * The owner session the host app itself uses against this server: full
+   * read and write, exempt from the LAN access policy, no handshake.
+   * Returned only by the `startServer` call that started the server; never
    * served over HTTP, so it must not leave the host process either.
    */
-  ownerToken?: string
+  ownerSessionId?: string
+  /** The owner session's 32-byte key; see `ownerSessionKeys`. */
+  ownerKey?: Buffer
+}
+
+/**
+ * The two envelope keys of a session, plus (after a handshake) the client's
+ * key confirmation to send in `POST /v1/handshake/confirm`.
+ */
+export interface NativeSessionKeys {
+  c2s: Buffer
+  s2c: Buffer
+  confirm?: Buffer
 }
 
 export interface NativeTagRebuildBatch {
@@ -128,6 +214,7 @@ export interface NativeVaultScanResult {
   port: number
   /** Stable for one server run; dedupe scan results with it. */
   instanceId: string
+  /** Whether the server's vault is password protected. */
   authRequired: boolean
   /** Advertised computer name, e.g. `Ramas-MacBook`. */
   computerName: string
@@ -137,10 +224,16 @@ export interface NativeVaultScanResult {
 }
 
 /**
+ * Envelope keys of the host's owner session, from the credentials
+ * `startServer` handed out.
+ */
+export declare function ownerSessionKeys(ownerKey: Buffer, sessionId: string): NativeSessionKeys
+
+/**
  * Broadcast-probes the LAN for running vault servers and waits up to
  * `timeoutMs` (default 2000) for replies. Only servers started with
  * `lanEnabled: true` answer; each result carries every reachable base URL,
- * plus whether the server requires `/v1/auth` before serving data. Probes go
+ * plus whether clients log in with the vault password. Probes go
  * to every discovery port on every local subnet broadcast address, so a vault
  * whose primary port is occupied stays findable and multi-subnet hosts stay
  * reachable.

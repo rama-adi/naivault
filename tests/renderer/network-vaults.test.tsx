@@ -35,6 +35,14 @@ const LAPTOP_SECRET: FakeLanVault = {
   password: 'swordfish'
 }
 
+const DESK_SHARED: FakeLanVault = {
+  instanceId: 'desk-shared',
+  addresses: ['http://192.168.1.20:45825'],
+  computerName: 'Desk-PC',
+  fileName: 'shared.naivl',
+  pairingCode: '246810'
+}
+
 function splashVault(lan: FakeLanVault[]): FakeVault {
   return createFakeVault({ session: null, lan })
 }
@@ -345,5 +353,137 @@ describe('network vaults dialog: opening', () => {
       await within(row(dialog, 'private.naivl')).findByText('Password correct')
     ).toBeInTheDocument()
     expect(within(dialog).getAllByText('private.naivl')).toHaveLength(1)
+  })
+})
+
+describe('network vaults dialog: pairing', () => {
+  it('asks for the pairing code when a vault needs it, then opens without sending the code', async () => {
+    const { user, api, vault } = renderApp('/', { vault: splashVault([DESK_SHARED]) })
+    const dialog = await openFromSplash(user)
+    await scanned(dialog)
+    // A scan cannot tell that pairing is on: the vault looks ready.
+    await user.click(within(dialog).getByRole('button', { name: 'Open 1 vault' }))
+
+    const entry = row(dialog, 'shared.naivl')
+    const code = await within(entry).findByLabelText('Pairing code for shared.naivl')
+    expect(code).toHaveFocus()
+    expect(code).toHaveAccessibleDescription(/Enter the 6-digit code shown on the host/)
+    expect(screen.getByRole('dialog', { name: 'Network vaults' })).toBeInTheDocument()
+    expect(within(dialog).getByRole('button', { name: 'Open vaults' })).toBeDisabled()
+
+    // Only digits count, and the check waits for all six.
+    await user.type(code, '1a2b3')
+    expect(code).toHaveValue('123')
+    expect(within(entry).getByRole('button', { name: 'Check code' })).toBeDisabled()
+    await user.type(code, '456{Enter}')
+
+    expect(await within(entry).findByText(/Wrong code/)).toBeInTheDocument()
+    expect(code).toHaveAccessibleDescription(/enter the one the host shows now/)
+    expect(code).toHaveAttribute('aria-invalid', 'true')
+    expect(code).toHaveFocus()
+    expect(api.verifyRemoteVault).toHaveBeenLastCalledWith({
+      host: 'http://192.168.1.20:45825',
+      pairingCode: '123456'
+    })
+
+    await user.clear(code)
+    await user.type(code, '246810{Enter}')
+    expect(await within(entry).findByText('Paired with this device')).toBeInTheDocument()
+    expect(vault.pairing.pairedLanVaults).toEqual(['desk-shared'])
+    const open = within(dialog).getByRole('button', { name: 'Open 1 vault' })
+    await waitFor(() => expect(open).toHaveFocus())
+
+    await user.click(open)
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    // Main holds the device key now; the single-use code is never sent again.
+    expect(api.connectRemoteVault).toHaveBeenLastCalledWith({
+      host: 'http://192.168.1.20:45825',
+      activate: false,
+      displayName: 'shared.naivl',
+      computerName: 'Desk-PC'
+    })
+    await waitFor(() => expect(shellMounted()).toBe(true))
+    expect(window.localStorage.getItem('naivault.recentRemoteClients') ?? '').not.toContain(
+      '246810'
+    )
+  })
+
+  it('does not ask again once this device has paired', async () => {
+    const { user, api } = renderApp('/', {
+      vault: splashVault([{ ...DESK_SHARED, paired: true }])
+    })
+    const dialog = await openFromSplash(user)
+    await scanned(dialog)
+
+    await user.click(within(dialog).getByRole('button', { name: 'Open 1 vault' }))
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(api.verifyRemoteVault).not.toHaveBeenCalled()
+    expect(api.connectRemoteVault).toHaveBeenCalledTimes(1)
+  })
+
+  it('asks the user to wait after too many wrong codes', async () => {
+    const vault = splashVault([DESK_SHARED])
+    vault.faults.failTimes('verifyRemoteVault', 1, { code: 'rate_limited' })
+    const { user } = renderApp('/', { vault })
+    const dialog = await openFromSplash(user)
+    await scanned(dialog)
+    await user.click(within(dialog).getByRole('button', { name: 'Open 1 vault' }))
+    const entry = row(dialog, 'shared.naivl')
+    const code = await within(entry).findByLabelText(/Pairing code for/)
+
+    await user.type(code, '246810{Enter}')
+    expect(
+      await within(entry).findByText('Too many tries. Wait a moment, then try again.')
+    ).toBeInTheDocument()
+    expect(code).toHaveValue('246810')
+
+    await user.click(within(entry).getByRole('button', { name: 'Check code' }))
+    expect(await within(entry).findByText('Paired with this device')).toBeInTheDocument()
+  })
+
+  it('pairs a vault entered by address', async () => {
+    const lan: FakeLanVault = { ...DESK_SHARED, addresses: ['http://192.168.1.60:45823'] }
+    const vault = createFakeVault({ session: null, lan: [lan] })
+    vault.api.scanRemoteVaults.mockResolvedValueOnce([])
+    const { user, api } = renderApp('/', { vault })
+    const dialog = await openFromSplash(user)
+    await within(dialog).findByText('No vaults found')
+
+    await user.click(within(dialog).getByRole('button', { name: 'Enter address' }))
+    await user.type(within(dialog).getByLabelText('Server address'), '192.168.1.60:45823')
+    await user.click(within(dialog).getByRole('button', { name: 'Add' }))
+
+    const entry = row(dialog, '192.168.1.60:45823')
+    const code = within(entry).getByLabelText('Pairing code for 192.168.1.60:45823')
+    await waitFor(() => expect(code).toHaveFocus())
+    await user.type(code, '246810{Enter}')
+    // Paired, the vault reports its own names, so the row moves under its computer.
+    await within(dialog).findByText('Paired with this device')
+    expect(row(dialog, 'shared.naivl')).toHaveTextContent('Paired with this device')
+
+    await user.click(within(dialog).getByRole('button', { name: 'Open 1 vault' }))
+    await waitFor(() => expect(shellMounted()).toBe(true))
+    expect(api.connectRemoteVault).toHaveBeenCalledWith({
+      host: 'http://192.168.1.60:45823',
+      activate: false,
+      displayName: 'shared.naivl',
+      computerName: 'Desk-PC'
+    })
+  })
+
+  it('tells the user when a paired vault cannot be opened for another reason', async () => {
+    const vault = splashVault([{ ...DESK_SHARED, paired: true }])
+    vault.faults.failTimes('connectRemoteVault', 1, { code: 'rate_limited' })
+    const { user } = renderApp('/', { vault })
+    const dialog = await openFromSplash(user)
+    await scanned(dialog)
+
+    await user.click(within(dialog).getByRole('button', { name: 'Open 1 vault' }))
+
+    expect(
+      await within(row(dialog, 'shared.naivl')).findByText(naivaultErrorMessages.rate_limited)
+    ).toBeInTheDocument()
+    expect(within(row(dialog, 'shared.naivl')).queryByLabelText(/Pairing code/)).toBeNull()
   })
 })

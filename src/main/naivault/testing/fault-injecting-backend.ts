@@ -43,6 +43,8 @@ import type {
   UpdateVaultServerAccessRequest,
   VaultCompressionConfig,
   VaultServerInfo,
+  PairingStatus,
+  PairedDevice,
   VaultSession
 } from '../../../shared/types'
 import type { VaultBackend } from '../backend'
@@ -92,6 +94,10 @@ export class FaultInjectingVaultBackend implements VaultBackend {
   updateVaultServerAccess?: (request: UpdateVaultServerAccessRequest) => Promise<VaultServerInfo>
   scanRemoteVaults?: (request: ScanRemoteVaultsRequest) => Promise<DiscoveredRemoteVault[]>
   validateHostedVaultPassword?: (password?: string) => Promise<boolean>
+  getPairingStatus?: () => Promise<PairingStatus>
+  setPairingRequired?: (required: boolean) => Promise<PairingStatus>
+  listPairedDevices?: () => Promise<PairedDevice[]>
+  removePairedDevice?: (deviceId: string) => Promise<boolean>
   waitForChanges?: (
     since?: number,
     timeoutMs?: number
@@ -138,6 +144,24 @@ export class FaultInjectingVaultBackend implements VaultBackend {
         this.run('validateHostedVaultPassword', undefined, () =>
           validateHostedVaultPassword(password)
         )
+    }
+    const getPairingStatus = inner.getPairingStatus?.bind(inner)
+    if (getPairingStatus) {
+      this.getPairingStatus = () => this.run('getPairingStatus', undefined, getPairingStatus)
+    }
+    const setPairingRequired = inner.setPairingRequired?.bind(inner)
+    if (setPairingRequired) {
+      this.setPairingRequired = (required) =>
+        this.run('setPairingRequired', undefined, () => setPairingRequired(required))
+    }
+    const listPairedDevices = inner.listPairedDevices?.bind(inner)
+    if (listPairedDevices) {
+      this.listPairedDevices = () => this.run('listPairedDevices', undefined, listPairedDevices)
+    }
+    const removePairedDevice = inner.removePairedDevice?.bind(inner)
+    if (removePairedDevice) {
+      this.removePairedDevice = (deviceId) =>
+        this.run('removePairedDevice', undefined, () => removePairedDevice(deviceId))
     }
     const waitForChanges = inner.waitForChanges?.bind(inner)
     if (waitForChanges) {

@@ -8,14 +8,12 @@ use crate::discovery::{announce, computer_name};
 use crate::error::StoreError;
 use crate::metadata::ImageInput;
 use crate::store::{
-    CategoryRecord, ThumbnailSummaryCategoryMode, ThumbnailSummaryFilter, ThumbnailSummarySort,
-    VaultStore,
+    CategoryRecord, PairedDeviceRecord, ThumbnailSummaryCategoryMode, ThumbnailSummaryFilter,
+    ThumbnailSummarySort, VaultStore,
 };
-use base64::Engine;
+use crate::transport::{KEY_LEN, TAG_LEN};
 use crossbeam_channel as channel;
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -23,16 +21,25 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock, RwLockReadGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
-use subtle::ConstantTimeEq;
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
+
+mod auth;
+
+use auth::Auth;
+pub use auth::{AuthMode, PairingStatus};
 
 #[derive(Debug, Clone, Default)]
 pub struct ServerConfig {
     /// `None` (or `Some(0)`) asks the OS for an available port.
     pub port: Option<u16>,
-    /// When set, clients must POST this password to `/v1/auth` before any
-    /// data route answers.
+    /// The vault password of a password-protected vault: the SPAKE2 secret
+    /// clients log in with. It never crosses the wire.
     pub password: Option<String>,
+    /// Whether open vaults require a pairing code for new devices. `None`
+    /// keeps the setting stored in the vault; `Some` replaces it (and stores
+    /// it, when the vault is writable).
+    pub pairing_required: Option<bool>,
     /// Default access for items without a specific rule: `none`, `read`, or
     /// `write`. Defaults to read.
     pub default_access: Option<String>,
@@ -157,14 +164,17 @@ pub struct ServerInfo {
     pub local_address: Option<String>,
     pub network_addresses: Vec<String>,
     pub lan_enabled: bool,
+    /// Whether clients log in with the vault password.
     pub auth_required: bool,
+    /// How clients log in right now; pairing can be switched while running.
+    pub auth_mode: AuthMode,
     /// The exact mDNS instance name LAN devices see when scanning, set only
     /// while the server is running with LAN discovery enabled.
     pub discoverable_as: Option<String>,
 }
 
-/// Wire protocol version shared with the UDP discovery payloads.
-pub const PROTOCOL_VERSION: u8 = 2;
+/// Wire protocol version shared with the discovery announcement.
+pub const PROTOCOL_VERSION: u8 = 3;
 
 const MAX_REQUEST_BYTES: usize = 128 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -176,6 +186,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// of the saving and the round trip dominates anyway.
 const ZSTD_MIN_BYTES: usize = 1024;
 const CBOR: &str = "application/cbor";
+/// Content type of every `/v1/x` envelope, request and response alike.
+const ENVELOPE: &str = "application/octet-stream";
 
 type Response = (u16, &'static str, Vec<u8>);
 
@@ -252,14 +264,12 @@ static OWNER_POLICY: LazyLock<AccessPolicy> = LazyLock::new(|| AccessPolicy {
     item_permissions: HashMap::new(),
 });
 
-/// Who a request speaks for, decided once per request from its bearer token.
+/// Who a request speaks for: the owner of the session its envelope opened under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Caller {
-    /// No valid token: only `/v1/info` and `/v1/auth` answer.
-    Anonymous,
-    /// Holds the `/v1/auth` token and is bound by the host's access policy.
+pub(crate) enum Caller {
+    /// Logged in with a handshake and bound by the host's access policy.
     Client,
-    /// The embedding host app, holding the owner token: it acts on its own
+    /// The embedding host app, holding the owner session: it acts on its own
     /// vault with full read and write rights, whatever the LAN policy says.
     Owner,
 }
@@ -312,15 +322,47 @@ impl ServerHandle {
     /// the ports before returning.
     pub fn stop(self) {}
 
-    /// The token the embedding host uses to act on its own vault. It is
-    /// never served by `/v1/auth`; only the host process that started the
-    /// server can read it from here.
-    pub fn owner_token(&self) -> &str {
-        &self.state.owner_token
+    /// The owner session's id and key, which the embedding host uses to act
+    /// on its own vault without a handshake. Handed out once: a second holder
+    /// would reuse the session's nonces, so later calls get `None`.
+    pub fn take_owner_credentials(&self) -> Option<(String, Zeroizing<[u8; KEY_LEN]>)> {
+        self.state.auth.take_owner_credentials()
+    }
+
+    /// The pairing switch and, while pairing is on, the current code.
+    pub fn pairing_status(&self) -> PairingStatus {
+        self.state.auth.pairing_status(Instant::now())
+    }
+
+    /// Turns "require pairing code" on or off for an open vault and stores
+    /// the choice in the vault. Turning it on ends every client session, so
+    /// devices that joined without a code must pair.
+    pub fn set_pairing_required(&self, required: bool) -> std::result::Result<(), StoreError> {
+        if self.state.auth.password_protected() {
+            return Err(StoreError::InvalidMetadata(
+                "password vaults do not use pairing codes",
+            ));
+        }
+        with_store(&self.state, |store| store.set_pairing_required(required))?;
+        self.state
+            .auth
+            .set_pairing_required(required, Instant::now());
+        Ok(())
+    }
+
+    pub fn paired_devices(&self) -> std::result::Result<Vec<PairedDeviceRecord>, StoreError> {
+        with_store(&self.state, VaultStore::list_paired_devices)
+    }
+
+    /// Forgets a paired device and ends its sessions at once.
+    pub fn remove_paired_device(&self, device_id: &str) -> std::result::Result<bool, StoreError> {
+        let removed = with_store(&self.state, |store| store.remove_paired_device(device_id))?;
+        self.state.auth.revoke_device(device_id);
+        Ok(removed)
     }
 
     /// Replaces the access policy without restarting: the port, discovery
-    /// announcement, and bearer token stay exactly as clients know them.
+    /// announcement, and sessions stay exactly as clients know them.
     pub fn update_access(
         &self,
         default_access: &str,
@@ -369,6 +411,7 @@ impl From<&ServerHandle> for ServerInfo {
             network_addresses: handle.info.network_addresses.clone(),
             lan_enabled: handle.info.lan_enabled,
             auth_required: handle.info.auth_required,
+            auth_mode: handle.state.auth.mode(),
             discoverable_as: handle.info.discoverable_as.clone(),
         }
     }
@@ -379,9 +422,8 @@ impl From<&ServerHandle> for ServerInfo {
 /// bound and drops events, so the request hot path never blocks.
 #[derive(Debug, Clone)]
 pub enum ServerEvent {
-    /// A client exchanged its password (or claimed the open-vault handshake)
-    /// and received a bearer token. `client` labels the socket, e.g.
-    /// `127.0.0.1:50123`.
+    /// A client completed a handshake and holds a session. `client` labels
+    /// the socket, e.g. `127.0.0.1:50123`.
     Authenticated { client: String },
     /// One served request: method, path, HTTP status, response bytes.
     Request {
@@ -393,17 +435,15 @@ pub enum ServerEvent {
     },
 }
 
-struct ServerState {
+pub(crate) struct ServerState {
     store: Arc<Mutex<Option<VaultStore>>>,
-    password_hash: Option<[u8; 32]>,
-    /// Handed to LAN clients by `/v1/auth`; requests bearing it are checked
-    /// against `policy`.
-    bearer_token: String,
-    /// Held only by the embedding host (see [`ServerHandle::owner_token`]);
-    /// requests bearing it bypass `policy`.
-    owner_token: String,
+    /// Handshakes, sessions (the owner's included), rate limits and pairing.
+    auth: Auth,
+    /// Reported by `/v1/info` so clients can key stored device credentials
+    /// by vault rather than by address.
+    vault_id: String,
     /// Guarded by a lock so hosts can tighten or relax access while the
-    /// server keeps serving on the same port with the same bearer token.
+    /// server keeps serving on the same port with the same sessions.
     policy: RwLock<AccessPolicy>,
     /// Mutation cursor long-polled by `/v1/changes`.
     changes: ChangeFeed,
@@ -416,12 +456,11 @@ struct ServerState {
 }
 
 impl ServerState {
-    /// The policy `caller` is held to. Anonymous callers never reach a data
-    /// route (they are answered 401 first), so they share the client policy.
+    /// The policy `caller` is held to.
     fn policy(&self, caller: Caller) -> PolicyRef<'_> {
         match caller {
             Caller::Owner => PolicyRef::Owner,
-            Caller::Client | Caller::Anonymous => PolicyRef::Client(
+            Caller::Client => PolicyRef::Client(
                 self.policy
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()),
@@ -452,21 +491,28 @@ pub fn start(
     let bound_port = listener.local_addr().map_err(StoreError::server)?.port();
 
     let policy = AccessPolicy::from_config(&config)?;
-    let password_hash = config
-        .password
-        .filter(|value| !value.is_empty())
-        .map(|password| {
-            let digest = Sha256::digest(password.as_bytes());
-            let mut hash = [0_u8; 32];
-            hash.copy_from_slice(&digest);
-            hash
-        });
-    let auth_required = password_hash.is_some();
+    let (vault_id, pairing_required) = {
+        let guard = store
+            .lock()
+            .map_err(|_| StoreError::Internal("vault mutex poisoned"))?;
+        let vault = guard.as_ref().ok_or(StoreError::Internal("vault closed"))?;
+        let pairing_required = match config.pairing_required {
+            // Best effort: a read-only vault still serves with the override.
+            Some(required) => {
+                let _ = vault.set_pairing_required(required);
+                required
+            }
+            None => vault.pairing_required()?,
+        };
+        (vault.vault_id(), pairing_required)
+    };
+    let instance_id = auth::random_id();
+    let auth = Auth::new(instance_id.clone(), config.password, pairing_required);
+    let auth_required = auth.password_protected();
     let state = Arc::new(ServerState {
         store,
-        password_hash,
-        bearer_token: random_token(),
-        owner_token: random_token(),
+        auth,
+        vault_id,
         policy: RwLock::new(policy),
         changes: ChangeFeed::default(),
         events: config.events,
@@ -493,6 +539,7 @@ pub fn start(
             bound_port,
             auth_required,
             config.vault_file_name.as_deref(),
+            &instance_id,
             shutdown.clone(),
         );
         joins.extend(announcement.join);
@@ -508,6 +555,7 @@ pub fn start(
     } else {
         Vec::new()
     };
+    let auth_mode = state.auth.mode();
     Ok(ServerHandle {
         shutdown,
         state,
@@ -520,16 +568,10 @@ pub fn start(
             network_addresses,
             lan_enabled,
             auth_required,
+            auth_mode,
             discoverable_as,
         },
     })
-}
-
-/// 32 random bytes as URL-safe base64.
-fn random_token() -> String {
-    let mut token_bytes = [0_u8; 32];
-    rand::thread_rng().fill_bytes(&mut token_bytes);
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token_bytes)
 }
 
 fn serve(
@@ -611,7 +653,7 @@ impl Drop for ConnectionGuard {
 fn reject_overloaded(mut stream: TcpStream) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
     let (status, content_type, body) = error_response(503, "server_busy");
-    let _ = write_response(&mut stream, status, content_type, &body, false, false);
+    let _ = write_response(&mut stream, status, content_type, &body, None, false);
 }
 
 fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
@@ -620,10 +662,11 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(IDLE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
-    let client = stream
-        .peer_addr()
+    let peer = stream.peer_addr().ok();
+    let client = peer
         .map(|address| address.to_string())
-        .unwrap_or_else(|_| "unknown".to_string());
+        .unwrap_or_else(|| "unknown".to_string());
+    let ip = peer.map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |address| address.ip());
     // Bytes read past the end of one request belong to the next one.
     let mut buffer = Vec::new();
     loop {
@@ -643,38 +686,168 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
                     },
                 );
                 let (status, content_type, body) = error_response(400, "bad_request");
-                let _ = write_response(&mut stream, status, content_type, &body, false, false);
+                let _ = write_response(&mut stream, status, content_type, &body, None, false);
                 return;
             }
         };
         let keep_alive = request.keep_alive;
-        let accepts_zstd = request
-            .headers
-            .get("x-accept-zstd")
-            .is_some_and(|value| value == "1");
-        let method = request.method.clone();
-        let path = request.path.clone();
-        let (status, content_type, body) = route(request, &state, &client);
-        let (body, zstd) = compress(content_type, body, accepts_zstd);
-        emit(
-            &state,
-            ServerEvent::Request {
-                method,
-                path,
-                status,
-                bytes: body.len() as u64,
-                client: client.clone(),
-            },
-        );
-        if write_response(&mut stream, status, content_type, &body, zstd, keep_alive).is_err()
-            || !keep_alive
-        {
+        let written = match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/v1/x") => serve_envelope(&mut stream, request, &state, &client),
+            (method, path) => {
+                let (method, path) = (method.to_string(), path.to_string());
+                let (status, body, retry_after) = match (method.as_str(), path.as_str()) {
+                    ("GET", "/v1/info") => {
+                        let (status, _, body) = info_route(&state)
+                            .unwrap_or_else(|_| error_response(500, "server_error"));
+                        (status, body, None)
+                    }
+                    ("POST", "/v1/handshake") => auth::handshake_route(&state, &request.body, ip),
+                    ("POST", "/v1/handshake/confirm") => {
+                        auth::confirm_route(&state, &request.body, ip, &client)
+                    }
+                    // Every data route answers only inside an envelope.
+                    _ => (404, error_response_body("not_found"), None),
+                };
+                emit(
+                    &state,
+                    ServerEvent::Request {
+                        method,
+                        path,
+                        status,
+                        bytes: body.len() as u64,
+                        client: client.clone(),
+                    },
+                );
+                write_response(&mut stream, status, CBOR, &body, retry_after, keep_alive)
+            }
+        };
+        if written.is_err() || !keep_alive {
             return;
         }
     }
 }
 
-/// Applies the optional zstd response encoding (header `x-zstd: 1`). Only
+/// The inner request of a `/v1/x` envelope.
+#[derive(Deserialize)]
+struct SealedRequest {
+    m: String,
+    /// Path and query, e.g. `/v1/items?limit=100`.
+    p: String,
+    #[serde(default, with = "serde_bytes")]
+    b: Option<Vec<u8>>,
+}
+
+/// `POST /v1/x`: opens the envelope in place, routes the inner request like
+/// any other, and seals the reply in place under the same counter. Only a
+/// missing session or an envelope that fails authentication is answered in
+/// plaintext (401 `session`), which tells the client to handshake again.
+fn serve_envelope(
+    stream: &mut impl Write,
+    mut request: Request,
+    state: &ServerState,
+    client: &str,
+) -> std::io::Result<()> {
+    let keep_alive = request.keep_alive;
+    let opened = request
+        .headers
+        .get("x-session")
+        .and_then(|id| state.auth.session(id, Instant::now()))
+        .and_then(|session| {
+            let (counter, plain) = session.open_request(&mut request.body).ok()?;
+            let inner = serde_cbor::from_slice::<SealedRequest>(&request.body[plain]).ok()?;
+            Some((session, counter, inner))
+        });
+    let Some((session, counter, inner)) = opened else {
+        emit(
+            state,
+            ServerEvent::Request {
+                method: request.method,
+                path: request.path,
+                status: 401,
+                bytes: 0,
+                client: client.to_string(),
+            },
+        );
+        let body = error_response_body("session");
+        return write_response(stream, 401, CBOR, &body, None, keep_alive);
+    };
+    let (path, raw_query) = inner.p.split_once('?').unwrap_or((&inner.p, ""));
+    let routed = Request {
+        method: inner.m,
+        path: path.to_string(),
+        query: parse_query(raw_query),
+        headers: HashMap::new(),
+        body: inner.b.unwrap_or_default(),
+        keep_alive,
+    };
+    let (method, path) = (routed.method.clone(), routed.path.clone());
+    let (status, content_type, body) = route(routed, state, session.caller);
+    let (body, zstd) = compress(content_type, body, session.zstd);
+    emit(
+        state,
+        ServerEvent::Request {
+            method,
+            path,
+            status,
+            bytes: body.len() as u64,
+            client: client.to_string(),
+        },
+    );
+
+    // One buffer: HTTP head, the CBOR reply head, then the body, sealed in
+    // place from the CBOR head on. Its length is known before sealing.
+    let reply_head = sealed_reply_head(status, content_type, zstd, body.len());
+    let sealed_len = reply_head.len() + body.len() + TAG_LEN;
+    let head = response_head(200, ENVELOPE, sealed_len, None, keep_alive);
+    let mut wire = Vec::with_capacity(head.len() + sealed_len);
+    wire.extend_from_slice(head.as_bytes());
+    let from = wire.len();
+    wire.extend_from_slice(&reply_head);
+    wire.extend_from_slice(&body);
+    drop(body);
+    session.seal_response(counter, &mut wire, from);
+    stream.write_all(&wire)
+}
+
+/// The CBOR map `{s: status, t: content type, z?: true, b: <body>}` up to
+/// and including the head of `b`, so the body bytes follow without a copy
+/// into a separate encoder. Hand-encoded: four short keys, fixed layout.
+fn sealed_reply_head(status: u16, content_type: &str, zstd: bool, body_len: usize) -> Vec<u8> {
+    let mut head = Vec::with_capacity(32 + content_type.len());
+    head.push(0xA0 | if zstd { 4 } else { 3 });
+    head.extend_from_slice(&[0x61, b's']);
+    cbor_head(&mut head, 0, status as u64);
+    head.extend_from_slice(&[0x61, b't']);
+    cbor_head(&mut head, 3, content_type.len() as u64);
+    head.extend_from_slice(content_type.as_bytes());
+    if zstd {
+        head.extend_from_slice(&[0x61, b'z', 0xF5]);
+    }
+    head.extend_from_slice(&[0x61, b'b']);
+    cbor_head(&mut head, 2, body_len as u64);
+    head
+}
+
+/// A CBOR data item head: major type and argument, shortest encoding.
+fn cbor_head(out: &mut Vec<u8>, major: u8, value: u64) {
+    let major = major << 5;
+    if value < 24 {
+        out.push(major | value as u8);
+    } else if value <= u64::from(u8::MAX) {
+        out.extend_from_slice(&[major | 24, value as u8]);
+    } else if value <= u64::from(u16::MAX) {
+        out.push(major | 25);
+        out.extend_from_slice(&(value as u16).to_be_bytes());
+    } else if value <= u64::from(u32::MAX) {
+        out.push(major | 26);
+        out.extend_from_slice(&(value as u32).to_be_bytes());
+    } else {
+        out.push(major | 27);
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+}
+
+/// Applies the optional zstd encoding of a session that negotiated it. Only
 /// CBOR is eligible: image bytes are already compressed. The compressed body
 /// is kept only when it actually comes out smaller.
 fn compress(content_type: &str, body: Vec<u8>, accepts_zstd: bool) -> (Vec<u8>, bool) {
@@ -831,13 +1004,10 @@ fn comma_list(query: &HashMap<String, String>, key: &str) -> Option<Vec<String>>
     })
 }
 
-fn route(request: Request, state: &ServerState, client: &str) -> Response {
+/// The data routes, reached only through an opened `/v1/x` envelope.
+fn route(request: Request, state: &ServerState, caller: Caller) -> Response {
     let segments: Vec<&str> = request.path.trim_start_matches('/').split('/').collect();
-    let caller = authorize(&request, state);
     let result = match (request.method.as_str(), segments.as_slice()) {
-        ("GET", ["v1", "info"]) => info_route(state),
-        ("POST", ["v1", "auth"]) => authenticate(&request.body, state, client),
-        _ if caller == Caller::Anonymous => Ok(error_response(401, "unauthorized")),
         ("POST", ["v1", "images"]) => write_route(state, caller, |store| {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -999,6 +1169,9 @@ fn route(request: Request, state: &ServerState, client: &str) -> Response {
         // actionable messages instead of a generic server error.
         Err(StoreError::WriteDenied) => error_response(403, "forbidden"),
         Err(StoreError::InvalidMetadata(_)) => error_response(400, "bad_request"),
+        Err(StoreError::Db(error)) if crate::error::is_read_only_db_error(&error) => {
+            error_response(409, "read_only_vault")
+        }
         Err(_) => error_response(500, "server_error"),
     }
 }
@@ -1082,6 +1255,9 @@ fn info_route(state: &ServerState) -> std::result::Result<Response, StoreError> 
     struct Info<'a> {
         protocol_version: u8,
         auth_required: bool,
+        auth_mode: &'static str,
+        instance_id: &'a str,
+        vault_id: &'a str,
         mode: &'static str,
         computer_name: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1093,7 +1269,10 @@ fn info_route(state: &ServerState) -> std::result::Result<Response, StoreError> 
         .permits_item("__vault_write__", RemotePermission::Write);
     cbor_response(&Info {
         protocol_version: PROTOCOL_VERSION,
-        auth_required: state.password_hash.is_some(),
+        auth_required: state.auth.password_protected(),
+        auth_mode: state.auth.mode().as_str(),
+        instance_id: &state.auth.instance_id,
+        vault_id: &state.vault_id,
         mode: if writable { "write" } else { "read" },
         computer_name: &state.computer_name,
         file_name: state.vault_file_name.as_deref(),
@@ -1190,66 +1369,6 @@ fn with_store<T>(
     action(store)
 }
 
-fn authenticate(
-    body: &[u8],
-    state: &ServerState,
-    client: &str,
-) -> std::result::Result<Response, StoreError> {
-    #[derive(Deserialize)]
-    struct AuthRequest {
-        password: Option<String>,
-    }
-    #[derive(Serialize)]
-    struct Token<'a> {
-        token: &'a str,
-    }
-    // An empty or malformed body is an attempt without a password, which
-    // only an open vault accepts.
-    let submitted = serde_cbor::from_slice::<AuthRequest>(body)
-        .ok()
-        .and_then(|value| value.password);
-    let allowed = match (&state.password_hash, submitted) {
-        (None, _) => true,
-        (Some(expected), Some(password)) => {
-            bool::from(expected.ct_eq(Sha256::digest(password.as_bytes()).as_slice()))
-        }
-        _ => false,
-    };
-    if !allowed {
-        return Ok(error_response(401, "unauthorized"));
-    }
-    emit(
-        state,
-        ServerEvent::Authenticated {
-            client: client.to_string(),
-        },
-    );
-    cbor_response(&Token {
-        token: &state.bearer_token,
-    })
-}
-
-/// Matches the bearer token against the owner and client tokens. Both
-/// comparisons are constant-time, so response timing reveals nothing about
-/// either token.
-fn authorize(request: &Request, state: &ServerState) -> Caller {
-    let Some(token) = request
-        .headers
-        .get("authorization")
-        .and_then(|header| header.strip_prefix("Bearer "))
-    else {
-        return Caller::Anonymous;
-    };
-    let token = token.as_bytes();
-    if bool::from(token.ct_eq(state.owner_token.as_bytes())) {
-        Caller::Owner
-    } else if bool::from(token.ct_eq(state.bearer_token.as_bytes())) {
-        Caller::Client
-    } else {
-        Caller::Anonymous
-    }
-}
-
 fn page_params(
     query: &HashMap<String, String>,
 ) -> std::result::Result<(usize, usize, Option<String>), StoreError> {
@@ -1319,16 +1438,17 @@ fn cbor_response(value: &impl Serialize) -> std::result::Result<Response, StoreE
 }
 
 fn error_response(status: u16, code: &str) -> Response {
+    (status, CBOR, error_response_body(code))
+}
+
+/// The CBOR `{error: code}` body of every error reply.
+pub(crate) fn error_response_body(code: &str) -> Vec<u8> {
     #[derive(Serialize)]
     struct Error<'a> {
         error: &'a str,
     }
     // Encoding a one-field struct into a Vec cannot fail.
-    (
-        status,
-        CBOR,
-        serde_cbor::to_vec(&Error { error: code }).unwrap_or_default(),
-    )
+    serde_cbor::to_vec(&Error { error: code }).unwrap_or_default()
 }
 
 fn content_type(mime: &str) -> &'static str {
@@ -1361,28 +1481,42 @@ fn write_response(
     status: u16,
     content_type: &str,
     body: &[u8],
-    zstd: bool,
+    retry_after: Option<u64>,
     keep_alive: bool,
 ) -> std::io::Result<()> {
+    let head = response_head(status, content_type, body.len(), retry_after, keep_alive);
+    let mut wire = Vec::with_capacity(head.len() + body.len());
+    wire.extend_from_slice(head.as_bytes());
+    wire.extend_from_slice(body);
+    stream.write_all(&wire)
+}
+
+/// Status line and headers; `retry_after` (seconds) goes on 429s.
+fn response_head(
+    status: u16,
+    content_type: &str,
+    content_length: usize,
+    retry_after: Option<u64>,
+    keep_alive: bool,
+) -> String {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
+        429 => "Too Many Requests",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let connection = if keep_alive { "keep-alive" } else { "close" };
-    let encoding = if zstd { "x-zstd: 1\r\n" } else { "" };
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {connection}\r\n{encoding}\r\n",
-        body.len()
-    );
-    let mut wire = Vec::with_capacity(head.len() + body.len());
-    wire.extend_from_slice(head.as_bytes());
-    wire.extend_from_slice(body);
-    stream.write_all(&wire)
+    let retry_after = retry_after
+        .map(|seconds| format!("Retry-After: {seconds}\r\n"))
+        .unwrap_or_default();
+    format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {content_length}\r\nConnection: {connection}\r\n{retry_after}\r\n"
+    )
 }
 
 fn parse_query(query: &str) -> HashMap<String, String> {
@@ -1458,7 +1592,7 @@ mod tests {
     fn request_parser_reads_a_body_when_headers_cross_the_read_buffer_boundary() {
         let padding = "a".repeat(4_060);
         let wire = format!(
-            "POST /v1/auth?source=test HTTP/1.1\r\nX-Padding: {padding}\r\nContent-Length: 2\r\n\r\n{{}}"
+            "POST /v1/handshake?source=test HTTP/1.1\r\nX-Padding: {padding}\r\nContent-Length: 2\r\n\r\n{{}}"
         );
 
         let request = read_request(&mut Cursor::new(wire), &mut Vec::new())
@@ -1494,7 +1628,7 @@ mod tests {
 
     #[test]
     fn request_parser_rejects_conflicting_message_framing() {
-        let wire = b"POST /v1/auth HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}";
+        let wire = b"POST /v1/handshake HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}";
 
         let error = read_request(&mut Cursor::new(wire), &mut Vec::new())
             .err()
@@ -1506,7 +1640,7 @@ mod tests {
     #[test]
     fn request_parser_applies_the_limit_to_headers_and_body_together() {
         let wire = format!(
-            "POST /v1/auth HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            "POST /v1/handshake HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
             MAX_REQUEST_BYTES
         );
 
@@ -1522,7 +1656,10 @@ mod tests {
         assert_eq!(sniff_image_type(b"\x89PNG\r\n\x1a\n...."), "image/png");
         assert_eq!(sniff_image_type(&[0xFF, 0xD8, 0xFF, 0xE0]), "image/jpeg");
         assert_eq!(sniff_image_type(b"RIFF\0\0\0\0WEBPVP8 "), "image/webp");
-        assert_eq!(sniff_image_type(b"RIFF\0\0\0\0WAVE"), "application/octet-stream");
+        assert_eq!(
+            sniff_image_type(b"RIFF\0\0\0\0WAVE"),
+            "application/octet-stream"
+        );
         assert_eq!(sniff_image_type(b""), "application/octet-stream");
     }
 
@@ -1617,33 +1754,6 @@ mod tests {
     }
 
     #[test]
-    fn password_gate_does_not_accept_an_invalid_password() {
-        let state = ServerState {
-            store: Arc::new(Mutex::new(None)),
-            password_hash: Some(Sha256::digest(b"gate").into()),
-            bearer_token: "token".to_string(),
-            owner_token: "owner".to_string(),
-            policy: RwLock::new(AccessPolicy::default()),
-            changes: ChangeFeed::default(),
-            events: None,
-            vault_file_name: None,
-            computer_name: "test-host".to_string(),
-        };
-        let attempt = |password: &str| {
-            authenticate(
-                &cbor(&json!({ "password": password })),
-                &state,
-                "127.0.0.1:9",
-            )
-            .unwrap()
-            .0
-        };
-        assert_eq!(attempt("wrong"), 401);
-        assert_eq!(attempt("gate"), 200);
-        assert_eq!(authenticate(b"", &state, "127.0.0.1:9").unwrap().0, 401);
-    }
-
-    #[test]
     fn info_reports_vault_labels_without_authentication() {
         let dir = tempdir().unwrap();
         let (server, port) = serve_vault(
@@ -1660,11 +1770,17 @@ mod tests {
         assert_eq!(reply.status, 200);
         assert_eq!(reply.headers["content-type"], CBOR);
         let info = reply.value();
-        assert_eq!(info["protocolVersion"], 2);
+        assert_eq!(info["protocolVersion"], 3);
         assert_eq!(info["fileName"], "archive.naivl");
         assert_eq!(info["computerName"], computer_name());
         assert_eq!(info["authRequired"], true);
+        assert_eq!(info["authMode"], "password");
         assert_eq!(info["mode"], "read");
+        assert_eq!(
+            info["vaultId"],
+            with_store_result(&server, VaultStore::vault_id)
+        );
+        assert_eq!(info["instanceId"].as_str().unwrap().len(), 22);
         assert!(info.get("filteredSummaries").is_none());
         server.stop();
 
@@ -1672,38 +1788,262 @@ mod tests {
         let (server, port) = serve_vault(&dir, "server-info-2.naivl", &[], ServerConfig::default());
         let info = request(port, &http("GET", "/v1/info", None, b"")).value();
         assert!(info.get("fileName").is_none());
+        assert_eq!(info["authMode"], "open");
         server.stop();
     }
 
     #[test]
-    fn live_server_requires_a_bearer_token_after_authentication() {
+    fn data_routes_answer_only_inside_an_envelope() {
+        let dir = tempdir().unwrap();
+        let (server, port) = serve_vault(&dir, "server-plain.naivl", &[], ServerConfig::default());
+        for (method, path) in [
+            ("GET", "/v1/categories"),
+            ("GET", "/v1/items"),
+            ("GET", "/v1/changes"),
+            ("POST", "/v1/auth"),
+            ("GET", "/v1/x"),
+        ] {
+            let reply = request(port, &http(method, path, None, b""));
+            assert_eq!(reply.status, 404, "{method} {path}");
+            assert_eq!(reply.value()["error"], "not_found");
+        }
+        let client = Client::auth(port);
+        let categories = client.get("/v1/categories");
+        assert_eq!(categories.status, 200);
+        assert_eq!(categories.value(), json!([]));
+        assert_eq!(client.get("/v1/nowhere").status, 404);
+        // The inner request of an envelope cannot reach the login routes.
+        assert_eq!(client.get("/v1/info").status, 404);
+        server.stop();
+    }
+
+    #[test]
+    fn password_logins_never_send_the_password_and_fail_at_confirmation() {
         let dir = tempdir().unwrap();
         let (server, port) = serve_vault(
             &dir,
-            "server-auth.naivl",
+            "server-password.naivl",
             &[],
             ServerConfig {
                 password: Some("gate".to_string()),
                 ..ServerConfig::default()
             },
         );
-        let denied = request(port, &http("GET", "/v1/categories", None, b""));
-        assert_eq!(denied.status, 401);
-        assert_eq!(denied.value()["error"], "unauthorized");
-        let auth = request(
-            port,
-            &http(
-                "POST",
-                "/v1/auth",
-                None,
-                &cbor(&json!({ "password": "gate" })),
-            ),
+        assert!(matches!(
+            login(port, "password", b"wrong", None),
+            Login::WrongSecret
+        ));
+        let client = login(port, "password", b"gate", None).client();
+        assert_eq!(client.get("/v1/categories").status, 200);
+        // A password vault refuses the other modes and says which one it uses.
+        let Login::Refused(reply) = login(port, "open", b"", None) else {
+            panic!("open login must be refused");
+        };
+        assert_eq!(reply.status, 409);
+        assert_eq!(reply.value()["authMode"], "password");
+        server.stop();
+    }
+
+    #[test]
+    fn failed_handshakes_back_off_with_retry_after_and_success_resets() {
+        let dir = tempdir().unwrap();
+        let (server, port) = serve_vault(
+            &dir,
+            "server-backoff.naivl",
+            &[],
+            ServerConfig {
+                password: Some("gate".to_string()),
+                ..ServerConfig::default()
+            },
         );
-        assert_eq!(auth.status, 200);
-        let token = auth.value()["token"].as_str().unwrap().to_string();
-        let categories = request(port, &http("GET", "/v1/categories", Some(&token), b""));
-        assert_eq!(categories.status, 200);
-        assert_eq!(categories.value(), json!([]));
+        // A good login resets the counter, so it never starts the backoff.
+        for _ in 0..8 {
+            login(port, "password", b"gate", None).client();
+        }
+        for _ in 0..5 {
+            assert!(matches!(
+                login(port, "password", b"wrong", None),
+                Login::WrongSecret
+            ));
+        }
+        let Login::Refused(reply) = login(port, "password", b"gate", None) else {
+            panic!("the sixth attempt must wait");
+        };
+        assert_eq!(reply.status, 429);
+        assert_eq!(reply.value()["error"], "rate_limited");
+        assert_eq!(reply.headers["retry-after"], "1");
+        thread::sleep(Duration::from_millis(1_100));
+        login(port, "password", b"gate", None).client();
+        server.stop();
+    }
+
+    #[test]
+    fn pairing_issues_a_device_key_that_logs_in_until_the_device_is_removed() {
+        let dir = tempdir().unwrap();
+        let (server, port) = serve_vault(
+            &dir,
+            "server-pairing.naivl",
+            &[],
+            ServerConfig {
+                pairing_required: Some(true),
+                ..ServerConfig::default()
+            },
+        );
+        assert_eq!(ServerInfo::from(&server).auth_mode, AuthMode::Pairing);
+        let info = request(port, &http("GET", "/v1/info", None, b"")).value();
+        assert_eq!(info["authMode"], "pairing");
+        assert!(matches!(
+            login(port, "open", b"", None),
+            Login::Refused(reply) if reply.status == 409
+        ));
+        let status = server.pairing_status();
+        assert!(status.required && status.available);
+        let code = status.code.unwrap();
+        let wrong = if code == "000000" { "000001" } else { "000000" };
+        assert!(matches!(
+            login(port, "pairing", wrong.as_bytes(), None),
+            Login::WrongSecret
+        ));
+
+        let paired = login(port, "pairing", code.as_bytes(), None).client();
+        assert_eq!(paired.get("/v1/categories").status, 200);
+        let (device_id, device_key) = paired.device.clone().unwrap();
+        let devices = server.paired_devices().unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].id, device_id);
+        assert_eq!(devices[0].name, "Test laptop");
+        // Single use: the next device needs the next code.
+        assert_ne!(server.pairing_status().code.unwrap(), code);
+        assert!(matches!(
+            login(port, "pairing", code.as_bytes(), None),
+            Login::WrongSecret
+        ));
+
+        let device = login(port, "device", &device_key, Some(&device_id)).client();
+        assert_eq!(device.get("/v1/categories").status, 200);
+        assert!(server.paired_devices().unwrap()[0].last_seen.is_some());
+        // An unknown device fails exactly like a wrong key.
+        assert!(matches!(
+            login(port, "device", &device_key, Some("unknown-device")),
+            Login::WrongSecret
+        ));
+
+        // Removal also cancels a handshake the device has in flight.
+        let pending = start_login(port, "device", &device_key, Some(&device_id), false);
+        assert!(server.remove_paired_device(&device_id).unwrap());
+        let confirm = pending.confirm_body(None);
+        let reply = request(port, &http("POST", "/v1/handshake/confirm", None, &confirm));
+        assert_eq!(reply.status, 401);
+        assert_eq!(device.get("/v1/categories").status, 401);
+        assert_eq!(paired.get("/v1/categories").status, 401);
+        assert!(matches!(
+            login(port, "device", &device_key, Some(&device_id)),
+            Login::WrongSecret
+        ));
+        server.stop();
+    }
+
+    #[test]
+    fn turning_pairing_on_ends_open_sessions_and_persists_in_the_vault() {
+        let dir = tempdir().unwrap();
+        let (server, port) = serve_vault(
+            &dir,
+            "server-pairing-on.naivl",
+            &[],
+            ServerConfig::default(),
+        );
+        let open = Client::auth(port);
+        let owner = Client::owner(&server, port);
+        assert!(server.pairing_status().code.is_none());
+
+        server.set_pairing_required(true).unwrap();
+        assert_eq!(open.get("/v1/categories").status, 401);
+        assert_eq!(owner.get("/v1/categories").status, 200, "the owner stays");
+        assert!(with_store_result(&server, |store| store
+            .pairing_required()
+            .unwrap()));
+        assert!(server.pairing_status().code.is_some());
+
+        server.set_pairing_required(false).unwrap();
+        Client::auth(port);
+        server.stop();
+
+        // A password vault has no pairing switch.
+        let (server, _) = serve_vault(
+            &dir,
+            "server-pairing-password.naivl",
+            &[],
+            ServerConfig {
+                password: Some("gate".to_string()),
+                ..ServerConfig::default()
+            },
+        );
+        assert!(!server.pairing_status().available);
+        assert!(server.set_pairing_required(true).is_err());
+        server.stop();
+    }
+
+    #[test]
+    fn envelopes_reject_tampering_replays_and_unknown_sessions() {
+        let dir = tempdir().unwrap();
+        let (server, port) =
+            serve_vault(&dir, "server-envelope.naivl", &[], ServerConfig::default());
+        let client = Client::auth(port);
+
+        let (counter, wire) = client.envelope("GET", "/v1/categories", None);
+        let reply = client.open(counter, request(port, &wire));
+        assert_eq!(reply.status, 200);
+        // The same envelope again is a replay.
+        let replayed = request(port, &wire);
+        assert_eq!(replayed.status, 401);
+        assert_eq!(replayed.value()["error"], "session");
+
+        let (_, mut tampered) = client.envelope("GET", "/v1/categories", None);
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert_eq!(request(port, &tampered).status, 401);
+
+        // Out of order inside the window is fine, once each.
+        let later = client.envelope("GET", "/v1/changes", None);
+        let earlier = client.envelope("GET", "/v1/changes", None);
+        let earliest = client.envelope("GET", "/v1/changes", None);
+        for (counter, wire) in [&earliest, &later, &earlier] {
+            assert_eq!(client.open(*counter, request(port, wire)).status, 200);
+        }
+        assert_eq!(request(port, &earlier.1).status, 401);
+
+        // A counter a whole window behind the newest is refused.
+        client
+            .counter
+            .fetch_add(crate::transport::REPLAY_WINDOW + 10, Ordering::Relaxed);
+        assert_eq!(client.get("/v1/changes").status, 200);
+        client.counter.store(earliest.0 + 5, Ordering::Relaxed);
+        assert_eq!(client.get("/v1/changes").status, 401);
+
+        let forged = Client {
+            session_id: "no-such-session".to_string(),
+            ..client.clone()
+        };
+        assert_eq!(forged.get("/v1/categories").status, 401);
+        server.stop();
+    }
+
+    #[test]
+    fn confirm_from_another_address_does_not_cancel_the_handshake() {
+        let dir = tempdir().unwrap();
+        let (server, port) =
+            serve_vault(&dir, "server-confirm.naivl", &[], ServerConfig::default());
+        let start = start_login(port, "open", b"", None, false);
+        let confirm = start.confirm_body(None);
+        let elsewhere = auth::confirm_route(
+            &server.state,
+            &confirm,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)),
+            "10.0.0.9:1",
+        );
+        assert_eq!(elsewhere.0, 401);
+        let client = start.finish(port);
+        assert_eq!(client.get("/v1/categories").status, 200);
         server.stop();
     }
 
@@ -1734,7 +2074,10 @@ mod tests {
             );
         }
         for route in ["full", "thumbnail", "metadata", "captions"] {
-            assert_eq!(client.get(&format!("/v1/images/hidden/{route}")).status, 404);
+            assert_eq!(
+                client.get(&format!("/v1/images/hidden/{route}")).status,
+                404
+            );
         }
         server.stop();
     }
@@ -1774,7 +2117,10 @@ mod tests {
         // Thumbnails are raw bytes typed by their magic bytes, not CBOR.
         let thumbnail = client.get("/v1/images/bulk-1/thumbnail");
         assert_eq!(thumbnail.status, 200);
-        assert_eq!(thumbnail.headers["content-type"], "application/octet-stream");
+        assert_eq!(
+            thumbnail.headers["content-type"],
+            "application/octet-stream"
+        );
         assert_eq!(&thumbnail.body, b"thumb");
         assert_eq!(client.get("/v1/images/missing/thumbnail").status, 404);
         let metadata = client.get("/v1/images/bulk-1/metadata");
@@ -1819,8 +2165,7 @@ mod tests {
         });
         let client = Client::auth(port);
 
-        let page =
-            client.get("/v1/items?categoryMode=categorized&sort=oldest&limit=1");
+        let page = client.get("/v1/items?categoryMode=categorized&sort=oldest&limit=1");
 
         assert_eq!(page.status, 200);
         assert_eq!(page.value()["total"], 1);
@@ -1868,18 +2213,8 @@ mod tests {
         assert_eq!(ids, ["visible"]);
 
         // A caption type without text (or the reverse) is malformed.
-        assert_eq!(
-            client
-                .get("/v1/items?captionType=generic")
-                .status,
-            400
-        );
-        assert_eq!(
-            client
-                .get("/v1/items?captionText=alpha")
-                .status,
-            400
-        );
+        assert_eq!(client.get("/v1/items?captionType=generic").status, 400);
+        assert_eq!(client.get("/v1/items?captionText=alpha").status, 400);
         server.stop();
     }
 
@@ -1911,10 +2246,7 @@ mod tests {
             store.assign_image_to_category("hidden", &private).unwrap();
             (shared, private)
         });
-        let owner = Client {
-            port,
-            token: server.owner_token().to_string(),
-        };
+        let owner = Client::owner(&server, port);
 
         let page = owner.get("/v1/items").value();
         assert_eq!(page["total"], 3);
@@ -2096,10 +2428,7 @@ mod tests {
                 ..ServerConfig::default()
             },
         );
-        let owner = Client {
-            port,
-            token: server.owner_token().to_string(),
-        };
+        let owner = Client::owner(&server, port);
         let lan = Client::auth(port);
         let sorted = |value: serde_json::Value| {
             let mut rows = value.as_array().unwrap().clone();
@@ -2163,7 +2492,7 @@ mod tests {
         let client = Client::auth(port);
         assert_eq!(client.get("/v1/images/pic/full").status, 200);
 
-        // Tighten to no access; the SAME bearer token must immediately lose
+        // Tighten to no access; the SAME session must immediately lose
         // reach to items — no restart, so the port stays put too.
         server
             .update_access("none", &[])
@@ -2244,7 +2573,7 @@ mod tests {
     }
 
     #[test]
-    fn owner_token_bypasses_a_restrictive_policy_and_wrong_tokens_are_rejected() {
+    fn owner_session_bypasses_a_restrictive_policy_and_is_handed_out_once() {
         let dir = tempdir().unwrap();
         let (server, port) = serve_vault(
             &dir,
@@ -2257,11 +2586,8 @@ mod tests {
             },
         );
         // The host never runs the password handshake: it already unlocked
-        // the vault, and the owner token alone authorizes it.
-        let owner = Client {
-            port,
-            token: server.owner_token().to_string(),
-        };
+        // the vault, and the owner session alone authorizes it.
+        let owner = Client::owner(&server, port);
         let page = owner.get("/v1/items").value();
         assert_eq!(page["total"], 1);
         assert_eq!(page["items"][0][0], "hidden");
@@ -2277,27 +2603,11 @@ mod tests {
         let inserted = owner.send("POST", "/v1/images", &insert_body(Some("new"), "{}", b"i"));
         assert_eq!(inserted.status, 200);
 
-        // `/v1/auth` hands out the client token, never the owner's.
-        let auth = request(
-            port,
-            &http(
-                "POST",
-                "/v1/auth",
-                None,
-                &cbor(&json!({ "password": "gate" })),
-            ),
-        );
-        let client_token = auth.value()["token"].as_str().unwrap().to_string();
-        assert_ne!(client_token, server.owner_token());
-        assert!(!String::from_utf8_lossy(&auth.body).contains(server.owner_token()));
-
-        // A token that is not exactly the owner's earns nothing.
-        let mut forged = server.owner_token().to_string();
-        forged.pop();
-        for token in [forged.clone(), format!("{forged}x"), String::new()] {
-            let reply = request(port, &http("GET", "/v1/items", Some(&token), b""));
-            assert_eq!(reply.status, 401, "{token:?} must not authorize");
-        }
+        // Nobody else gets the owner session.
+        assert!(server.take_owner_credentials().is_none());
+        let lan = login(port, "password", b"gate", None).client();
+        assert_ne!(lan.session_id, owner.session_id);
+        assert_eq!(lan.get("/v1/items").value()["total"], 0);
         server.stop();
     }
 
@@ -2317,10 +2627,7 @@ mod tests {
             },
         );
         let lan = Client::auth(port);
-        let owner = Client {
-            port,
-            token: server.owner_token().to_string(),
-        };
+        let owner = Client::owner(&server, port);
 
         let page = lan.get("/v1/items").value();
         assert_eq!(page["total"], 1);
@@ -2354,10 +2661,7 @@ mod tests {
             ServerConfig::default(),
         );
         let lan = Client::auth(port);
-        let owner = Client {
-            port,
-            token: server.owner_token().to_string(),
-        };
+        let owner = Client::owner(&server, port);
         let baseline = lan.get("/v1/changes").value()["cursor"].as_u64().unwrap();
         let watcher = thread::spawn(move || {
             lan.get(&format!("/v1/changes?since={baseline}&timeoutMs=10000"))
@@ -2383,30 +2687,28 @@ mod tests {
         let dir = tempdir().unwrap();
         let (server, port) =
             serve_vault(&dir, "server-keepalive.naivl", &[], ServerConfig::default());
-        let token = Client::auth(port).token;
+        let client = Client::auth(port);
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
 
         for _ in 0..2 {
-            stream
-                .write_all(&http("GET", "/v1/changes", Some(&token), b""))
-                .unwrap();
+            let (counter, wire) = client.envelope("GET", "/v1/changes", None);
+            stream.write_all(&wire).unwrap();
             let reply = read_reply(&mut stream);
-            assert_eq!(reply.status, 200);
             assert_eq!(reply.headers["connection"], "keep-alive");
+            assert_eq!(client.open(counter, reply).status, 200);
         }
 
-        let mut closing = http("GET", "/v1/categories", Some(&token), b"");
-        closing.splice(
-            closing.len() - 2..closing.len() - 2,
-            *b"Connection: close\r\n",
-        );
+        let (counter, mut closing) = client.envelope("GET", "/v1/categories", None);
+        let head_end = closing.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 2;
+        closing.splice(head_end..head_end, *b"Connection: close\r\n");
         stream.write_all(&closing).unwrap();
         let reply = read_reply(&mut stream);
-        assert_eq!(reply.status, 200);
         assert_eq!(reply.headers["connection"], "close");
+        let reply = client.open(counter, reply);
+        assert_eq!(reply.status, 200);
         assert_eq!(stream.read(&mut [0_u8; 1]).unwrap(), 0, "server must close");
         server.stop();
     }
@@ -2433,7 +2735,7 @@ mod tests {
     }
 
     #[test]
-    fn zstd_is_applied_only_when_the_client_accepts_it() {
+    fn zstd_applies_inside_the_envelope_only_when_the_session_negotiated_it() {
         let dir = tempdir().unwrap();
         let prompt = json!({ "prompt": "a long and repetitive prompt ".repeat(20) }).to_string();
         let images: Vec<(String, i64)> = (0..20)
@@ -2445,15 +2747,13 @@ mod tests {
             .collect();
         let (server, port) =
             serve_vault(&dir, "server-zstd.naivl", &images, ServerConfig::default());
-        let client = Client::auth(port);
 
-        let plain = client.get("/v1/items");
+        let plain = Client::auth(port).get("/v1/items");
         assert!(plain.body.len() >= ZSTD_MIN_BYTES);
         assert!(!plain.headers.contains_key("x-zstd"));
 
-        let mut wire = http("GET", "/v1/items", Some(&client.token), b"");
-        wire.splice(wire.len() - 2..wire.len() - 2, *b"X-Accept-Zstd: 1\r\n");
-        let compressed = request(port, &wire);
+        let client = start_login(port, "open", b"", None, true).finish(port);
+        let compressed = client.get("/v1/items");
         assert_eq!(compressed.headers["x-zstd"], "1");
         assert_eq!(compressed.headers["content-type"], CBOR);
         assert!(compressed.body.len() < plain.body.len());
@@ -2466,9 +2766,7 @@ mod tests {
             "/v1/images/img-0/full",
             "/v1/images/img-0/thumbnail",
         ] {
-            let mut wire = http("GET", path, Some(&client.token), b"");
-            wire.splice(wire.len() - 2..wire.len() - 2, *b"X-Accept-Zstd: 1\r\n");
-            let reply = request(port, &wire);
+            let reply = client.get(path);
             assert_eq!(reply.status, 200);
             assert!(
                 !reply.headers.contains_key("x-zstd"),
@@ -2476,6 +2774,41 @@ mod tests {
             );
         }
         server.stop();
+    }
+
+    #[test]
+    fn sealed_reply_heads_are_the_cbor_serde_reads() {
+        #[derive(Deserialize, Debug, PartialEq)]
+        struct Reply {
+            s: u16,
+            t: String,
+            z: Option<bool>,
+            #[serde(with = "serde_bytes")]
+            b: Vec<u8>,
+        }
+        for (status, zstd, len) in [
+            (200, false, 0),
+            (404, true, 23),
+            (500, false, 24),
+            (200, true, 70_000),
+        ] {
+            let body = vec![7_u8; len];
+            let mut encoded = sealed_reply_head(status, CBOR, zstd, len);
+            encoded.extend_from_slice(&body);
+            let reply: Reply = serde_cbor::from_slice(&encoded).unwrap();
+            assert_eq!(
+                reply,
+                Reply {
+                    s: status,
+                    t: CBOR.to_string(),
+                    z: zstd.then_some(true),
+                    b: body,
+                }
+            );
+        }
+        let mut long = Vec::new();
+        cbor_head(&mut long, 2, 5_000_000_000);
+        assert_eq!(long, [0x5B, 0, 0, 0, 1, 0x2A, 0x05, 0xF2, 0]);
     }
 
     /// Creates an open vault with the given `(id, metadata, created_at)`
@@ -2542,12 +2875,12 @@ mod tests {
         Value::Map(fields)
     }
 
-    fn http(method: &str, path: &str, token: Option<&str>, body: &[u8]) -> Vec<u8> {
-        let authorization = token
-            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+    fn http(method: &str, path: &str, session: Option<&str>, body: &[u8]) -> Vec<u8> {
+        let session = session
+            .map(|session| format!("X-Session: {session}\r\n"))
             .unwrap_or_default();
         let mut wire = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{authorization}Content-Length: {}\r\n\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{session}Content-Length: {}\r\n\r\n",
             body.len()
         )
         .into_bytes();
@@ -2569,30 +2902,287 @@ mod tests {
         }
     }
 
+    /// A logged-in test client: its session and envelope keys. Replies come
+    /// back as if they were plain HTTP: the sealed status, content type
+    /// (and `x-zstd`) and body.
     #[derive(Clone)]
     struct Client {
         port: u16,
-        token: String,
+        session_id: String,
+        keys: Arc<(EnvelopeKey, EnvelopeKey)>,
+        counter: Arc<AtomicU64>,
+        /// Pairing logins only: the device id and key the server issued.
+        device: Option<(String, Vec<u8>)>,
+    }
+
+    use crate::transport::{
+        C2S_NONCE_PREFIX, COUNTER_LEN, EnvelopeKey, HANDSHAKE_COUNTER, S2C_NONCE_PREFIX,
+        SessionKeys, Spake2Client, Transcript,
+    };
+
+    enum Login {
+        Ok(Client),
+        /// The server answered the handshake with an error.
+        Refused(Reply),
+        /// The server's key confirmation did not match: another secret.
+        WrongSecret,
+    }
+
+    impl Login {
+        fn client(self) -> Client {
+            match self {
+                Self::Ok(client) => client,
+                Self::Refused(reply) => panic!("refused: {} {}", reply.status, reply.value()),
+                Self::WrongSecret => panic!("wrong secret"),
+            }
+        }
+    }
+
+    /// A handshake answered by the server but not yet confirmed.
+    struct StartedLogin {
+        session_id: String,
+        keys: SessionKeys,
+        mode: String,
+    }
+
+    impl StartedLogin {
+        fn confirm_body(&self, name: Option<&str>) -> Vec<u8> {
+            use serde_cbor::Value;
+            let mut fields = std::collections::BTreeMap::from([
+                (
+                    Value::Text("sessionId".into()),
+                    Value::Text(self.session_id.clone()),
+                ),
+                (
+                    Value::Text("confirm".into()),
+                    Value::Bytes(self.keys.client_confirmation().to_vec()),
+                ),
+            ]);
+            if let Some(name) = name {
+                let sealed = EnvelopeKey::new(&self.keys.c2s, C2S_NONCE_PREFIX).seal(
+                    HANDSHAKE_COUNTER,
+                    self.session_id.as_bytes(),
+                    name.as_bytes(),
+                );
+                fields.insert(Value::Text("name".into()), Value::Bytes(sealed));
+            }
+            cbor(&Value::Map(fields))
+        }
+
+        fn finish(self, port: u16) -> Client {
+            let pairing = self.mode == "pairing";
+            let body = self.confirm_body(pairing.then_some("Test laptop"));
+            let reply = request(port, &http("POST", "/v1/handshake/confirm", None, &body));
+            assert_eq!(reply.status, 200, "confirm: {}", reply.value());
+            let value: serde_cbor::Value = serde_cbor::from_slice(&reply.body).unwrap();
+            let sealed_device = match value {
+                serde_cbor::Value::Map(map) => map
+                    .get(&serde_cbor::Value::Text("device".into()))
+                    .and_then(|device| match device {
+                        serde_cbor::Value::Bytes(bytes) => Some(bytes.clone()),
+                        _ => None,
+                    }),
+                _ => None,
+            };
+            assert_eq!(sealed_device.is_some(), pairing);
+            let device = sealed_device.map(|sealed| {
+                let plain = EnvelopeKey::new(&self.keys.s2c, S2C_NONCE_PREFIX)
+                    .open(HANDSHAKE_COUNTER, self.session_id.as_bytes(), &sealed)
+                    .unwrap();
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Device {
+                    device_id: String,
+                    #[serde(with = "serde_bytes")]
+                    device_key: Vec<u8>,
+                }
+                let device: Device = serde_cbor::from_slice(&plain).unwrap();
+                (device.device_id, device.device_key)
+            });
+            Client {
+                device,
+                ..Client::from_keys(port, self.session_id, &self.keys)
+            }
+        }
+    }
+
+    /// `GET /v1/info`, then `POST /v1/handshake`; checks the server's
+    /// confirmation like the real client does.
+    fn try_start_login(
+        port: u16,
+        mode: &str,
+        secret: &[u8],
+        device_id: Option<&str>,
+        zstd: bool,
+    ) -> Result<StartedLogin, Login> {
+        let info = request(port, &http("GET", "/v1/info", None, b"")).value();
+        let instance_id = info["instanceId"].as_str().unwrap().to_string();
+        let spake = Spake2Client::start(secret, &instance_id);
+        let client_message = spake.message().to_vec();
+        use serde_cbor::Value;
+        let mut fields = std::collections::BTreeMap::from([
+            (Value::Text("mode".into()), Value::Text(mode.into())),
+            (
+                Value::Text("msg".into()),
+                Value::Bytes(client_message.clone()),
+            ),
+            (Value::Text("zstd".into()), Value::Bool(zstd)),
+        ]);
+        if let Some(device_id) = device_id {
+            fields.insert(
+                Value::Text("deviceId".into()),
+                Value::Text(device_id.into()),
+            );
+        }
+        let reply = request(
+            port,
+            &http("POST", "/v1/handshake", None, &cbor(&Value::Map(fields))),
+        );
+        if reply.status != 200 {
+            return Err(Login::Refused(reply));
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Answer {
+            session_id: String,
+            #[serde(with = "serde_bytes")]
+            msg: Vec<u8>,
+            #[serde(with = "serde_bytes")]
+            confirm: Vec<u8>,
+        }
+        let answer: Answer = serde_cbor::from_slice(&reply.body).unwrap();
+        let transcript = Transcript {
+            mode,
+            device_id: device_id.unwrap_or_default(),
+            zstd,
+            instance_id: &instance_id,
+            session_id: &answer.session_id,
+            client_message: &client_message,
+            server_message: &answer.msg,
+        };
+        let keys = spake
+            .finish(&transcript, &answer.confirm)
+            .map_err(|_| Login::WrongSecret)?;
+        Ok(StartedLogin {
+            session_id: answer.session_id,
+            keys,
+            mode: mode.to_string(),
+        })
+    }
+
+    fn start_login(
+        port: u16,
+        mode: &str,
+        secret: &[u8],
+        device_id: Option<&str>,
+        zstd: bool,
+    ) -> StartedLogin {
+        match try_start_login(port, mode, secret, device_id, zstd) {
+            Ok(started) => started,
+            Err(login) => {
+                login.client();
+                unreachable!()
+            }
+        }
+    }
+
+    fn login(port: u16, mode: &str, secret: &[u8], device_id: Option<&str>) -> Login {
+        match try_start_login(port, mode, secret, device_id, false) {
+            Ok(started) => Login::Ok(started.finish(port)),
+            Err(login) => login,
+        }
     }
 
     impl Client {
-        /// Claims a token with an empty body, which open vaults accept.
+        /// Logs in to an open vault (SPAKE2 with an empty secret).
         fn auth(port: u16) -> Self {
-            let reply = request(port, &http("POST", "/v1/auth", None, b""));
-            assert_eq!(reply.status, 200);
-            let token = reply.value()["token"].as_str().unwrap().to_string();
-            Self { port, token }
+            login(port, "open", b"", None).client()
+        }
+
+        /// The host's session: no handshake, keys from the owner credentials.
+        fn owner(server: &ServerHandle, port: u16) -> Self {
+            let (session_id, key) = server.take_owner_credentials().unwrap();
+            let keys = SessionKeys::owner(&key, &session_id);
+            Self::from_keys(port, session_id, &keys)
+        }
+
+        fn from_keys(port: u16, session_id: String, keys: &SessionKeys) -> Self {
+            Self {
+                port,
+                session_id,
+                keys: Arc::new((
+                    EnvelopeKey::new(&keys.c2s, C2S_NONCE_PREFIX),
+                    EnvelopeKey::new(&keys.s2c, S2C_NONCE_PREFIX),
+                )),
+                counter: Arc::new(AtomicU64::new(0)),
+                device: None,
+            }
+        }
+
+        /// One sealed `/v1/x` request and the counter it spent.
+        fn envelope(&self, method: &str, path: &str, body: Option<Vec<u8>>) -> (u64, Vec<u8>) {
+            use serde_cbor::Value;
+            let counter = self.counter.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut fields = std::collections::BTreeMap::from([
+                (Value::Text("m".into()), Value::Text(method.into())),
+                (Value::Text("p".into()), Value::Text(path.into())),
+            ]);
+            if let Some(body) = body {
+                fields.insert(Value::Text("b".into()), Value::Bytes(body));
+            }
+            let plain = cbor(&Value::Map(fields));
+            let mut sealed = counter.to_be_bytes().to_vec();
+            sealed.extend_from_slice(&self.keys.0.seal(
+                counter,
+                self.session_id.as_bytes(),
+                &plain,
+            ));
+            assert_eq!(&sealed[..COUNTER_LEN], counter.to_be_bytes());
+            (
+                counter,
+                http("POST", "/v1/x", Some(&self.session_id), &sealed),
+            )
+        }
+
+        /// Opens a `/v1/x` reply; a plaintext 401 passes through as is.
+        fn open(&self, counter: u64, reply: Reply) -> Reply {
+            if reply.status != 200 {
+                return reply;
+            }
+            assert_eq!(reply.headers["content-type"], ENVELOPE);
+            let plain = self
+                .keys
+                .1
+                .open(counter, self.session_id.as_bytes(), &reply.body)
+                .unwrap();
+            #[derive(Deserialize)]
+            struct Sealed {
+                s: u16,
+                t: String,
+                z: Option<bool>,
+                #[serde(with = "serde_bytes")]
+                b: Vec<u8>,
+            }
+            let sealed: Sealed = serde_cbor::from_slice(&plain).unwrap();
+            let mut headers = HashMap::from([("content-type".to_string(), sealed.t)]);
+            if sealed.z == Some(true) {
+                headers.insert("x-zstd".to_string(), "1".to_string());
+            }
+            Reply {
+                status: sealed.s,
+                headers,
+                body: sealed.b,
+            }
         }
 
         fn get(&self, path: &str) -> Reply {
-            request(self.port, &http("GET", path, Some(&self.token), b""))
+            let (counter, wire) = self.envelope("GET", path, None);
+            self.open(counter, request(self.port, &wire))
         }
 
         fn send(&self, method: &str, path: &str, body: &impl Serialize) -> Reply {
-            request(
-                self.port,
-                &http(method, path, Some(&self.token), &cbor(body)),
-            )
+            let (counter, wire) = self.envelope(method, path, Some(cbor(body)));
+            self.open(counter, request(self.port, &wire))
         }
     }
 

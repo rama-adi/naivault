@@ -61,7 +61,10 @@ fn create_over_an_existing_vault_replaces_it_with_an_empty_one() {
         NativeVaultStore::create_vault(path.clone(), "password".to_string(), Some("new".into()))
             .unwrap();
     assert!(vault.load_tag_summaries().unwrap().is_empty());
-    assert_eq!(vault.compression_config().unwrap().original_payload_bytes, 0);
+    assert_eq!(
+        vault.compression_config().unwrap().original_payload_bytes,
+        0
+    );
     let wal_now = std::fs::read(&stale_wal).unwrap_or_default();
     assert!(!wal_now.starts_with(b"stale"), "the stale -wal was removed");
     vault.close().unwrap();
@@ -74,7 +77,13 @@ fn create_over_an_existing_vault_replaces_it_with_an_empty_one() {
     assert!(error.reason.starts_with("missing_password:"));
     let reopened = NativeVaultStore::open_vault(path, Some("new".into())).unwrap();
     assert!(reopened.load_tag_summaries().unwrap().is_empty());
-    assert_eq!(reopened.compression_config().unwrap().original_payload_bytes, 0);
+    assert_eq!(
+        reopened
+            .compression_config()
+            .unwrap()
+            .original_payload_bytes,
+        0
+    );
     assert!(!reopened.needs_schema_migration().unwrap());
     reopened.close().unwrap();
 }
@@ -104,7 +113,11 @@ fn read_only_vaults_fail_with_read_only_vault() {
         Ok(_) => panic!("a read-only schema 2 vault opened"),
         Err(error) => error,
     };
-    assert!(error.reason.starts_with("read_only_vault:"), "{}", error.reason);
+    assert!(
+        error.reason.starts_with("read_only_vault:"),
+        "{}",
+        error.reason
+    );
 
     let locked = dir.path().join("locked");
     std::fs::create_dir(&locked).unwrap();
@@ -117,7 +130,11 @@ fn read_only_vaults_fail_with_read_only_vault() {
         Ok(_) => panic!("created a vault in a read-only folder"),
         Err(error) => error,
     };
-    assert!(error.reason.starts_with("read_only_vault:"), "{}", error.reason);
+    assert!(
+        error.reason.starts_with("read_only_vault:"),
+        "{}",
+        error.reason
+    );
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
@@ -159,42 +176,122 @@ fn tag_summaries_cover_the_seeded_image() {
     assert!(vault.compression_config().unwrap().original_payload_bytes > 0);
 }
 
+fn server_config() -> NativeServerConfig {
+    NativeServerConfig {
+        port: None,
+        password: None,
+        default_access: None,
+        item_rules: None,
+        lan_enabled: None,
+        vault_file_name: None,
+        pairing_required: None,
+    }
+}
+
 #[test]
-fn server_info_carries_the_owner_token_only_while_running() {
+fn only_the_first_start_hands_out_the_owner_session() {
     let dir = tempdir().unwrap();
     let vault = NativeVaultStore::open_vault(seeded_vault_path(&dir), None).unwrap();
-    assert_eq!(vault.server_status().unwrap().owner_token, None);
+    assert_eq!(vault.server_status().unwrap().owner_session_id, None);
 
-    let started = vault
-        .start_server(NativeServerConfig {
-            port: None,
-            password: None,
-            default_access: None,
-            item_rules: None,
-            lan_enabled: None,
-            vault_file_name: None,
-        })
-        .unwrap();
-    let token = started
-        .owner_token
+    let started = vault.start_server(server_config()).unwrap();
+    assert_eq!(started.auth_mode, "open");
+    let session_id = started
+        .owner_session_id
         .clone()
-        .expect("running servers expose it");
-    assert!(!token.is_empty());
-    assert_eq!(
-        vault.server_status().unwrap().owner_token,
-        Some(token.clone())
-    );
-    assert_eq!(
+        .expect("the first start has it");
+    let key = started.owner_key.expect("and its key");
+    assert_eq!(key.len(), 32);
+    let keys = owner_session_keys(key, session_id).unwrap();
+    assert_eq!(keys.c2s.len(), 32);
+    assert_ne!(keys.c2s.to_vec(), keys.s2c.to_vec());
+    assert!(keys.confirm.is_none());
+
+    // A second holder would reuse the session's nonces.
+    let again = vault.start_server(server_config()).unwrap();
+    assert!(again.owner_session_id.is_none() && again.owner_key.is_none());
+    assert!(vault.server_status().unwrap().owner_session_id.is_none());
+    assert!(
         vault
             .update_server_access("none".to_string(), None)
             .unwrap()
-            .owner_token,
-        Some(token)
+            .owner_key
+            .is_none()
     );
 
     assert!(vault.stop_server().unwrap());
-    assert_eq!(vault.server_status().unwrap().owner_token, None);
+    assert!(
+        vault
+            .start_server(server_config())
+            .unwrap()
+            .owner_key
+            .is_some()
+    );
     vault.close().unwrap();
+}
+
+#[test]
+fn pairing_switch_works_with_and_without_a_running_server() {
+    let dir = tempdir().unwrap();
+    let vault = NativeVaultStore::open_vault(seeded_vault_path(&dir), None).unwrap();
+    let status = vault.pairing_status().unwrap();
+    assert!(!status.required && status.available && status.code.is_none());
+    assert!(vault.set_pairing_required(true).unwrap().required);
+
+    let started = vault.start_server(server_config()).unwrap();
+    assert_eq!(started.auth_mode, "pairing", "the stored switch applies");
+    let status = vault.pairing_status().unwrap();
+    assert_eq!(status.code.as_deref().map(str::len), Some(6));
+    assert!(status.expires_in_ms.unwrap() <= 60_000);
+    assert!(vault.list_paired_devices().unwrap().is_empty());
+    assert!(!vault.remove_paired_device("missing".to_string()).unwrap());
+
+    let status = vault.set_pairing_required(false).unwrap();
+    assert!(!status.required && status.code.is_none());
+    assert_eq!(vault.server_status().unwrap().auth_mode, "open");
+    vault.close().unwrap();
+}
+
+#[test]
+fn spake2_client_is_single_use_and_reports_a_wrong_secret() {
+    use naivault_core::transport::{SessionKeys, Transcript, spake2_server};
+    let client = Spake2Client::start(b"secret".to_vec().into(), "instance".to_string());
+    let message = client.message().to_vec();
+    let (server_message, shared) = spake2_server(b"other", "instance", &message).unwrap();
+    let transcript = |server_message: &[u8]| NativeHandshakeTranscript {
+        mode: "password".to_string(),
+        device_id: None,
+        zstd: false,
+        instance_id: "instance".to_string(),
+        session_id: "session".to_string(),
+        server_message: server_message.to_vec().into(),
+    };
+    let server_keys = SessionKeys::derive(
+        &shared,
+        Transcript {
+            mode: "password",
+            device_id: "",
+            zstd: false,
+            instance_id: "instance",
+            session_id: "session",
+            client_message: &message,
+            server_message: &server_message,
+        }
+        .hash(),
+    );
+    let error = match client.finish(
+        transcript(&server_message),
+        server_keys.server_confirmation().to_vec().into(),
+    ) {
+        Ok(_) => panic!("a different secret must fail"),
+        Err(error) => error,
+    };
+    assert!(error.reason.starts_with("wrong_secret:"));
+    let error = match client.finish(transcript(&server_message), vec![0; 32].into()) {
+        Ok(_) => panic!("the handshake is single use"),
+        Err(error) => error,
+    };
+    assert!(error.reason.starts_with("native_failure:"));
 }
 
 #[test]

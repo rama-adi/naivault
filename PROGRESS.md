@@ -1,6 +1,6 @@
 # Transport and store performance: progress
 
-Branch `feat/multi-vault`. Last updated 2026-10-01.
+Merged into `main` from `feat/multi-vault`. Last updated 2026-10-02.
 
 **Goal:** make the vault transport as responsive, fast and small as possible, and lower resource use. Then secure it. Only the owner runs this app, so no backwards compatibility is kept.
 
@@ -18,113 +18,68 @@ Branch `feat/multi-vault`. Last updated 2026-10-01.
 | Round 3: raw thumbnail route, `/v1/items`, request cap | done | `49549a7` |
 | Store round 2: WAL on local disks, schema 3, follow-up fixes | done (merge) | `ba57fbb`, `9a24f75` |
 | Round 4: lean list rows, server search, lazy tag images, fewer threads | done | `747aad6` |
-| Unused addon read methods removed (−820 lines); v3 crypto building blocks | done | see `git log` |
-| **Security round: protocol v3 wiring** | **not started; resume here** | none yet |
+| Unused addon read methods removed (−820 lines); v3 crypto building blocks | done | `fc6c8b4` |
+| Security round: protocol v3 (SPAKE2, envelopes, pairing), client on `node:http` | done | see `git log` |
 
-All suites passed at `747aad6`:
+All suites passed after the security round:
 - `cargo test --workspace` and clippy with 0 warnings
-- 371 vitest tests
+- 420 vitest tests (`tests/main tests/preload tests/renderer tests/smoke`)
 - typecheck
-- eslint with 0 errors
+- eslint with 0 errors (2 old unused-disable warnings)
 - 19 of 19 Playwright e2e specs
 
-## Results: original (`5e0af37`) vs `747aad6`
+## Results: original (`5e0af37`) vs now
 
-2000-image vault, from `tests/performance/transport-benchmark.test.ts`, median times.
+2000-image vault, from `tests/performance/transport-benchmark.test.ts`, median times. "Before v3" is `fc6c8b4`, measured back to back with "Now" on a quiet machine (2 runs each).
 
-| Workload | Original | Now |
-|---|---|---|
-| 200 gallery tiles, 16 concurrent (loopback) | 104 ms, 8.2 MB, 221 ms CPU | ~12 ms, 3.3 MB, ~33 ms CPU |
-| Tiles while another client loads tags | 256 ms | ~10 ms |
-| Full gallery list (2000 items) | 219 ms, 2.7 MB IPC | ~5 ms, 2.4 MB IPC |
-| First list page (100) | 12 ms | ~0.4 ms |
-| Search | 226 ms | ~3 ms (on the server; typing still filters the cache locally) |
-| Tags page | 153 ms, 7 MB | ~0.5 ms, 30 KB; a tag's images load on open in ~1 ms |
-| `/v1/captions` | 958 ms, 30 MB | removed (unused) |
-| Full image with metadata | 0.80 ms | 0.20 ms |
-| Insert one image | 6.0 ms | ~2.3 ms (WAL) |
-| Write → another client notified | 0.36 ms | ~0.35 ms |
-| Threads: resident / tile peak | 15 / 24 | 17 / 23 |
-| Settled idle CPU per 3 s | 1.4 ms | ~1 ms |
+| Workload | Original | Before v3 | Now (v3) |
+|---|---|---|---|
+| 200 gallery tiles, 16 concurrent (loopback) | 104 ms, 221 ms CPU | 12.1 ms, 31 ms CPU | 11.1–12.1 ms, 27–28 ms CPU |
+| Tiles while another client loads tags | 256 ms | 10.7–10.9 ms | 10.4–10.7 ms |
+| Full gallery list (2000 items) | 219 ms | 4.0–4.2 ms | 4.9–6.2 ms |
+| First list page (100) | 12 ms | 0.29–0.31 ms | 0.37–0.46 ms |
+| Search | 226 ms | 2.6 ms | 2.7–3.0 ms |
+| Tags page | 153 ms | 0.45 ms | 0.52–0.57 ms |
+| Full image with metadata | 0.80 ms | 0.15–0.17 ms | 0.18 ms |
+| Tiny request | n/a | 0.07 ms | 0.07 ms |
+| Insert one image | 6.0 ms | 2.2 ms | 2.0–2.5 ms |
+| Write → another client notified | 0.36 ms | 0.40–0.62 ms | 0.21–0.26 ms |
+| Peak threads during tiles | 24 | 21 | 18 |
+| Settled idle CPU per 3 s | 1.4 ms | 0.6–0.8 ms | 0.2–1.9 ms (see below) |
 
-The biggest single win was store round 1. AES ran in software on Apple Silicon, because RustCrypto needs build flags that were never set; it now uses `ring`, about 30× faster. And every request re-decrypted and re-joined captions; they are now kept in a decrypted in-memory index. The second biggest was thumbnails being sent as CBOR integer arrays, about 1.9× their real size.
+What the envelope costs, and what paid for it:
+- On its own the envelope costs about 10 µs of client CPU per 16 KB tile (`node:crypto` AES-GCM plus CBOR), a few µs on the server (`ring`), and about 1 ms on the 2.3 MB full list.
+- Every request became a `POST`, and undici's `fetch` handles a POST with a body much more slowly than a GET. That alone made tiles about 45% slower. The client now uses `node:http` with one keep-alive agent per backend, which is about twice as fast as `fetch` was even for GETs. So tiles and writes come out faster than before v3.
+- Idle: the agent closes idle sockets after 10 s, which can land inside the benchmark's "settled" window and adds a one-off 15–60 ms there (3 of 11 runs). With a 4 s timeout the settled window measured 0.14–0.28 ms. The steady state is lower than before; only the moment the one-off cost lands changed.
 
 ## Decisions made
 
 - **WAL** is used only when the vault is on a local disk. The filesystem is checked on every open (`store/journal.rs`); network shares and unknown filesystems use the rollback journal. On close the vault is switched back to the rollback journal, so a closed vault is always a single `.naivl` file.
-- **zstd** is used only for clients that are not on loopback. It is negotiated with the custom headers `x-accept-zstd` and `x-zstd`, so fetch never decodes the body itself.
-- **No WebSocket.** Keep-alive HTTP with long-polling on `/v1/changes` is close enough in latency and far simpler. If true push deltas are wanted later, use a streaming response.
+- **zstd** is used only for clients that are not on loopback. In v3 it is negotiated in the handshake and applied inside the envelope (compressed before encryption).
+- **No WebSocket.** Keep-alive HTTP with long-polling on `/v1/changes` is close enough in latency and far simpler.
 - **Renderer keeps `searchText`,** so typing in search filters its cache instantly, with no network round trip.
-- **Security (approved):** SPAKE2 login, an AES-256-GCM envelope for every request, rate limiting, optional pairing codes for open vaults, and remembered device keys. The full spec is in [docs/protocol-v3-security.md](docs/protocol-v3-security.md).
+- **Security (protocol v3):** SPAKE2 login, an AES-256-GCM envelope for every request, rate limiting, optional pairing codes for open vaults, and remembered device keys. The spec is [docs/protocol-v3-security.md](docs/protocol-v3-security.md). Changes to it decided during implementation:
+  - A handshake counts as a failure when it starts and is refunded on a valid confirm. That covers the 10 s timeout without a timer and blocks parallel bursts.
+  - A global pairing limiter sits on top of the per-IP one.
+  - Pairing codes are single use.
+  - The confirm must come from the same IP that started the handshake. A confirm from another IP does not cancel the handshake.
+  - An unknown deviceId runs SPAKE2 with a random key, so replies don't reveal which device ids exist.
+  - The owner key is handed out once, by the `startServer` call that started the server.
+  - Turning pairing on revokes all client sessions. Removing a device revokes its sessions and its in-flight handshakes.
+  - The pairing switch is stored in the vault (`vault_metadata`). `ServerConfig.pairing_required` overrides it (the CLI flags); the desktop app leaves it unset.
+  - A store write to a read-only vault answers 409 `read_only_vault` inside the envelope.
+- **Threat model:** in open mode, an active man-in-the-middle can impersonate the vault. In password and pairing modes it cannot read the vault. zstd inside the envelope leaks compressed lengths; a client that can both write captions and watch another client's traffic could in theory probe them. Accepted for a LAN app.
+- **Device credentials** live in the main process, in `userData/remote-devices.json`, encrypted with Electron `safeStorage` and keyed by vaultId. If `safeStorage` is unavailable they are kept in memory only. They are never in the renderer's recents.
+- **Pairing in the connect dialog:** the code is checked with a verify (which pairs the device and stores its key), then Open connects with the device key, the same way the password flow works.
 
-## Resume here: security round (protocol v3)
+## Where things are
 
-The spec is [docs/protocol-v3-security.md](docs/protocol-v3-security.md). The tree is clean and green; nothing is half-done.
-
-**Already committed** (tested, but nothing uses them yet):
-- `native/naivault-core/src/transport.rs`:
-  - SPAKE2 (`spake2` 0.4, Ed25519) and the transcript hash.
-  - HKDF keys: c2s, s2c, confirm-client, confirm-server.
-  - HMAC key confirmation; the client checks the server's confirmation before it gets any keys.
-  - Owner-session key derivation.
-  - AES-256-GCM in place using `ring`. The nonce is a 4-byte direction prefix plus a u64 counter, and the AAD is the sessionId.
-  - A 1024-counter replay window.
-- `native/naivault-core/src/store/devices.rs`:
-  - The `paired_devices` table, created on the first pairing so read-only vaults still open, and capped at 100 devices. Device names are encrypted.
-  - `pairing_required`, stored in `vault_metadata`.
-  - `vault_id()`, derived from the vault key.
-
-**Parked, not compiled** (in `docs/protocol-v3-wip/`):
-- `server-auth.rs`: the server auth module. It covers the handshake and confirm routes, sessions, per-IP backoff, a global pairing limiter, pairing-code rotation, one-time owner credentials and device revocation, with tests. Restore it as `native/naivault-core/src/server/auth.rs`.
-- `discovery-instance-id.patch`: passes the server's instanceId into the discovery announcement.
-
-**Remaining work, in order:**
-1. **Server (`server.rs`):**
-   - Wire in `auth`. Set `PROTOCOL_VERSION = 3`.
-   - In `ServerState`, replace `password_hash`, the bearer token and the owner token with `auth` and `vault_id`.
-   - Plaintext routes become only `/v1/info` (adding `authMode`, `instanceId` and `vaultId`), `/v1/handshake`, `/v1/handshake/confirm` and `/v1/x`. Everything else returns 404.
-   - `/v1/x`: open the request in place, decode `{m,p,b}`, pass it to the existing `route()`, zstd the reply only if the session negotiated it, then seal the CBOR `{s,t,z?,b}` response in place. An invalid envelope gets a plaintext 401 `{error:"session"}`.
-   - Add a `retry-after` header on 429s.
-   - Add `ServerConfig.pairing_required`.
-   - Add `ServerHandle::take_owner_credentials`, `pairing_status`, `set_pairing_required` and `remove_paired_device`.
-   - Rewrite the server tests to do a real handshake.
-2. **napi:**
-   - A `Spake2Client` class (`start`, `message`, `finish`, single use) and `ownerSessionKeys`.
-   - `NativeServerInfo` replaces `ownerToken` with `ownerSessionId` and `ownerKey`, returned only by the first start. Add `authMode`.
-   - Add the pairing methods.
-3. **CLI:** `--pairing` / `--no-pairing`, the code shown in the TUI, and logged in `--no-tui` mode when it rotates.
-4. **TS client (`remote-vault-backend.ts`):**
-   - The handshake runs through the addon; the envelope uses `node:crypto`.
-   - The request counter never resets for the life of the client.
-   - One shared re-handshake on a 401 `session`.
-   - Keep the request cap and retry behaviour.
-5. **Host (`native-vault-backend.ts`):** use the owner session.
-6. **Device credentials:** stored in the main process with `safeStorage`, in `userData/remote-devices.json`, keyed by vaultId. They must not go in the renderer's `localStorage` recents. The device name is `os.hostname()`.
-7. **IPC and shared types:**
-   - `pairingCode` on connect/verify requests and `authMode` on responses.
-   - The pairing channels.
-   - Error codes `wrong_code`, `pairing_required` and `rate_limited`.
-8. **UI:**
-   - `server-access-card.tsx`: per-mode copy replacing the red warning, the pairing toggle, the code with a countdown, and the device list with Remove.
-   - `network-vaults-dialog.tsx`: the code prompt and error states.
-   - Update the fake-vault harness.
-9. **Tests and benchmark:** the TS tests from spec §8 against the real server; then compare the benchmark against the step-0 baseline, aiming for microseconds of overhead per request.
-
-**Changes to the spec, decided during the parked work:**
-- A handshake counts as a failure when it starts and is refunded on a valid confirm. That covers the 10 s timeout without a timer and blocks parallel bursts.
-- A global pairing limiter sits on top of the per-IP one.
-- Pairing codes are single use.
-- The confirm must come from the same IP that started the handshake.
-- An unknown deviceId runs SPAKE2 with a random key, so replies don't reveal which device ids exist.
-- The owner key is handed out once.
-- Turning pairing on revokes all client sessions.
-
-**Threat model:** in open mode, an active man-in-the-middle can impersonate the vault. In password and pairing modes it cannot read the vault.
-
-**Before committing the wiring:**
-1. Review the crypto code by hand: constant-time comparisons, nonce uniqueness per key and direction, AAD binding, confirmation before a session is usable, bounded session and rate-limit tables.
-2. Run the full verification and the benchmark.
-3. Commit the Rust and TS changes together in one commit.
+- Server: `native/naivault-core/src/server.rs` (routing, `/v1/x` envelope, `/v1/info`) and `server/auth.rs` (handshakes, sessions, rate limits, pairing codes).
+- Crypto: `native/naivault-core/src/transport.rs`; napi client half in `native/naivault-node/src/native/transport.rs`.
+- Paired devices: `native/naivault-core/src/store/devices.rs`.
+- TS client: `src/main/naivault/backend/remote-vault-backend.ts`; device credentials: `src/main/naivault/device-credentials.ts`.
+- UI: `server-access-card.tsx` (copy per mode, pairing switch, code, device list), `network-vaults-dialog.tsx` (code prompt).
+- CLI: `--pairing` / `--no-pairing`; the code is shown in the TUI and logged in `--no-tui` mode when it rotates.
 
 ## How to verify
 
@@ -157,9 +112,12 @@ Close other heavy work before benchmarking. Concurrent cargo builds skew the num
 
 ## Follow-ups not started
 
-- **Hosted-server errors:** writes to a read-only vault through the hosted server come back as a generic 500. Map the store's `read_only_vault` error to its own status in `server.rs`.
+- **Pairing e2e spec:** no Playwright spec covers pairing yet. The fault-injecting backend now forwards the pairing methods, so one can be written.
+- **`device_limit`:** a vault with 100 paired devices refuses new ones; the client reports it as `native_failure` with the reason in the cause. It needs its own error code and UI text.
+- **CLI device management:** the CLI cannot list or remove paired devices.
+- **Flaky mDNS test:** `discovery::tests::long_vault_name_is_discovered_on_repeated_scans` failed once in a full `cargo test --workspace` run and passed 4 of 4 re-runs. It uses real multicast.
 - **LAN after maintenance:** after compression, migration or a tag rebuild, the server comes back loopback-only and LAN is not restored. This was already the case before this work.
 - **Port reuse:** if the server cannot restart on the preferred port, the vault is left with no server. This was already the case before this work.
-- **Old builds:** builds from before schema 3 cannot read schema 3 vaults. Accepted, because nothing needs backwards compatibility.
+- **Old builds:** builds from before schema 3 cannot read schema 3 vaults, and v2 clients cannot talk to v3 servers. Accepted, because nothing needs backwards compatibility.
 - **Pre-commit hook:** react-doctor warns about complexity and `flushSync` in files this work didn't touch.
 - **Agent worktrees:** `.claude/worktrees/` holds them (ignored by git). Remove them with `git worktree list` and `git worktree remove <path>` once their branches are merged: `worktree-agent-*`, `store-r2` and `integrate-store-r2`, which are all merged already.

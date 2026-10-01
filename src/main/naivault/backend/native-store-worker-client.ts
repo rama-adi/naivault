@@ -2,6 +2,8 @@ import { Worker } from 'node:worker_threads'
 import { nativeModuleCandidates } from '../native-module'
 import type {
   NativeCompressionConfig,
+  NativePairedDevice,
+  NativePairingStatus,
   NativeVaultScanResult,
   NativeServerConfig,
   NativeServerInfo,
@@ -23,6 +25,10 @@ export interface NativeStoreWorkerOperations {
   stopServer: [boolean]
   serverStatus: [NativeServerInfo]
   updateServerAccess: [string, NativeServerAccessRule[] | undefined, NativeServerInfo]
+  pairingStatus: [NativePairingStatus]
+  setPairingRequired: [boolean, NativePairingStatus]
+  listPairedDevices: [NativePairedDevice[]]
+  removePairedDevice: [string, boolean]
   scanLanVaults: [number | undefined, NativeVaultScanResult[]]
 }
 
@@ -201,6 +207,10 @@ function nativeStoreWorkerSource(): string {
       updateServerAccess(defaultAccess, itemRules) {
         return requireStore().updateServerAccess(defaultAccess, itemRules)
       },
+      pairingStatus() { return requireStore().pairingStatus() },
+      setPairingRequired(required) { return requireStore().setPairingRequired(required) },
+      listPairedDevices() { return requireStore().listPairedDevices() },
+      removePairedDevice(deviceId) { return requireStore().removePairedDevice(deviceId) },
       scanLanVaults(timeoutMs) { return native.scanLanVaults(timeoutMs) }
     }
 

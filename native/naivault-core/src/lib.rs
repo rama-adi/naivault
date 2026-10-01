@@ -16,10 +16,11 @@ pub mod transport;
 pub use connection::{configure_connection, remove_vault_files};
 pub use error::StoreError;
 pub use metadata::ImageInput;
-pub use server::{ServerConfig, ServerEventReceiver, ServerEventSender, ServerInfo, PROTOCOL_VERSION};
+pub use server::{
+    PROTOCOL_VERSION, ServerConfig, ServerEventReceiver, ServerEventSender, ServerInfo,
+};
 pub use store::{
     CaptionRecord, CategoryRecord, CompressionBatch, CompressionConfig, LockMode, MigrationBatch,
-    PairedDeviceRecord,
-    TagRebuildBatch, ThumbnailSummaryCategoryMode,
-    ThumbnailSummaryFilter, ThumbnailSummaryPage, ThumbnailSummarySort, VaultStore,
+    PairedDeviceRecord, TagRebuildBatch, ThumbnailSummaryCategoryMode, ThumbnailSummaryFilter,
+    ThumbnailSummaryPage, ThumbnailSummarySort, VaultStore,
 };

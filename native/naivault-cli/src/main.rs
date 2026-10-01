@@ -3,9 +3,9 @@
 //!
 //! The binary opens the vault with the same Rust store the Electron app uses,
 //! starts the LAN/loopback server, and then renders a live dashboard (or plain
-//! logs with `--no-tui`) until interrupted. Unlocking stays client-side:
-//! remote clients authenticate against this server, and a password is only
-//! needed here when the vault file itself is password protected.
+//! logs with `--no-tui`) until interrupted. Clients log in over protocol v3:
+//! with the vault password for password-protected vaults, or with a pairing
+//! code (shown here) when an open vault requires one.
 
 mod args;
 mod logging;
@@ -36,10 +36,7 @@ fn run(options: args::Options) -> Result<(), String> {
     let shutdown = install_shutdown_signals();
     let vault_path = expand_home(&options.vault_path);
     if !vault_path.exists() {
-        return Err(format!(
-            "no vault file at {}",
-            vault_path.display()
-        ));
+        return Err(format!("no vault file at {}", vault_path.display()));
     }
 
     let store = open_vault(&vault_path, options.password.as_deref())?;
@@ -56,16 +53,17 @@ fn run(options: args::Options) -> Result<(), String> {
         vault_file_name: vault_path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned()),
+        // Password vaults use the password; never store a pairing flag there.
+        pairing_required: options.pairing.filter(|_| options.password.is_none()),
         events: Some(event_sender),
     };
     let server = core::server::start(shared.clone(), config)
         .map_err(|error| format!("cannot start server: {error}"))?;
-    let info = core::server::ServerInfo::from(&server);
 
     if options.no_tui || !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        logging::serve(&info, &options, event_receiver, &shutdown)
+        logging::serve(&server, &options, event_receiver, &shutdown)
     } else {
-        tui::serve(&info, &options, event_receiver, &shutdown)
+        tui::serve(&server, &options, event_receiver, &shutdown)
     }
 
     // Dropping the handle joins every server thread and frees the ports.
@@ -119,7 +117,8 @@ fn open_vault(vault_path: &Path, password: Option<&str>) -> Result<core::VaultSt
 
 fn expand_home(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME") {
+        && let Some(home) = std::env::var_os("HOME")
+    {
         return PathBuf::from(home).join(rest);
     }
     PathBuf::from(path)

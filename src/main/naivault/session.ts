@@ -8,7 +8,7 @@ import {
 } from '../../shared/errors'
 import { orderByReachability, rankLanAddresses } from './lan-addresses'
 import type { WebContents } from 'electron'
-import { naivaultIpcChannels } from '../../shared/types'
+import { naivaultIpcChannels } from '../../shared/types/ipc'
 import type {
   OpenVaultsChangedEvent,
   SessionLostEvent,
@@ -70,6 +70,13 @@ import type {
   ConnectRemoteVaultRequest,
   ScanRemoteVaultsRequest,
   DiscoveredRemoteVault,
+  GetPairingStatusRequest,
+  ListPairedDevicesRequest,
+  PairedDevice,
+  PairingStatus,
+  RemovePairedDeviceRequest,
+  RemovePairedDeviceResponse,
+  SetPairingRequiredRequest,
   VerifyRemoteVaultRequest,
   VerifyRemoteVaultResponse
 } from '../../shared/types'
@@ -77,15 +84,17 @@ import type { VaultBackend } from './backend'
 import {
   RemoteVaultBackend,
   normalizeRemoteEndpoint,
+  type RemoteLogin,
   type RemoteVaultTransportOptions
 } from './backend/remote-vault-backend'
+import { createMemoryDeviceCredentialStore, type DeviceCredentialStore } from './device-credentials'
 import { previewImportFile, readImportImageForInsert } from './import-support'
 import { isString, parseLabel } from './untrusted'
 
 /** The part of a remote backend the service drives beyond the shared VaultBackend surface. */
 export interface RemoteSessionBackend extends VaultBackend {
-  connect(password?: string): Promise<VaultSession>
-  verify(password?: string): Promise<VerifyRemoteVaultResponse>
+  connect(login?: RemoteLogin): Promise<VaultSession>
+  verify(login?: RemoteLogin): Promise<VerifyRemoteVaultResponse>
 }
 
 export type RemoteBackendFactory = (
@@ -106,6 +115,13 @@ export interface NaiVaultSessionServiceOptions {
    * they reach only the renderers watching vault changes.
    */
   broadcast?: SessionBroadcast
+  /**
+   * Device keys this app received by pairing with remote vaults, keyed by
+   * vault. Main-process only: the renderer never sees them. Production passes
+   * a safeStorage-backed file store; without one, keys last until quit.
+   * Ignored when `createRemoteBackend` is given.
+   */
+  deviceCredentials?: DeviceCredentialStore
 }
 
 /** A password check must answer quickly; the connect dialog waits on it. */
@@ -116,11 +132,18 @@ const PERMANENT_FEED_ERRORS = new Set<NaiVaultErrorCode>([
   'invalid_vault',
   'not_implemented',
   'wrong_password',
-  'access_denied'
+  'access_denied',
+  // The host turned pairing on, or removed this device: only a new code helps.
+  'pairing_required',
+  'wrong_code'
 ])
 
-const createLiveRemoteBackend: RemoteBackendFactory = (endpoint, transport) =>
-  new RemoteVaultBackend(endpoint, transport)
+/** Pairing codes are six digits; anything else cannot match, so it never reaches the host. */
+const PAIRING_CODE = /^\d{6}$/
+
+function liveRemoteBackendFactory(credentials: DeviceCredentialStore): RemoteBackendFactory {
+  return (endpoint, transport) => new RemoteVaultBackend(endpoint, { ...transport, credentials })
+}
 
 interface ChangePump {
   stopped: boolean
@@ -190,7 +213,9 @@ export class NaiVaultSessionService {
     private readonly createLocalBackend: () => VaultBackend,
     options: NaiVaultSessionServiceOptions = {}
   ) {
-    this.createRemoteBackend = options.createRemoteBackend ?? createLiveRemoteBackend
+    this.createRemoteBackend =
+      options.createRemoteBackend ??
+      liveRemoteBackendFactory(options.deviceCredentials ?? createMemoryDeviceCredentialStore())
     this.broadcast =
       options.broadcast ?? ((channel, payload) => this.sendToWatchers(channel, payload))
   }
@@ -374,9 +399,10 @@ export class NaiVaultSessionService {
     const endpoint = normalizeRemoteEndpoint(request.host)
     const existing = this.findByIdentity(identity)
     if (existing) return this.reuse(existing, request.activate !== false)
+    const login = remoteLogin(request)
     // A failed connect leaves every open vault exactly as it was.
     const remote = this.createRemoteBackend(endpoint)
-    const session = await this.openWith(remote, () => remote.connect(request.password))
+    const session = await this.openWith(remote, () => remote.connect(login))
     return this.register(
       {
         ...session,
@@ -390,10 +416,15 @@ export class NaiVaultSessionService {
     )
   }
 
-  /** Checks a remote vault's password without opening a session or touching open ones. */
+  /**
+   * Checks a remote vault's password without opening a session or touching
+   * open ones. With a pairing code it also pairs this device, so a later
+   * connect logs in with the stored device key and needs no code.
+   */
   async verifyRemoteVault(request: VerifyRemoteVaultRequest): Promise<VerifyRemoteVaultResponse> {
     const endpoint = normalizeRemoteEndpoint(request?.host)
-    return this.createRemoteBackend(endpoint, VERIFY_TRANSPORT).verify(request.password)
+    const login = remoteLogin(request)
+    return this.createRemoteBackend(endpoint, VERIFY_TRANSPORT).verify(login)
   }
 
   /**
@@ -631,6 +662,57 @@ export class NaiVaultSessionService {
       if (!entry.backend.updateVaultServerAccess) throw createNaiVaultError('not_implemented')
       return entry.backend.updateVaultServerAccess(request)
     })
+  }
+
+  /**
+   * The "Require pairing code" switch of a hosted vault (default: the active
+   * one) and, while it is on, the code new devices enter. The settings card
+   * polls this about once a second, so it does not wait on the vault's queue.
+   */
+  async getPairingStatus(request?: GetPairingStatusRequest): Promise<PairingStatus> {
+    const { backend } = this.pairingEntry(request?.sessionId)
+    if (!backend.getPairingStatus) throw createNaiVaultError('not_implemented')
+    return backend.getPairingStatus()
+  }
+
+  /** Turning pairing on ends every client session on the vault's server; paired devices log back in. */
+  async setPairingRequired(request: SetPairingRequiredRequest): Promise<PairingStatus> {
+    const entry = this.pairingEntry(request?.sessionId)
+    const required = request?.required
+    // A missing or mistyped flag must not switch pairing off by accident.
+    if (required !== true && required !== false) throw createNaiVaultError('invalid_request')
+    return this.runOnEntry(entry, async () => {
+      this.assertUsable(entry)
+      if (!entry.backend.setPairingRequired) throw createNaiVaultError('not_implemented')
+      return entry.backend.setPairingRequired(required)
+    })
+  }
+
+  async listPairedDevices(request?: ListPairedDevicesRequest): Promise<PairedDevice[]> {
+    const { backend } = this.pairingEntry(request?.sessionId)
+    if (!backend.listPairedDevices) throw createNaiVaultError('not_implemented')
+    return backend.listPairedDevices()
+  }
+
+  /** Forgets a paired device; its sessions on the running server end at once. */
+  async removePairedDevice(
+    request: RemovePairedDeviceRequest
+  ): Promise<RemovePairedDeviceResponse> {
+    const entry = this.pairingEntry(request?.sessionId)
+    const deviceId = request?.deviceId
+    if (!isString(deviceId) || !deviceId.trim()) throw createNaiVaultError('invalid_request')
+    return this.runOnEntry(entry, async () => {
+      this.assertUsable(entry)
+      if (!entry.backend.removePairedDevice) throw createNaiVaultError('not_implemented')
+      return { removed: await entry.backend.removePairedDevice(deviceId) }
+    })
+  }
+
+  /** An open, unlocked hosted vault by id (default: the active one). Remote sessions have no pairing to manage. */
+  private pairingEntry(sessionId: string | undefined): SessionEntry {
+    const entry = this.requireSession(sessionId ?? this.activeSessionId ?? undefined)
+    if (entry.session.source === 'remote') throw createNaiVaultError('not_implemented')
+    return entry
   }
 
   /**
@@ -964,6 +1046,22 @@ async function localIdentity(vaultPath: string): Promise<string> {
   return `local:${real}`
 }
 
+/**
+ * The credentials a connect or verify request carries. IPC payloads are
+ * untrusted: only strings pass, and a pairing code must be six digits.
+ */
+function remoteLogin(request: ConnectRemoteVaultRequest | VerifyRemoteVaultRequest): RemoteLogin {
+  const login: RemoteLogin = {}
+  if (isString(request?.password) && request.password) login.password = request.password
+  const code = request?.pairingCode
+  if (isString(code) && code.trim()) {
+    const digits = code.replace(/\s/g, '')
+    if (!PAIRING_CODE.test(digits)) throw createNaiVaultError('wrong_code')
+    login.pairingCode = digits
+  }
+  return login
+}
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolveDelay) => setTimeout(resolveDelay, ms))
 }
@@ -974,8 +1072,9 @@ function stoppedServerInfo(): VaultServerInfo {
     networkAddresses: [],
     lanEnabled: false,
     requiresPassword: false,
+    authMode: 'open',
     defaultAccess: 'read',
     itemRules: [],
-    protocolVersion: 2
+    protocolVersion: 3
   }
 }

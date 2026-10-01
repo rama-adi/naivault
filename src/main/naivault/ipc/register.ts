@@ -66,6 +66,13 @@ import type {
   ScanRemoteVaultsRequest,
   DiscoveredRemoteVault,
   GetVaultServerRequest,
+  GetPairingStatusRequest,
+  ListPairedDevicesRequest,
+  PairedDevice,
+  PairingStatus,
+  RemovePairedDeviceRequest,
+  RemovePairedDeviceResponse,
+  SetPairingRequiredRequest,
   OpenVaultsState,
   SetActiveVaultRequest,
   VerifyRemoteVaultRequest,
@@ -78,7 +85,7 @@ import type {
   ResolveNovelAiFileChooserRequest,
   SetNovelAiConfigRequest
 } from '../../../shared'
-import { naivaultIpcChannels } from '../../../shared'
+import { naivaultIpcChannels } from '../../../shared/types/ipc'
 import {
   cleanupBulkIngestFolder,
   createBulkIngestFolder,
@@ -104,6 +111,7 @@ import {
   type DialogApis
 } from './dialog-handlers'
 import { asResult } from './result'
+import type { DeviceCredentialStore } from '../device-credentials'
 import { isString } from '../untrusted'
 import { inertNovelAiHost, type NovelAiHost } from '../novelai/controller'
 
@@ -132,6 +140,8 @@ export interface NaiVaultIpcOptions {
   broadcast?: SessionBroadcast
   /** Substitutes the remote vault client (tests). */
   createRemoteBackend?: RemoteBackendFactory
+  /** Where device keys from pairing with remote vaults are kept; in memory when omitted. */
+  deviceCredentials?: DeviceCredentialStore
 }
 
 const createPlaceholderBackend = (): VaultBackend => new PlaceholderVaultBackend()
@@ -149,7 +159,8 @@ export function registerNaiVaultIpcHandlers(
 ): NaiVaultSessionService {
   const service = new NaiVaultSessionService(createLocalBackend, {
     broadcast: options.broadcast,
-    createRemoteBackend: options.createRemoteBackend
+    createRemoteBackend: options.createRemoteBackend,
+    deviceCredentials: options.deviceCredentials
   })
   const novelai = options.novelai ?? inertNovelAiHost
   // NovelAI settings and picks work for any open vault, not only the active one.
@@ -239,6 +250,38 @@ export function registerNaiVaultIpcHandlers(
       asResult<[UnlockVaultServerRequest], VaultSession>(service.unlockVaultServer.bind(service), [
         request
       ])
+  )
+  ipcMain.handle(
+    naivaultIpcChannels.getPairingStatus,
+    (_event, request?: GetPairingStatusRequest) =>
+      asResult<[GetPairingStatusRequest | undefined], PairingStatus>(
+        service.getPairingStatus.bind(service),
+        [request]
+      )
+  )
+  ipcMain.handle(
+    naivaultIpcChannels.setPairingRequired,
+    (_event, request: SetPairingRequiredRequest) =>
+      asResult<[SetPairingRequiredRequest], PairingStatus>(
+        service.setPairingRequired.bind(service),
+        [request]
+      )
+  )
+  ipcMain.handle(
+    naivaultIpcChannels.listPairedDevices,
+    (_event, request?: ListPairedDevicesRequest) =>
+      asResult<[ListPairedDevicesRequest | undefined], PairedDevice[]>(
+        service.listPairedDevices.bind(service),
+        [request]
+      )
+  )
+  ipcMain.handle(
+    naivaultIpcChannels.removePairedDevice,
+    (_event, request: RemovePairedDeviceRequest) =>
+      asResult<[RemovePairedDeviceRequest], RemovePairedDeviceResponse>(
+        service.removePairedDevice.bind(service),
+        [request]
+      )
   )
   ipcMain.handle(
     naivaultIpcChannels.getVaultCompression,

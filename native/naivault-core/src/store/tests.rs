@@ -1900,6 +1900,11 @@ fn local_vault_runs_in_wal_and_closes_to_one_file() {
         .query_row("PRAGMA synchronous", [], |row| row.get(0))
         .unwrap();
     assert_eq!(synchronous, 1, "WAL runs with synchronous=NORMAL");
+    let autocheckpoint: i64 = store
+        .conn
+        .query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(autocheckpoint, 8192);
     insert_plain_image(&store, "kept");
     assert!(sidecar(&path, "-wal").exists());
     drop(store);

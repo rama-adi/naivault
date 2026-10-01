@@ -23,6 +23,10 @@ use std::time::Duration;
 /// the last one to close cleans up.
 const CLOSE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// WAL size that triggers an automatic checkpoint: 32 MiB at the default
+/// 4 KiB page size (SQLite's default is 1000 pages, ~4 MiB).
+const WAL_AUTOCHECKPOINT_PAGES: i64 = 8192;
+
 #[cfg(test)]
 thread_local! {
     /// Test hook: overrides filesystem detection for stores opened on this thread.
@@ -57,6 +61,10 @@ pub(super) fn configure_journal_mode(conn: &Connection) -> JournalMode {
         // NORMAL is durable against application crashes in WAL mode and only
         // risks the last commits on power loss, never corruption.
         let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+        // Each checkpoint syncs the WAL and the main file and rewrites the
+        // index leaves every insert scatters; at the default 1000 pages that
+        // dominated insert time. The WAL is truncated on close regardless.
+        let _ = conn.pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT_PAGES);
         JournalMode::Wal
     } else {
         JournalMode::Delete

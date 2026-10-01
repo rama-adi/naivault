@@ -20,11 +20,52 @@ thread_local! {
     static ZSTD_MAX_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> = const { RefCell::new(None) };
 }
 
+/// Rowids of images whose image, `images.thumbnail` (until a schema 3
+/// migration empties it) or `image_thumbnails` row is not stored with codec
+/// `?1`. Neither branch reads `images` table pages: the first scans the
+/// compression stats index, the second scans image_thumbnails' stats index
+/// and maps ids to rowids through the primary key index (CROSS JOIN keeps
+/// the planner from scanning `images`).
+pub(super) const PENDING_COMPRESSION_ROWIDS: &str = "
+    SELECT rowid FROM images INDEXED BY idx_images_compression_stats
+    WHERE image_codec != ?1 OR (thumbnail_codec != ?1 AND length(thumbnail) > 0)
+    UNION
+    SELECT i.rowid
+    FROM image_thumbnails t INDEXED BY idx_image_thumbnails_compression_stats
+    CROSS JOIN images i ON i.id = t.image_id
+    WHERE t.codec != ?1";
+
+/// Original and stored payload bytes. Each stored payload carries a 28-byte
+/// nonce + tag; an `images.thumbnail` moved to `image_thumbnails` is empty.
+pub(super) const PAYLOAD_STATS: &str = "
+    SELECT
+        COALESCE(SUM(COALESCE(image_original_size, MAX(length(image) - 28, 0))
+            + CASE WHEN length(thumbnail) > 0
+                THEN COALESCE(thumbnail_original_size, MAX(length(thumbnail) - 28, 0))
+                ELSE 0 END), 0)
+        + (SELECT COALESCE(SUM(COALESCE(original_size, MAX(length(thumbnail) - 28, 0))), 0)
+           FROM image_thumbnails INDEXED BY idx_image_thumbnails_compression_stats),
+        COALESCE(SUM(MAX(length(image) - 28, 0) + MAX(length(thumbnail) - 28, 0)), 0)
+        + (SELECT COALESCE(SUM(MAX(length(thumbnail) - 28, 0)), 0)
+           FROM image_thumbnails INDEXED BY idx_image_thumbnails_compression_stats)
+    FROM images INDEXED BY idx_images_compression_stats";
+
+/// One image's stored payloads: `(encrypted, codec)` each. The legacy
+/// thumbnail is `None` once a schema 3 migration moved it out of `images`.
+struct StoredPayloads {
+    id: String,
+    image: (Vec<u8>, i64),
+    legacy_thumbnail: Option<(Vec<u8>, i64)>,
+    thumbnail: Option<(Vec<u8>, i64)>,
+    original_size: i64,
+}
+
 struct ConvertedPayloads {
     encrypted_image: Vec<u8>,
-    encrypted_thumbnail: Vec<u8>,
     image_original_size: i64,
-    thumbnail_original_size: i64,
+    /// `(encrypted, original size)`, present when the stored row had one.
+    legacy_thumbnail: Option<(Vec<u8>, i64)>,
+    thumbnail: Option<(Vec<u8>, i64)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,16 +149,9 @@ impl VaultStore {
                     .map_err(|_| StoreError::InvalidMetadata("original vault size parse"))
             })
             .transpose()?;
-        let (original_payload_bytes, stored_payload_bytes): (i64, i64) = self.conn.query_row(
-            "SELECT
-                COALESCE(SUM(COALESCE(image_original_size, MAX(length(image) - 28, 0))
-                    + COALESCE(thumbnail_original_size, MAX(length(thumbnail) - 28, 0))), 0),
-                COALESCE(SUM(MAX(length(image) - 28, 0)
-                    + MAX(length(thumbnail) - 28, 0)), 0)
-             FROM images INDEXED BY idx_images_compression_stats",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let (original_payload_bytes, stored_payload_bytes): (i64, i64) =
+            self.conn
+                .query_row(PAYLOAD_STATS, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(CompressionConfig {
             algorithm,
             original_vault_size,
@@ -156,13 +190,14 @@ impl VaultStore {
         let total: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM images", [], |row| row.get(0))?;
-        let mut stmt = self.conn.prepare(
-            "SELECT rowid, length(image) + length(thumbnail)
-             FROM images INDEXED BY idx_images_compression_stats
-             WHERE image_codec != ?1 OR thumbnail_codec != ?1
-             ORDER BY rowid
-             LIMIT ?2",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT p.rowid,
+                    length(i.image) + length(i.thumbnail) + COALESCE(length(t.thumbnail), 0)
+             FROM ({PENDING_COMPRESSION_ROWIDS} ORDER BY rowid LIMIT ?2) p
+             INNER JOIN images i ON i.rowid = p.rowid
+             LEFT JOIN image_thumbnails t ON t.image_id = i.id
+             ORDER BY p.rowid"
+        ))?;
         let candidates = stmt.query_map(
             params![target_codec, max_rows.clamp(1, i64::MAX as usize) as i64],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
@@ -182,22 +217,30 @@ impl VaultStore {
         drop(stmt);
 
         let mut load = self.conn.prepare_cached(
-            "SELECT id, image, thumbnail, image_codec, thumbnail_codec,
-                    COALESCE(image_original_size, MAX(length(image) - 28, 0))
-                        + COALESCE(thumbnail_original_size, MAX(length(thumbnail) - 28, 0))
-                 FROM images WHERE rowid = ?1",
+            "SELECT i.id, i.image, i.image_codec, i.thumbnail, i.thumbnail_codec,
+                    t.thumbnail, t.codec,
+                    COALESCE(i.image_original_size, MAX(length(i.image) - 28, 0))
+                        + COALESCE(i.thumbnail_original_size, MAX(length(i.thumbnail) - 28, 0))
+                        + COALESCE(t.original_size, MAX(length(t.thumbnail) - 28, 0), 0)
+                 FROM images i LEFT JOIN image_thumbnails t ON t.image_id = i.id
+                 WHERE i.rowid = ?1",
         )?;
         let mut pending = Vec::with_capacity(selected.len());
         for (rowid, _) in selected {
             let row = load.query_row(params![rowid], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                ))
+                let legacy_thumbnail: Vec<u8> = row.get(3)?;
+                let thumbnail_codec: Option<i64> = row.get(6)?;
+                Ok(StoredPayloads {
+                    id: row.get(0)?,
+                    image: (row.get(1)?, row.get(2)?),
+                    legacy_thumbnail: (!legacy_thumbnail.is_empty())
+                        .then(|| row.get(4).map(|codec| (legacy_thumbnail, codec)))
+                        .transpose()?,
+                    thumbnail: thumbnail_codec
+                        .map(|codec| row.get(5).map(|bytes| (bytes, codec)))
+                        .transpose()?,
+                    original_size: row.get(7)?,
+                })
             })?;
             pending.push(row);
         }
@@ -207,7 +250,7 @@ impl VaultStore {
         let pool = compression_pool()?;
         let largest_row = pending
             .iter()
-            .map(|(_, _, _, _, _, original_size)| (*original_size).max(0) as usize)
+            .map(|row| row.original_size.max(0) as usize)
             .max()
             .unwrap_or(0);
         let worker_count = adaptive_worker_count(pool.current_num_threads(), largest_row);
@@ -221,26 +264,7 @@ impl VaultStore {
             let converted = pool.install(|| {
                 chunk
                     .par_iter()
-                    .map(
-                        |(
-                            _,
-                            encrypted_image,
-                            encrypted_thumbnail,
-                            image_codec,
-                            thumbnail_codec,
-                            _,
-                        )| {
-                            convert_payloads(
-                                cipher,
-                                encrypted_image,
-                                encrypted_thumbnail,
-                                *image_codec,
-                                *thumbnail_codec,
-                                target,
-                                zstd_workers,
-                            )
-                        },
-                    )
+                    .map(|row| convert_payloads(cipher, row, target, zstd_workers))
                     .collect::<Result<Vec<_>, StoreError>>()
             })?;
             // Commit each completed chunk so a later conversion error or process
@@ -249,21 +273,36 @@ impl VaultStore {
             let tx = self.conn.unchecked_transaction()?;
             let mut update = tx.prepare_cached(
                 "UPDATE images
-                     SET image = ?1, thumbnail = ?2, image_codec = ?3, thumbnail_codec = ?3,
-                         image_original_size = ?4, thumbnail_original_size = ?5
+                     SET image = ?1, image_codec = ?2, image_original_size = ?3,
+                         thumbnail = COALESCE(?4, thumbnail), thumbnail_codec = ?2,
+                         thumbnail_original_size = COALESCE(?5, thumbnail_original_size)
                      WHERE id = ?6",
             )?;
+            let mut update_thumbnail = tx.prepare_cached(
+                "UPDATE image_thumbnails SET thumbnail = ?1, codec = ?2, original_size = ?3
+                     WHERE image_id = ?4",
+            )?;
             for (row, converted) in chunk.iter().zip(converted) {
+                let (legacy_thumbnail, legacy_size) = converted.legacy_thumbnail.unzip();
                 update.execute(params![
                     converted.encrypted_image,
-                    converted.encrypted_thumbnail,
                     target_codec,
                     converted.image_original_size,
-                    converted.thumbnail_original_size,
-                    row.0
+                    legacy_thumbnail,
+                    legacy_size,
+                    row.id
                 ])?;
+                if let Some((thumbnail, original_size)) = converted.thumbnail {
+                    update_thumbnail.execute(params![
+                        thumbnail,
+                        target_codec,
+                        original_size,
+                        row.id
+                    ])?;
+                }
             }
             drop(update);
+            drop(update_thumbnail);
             tx.commit()?;
         }
         // The final batch may be hundreds of megabytes. Release its encrypted
@@ -271,9 +310,7 @@ impl VaultStore {
         drop(pending);
 
         let remaining: i64 = self.conn.query_row(
-            "SELECT COUNT(*)
-             FROM images INDEXED BY idx_images_compression_stats
-             WHERE image_codec != ?1 OR thumbnail_codec != ?1",
+            &format!("SELECT COUNT(*) FROM ({PENDING_COMPRESSION_ROWIDS})"),
             params![target_codec],
             |row| row.get(0),
         )?;
@@ -282,6 +319,9 @@ impl VaultStore {
             // VACUUM may renumber caption rowids, which order the link index.
             self.invalidate_link_index();
             self.conn.execute_batch("VACUUM")?;
+            // In WAL mode VACUUM's output sits in the WAL until checkpointed;
+            // fold it into the main file so its size is the compacted size.
+            journal::checkpoint_truncate(&self.conn);
         }
         Ok(CompressionBatch {
             processed: total.saturating_sub(remaining).max(0) as u32,
@@ -419,22 +459,23 @@ fn compress_payload(
 
 fn convert_payloads(
     cipher: &VaultCipher,
-    encrypted_image: &[u8],
-    encrypted_thumbnail: &[u8],
-    image_codec: i64,
-    thumbnail_codec: i64,
+    row: &StoredPayloads,
     target: CompressionAlgorithm,
     zstd_workers: u32,
 ) -> Result<ConvertedPayloads, StoreError> {
     let (encrypted_image, image_original_size) =
-        convert_payload(cipher, encrypted_image, image_codec, target, zstd_workers)?;
-    let (encrypted_thumbnail, thumbnail_original_size) =
-        convert_payload(cipher, encrypted_thumbnail, thumbnail_codec, target, 0)?;
+        convert_payload(cipher, &row.image.0, row.image.1, target, zstd_workers)?;
+    let convert_thumbnail = |payload: &Option<(Vec<u8>, i64)>| {
+        payload
+            .as_ref()
+            .map(|(encrypted, codec)| convert_payload(cipher, encrypted, *codec, target, 0))
+            .transpose()
+    };
     Ok(ConvertedPayloads {
         encrypted_image,
-        encrypted_thumbnail,
         image_original_size,
-        thumbnail_original_size,
+        legacy_thumbnail: convert_thumbnail(&row.legacy_thumbnail)?,
+        thumbnail: convert_thumbnail(&row.thumbnail)?,
     })
 }
 

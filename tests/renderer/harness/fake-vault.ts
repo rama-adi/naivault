@@ -702,7 +702,7 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
       }
     },
     async migrateVaultSchema(request) {
-      return { schemaVersion: 2, backcompatTarget: request.backcompatTarget, migrated: true }
+      return { schemaVersion: 3, backcompatTarget: request.backcompatTarget, migrated: true }
     },
     async rebuildTags(request) {
       return { rebuiltCount: tagSummaries(requireSession(request.sessionId)).length }

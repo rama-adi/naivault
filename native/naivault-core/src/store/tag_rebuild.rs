@@ -93,8 +93,8 @@ impl VaultStore {
     fn start_tag_rebuild(&self) -> Result<(), StoreError> {
         let schema_version = self.schema_version()?;
         let targets = RebuildTargets {
-            v1: schema_version < CURRENT_SCHEMA_VERSION || self.backcompat_target()? == Some(1),
-            v2: schema_version >= CURRENT_SCHEMA_VERSION,
+            v1: schema_version < V2_SCHEMA_VERSION || self.backcompat_target()? == Some(1),
+            v2: schema_version >= V2_SCHEMA_VERSION,
         };
         let total = self.count_images()?.max(0) as u32;
 

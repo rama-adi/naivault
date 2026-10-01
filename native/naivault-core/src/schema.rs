@@ -2,7 +2,14 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::StoreError;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+/// Schema history:
+/// - 1: captions/image_captions tag tables, metadata only in `images`.
+/// - 2: v2 tag tables and encrypted metadata JSON (`v2_image_metadata`).
+/// - 3: thumbnails live in `image_thumbnails`, so gallery reads never walk
+///   the overflow pages of the `images.image` blob; redundant indexes dropped.
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+/// First version whose v2 tag tables and metadata are authoritative.
+pub const V2_SCHEMA_VERSION: u32 = 2;
 const CREATED_AT_BACKFILL_META_KEY: &str = "created_at_backfill_v1";
 
 pub fn initialize_schema(conn: &Connection) -> Result<(), StoreError> {
@@ -67,6 +74,18 @@ pub fn initialize_schema(conn: &Connection) -> Result<(), StoreError> {
             created_at INTEGER NOT NULL
         );
 
+        -- Small columns first: codec and size sit in the cell's local part,
+        -- ahead of the thumbnail's overflow pages. images.thumbnail is empty
+        -- for every row that has a thumbnail here. A rowid table on purpose:
+        -- WITHOUT ROWID would put 16 KB records in an index b-tree, whose
+        -- key comparisons load each overflowing record in full.
+        CREATE TABLE IF NOT EXISTS image_thumbnails (
+            image_id TEXT PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+            codec INTEGER NOT NULL,
+            original_size INTEGER NULL,
+            thumbnail BLOB NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS v2_image_captions (
             image_id TEXT NOT NULL REFERENCES images(id) ON DELETE CASCADE,
             caption_id TEXT NOT NULL REFERENCES v2_captions(id) ON DELETE CASCADE,
@@ -80,7 +99,6 @@ pub fn initialize_schema(conn: &Connection) -> Result<(), StoreError> {
     migrate_add_compression_columns(conn)?;
     conn.execute_batch(
         "
-        CREATE INDEX IF NOT EXISTS idx_images_created_at ON images(created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_images_created_at_id ON images(created_at DESC, id DESC);
         CREATE INDEX IF NOT EXISTS idx_images_compression_stats ON images(
             image_codec,
@@ -90,12 +108,14 @@ pub fn initialize_schema(conn: &Connection) -> Result<(), StoreError> {
             length(image),
             length(thumbnail)
         );
-        CREATE INDEX IF NOT EXISTS idx_captions_created_at ON captions(created_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_categories_created_at ON categories(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_image_thumbnails_compression_stats ON image_thumbnails(
+            codec,
+            original_size,
+            length(thumbnail),
+            image_id
+        );
         CREATE INDEX IF NOT EXISTS idx_category_images_category_id_image_id ON category_images(category_id, image_id);
         CREATE INDEX IF NOT EXISTS idx_image_captions_caption_id_image_id ON image_captions(caption_id, image_id);
-        CREATE INDEX IF NOT EXISTS idx_v2_captions_created_at ON v2_captions(created_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_v2_image_captions_image_id ON v2_image_captions(image_id);
         CREATE INDEX IF NOT EXISTS idx_v2_image_captions_caption_id_image_id ON v2_image_captions(caption_id, image_id);
         ",
     )?;
@@ -199,6 +219,19 @@ pub fn read_fixed_meta<const LEN: usize>(
     out.copy_from_slice(&bytes);
     Ok(out)
 }
+
+/// Indexes that schema 3 drops. `idx_images_created_at` is a prefix of
+/// `idx_images_created_at_id`, and `idx_v2_image_captions_image_id` of the
+/// v2_image_captions PRIMARY KEY autoindex; no query plan picks the
+/// created_at indexes of captions, v2_captions or categories (the link index
+/// sorts in memory). Vaults created before v3 keep them until they migrate.
+pub const REDUNDANT_V2_INDEXES: [&str; 5] = [
+    "idx_images_created_at",
+    "idx_captions_created_at",
+    "idx_v2_captions_created_at",
+    "idx_v2_image_captions_image_id",
+    "idx_categories_created_at",
+];
 
 pub fn read_schema_version(conn: &Connection) -> Result<u32, StoreError> {
     let Some(bytes) = get_meta(conn, "schema_version")? else {

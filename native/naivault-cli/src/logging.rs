@@ -1,6 +1,7 @@
 //! `--no-tui` serving mode: one startup summary, then canonical log lines for
 //! every auth and request. Suited to systemd units and piped terminals.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use naivault_core as core;
@@ -11,10 +12,11 @@ pub fn serve(
     info: &core::server::ServerInfo,
     options: &Options,
     events: core::server::ServerEventReceiver,
+    shutdown: &AtomicBool,
 ) {
     print_summary(info, options);
-    loop {
-        match events.recv_timeout(Duration::from_secs(3600)) {
+    while !shutdown.load(Ordering::Relaxed) {
+        match events.recv_timeout(Duration::from_millis(200)) {
             Some(core::server::ServerEvent::Authenticated { client }) => {
                 println!("auth  client={client}");
             }
@@ -29,11 +31,12 @@ pub fn serve(
                     "http  {method} {path} -> {status} ({bytes} B) client={client}"
                 );
             }
-            // recv_timeout returning None means the channel closed (server
-            // dropped); with no server there is nothing left to log.
-            None => return,
+            // A quiet interval: check for a shutdown signal and keep waiting.
+            // The server (and so the channel) outlives this loop.
+            None => {}
         }
     }
+    println!("Stopping: closing the vault and releasing ports...");
 }
 
 fn print_summary(info: &core::server::ServerInfo, options: &Options) {

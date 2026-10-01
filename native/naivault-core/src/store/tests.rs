@@ -95,20 +95,24 @@ fn schema_marks_created_at_backfill_complete() {
 fn compression_scans_use_the_payload_free_covering_index() {
     let conn = Connection::open_in_memory().expect("in-memory db");
     crate::schema::initialize_schema(&conn).expect("initialize schema");
+    let images_root: i64 = conn
+        .query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = 'images'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("images root page");
 
     for query in [
-        "SELECT COUNT(*) FROM images INDEXED BY idx_images_compression_stats
-         WHERE image_codec != 1 OR thumbnail_codec != 1",
-        "SELECT
-            COALESCE(SUM(COALESCE(image_original_size, MAX(length(image) - 28, 0))
-                + COALESCE(thumbnail_original_size, MAX(length(thumbnail) - 28, 0))), 0),
-            COALESCE(SUM(MAX(length(image) - 28, 0)
-                + MAX(length(thumbnail) - 28, 0)), 0)
-         FROM images INDEXED BY idx_images_compression_stats",
-        "SELECT rowid, length(image) + length(thumbnail)
-         FROM images INDEXED BY idx_images_compression_stats
-         WHERE image_codec != 1 OR thumbnail_codec != 1
-         ORDER BY rowid LIMIT 100",
+        format!(
+            "SELECT COUNT(*) FROM ({})",
+            compression::PENDING_COMPRESSION_ROWIDS.replace("?1", "1")
+        ),
+        compression::PAYLOAD_STATS.to_string(),
+        format!(
+            "{} ORDER BY rowid LIMIT 100",
+            compression::PENDING_COMPRESSION_ROWIDS.replace("?1", "1")
+        ),
     ] {
         let plan = conn
             .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
@@ -124,21 +128,31 @@ fn compression_scans_use_the_payload_free_covering_index() {
             "query should avoid scanning payload table pages: {plan}"
         );
 
-        let table_column_reads = conn
+        let ops = conn
             .prepare(&format!("EXPLAIN {query}"))
             .expect("prepare bytecode")
             .query_map([], |row| {
-                Ok((row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
+                Ok((
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
             })
             .expect("query bytecode")
             .collect::<Result<Vec<_>, _>>()
-            .expect("read bytecode")
-            .into_iter()
-            .filter(|(opcode, cursor)| opcode == "Column" && *cursor == 0)
+            .expect("read bytecode");
+        let images_cursors = ops
+            .iter()
+            .filter(|(opcode, _, root)| opcode == "OpenRead" && *root == images_root)
+            .map(|(_, cursor, _)| *cursor)
+            .collect::<Vec<_>>();
+        let table_column_reads = ops
+            .iter()
+            .filter(|(opcode, cursor, _)| opcode == "Column" && images_cursors.contains(cursor))
             .count();
         assert_eq!(
             table_column_reads, 0,
-            "compression scans must read metadata from the index without loading images rows"
+            "compression scans must read metadata from the index without loading images rows: {query} {ops:?}"
         );
     }
 }
@@ -237,7 +251,11 @@ fn insert_queue_test_images(store: &VaultStore, image_sizes: &[usize]) {
 fn queued_row_sizes(store: &VaultStore) -> Vec<usize> {
     let mut stmt = store
         .conn
-        .prepare("SELECT length(image) + length(thumbnail) FROM images ORDER BY rowid")
+        .prepare(
+            "SELECT length(i.image) + length(i.thumbnail) + COALESCE(length(t.thumbnail), 0)
+             FROM images i LEFT JOIN image_thumbnails t ON t.image_id = i.id
+             ORDER BY i.rowid",
+        )
         .expect("prepare queued row size query");
     stmt.query_map([], |row| row.get::<_, i64>(0))
         .expect("query queued row sizes")
@@ -550,7 +568,10 @@ fn stores_v2_metadata_compactly_and_loads_only_on_request() {
         })
         .expect("insert v2 image");
 
-    assert_eq!(store.schema_version().expect("schema version"), 2);
+    assert_eq!(
+        store.schema_version().expect("schema version"),
+        CURRENT_SCHEMA_VERSION
+    );
     let metadata_len: i64 = store
         .conn
         .query_row(
@@ -658,7 +679,10 @@ fn migrates_v1_vaults_with_lossy_backfilled_metadata() {
     assert_eq!(store.schema_version().expect("schema version"), 1);
     assert_eq!(store.load_captions().expect("legacy captions").len(), 7);
     assert!(store.needs_schema_migration().expect("needs migration"));
-    assert_eq!(store.migrate_to_v2(Some(1)).expect("migrate"), 2);
+    assert_eq!(
+        store.migrate_to_v2(Some(1)).expect("migrate"),
+        CURRENT_SCHEMA_VERSION
+    );
     assert_eq!(
         store.backcompat_target().expect("backcompat target"),
         Some(1)
@@ -712,7 +736,10 @@ fn no_backcompat_migration_discards_legacy_v1_metadata() {
         )
         .expect("clear schema version");
 
-    assert_eq!(store.migrate_to_v2(None).expect("migrate"), 2);
+    assert_eq!(
+        store.migrate_to_v2(None).expect("migrate"),
+        CURRENT_SCHEMA_VERSION
+    );
     assert_eq!(store.backcompat_target().expect("backcompat target"), None);
     assert_eq!(store.load_captions().expect("v2 captions").len(), 7);
     assert!(
@@ -852,7 +879,8 @@ fn wraps_and_unlocks_master_password_vault_key() {
         })
         .expect("insert image");
 
-    let conn = store.conn;
+    let mut store = store;
+    let conn = std::mem::replace(&mut store.conn, Connection::open_in_memory().unwrap());
     let reopened = VaultStore::unlock(conn, Some("correct horse battery staple")).expect("unlock");
     let image_count: i64 = reopened
         .conn
@@ -1739,7 +1767,9 @@ fn link_index_reads_match_sql_through_mutations() {
     assert!(!store.delete_image("missing").expect("delete missing"));
     assert_reads_match_sql(&store);
 
-    // A commit from another connection is noticed through data_version.
+    // A commit from another connection is noticed through data_version,
+    // here under WAL (the mode a local vault runs in).
+    assert_eq!(store.journal_mode, journal::JournalMode::Wal);
     let other = Connection::open(&path).expect("second connection");
     other
         .execute(
@@ -1811,4 +1841,591 @@ fn deleting_image_removes_only_its_orphaned_captions() {
     let texts = tags.iter().map(|tag| tag.text.as_str()).collect::<Vec<_>>();
     assert_eq!(texts.len(), 2);
     assert!(texts.contains(&"shared") && texts.contains(&"kept"));
+}
+
+fn sidecar(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+fn file_journal_mode(path: &std::path::Path) -> String {
+    Connection::open(path)
+        .unwrap()
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap()
+}
+
+fn insert_plain_image(store: &VaultStore, id: &str) {
+    store
+        .insert_image(ImageInput {
+            id: Some(id),
+            metadata_comment_json: &metadata_with_prompt("cat, sky"),
+            image_type: "png",
+            image_bytes: b"image",
+            thumbnail_bytes: b"thumb",
+            created_at: Some(10),
+        })
+        .unwrap();
+}
+
+struct ForceLocality;
+
+impl ForceLocality {
+    fn set(local: Option<bool>) -> Self {
+        journal::FORCE_LOCAL_FILESYSTEM.with(|cell| cell.set(local));
+        Self
+    }
+}
+
+impl Drop for ForceLocality {
+    fn drop(&mut self) {
+        journal::FORCE_LOCAL_FILESYSTEM.with(|cell| cell.set(None));
+    }
+}
+
+#[test]
+fn local_vault_runs_in_wal_and_closes_to_one_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wal.naivl");
+    let store = VaultStore::create(Connection::open(&path).unwrap(), LockMode::Open, None).unwrap();
+    assert_eq!(store.journal_mode, journal::JournalMode::Wal);
+    let mode: String = store
+        .conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    let synchronous: i64 = store
+        .conn
+        .query_row("PRAGMA synchronous", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(synchronous, 1, "WAL runs with synchronous=NORMAL");
+    let autocheckpoint: i64 = store
+        .conn
+        .query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(autocheckpoint, 8192);
+    insert_plain_image(&store, "kept");
+    assert!(sidecar(&path, "-wal").exists());
+    drop(store);
+
+    assert!(!sidecar(&path, "-wal").exists());
+    assert!(!sidecar(&path, "-shm").exists());
+    assert_eq!(file_journal_mode(&path), "delete");
+
+    let store = VaultStore::unlock(Connection::open(&path).unwrap(), None).unwrap();
+    assert_eq!(store.load_thumbnails(10, 0).unwrap().items[0].id, "kept");
+    assert_eq!(
+        store.load_thumbnails(10, 0).unwrap().items[0].thumbnail,
+        b"thumb"
+    );
+}
+
+#[test]
+fn failed_unlock_still_leaves_one_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("failed.naivl");
+    drop(VaultStore::create(Connection::open(&path).unwrap(), LockMode::Open, None).unwrap());
+    assert!(VaultStore::unlock(Connection::open(&path).unwrap(), Some("pw")).is_err());
+    assert!(!sidecar(&path, "-wal").exists());
+    assert_eq!(file_journal_mode(&path), "delete");
+}
+
+#[test]
+fn network_vault_leaves_wal_mode_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("moved.naivl");
+    drop(VaultStore::create(Connection::open(&path).unwrap(), LockMode::Open, None).unwrap());
+    // A vault left in WAL mode, e.g. by a crash or an older build, then
+    // moved onto a network share.
+    let raw = Connection::open(&path).unwrap();
+    let mode: String = raw
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    drop(raw);
+    assert_eq!(file_journal_mode(&path), "wal");
+
+    let _remote = ForceLocality::set(Some(false));
+    let store = VaultStore::unlock(Connection::open(&path).unwrap(), None).unwrap();
+    assert_eq!(store.journal_mode, journal::JournalMode::Delete);
+    insert_plain_image(&store, "remote");
+    assert!(!sidecar(&path, "-wal").exists());
+    let mode: String = store
+        .conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    drop(store);
+    assert_eq!(file_journal_mode(&path), "delete");
+}
+
+#[test]
+fn crashed_wal_vault_recovers_committed_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("crash.naivl");
+    let store = VaultStore::create(Connection::open(&path).unwrap(), LockMode::Open, None).unwrap();
+    insert_plain_image(&store, "committed");
+    // What a crash leaves on disk: the main file plus its WAL, never
+    // checkpointed. Copy both while the store is still open.
+    let crashed = dir.path().join("copy.naivl");
+    std::fs::copy(&path, &crashed).unwrap();
+    std::fs::copy(sidecar(&path, "-wal"), sidecar(&crashed, "-wal")).unwrap();
+    drop(store);
+
+    // Without its WAL the main file does not hold the committed row yet, so
+    // the copy really depends on WAL recovery.
+    let bare = dir.path().join("bare.naivl");
+    std::fs::copy(&crashed, &bare).unwrap();
+    let bare_rows: i64 = Connection::open(&bare)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM images", [], |row| row.get(0))
+        .unwrap_or(0);
+    assert_eq!(bare_rows, 0);
+
+    let store = VaultStore::unlock(Connection::open(&crashed).unwrap(), None).unwrap();
+    let page = store.load_thumbnails(10, 0).unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, "committed");
+    drop(store);
+    assert!(!sidecar(&crashed, "-wal").exists());
+    assert!(!sidecar(&crashed, "-shm").exists());
+    assert_eq!(file_journal_mode(&crashed), "delete");
+}
+
+#[test]
+fn compaction_checkpoints_before_reporting() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("compact.naivl");
+    let store = VaultStore::create(Connection::open(&path).unwrap(), LockMode::Open, None).unwrap();
+    for idx in 0..8 {
+        store
+            .insert_image(ImageInput {
+                id: Some(&format!("img-{idx}")),
+                metadata_comment_json: &metadata_with_prompt("cat, sky"),
+                image_type: "png",
+                image_bytes: &vec![idx as u8; 64 * 1024],
+                thumbnail_bytes: &vec![idx as u8; 8 * 1024],
+                created_at: Some(10 + idx),
+            })
+            .unwrap();
+    }
+    let batch = store
+        .compress_vault_batch("zstd", None, 64, TEST_QUEUE_BUDGET)
+        .unwrap();
+    assert!(batch.finalized);
+    // Still open: the compacted database is entirely in the main file.
+    assert_eq!(
+        std::fs::metadata(sidecar(&path, "-wal")).map_or(0, |m| m.len()),
+        0
+    );
+    let main_bytes = std::fs::metadata(&path).unwrap().len();
+    let (page_count, page_size): (u64, u64) = store
+        .conn
+        .query_row(
+            "SELECT * FROM pragma_page_count, pragma_page_size",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(main_bytes, page_count * page_size);
+    assert!(
+        main_bytes < 8 * 64 * 1024,
+        "zstd compacted the repetitive payloads"
+    );
+}
+
+/// Rewrites a vault into the schema 2 layout: thumbnails back in
+/// `images.thumbnail`, the indexes v3 dropped recreated, schema_version 2.
+pub(super) fn downgrade_to_v2_layout(conn: &Connection) {
+    conn.execute_batch(
+        "UPDATE images SET
+            thumbnail = (SELECT t.thumbnail FROM image_thumbnails t WHERE t.image_id = images.id),
+            thumbnail_codec = (SELECT t.codec FROM image_thumbnails t WHERE t.image_id = images.id),
+            thumbnail_original_size =
+                (SELECT t.original_size FROM image_thumbnails t WHERE t.image_id = images.id);
+         DELETE FROM image_thumbnails;
+         CREATE INDEX idx_images_created_at ON images(created_at DESC);
+         CREATE INDEX idx_captions_created_at ON captions(created_at DESC);
+         CREATE INDEX idx_v2_captions_created_at ON v2_captions(created_at DESC);
+         CREATE INDEX idx_v2_image_captions_image_id ON v2_image_captions(image_id);
+         CREATE INDEX idx_categories_created_at ON categories(created_at DESC);
+         UPDATE vault_metadata SET value = CAST('2' AS BLOB) WHERE key = 'schema_version';",
+    )
+    .expect("downgrade to the v2 layout");
+}
+
+fn index_exists(conn: &Connection, name: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name = ?1",
+        params![name],
+        |row| row.get::<_, i64>(0),
+    )
+    .unwrap()
+        > 0
+}
+
+fn thumbnails_by_id(store: &VaultStore) -> Vec<(String, Vec<u8>)> {
+    let mut items = store
+        .load_thumbnails(1000, 0)
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|item| (item.id, item.thumbnail))
+        .collect::<Vec<_>>();
+    items.sort();
+    items
+}
+
+fn legacy_thumbnail_count(conn: &Connection) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM images WHERE length(thumbnail) > 0",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn v2_vault_migrates_thumbnails_out_of_images_in_resumable_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v2.naivl");
+    let store = VaultStore::create(Connection::open(&path).unwrap(), LockMode::Open, None).unwrap();
+    let category = store.add_category("Cats").unwrap();
+    for idx in 0..7 {
+        let id = format!("img-{idx}");
+        store
+            .insert_image(ImageInput {
+                id: Some(&id),
+                metadata_comment_json: &tagged_metadata(idx),
+                image_type: "png",
+                image_bytes: &vec![idx as u8; 4096],
+                thumbnail_bytes: &vec![0x80 + idx as u8; 300 + idx],
+                created_at: Some(100 + idx as i64),
+            })
+            .unwrap();
+        if idx % 2 == 0 {
+            store.assign_image_to_category(&id, &category).unwrap();
+        }
+    }
+    let expected = thumbnails_by_id(&store);
+    let expected_stats = store.compression_config().unwrap();
+    downgrade_to_v2_layout(&store.conn);
+    drop(store);
+
+    let store = VaultStore::unlock(Connection::open(&path).unwrap(), None).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 2);
+    assert!(store.needs_schema_migration().unwrap());
+    // Reads fall back to images.thumbnail before the migration.
+    assert_eq!(thumbnails_by_id(&store), expected);
+    let by_category = store
+        .load_thumbnails_by_category_id(&category, 10, 0)
+        .unwrap();
+    assert_eq!(by_category.items.len(), 4);
+    let stats = store.compression_config().unwrap();
+    assert_eq!(
+        stats.original_payload_bytes,
+        expected_stats.original_payload_bytes
+    );
+    assert_eq!(
+        stats.stored_payload_bytes,
+        expected_stats.stored_payload_bytes
+    );
+
+    let first = store.migrate_to_v2_batch(Some(1), 3).unwrap();
+    assert_eq!(
+        (
+            first.processed,
+            first.remaining,
+            first.total,
+            first.finalized
+        ),
+        (3, 4, 7, false)
+    );
+    assert_eq!(first.schema_version, 2);
+    assert_eq!(legacy_thumbnail_count(&store.conn), 4);
+
+    // Half-migrated: every read path still sees every thumbnail, and writes
+    // in between land in the new table.
+    assert_eq!(thumbnails_by_id(&store), expected);
+    let ids = expected
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect::<Vec<_>>();
+    let by_ids = store.load_thumbnails_by_ids(&ids, 10, 0).unwrap();
+    assert_eq!(by_ids.items.len(), 7);
+    assert!(store.update_thumbnail("img-6", b"replaced").unwrap());
+    assert!(store.delete_image("img-5").unwrap());
+    store
+        .insert_image(ImageInput {
+            id: Some("late"),
+            metadata_comment_json: &tagged_metadata(42),
+            image_type: "png",
+            image_bytes: b"late image",
+            thumbnail_bytes: b"late thumb",
+            created_at: Some(1),
+        })
+        .unwrap();
+    // img-6 and img-5 were still pending; the update moved img-6.
+    assert_eq!(legacy_thumbnail_count(&store.conn), 2);
+    drop(store);
+
+    // Resumes after a reopen.
+    let store = VaultStore::unlock(Connection::open(&path).unwrap(), None).unwrap();
+    let last = store.migrate_to_v2_batch(Some(1), 3).unwrap();
+    assert_eq!(
+        (last.processed, last.remaining, last.total, last.finalized),
+        (7, 0, 7, true)
+    );
+    assert_eq!(last.schema_version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+    assert!(!store.needs_schema_migration().unwrap());
+    assert_eq!(legacy_thumbnail_count(&store.conn), 0);
+    let moved: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM image_thumbnails", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(moved, 7);
+    for index in REDUNDANT_V2_INDEXES {
+        assert!(!index_exists(&store.conn, index), "{index}");
+    }
+    assert!(index_exists(&store.conn, "idx_images_id_created_at"));
+
+    let mut after = thumbnails_by_id(&store);
+    let late = after.remove(after.iter().position(|(id, _)| id == "late").unwrap());
+    assert_eq!(late.1, b"late thumb");
+    let mut expected = expected
+        .into_iter()
+        .filter(|(id, _)| id != "img-5")
+        .collect::<Vec<_>>();
+    expected.iter_mut().find(|(id, _)| id == "img-6").unwrap().1 = b"replaced".to_vec();
+    assert_eq!(after, expected);
+    let integrity: String = store
+        .conn
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+    let fk_violations: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(fk_violations, 0);
+}
+
+#[test]
+fn compression_converts_thumbnails_in_both_layouts() {
+    let store =
+        VaultStore::create(Connection::open_in_memory().unwrap(), LockMode::Open, None).unwrap();
+    for idx in 0..4 {
+        store
+            .insert_image(ImageInput {
+                id: Some(&format!("img-{idx}")),
+                metadata_comment_json: &metadata_with_prompt("cat"),
+                image_type: "png",
+                image_bytes: &vec![idx as u8; 8192],
+                thumbnail_bytes: &vec![0xa0 + idx as u8; 2048],
+                created_at: Some(10 + idx as i64),
+            })
+            .unwrap();
+    }
+    let expected = thumbnails_by_id(&store);
+    // Two rows in the schema 2 layout, two in the schema 3 layout.
+    store
+        .conn
+        .execute_batch(
+            "UPDATE images SET
+                thumbnail = (SELECT t.thumbnail FROM image_thumbnails t WHERE t.image_id = images.id),
+                thumbnail_original_size =
+                    (SELECT t.original_size FROM image_thumbnails t WHERE t.image_id = images.id)
+             WHERE id IN ('img-0', 'img-1');
+             DELETE FROM image_thumbnails WHERE image_id IN ('img-0', 'img-1');",
+        )
+        .unwrap();
+
+    for algorithm in ["zstd", "none"] {
+        while !store
+            .compress_vault_batch(algorithm, None, 1, TEST_QUEUE_BUDGET)
+            .unwrap()
+            .finalized
+        {}
+        let codec = compression::CompressionAlgorithm::parse(algorithm)
+            .unwrap()
+            .codec();
+        let stale: i64 = store
+            .conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM image_thumbnails WHERE codec != ?1)
+                      + (SELECT COUNT(*) FROM images
+                         WHERE image_codec != ?1
+                            OR (length(thumbnail) > 0 AND thumbnail_codec != ?1))",
+                params![codec],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stale, 0, "{algorithm}");
+        assert_eq!(thumbnails_by_id(&store), expected, "{algorithm}");
+        let config = store.compression_config().unwrap();
+        assert_eq!(
+            config.original_payload_bytes,
+            4 * (8192 + 2048),
+            "{algorithm}"
+        );
+    }
+}
+
+thread_local! {
+    static TRACED_SQL: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn record_sql(sql: &str) {
+    TRACED_SQL.with(|traced| traced.borrow_mut().push(sql.to_owned()));
+}
+
+/// Runs `op` and returns every statement it executed, with bound parameters
+/// expanded inline (legacy sqlite3_trace).
+fn traced_sql(store: &mut VaultStore, op: impl FnOnce(&VaultStore)) -> Vec<String> {
+    TRACED_SQL.with(|traced| traced.borrow_mut().clear());
+    store.conn.trace(Some(record_sql));
+    op(store);
+    store.conn.trace(None);
+    TRACED_SQL.with(|traced| std::mem::take(&mut *traced.borrow_mut()))
+}
+
+/// The query plan of `sql`, and how many columns its bytecode reads from the
+/// `images` table b-tree (as opposed to one of its indexes).
+fn images_table_reads(conn: &Connection, sql: &str) -> (String, usize) {
+    let images_root: i64 = conn
+        .query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = 'images'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("images root page");
+    let plan = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .expect("prepare query plan")
+        .query_map([], |row| row.get::<_, String>(3))
+        .expect("query plan")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("read query plan")
+        .join("; ");
+    let ops = conn
+        .prepare(&format!("EXPLAIN {sql}"))
+        .expect("prepare bytecode")
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .expect("query bytecode")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("read bytecode");
+    let images_cursors = ops
+        .iter()
+        .filter(|(opcode, _, root)| opcode == "OpenRead" && *root == images_root)
+        .map(|(_, cursor, _)| *cursor)
+        .collect::<Vec<_>>();
+    let reads = ops
+        .iter()
+        .filter(|(opcode, cursor, _)| {
+            matches!(opcode.as_str(), "Column" | "Rowid") && images_cursors.contains(cursor)
+        })
+        .count();
+    (plan, reads)
+}
+
+#[test]
+fn gallery_reads_never_touch_images_rows_and_always_use_an_index() {
+    let mut store =
+        VaultStore::create(Connection::open_in_memory().unwrap(), LockMode::Open, None).unwrap();
+    let category = store.add_category("Cats").unwrap();
+    let mut ids = Vec::new();
+    for idx in 0..12 {
+        let id = store
+            .insert_image(ImageInput {
+                id: None,
+                metadata_comment_json: &tagged_metadata(idx),
+                image_type: "png",
+                image_bytes: &vec![idx as u8; 2048],
+                thumbnail_bytes: &vec![0x40 + idx as u8; 256],
+                created_at: Some(100 + idx as i64),
+            })
+            .unwrap();
+        if idx % 3 == 0 {
+            store.assign_image_to_category(&id, &category).unwrap();
+        }
+        ids.push(id);
+    }
+    let caption_filter = ThumbnailSummaryFilter {
+        min_created_at: Some(101),
+        sort: ThumbnailSummarySort::Oldest,
+        category_mode: ThumbnailSummaryCategoryMode::SelectedAll,
+        category_ids: vec![category.clone()],
+        caption_type: Some("generic".to_string()),
+        caption_text: Some("tag 1".to_string()),
+    };
+    let modes = [
+        ThumbnailSummaryCategoryMode::Any,
+        ThumbnailSummaryCategoryMode::Categorized,
+        ThumbnailSummaryCategoryMode::Uncategorized,
+        ThumbnailSummaryCategoryMode::SelectedAny,
+    ];
+
+    let statements = traced_sql(&mut store, |store| {
+        store.load_thumbnails(5, 3).unwrap();
+        store
+            .load_thumbnails_by_category_id(&category, 5, 1)
+            .unwrap();
+        store.load_thumbnails_by_ids(&ids, 5, 2).unwrap();
+        store.load_thumbnail_summary(5, 3, None).unwrap();
+        store.load_thumbnail_summary(5, 1, Some(&category)).unwrap();
+        store.load_thumbnail_summary_by_ids(&ids, 5, 2).unwrap();
+        store
+            .load_filtered_thumbnail_summary(&caption_filter, 5, 0, Some(&category))
+            .unwrap();
+        for mode in modes {
+            let filter = ThumbnailSummaryFilter {
+                category_mode: mode,
+                caption_type: None,
+                caption_text: None,
+                ..caption_filter.clone()
+            };
+            store
+                .load_filtered_thumbnail_summary(&filter, 5, 0, None)
+                .unwrap();
+        }
+        store.load_categories().unwrap();
+        store.load_captions().unwrap();
+        store.load_tag_summaries().unwrap();
+        store.find_image_ids_by_caption("generic", "tag 1").unwrap();
+        store.compression_config().unwrap();
+    });
+    let selects = statements
+        .iter()
+        .filter(|sql| sql.trim_start().to_ascii_uppercase().starts_with("SELECT"))
+        .collect::<Vec<_>>();
+    assert!(selects.len() > 20, "{selects:#?}");
+    // Whole-table reads by design: building the link index and listing
+    // categories read every row of these small tables.
+    const FULL_READS: [&str; 4] = ["v2_captions", "captions", "categories", "category_images"];
+    for sql in selects {
+        let (plan, reads) = images_table_reads(&store.conn, sql);
+        assert_eq!(reads, 0, "reads images rows: {sql}\n{plan}");
+        for step in plan.split("; ") {
+            let Some(scanned) = step.strip_prefix("SCAN ") else {
+                continue;
+            };
+            let table = scanned.split(' ').next().unwrap_or_default();
+            assert!(
+                step.contains("INDEX") || FULL_READS.contains(&table),
+                "unindexed scan of {table}: {sql}\n{plan}"
+            );
+        }
+    }
 }

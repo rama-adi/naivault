@@ -8,7 +8,11 @@
 //! prints cold (first call) and median timings of the server's hot methods.
 //! `STORE_BENCH_IMAGES` and `STORE_BENCH_RUNS` override the defaults, and
 //! `STORE_BENCH_PRAGMAS` runs extra SQL on each connection (e.g.
-//! `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;`).
+//! `PRAGMA mmap_size=0; PRAGMA cache_size=-2000;`), and `STORE_BENCH_REMOTE=1`
+//! treats the vault as being on a network filesystem (rollback journal
+//! instead of WAL). `STORE_BENCH_POST_PRAGMAS` runs SQL after the store has
+//! opened (and chosen its journal mode), e.g. `PRAGMA synchronous=OFF;`. `STORE_BENCH_MIGRATION=0` skips the final schema 2 -> 3
+//! migration timing.
 
 use super::*;
 use rand::rngs::StdRng;
@@ -135,9 +139,19 @@ fn open_connection(path: &std::path::Path) -> Connection {
     conn
 }
 
+fn post_open(store: VaultStore) -> VaultStore {
+    if let Ok(pragmas) = std::env::var("STORE_BENCH_POST_PRAGMAS") {
+        store
+            .conn
+            .execute_batch(&pragmas)
+            .expect("bench post pragmas");
+    }
+    store
+}
+
 fn open_store(path: &std::path::Path, lock_mode: LockMode) -> VaultStore {
     let conn = open_connection(path);
-    match lock_mode {
+    post_open(match lock_mode {
         LockMode::Open => VaultStore::create(conn, lock_mode, None).expect("create open vault"),
         // Cheap KDF: unlock cost is paid once per session and is not under test.
         LockMode::MasterPassword => VaultStore::create_with_kdf(
@@ -151,7 +165,7 @@ fn open_store(path: &std::path::Path, lock_mode: LockMode) -> VaultStore {
             },
         )
         .expect("create password vault"),
-    }
+    })
 }
 
 fn all_thumbnail_pages(store: &VaultStore, page_size: usize) -> usize {
@@ -189,6 +203,9 @@ fn run_bench(lock_mode: LockMode) {
     let runs = env_usize("STORE_BENCH_RUNS", 7);
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("bench.naivl");
+    if std::env::var("STORE_BENCH_REMOTE").is_ok_and(|value| value == "1") {
+        journal::FORCE_LOCAL_FILESYSTEM.with(|cell| cell.set(Some(false)));
+    }
     let store = open_store(&path, lock_mode);
     let mut rng = StdRng::seed_from_u64(0x5eed);
     let vocab = vocabulary();
@@ -240,11 +257,13 @@ fn run_bench(lock_mode: LockMode) {
     // Reopen so the first timed call of each method starts cold, like a
     // freshly unlocked session.
     drop(store);
-    let store = VaultStore::unlock(
-        open_connection(&path),
-        (lock_mode == LockMode::MasterPassword).then_some("bench password"),
-    )
-    .expect("unlock vault");
+    let store = post_open(
+        VaultStore::unlock(
+            open_connection(&path),
+            (lock_mode == LockMode::MasterPassword).then_some("bench password"),
+        )
+        .expect("unlock vault"),
+    );
 
     let shuffled_ids = {
         let mut ids = image_ids.clone();
@@ -420,15 +439,29 @@ fn run_bench(lock_mode: LockMode) {
         }
     }));
 
-    let file_mb = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as f64 / 1e6;
+    let file_len = |path: &std::path::Path| std::fs::metadata(path).map_or(0, |m| m.len());
+    let mut wal_path = path.as_os_str().to_owned();
+    wal_path.push("-wal");
+    let file_mb = (file_len(&path) + file_len(std::path::Path::new(&wal_path))) as f64 / 1e6;
     println!(
-        "\n== store_bench: {} vault, {image_count} images, {runs} runs, {file_mb:.0} MB ==",
-        lock_mode.as_str()
+        "\n== store_bench: {} vault, {image_count} images, {runs} runs, {file_mb:.0} MB, journal {:?} ==",
+        lock_mode.as_str(),
+        store.journal_mode
     );
     println!(
         "setup insert: {insert_ms:.0} ms total, {:.2} ms/image",
         insert_ms / image_count as f64
     );
+    store
+        .with_link_index(|index| {
+            let (captions, images, links) = index.counts();
+            println!(
+                "link index: {captions} captions, {images} images, {links} caption links, ~{:.1} MB heap",
+                index.approx_heap_bytes() as f64 / 1e6
+            );
+            Ok(())
+        })
+        .expect("link index");
     println!("{:<44} {:>10} {:>10}", "operation", "cold ms", "median ms");
     for timing in timings {
         println!(
@@ -436,6 +469,30 @@ fn run_bench(lock_mode: LockMode) {
             timing.name, timing.cold_ms, timing.median_ms
         );
     }
+
+    if std::env::var("STORE_BENCH_MIGRATION").map_or(true, |value| value != "0") {
+        // The schema 2 -> 3 migration as the app runs it: batches of 256
+        // without v1 compatibility, which ends with a VACUUM.
+        super::tests::downgrade_to_v2_layout(&store.conn);
+        drop(store);
+        let store = VaultStore::unlock(
+            open_connection(&path),
+            (lock_mode == LockMode::MasterPassword).then_some("bench password"),
+        )
+        .expect("unlock v2 vault");
+        let start = Instant::now();
+        while !store
+            .migrate_to_v2_batch(None, 256)
+            .expect("migrate")
+            .finalized
+        {}
+        println!(
+            "migrate schema 2 -> 3, {} images: {:.0} ms",
+            store.count_images().expect("count"),
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    journal::FORCE_LOCAL_FILESYSTEM.with(|cell| cell.set(None));
 }
 
 #[test]

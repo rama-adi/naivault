@@ -1,4 +1,5 @@
 use super::*;
+use std::path::Path;
 use tempfile::tempdir;
 
 fn metadata() -> String {
@@ -46,6 +47,77 @@ fn create_open_password_failure_and_close() {
         Err(error) => error,
     };
     assert!(error.reason.starts_with("closed_session:"));
+}
+
+#[test]
+fn create_over_an_existing_vault_replaces_it_with_an_empty_one() {
+    let dir = tempdir().unwrap();
+    let path = seeded_vault_path(&dir);
+    // Leftovers of a crashed session must not be replayed into the new file.
+    let stale_wal = format!("{path}-wal");
+    std::fs::write(&stale_wal, b"stale write-ahead log").unwrap();
+
+    let vault =
+        NativeVaultStore::create_vault(path.clone(), "password".to_string(), Some("new".into()))
+            .unwrap();
+    assert_eq!(vault.load_thumbnail_page(10, 0, None).unwrap().total, 0);
+    let wal_now = std::fs::read(&stale_wal).unwrap_or_default();
+    assert!(!wal_now.starts_with(b"stale"), "the stale -wal was removed");
+    vault.close().unwrap();
+    assert!(!Path::new(&stale_wal).exists());
+
+    let error = match NativeVaultStore::open_vault(path.clone(), None) {
+        Ok(_) => panic!("the replaced open vault still opened without a password"),
+        Err(error) => error,
+    };
+    assert!(error.reason.starts_with("missing_password:"));
+    let reopened = NativeVaultStore::open_vault(path, Some("new".into())).unwrap();
+    assert_eq!(reopened.load_thumbnail_page(10, 0, None).unwrap().total, 0);
+    assert!(reopened.load_categories().unwrap().is_empty());
+    assert!(!reopened.needs_schema_migration().unwrap());
+    reopened.close().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_vaults_fail_with_read_only_vault() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let path = seeded_vault_path(&dir);
+    // A schema 2 vault: opening it creates the schema 3 thumbnail table.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "UPDATE images SET thumbnail = (SELECT t.thumbnail FROM image_thumbnails t
+                                        WHERE t.image_id = images.id);
+         DROP TABLE image_thumbnails;
+         UPDATE vault_metadata SET value = CAST('2' AS BLOB) WHERE key = 'schema_version';",
+    )
+    .unwrap();
+    drop(conn);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+        return; // Running as root: permissions are not enforced.
+    }
+
+    let error = match NativeVaultStore::open_vault(path.clone(), None) {
+        Ok(_) => panic!("a read-only schema 2 vault opened"),
+        Err(error) => error,
+    };
+    assert!(error.reason.starts_with("read_only_vault:"), "{}", error.reason);
+
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let error = match NativeVaultStore::create_vault(
+        locked.join("new.naivl").to_string_lossy().to_string(),
+        "open".to_string(),
+        None,
+    ) {
+        Ok(_) => panic!("created a vault in a read-only folder"),
+        Err(error) => error,
+    };
+    assert!(error.reason.starts_with("read_only_vault:"), "{}", error.reason);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// Writes go over HTTP now, so the fixture is seeded straight through the

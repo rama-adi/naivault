@@ -192,6 +192,49 @@ describe('several vaults open at once', () => {
     })
   })
 
+  it('creating over a closed vault replaces it with a fresh one, never an open one', async () => {
+    const dir = await tempDir()
+    const { service } = createHarness()
+    const vaultPath = join(dir, 'replaced.naivl')
+    const old = await service.createVault({ vaultPath, lockMode: 'open' })
+    await service.addCategory({ sessionId: old.id, title: 'old category' })
+    await service.insertImage({
+      sessionId: old.id,
+      imageId: 'old-image',
+      metadataCommentJson: JSON.stringify({ prompt: 'old' }),
+      imageType: 'image/png',
+      image: new Uint8Array([1, 2, 3]),
+      thumbnail: new Uint8Array([1])
+    })
+
+    // While it is open, the guard refuses and the vault keeps its data.
+    await expect(
+      service.createVault({ vaultPath, lockMode: 'password', password: 'new' })
+    ).rejects.toMatchObject({ code: 'invalid_vault' })
+    await expect(
+      service.loadThumbnailPage({ sessionId: old.id, limit: 10 })
+    ).resolves.toMatchObject({ total: 1 })
+
+    // Closed, the save dialog's "Replace" yields an empty vault in its place.
+    await service.closeVault({ sessionId: old.id })
+    const fresh = await service.createVault({ vaultPath, lockMode: 'password', password: 'new' })
+    expect(fresh).toMatchObject({ lockMode: 'password', schemaVersion: 3 })
+    await expect(
+      service.loadThumbnailPage({ sessionId: fresh.id, limit: 10 })
+    ).resolves.toMatchObject({ total: 0 })
+    await expect(service.loadCategories(fresh.id)).resolves.toEqual([])
+    await service.closeAllVaults()
+
+    await expect(service.openVault({ vaultPath })).rejects.toMatchObject({
+      code: 'missing_password'
+    })
+    const reopened = await service.openVault({ vaultPath, password: 'new' })
+    expect(reopened).toMatchObject({ needsMigration: false })
+    await expect(
+      service.loadThumbnailPage({ sessionId: reopened.id, limit: 10 })
+    ).resolves.toMatchObject({ total: 0 })
+  })
+
   it('a failed remote connect leaves the open vaults and the active one untouched', async () => {
     const dir = await tempDir()
     const { service } = createHarness()

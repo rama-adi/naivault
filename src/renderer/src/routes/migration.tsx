@@ -7,7 +7,7 @@ import {
 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { Navigate, useNavigate } from 'react-router-dom'
-import type { MigrationProgressEvent } from '../../../shared'
+import type { MigrationProgressEvent, VaultSession } from '../../../shared'
 import { Alert, AlertDescription, AlertTitle } from '../components/ui/alert'
 import {
   AlertDialog,
@@ -47,8 +47,8 @@ interface WorkItem {
 const WORK_ITEMS: WorkItem[] = [
   { id: 'prepare', label: 'Pause gallery work and close the active vault handle' },
   { id: 'open_worker', label: 'Open the vault in a background migration worker' },
-  { id: 'backfill_metadata', label: 'Migrate image metadata into v2 storage' },
-  { id: 'compatibility', label: 'Apply the selected v1 compatibility policy' },
+  { id: 'backfill_metadata', label: 'Upgrade every image to the current storage format' },
+  { id: 'compatibility', label: 'Finalize the upgrade and compact the vault' },
   { id: 'reopen_vault', label: 'Reopen the migrated vault in the app' },
   { id: 'cache_cleanup', label: 'Clear stale thumbnail and image caches' },
   { id: 'cache_refill', label: 'Prepare gallery pages for fresh loading' }
@@ -60,7 +60,7 @@ export function MigrationPage(): React.JSX.Element {
   const platform = usePlatform()
   const isMac = platform === 'darwin'
   const isWindows = platform === 'win32'
-  const [keepV1Backcompat, setKeepV1Backcompat] = useState(false)
+  const [keepV1Backcompat, setKeepV1Backcompat] = useState(session?.backcompatTarget === 1)
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [phase, setPhase] = useState<MigrationPhase>('idle')
   const [progressEvent, setProgressEvent] = useState<MigrationProgressEvent | null>(null)
@@ -96,6 +96,7 @@ export function MigrationPage(): React.JSX.Element {
   if (!session.needsMigration && phase === 'idle') return <Navigate to="/items" replace />
 
   const migrating = phase === 'migrating' || phase === 'cache_cleanup' || phase === 'cache_refill'
+  const hasV1Data = vaultHasV1Data(session)
   const activeWorkId = resolveActiveWorkId(phase, progressEvent)
 
   const startMigration = async (): Promise<void> => {
@@ -107,7 +108,7 @@ export function MigrationPage(): React.JSX.Element {
     clearGalleryCache(session.id)
 
     try {
-      await migrateVaultSchema(keepV1Backcompat ? 1 : null)
+      await migrateVaultSchema(hasV1Data && keepV1Backcompat ? 1 : null)
       setPhase('cache_cleanup')
       setCompletedWorkIds((current) => new Set([...current, 'cache_cleanup']))
       clearGalleryCache(session.id)
@@ -144,7 +145,7 @@ export function MigrationPage(): React.JSX.Element {
           </Button>
         </div>
         <div className="flex min-w-0 flex-1 items-center">
-          <h1 className="truncate text-sm font-semibold">Upgrade Metadata Storage</h1>
+          <h1 className="truncate text-sm font-semibold">Upgrade Vault Storage</h1>
         </div>
         <div aria-hidden className={cn('shrink-0', isWindows ? 'w-[9rem]' : 'w-3')} />
       </header>
@@ -153,33 +154,21 @@ export function MigrationPage(): React.JSX.Element {
           <div className="flex w-full max-w-2xl flex-col gap-6">
             <section className="flex flex-col gap-1.5">
               <h2 className="text-lg font-semibold tracking-tight">
-                Migrate {vaultName(session.vaultPath)} to v2
+                Upgrade {vaultName(session.vaultPath)}
               </h2>
               <p className="text-sm text-muted-foreground">
-                The gallery stays offline during migration, then thumbnails load from the upgraded
-                vault when you return.
+                This vault uses an older storage format. The gallery stays offline during the
+                upgrade, then thumbnails load from the upgraded vault when you return.
               </p>
             </section>
 
-            <section className="rounded-lg border bg-card p-4">
-              <FieldGroup>
-                <Field orientation="horizontal" data-disabled={migrating}>
-                  <Checkbox
-                    id="keep-v1-backcompat-page"
-                    checked={keepV1Backcompat}
-                    disabled={migrating}
-                    onCheckedChange={(checked) => setKeepV1Backcompat(checked === true)}
-                  />
-                  <FieldContent>
-                    <FieldLabel htmlFor="keep-v1-backcompat-page">Keep v1 compatibility</FieldLabel>
-                    <FieldDescription>
-                      Keep duplicate v1 caption metadata for older NaiVault builds. Leave unchecked
-                      for the smaller v2-only vault that discards legacy v1 metadata after backfill.
-                    </FieldDescription>
-                  </FieldContent>
-                </Field>
-              </FieldGroup>
-            </section>
+            {hasV1Data && (
+              <V1CompatibilityOption
+                checked={keepV1Backcompat}
+                disabled={migrating}
+                onCheckedChange={setKeepV1Backcompat}
+              />
+            )}
 
             {migrating && (
               <Alert variant="destructive">
@@ -215,7 +204,7 @@ export function MigrationPage(): React.JSX.Element {
 
             <div className="flex flex-wrap gap-2">
               <Button disabled={migrating || phase === 'done'} onClick={() => setConfirmOpen(true)}>
-                {phase === 'done' ? 'Migration complete' : 'Migrate to v2'}
+                {phase === 'done' ? 'Migration complete' : 'Upgrade vault'}
               </Button>
               {phase === 'done' && (
                 <Button variant="outline" onClick={() => navigate('/items')}>
@@ -245,7 +234,7 @@ export function MigrationPage(): React.JSX.Element {
                           !complete && !active && 'text-muted-foreground'
                         )}
                       >
-                        {item.label}
+                        {workItemLabel(item, hasV1Data)}
                       </span>
                     </li>
                   )
@@ -260,8 +249,8 @@ export function MigrationPage(): React.JSX.Element {
             <AlertDialogHeader>
               <AlertDialogTitle>Start vault migration?</AlertDialogTitle>
               <AlertDialogDescription>
-                NaiVault will move metadata migration to a background worker, temporarily pause
-                gallery access, and rebuild the thumbnail cache after the schema update finishes.
+                NaiVault will upgrade the vault in a background worker, temporarily pause gallery
+                access, and rebuild the thumbnail cache after the upgrade finishes.
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
@@ -274,6 +263,54 @@ export function MigrationPage(): React.JSX.Element {
         </AlertDialog>
       </main>
     </div>
+  )
+}
+
+/**
+ * Same rule as the engine: v1 caption data exists in a schema 1 vault, or in a
+ * later one that kept v1 compatibility. An unknown version may be schema 1.
+ */
+function vaultHasV1Data(
+  session: Pick<VaultSession, 'schemaVersion' | 'backcompatTarget'>
+): boolean {
+  return (session.schemaVersion ?? 1) < 2 || session.backcompatTarget === 1
+}
+
+function workItemLabel(item: WorkItem, hasV1Data: boolean): string {
+  return item.id === 'compatibility' && hasV1Data
+    ? 'Apply the selected v1 compatibility policy'
+    : item.label
+}
+
+function V1CompatibilityOption({
+  checked,
+  disabled,
+  onCheckedChange
+}: {
+  checked: boolean
+  disabled: boolean
+  onCheckedChange: (checked: boolean) => void
+}): React.JSX.Element {
+  return (
+    <section className="rounded-lg border bg-card p-4">
+      <FieldGroup>
+        <Field orientation="horizontal" data-disabled={disabled}>
+          <Checkbox
+            id="keep-v1-backcompat-page"
+            checked={checked}
+            disabled={disabled}
+            onCheckedChange={(value) => onCheckedChange(value === true)}
+          />
+          <FieldContent>
+            <FieldLabel htmlFor="keep-v1-backcompat-page">Keep v1 compatibility</FieldLabel>
+            <FieldDescription>
+              Keep duplicate v1 caption metadata for older NaiVault builds. Leave unchecked for a
+              smaller vault that discards the legacy v1 metadata after the upgrade.
+            </FieldDescription>
+          </FieldContent>
+        </Field>
+      </FieldGroup>
+    </section>
   )
 }
 
@@ -290,7 +327,7 @@ function resolveActiveWorkId(
 function phaseTitle(phase: MigrationPhase, event: MigrationProgressEvent | null): string {
   switch (phase) {
     case 'migrating':
-      return event?.label ?? 'Migrating metadata'
+      return event?.label ?? 'Upgrading vault storage'
     case 'cache_cleanup':
       return 'Cleaning caches'
     case 'cache_refill':

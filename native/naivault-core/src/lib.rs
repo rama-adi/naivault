@@ -12,7 +12,7 @@ pub mod schema;
 pub mod server;
 pub mod store;
 
-pub use connection::configure_connection;
+pub use connection::{configure_connection, remove_vault_files};
 pub use error::StoreError;
 pub use metadata::ImageInput;
 pub use server::{ServerConfig, ServerEventReceiver, ServerEventSender, ServerInfo, PROTOCOL_VERSION};

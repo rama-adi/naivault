@@ -435,14 +435,14 @@ export class NativeVaultBackend implements VaultBackend {
       this.requireNativeOpen()
       const vaultPath = this.vaultPath
       if (!vaultPath) throw createNaiVaultError('closed_session')
-      const [config, file] = await Promise.all([
+      const [config, vaultSize] = await Promise.all([
         this.worker().call('compressionConfig'),
-        stat(vaultPath)
+        vaultFileSize(vaultPath)
       ])
       return {
         ...config,
-        originalVaultSize: config.originalVaultSize || file.size,
-        currentVaultSize: file.size
+        originalVaultSize: config.originalVaultSize || vaultSize,
+        currentVaultSize: vaultSize
       }
     } catch (error) {
       // SAFETY: errors rejected across the worker RPC are Errors whose vault
@@ -491,16 +491,16 @@ export class NativeVaultBackend implements VaultBackend {
     }
 
     try {
-      const [existingConfig, before] = await Promise.all([
+      const [existingConfig, sizeBefore] = await Promise.all([
         this.worker().call('compressionConfig'),
-        stat(vaultPath)
+        vaultFileSize(vaultPath)
       ])
-      const originalVaultSize = existingConfig.originalVaultSize || before.size
+      const originalVaultSize = existingConfig.originalVaultSize || sizeBefore
       latest = {
         ...existingConfig,
         algorithm: request.algorithm,
         originalVaultSize,
-        currentVaultSize: before.size,
+        currentVaultSize: sizeBefore,
         processed: 0,
         remaining: 0,
         total: 0,
@@ -567,7 +567,7 @@ export class NativeVaultBackend implements VaultBackend {
               return
             }
 
-            latest = { ...message, currentVaultSize: before.size }
+            latest = { ...message, currentVaultSize: sizeBefore }
             const detail = message.finalized
               ? 'SQLite compaction complete; checking the vault size'
               : `Compressed a queue of ${message.queuedItems.toLocaleString()} images (${formatMemoryBytes(message.queuedBytes)}); processed ${message.processed.toLocaleString()} of ${message.total.toLocaleString()}`
@@ -579,11 +579,10 @@ export class NativeVaultBackend implements VaultBackend {
         clearInterval(heartbeat)
       }
 
-      const after = await stat(vaultPath)
       const response: CompressVaultResponse = {
         ...lastBatch,
         originalVaultSize,
-        currentVaultSize: after.size
+        currentVaultSize: await vaultFileSize(vaultPath)
       }
       latest = response
 
@@ -673,7 +672,7 @@ export class NativeVaultBackend implements VaultBackend {
           latestMigrationProgress = progress
           emit(
             'backfill_metadata',
-            'Migrating image metadata',
+            'Upgrading vault storage',
             progress,
             `${message.processed.toLocaleString()} of ${message.total.toLocaleString()} images migrated`,
             message.finalized ? 'completed' : 'running'
@@ -681,12 +680,10 @@ export class NativeVaultBackend implements VaultBackend {
           if (message.finalized) {
             emit(
               'compatibility',
-              backcompatTarget === null
-                ? 'Discarded legacy v1 metadata'
-                : 'Preserved v1 compatibility data',
+              backcompatTarget === null ? 'Compacted the vault' : 'Kept v1 compatibility data',
               100,
               backcompatTarget === null
-                ? 'Legacy v1 caption data was cleared and the vault was compacted.'
+                ? 'No legacy v1 caption data is kept, and the vault was compacted.'
                 : 'Legacy v1 caption data is still maintained for older builds.',
               'completed'
             )
@@ -1070,6 +1067,22 @@ export class NativeVaultBackend implements VaultBackend {
   }
 }
 
+/**
+ * The vault's size on disk: the main file plus its write-ahead log. While a
+ * vault is open on a local disk, recent commits live in `-wal` (up to the
+ * 32 MiB autocheckpoint) until a checkpoint or the clean close folds them into
+ * the main file, so the main file alone under-reports. A closed vault has no
+ * `-wal`. After a checkpoint the log keeps its length until close, so this can
+ * over-report by at most that much.
+ */
+async function vaultFileSize(vaultPath: string): Promise<number> {
+  const [main, wal] = await Promise.all([
+    stat(vaultPath),
+    stat(`${vaultPath}-wal`).catch(() => null)
+  ])
+  return main.size + (wal?.size ?? 0)
+}
+
 function formatMemoryBytes(bytes: number): string {
   if (bytes < 1024 * 1024) return `${Math.max(0, Math.round(bytes / 1024)).toLocaleString()} KB`
   return `${(bytes / (1024 * 1024)).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} MB`
@@ -1107,6 +1120,7 @@ function mapNativeError(error: NativeStoreError | NaiVaultError): NaiVaultError 
   if (isNativeCode(error, 'wrong_password')) return createNaiVaultError('wrong_password', error)
   if (isNativeCode(error, 'missing_file')) return createNaiVaultError('missing_file', error)
   if (isNativeCode(error, 'invalid_vault')) return createNaiVaultError('invalid_vault', error)
+  if (isNativeCode(error, 'read_only_vault')) return createNaiVaultError('read_only_vault', error)
   if (isNativeCode(error, 'not_implemented')) return createNaiVaultError('not_implemented', error)
   return createNaiVaultError('native_failure', error)
 }

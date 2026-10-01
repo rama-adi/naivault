@@ -49,6 +49,7 @@ impl VaultStore {
         self.conn.execute("DELETE FROM image_captions", [])?;
         self.conn.execute("DELETE FROM captions", [])?;
         self.conn.execute_batch("VACUUM")?;
+        journal::checkpoint_truncate(&self.conn);
         Ok(())
     }
 

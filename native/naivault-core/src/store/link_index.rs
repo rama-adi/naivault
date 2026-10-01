@@ -9,6 +9,7 @@
 //! rewrites the tag tables.
 
 use super::*;
+use rayon::prelude::*;
 use std::cmp::Reverse;
 
 pub(super) struct IndexedCaption {
@@ -36,6 +37,25 @@ struct ImageLinks {
     captions: Vec<u32>,
     /// Slots into `categories`: created_at DESC, rowid DESC.
     categories: Vec<u32>,
+}
+
+impl ImageLinks {
+    fn sort(&mut self, captions: &[IndexedCaption], categories: &[IndexedCategory]) {
+        self.captions.sort_unstable_by_key(|&slot| {
+            let caption = &captions[slot as usize];
+            (
+                caption.caption_type.as_str(),
+                Reverse(caption.created_at),
+                Reverse(caption.rowid),
+            )
+        });
+        self.captions.dedup();
+        self.categories.sort_unstable_by_key(|&slot| {
+            let category = &categories[slot as usize];
+            (Reverse(category.created_at), Reverse(category.rowid))
+        });
+        self.categories.dedup();
+    }
 }
 
 pub(super) struct LinkIndex {
@@ -136,10 +156,11 @@ impl LinkIndex {
         drop(rows);
         drop(stmt);
 
-        let ids = index.images.keys().cloned().collect::<Vec<_>>();
-        for id in ids {
-            index.sort_links(&id);
-        }
+        let (captions, categories) = (&index.captions, &index.categories);
+        index
+            .images
+            .par_iter_mut()
+            .for_each(|(_, links)| links.sort(captions, categories));
         Ok(index)
     }
 
@@ -190,28 +211,6 @@ impl LinkIndex {
         Ok(slot)
     }
 
-    fn sort_links(&mut self, image_id: &str) {
-        let Some(links) = self.images.get_mut(image_id) else {
-            return;
-        };
-        let captions = &self.captions;
-        links.captions.sort_unstable_by_key(|&slot| {
-            let caption = &captions[slot as usize];
-            (
-                caption.caption_type.as_str(),
-                Reverse(caption.created_at),
-                Reverse(caption.rowid),
-            )
-        });
-        links.captions.dedup();
-        let categories = &self.categories;
-        links.categories.sort_unstable_by_key(|&slot| {
-            let category = &categories[slot as usize];
-            (Reverse(category.created_at), Reverse(category.rowid))
-        });
-        links.categories.dedup();
-    }
-
     /// Re-reads one image's links after this connection changed them.
     pub(super) fn refresh_image(&mut self, store: &VaultStore, image_id: &str) -> Result<(), StoreError> {
         let (captions_table, image_captions_table) = store.caption_read_tables()?;
@@ -246,8 +245,8 @@ impl LinkIndex {
         if links.captions.is_empty() && links.categories.is_empty() {
             self.images.remove(image_id);
         } else {
+            links.sort(&self.captions, &self.categories);
             self.images.insert(image_id.to_owned(), links);
-            self.sort_links(image_id);
         }
         Ok(())
     }

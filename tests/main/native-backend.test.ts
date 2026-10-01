@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, stat } from 'node:fs/promises'
 import { Buffer } from 'node:buffer'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -559,6 +559,38 @@ describe('NativeVaultBackend temp vault slice', () => {
     expect(reopened).toMatchObject({ schemaVersion: 3, needsMigration: false })
     await expectThumbnails(reopened.id)
     await backend.closeVault(reopened)
+  })
+
+  it('counts commits still in the write-ahead log in the open vault size', async () => {
+    const vaultPath = await tempVaultPath()
+    const backend = new NativeVaultBackend()
+    const session = await backend.createVault({ vaultPath, lockMode: 'open' })
+    const image = new Uint8Array(256 * 1024).fill(0x5a)
+    for (let index = 0; index < 8; index += 1) {
+      await backend.insertImage({
+        sessionId: session.id,
+        imageId: `wal-${index}`,
+        metadataCommentJson: metadata(),
+        imageType: 'application/octet-stream',
+        image,
+        thumbnail: new Uint8Array([index]),
+        createdAt: index + 1
+      })
+    }
+
+    // 2 MiB of commits stay in -wal, below the 32 MiB autocheckpoint.
+    const wal = await stat(`${vaultPath}-wal`)
+    expect(wal.size).toBeGreaterThan(8 * image.byteLength)
+    const open = await backend.getVaultCompression({ sessionId: session.id })
+    expect(open.currentVaultSize).toBe((await stat(vaultPath)).size + wal.size)
+    expect(open.originalVaultSize).toBe(open.currentVaultSize)
+
+    // The clean close folds the log into the main file, which then holds it all.
+    await backend.closeVault(session)
+    await expect(stat(`${vaultPath}-wal`)).rejects.toMatchObject({ code: 'ENOENT' })
+    const closedSize = (await stat(vaultPath)).size
+    expect(closedSize).toBeGreaterThan(8 * image.byteLength)
+    expect(closedSize).toBeLessThanOrEqual(open.currentVaultSize)
   })
 
   it('rewrites vault payloads in a background worker and preserves exact bytes', async () => {

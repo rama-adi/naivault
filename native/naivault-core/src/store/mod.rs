@@ -188,6 +188,8 @@ const MAX_THUMBNAIL_PAGE_SIZE: usize = 1000;
 const IN_QUERY_CHUNK_SIZE: usize = 300;
 const METADATA_COMPRESSION_LEVEL: i32 = 1;
 
+#[cfg(test)]
+mod bench;
 mod auth;
 mod captions;
 mod categories;

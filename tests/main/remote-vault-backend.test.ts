@@ -3,6 +3,11 @@ import { zstdCompressSync } from 'node:zlib'
 import { decode, encode } from 'cbor-x'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { RemoteVaultBackend } from '../../src/main/naivault/backend/remote-vault-backend'
+import {
+  attachNovelAiMetadataToPng,
+  extractNovelAiMetadataJson,
+  parsePng
+} from '../../src/main/naivault/import-support'
 import { naivaultErrorMessages } from '../../src/shared/errors'
 
 /**
@@ -39,6 +44,14 @@ function cborResponse(value: WireValue, init: ResponseInit = {}): Response {
     headers: { 'content-type': 'application/cbor', ...init.headers }
   })
 }
+
+/** A valid 1x1 RGBA PNG without any text chunks. */
+const onePixelPng = new Uint8Array(
+  Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+    'base64'
+  )
+)
 
 const readInfo = { protocolVersion: 2, authRequired: false, mode: 'read', computerName: 'host' }
 const writeInfo = { ...readInfo, mode: 'write' }
@@ -321,6 +334,45 @@ describe('RemoteVaultBackend wire format', () => {
       image: Buffer.from([1, 2, 3]),
       thumbnail: Buffer.from([4, 5])
     })
+  })
+
+  it('strips the NovelAI comment from PNG uploads; the vault keeps it as metadata', async () => {
+    let sent: { metadataCommentJson: string; image: Uint8Array; thumbnail: Uint8Array } | undefined
+    stubServer((_url, init) => {
+      // SAFETY: the client always sends request bodies as CBOR insert payloads.
+      sent = decode(init?.body as Uint8Array)
+      return cborResponse({ imageId: 'png' })
+    })
+    const metadataJson = JSON.stringify({ prompt: 'on the wire once' })
+    const png = attachNovelAiMetadataToPng(onePixelPng, metadataJson)
+    const backend = new RemoteVaultBackend('http://vault.test')
+    await backend.connect()
+
+    await backend.insertImage({
+      sessionId: 'session',
+      metadataCommentJson: metadataJson,
+      imageType: 'image/png',
+      image: png,
+      thumbnail: png
+    })
+
+    expect(sent?.metadataCommentJson).toBe(metadataJson)
+    for (const bytes of [sent?.image, sent?.thumbnail]) {
+      expect(bytes?.byteLength).toBeLessThan(png.byteLength)
+      expect(extractNovelAiMetadataJson(parsePng(bytes ?? new Uint8Array()).text)).toBeNull()
+    }
+  })
+
+  it('adopts a held token without the info and auth handshake', async () => {
+    const fetchMock = stubServer(() => cborResponse([]))
+    const backend = new RemoteVaultBackend('http://127.0.0.1:47474')
+    backend.connectWithToken('owner-token')
+
+    await backend.loadCategories()
+
+    expect(requestUrls(fetchMock)).toEqual(['http://127.0.0.1:47474/v1/categories'])
+    const [, init] = fetchMock.mock.calls[0] ?? []
+    expect(new Headers(init?.headers).get('authorization')).toBe('Bearer owner-token')
   })
 
   it('assigns a category by id in a CBOR body', async () => {

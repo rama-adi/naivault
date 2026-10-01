@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os'
 import { deflateSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 import { NativeVaultBackend } from '../../src/main/naivault/backend'
+import { RemoteVaultBackend } from '../../src/main/naivault/backend/remote-vault-backend'
+import type { InsertImageRequest } from '../../src/shared'
 import { extractNovelAiMetadataJson, parsePng } from '../../src/main/naivault/import-support'
 
 const tempDirs: string[] = []
@@ -529,6 +531,100 @@ describe('NativeVaultBackend temp vault slice', () => {
     await expect(
       backend.loadThumbnailPage({ sessionId: session.id, imageIds: ['compress-0'], limit: 1 })
     ).resolves.toMatchObject({ items: [{ thumbnail }] })
+  })
+})
+
+describe('NativeVaultBackend as a client of its own server', () => {
+  async function hostedVault(): Promise<{
+    backend: NativeVaultBackend
+    sessionId: string
+    lan: RemoteVaultBackend
+  }> {
+    const backend = new NativeVaultBackend()
+    const session = await backend.createVault({
+      vaultPath: await tempVaultPath(),
+      lockMode: 'password',
+      password: 'pw'
+    })
+    // A LAN-style client of the same server: it authenticates with the vault
+    // password and is held to the access policy (read-only by default).
+    const { localAddress } = await backend.getVaultServer()
+    const lan = new RemoteVaultBackend(String(localAddress))
+    await lan.connect('pw')
+    return { backend, sessionId: session.id, lan }
+  }
+
+  const image = (imageId: string): Omit<InsertImageRequest, 'sessionId'> => ({
+    imageId,
+    metadataCommentJson: metadata(),
+    imageType: 'image/png',
+    image: new Uint8Array([1, 2, 3]),
+    thumbnail: new Uint8Array([4]),
+    createdAt: 10
+  })
+
+  it('writes over HTTP and wakes a parked /v1/changes watcher', async () => {
+    const { backend, sessionId, lan } = await hostedVault()
+    const { cursor } = await lan.waitForChanges()
+    const parked = lan.waitForChanges(cursor, 5_000)
+
+    const started = Date.now()
+    await backend.insertImage({ sessionId, ...image('woken') })
+
+    await expect(parked).resolves.toMatchObject({ changed: true })
+    expect(Date.now() - started).toBeLessThan(2_000)
+    await expect(lan.loadThumbnailPage({ sessionId, limit: 10 })).resolves.toMatchObject({
+      total: 1
+    })
+    await lan.closeVault()
+    await backend.closeVault({ sessionId })
+  })
+
+  it('keeps full access under a restrictive policy that still binds LAN clients', async () => {
+    const { backend, sessionId, lan } = await hostedVault()
+    await backend.insertImage({ sessionId, ...image('kept') })
+
+    // Read-only LAN default: the LAN client may read but not write.
+    await expect(lan.addCategory({ sessionId, title: 'nope' })).rejects.toMatchObject({
+      code: 'access_denied'
+    })
+    await backend.updateVaultServerAccess({ sessionId, defaultAccess: 'none', itemRules: [] })
+    await expect(lan.loadThumbnailPage({ sessionId, limit: 10 })).resolves.toMatchObject({
+      total: 0
+    })
+
+    // The host is the owner: the policy never applies to it.
+    await expect(backend.loadThumbnailPage({ sessionId, limit: 10 })).resolves.toMatchObject({
+      total: 1
+    })
+    const { categoryId } = await backend.addCategory({ sessionId, title: 'mine' })
+    await expect(
+      backend.assignCategory({ sessionId, imageId: 'kept', categoryId })
+    ).resolves.toEqual({ assigned: true })
+    await expect(backend.loadCategories(sessionId)).resolves.toMatchObject([
+      { title: 'mine', imageCount: 1 }
+    ])
+    await expect(backend.deleteImage({ sessionId, imageId: 'kept' })).resolves.toEqual({
+      deleted: true
+    })
+    await lan.closeVault()
+    await backend.closeVault({ sessionId })
+  })
+
+  it('reconnects with the new owner token when the server restarts', async () => {
+    const { backend, sessionId, lan } = await hostedVault()
+    await lan.closeVault()
+
+    // Calls made during the restart wait for the new client instead of
+    // hitting the closing port.
+    const restart = backend.stopVaultServer()
+    const write = backend.insertImage({ sessionId, ...image('during-restart') })
+    await restart
+    await expect(write).resolves.toEqual({ imageId: 'during-restart' })
+    await expect(backend.loadThumbnailPage({ sessionId, limit: 10 })).resolves.toMatchObject({
+      total: 1
+    })
+    await backend.closeVault({ sessionId })
   })
 })
 

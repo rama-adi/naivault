@@ -2,7 +2,11 @@ import { randomUUID } from 'node:crypto'
 import { zstdDecompressSync } from 'node:zlib'
 import { Encoder, type Options } from 'cbor-x'
 import { createNaiVaultError } from '../../../shared/errors'
-import { attachNovelAiMetadataToPng, parseNovelAiMetadata } from '../import-support'
+import {
+  attachNovelAiMetadataToPng,
+  parseNovelAiMetadata,
+  stripNovelAiMetadataFromPng
+} from '../import-support'
 import type {
   AddCategoryResponse,
   AddCategoryRequest,
@@ -177,6 +181,17 @@ export class RemoteVaultBackend implements VaultBackend {
     } finally {
       await this.closeVault()
     }
+  }
+
+  /**
+   * Adopts a bearer token the caller already holds instead of running the
+   * `/v1/auth` handshake. The host app uses this with its own server's owner
+   * token: it has already unlocked the vault, so no password is involved.
+   */
+  connectWithToken(token: string): void {
+    this.abortActiveRequests()
+    this.connectionGeneration += 1
+    this.token = token
   }
 
   /** `GET /v1/info` then `POST /v1/auth`; keeps the bearer token for later requests. */
@@ -389,13 +404,22 @@ export class RemoteVaultBackend implements VaultBackend {
   async rebuildTags(): Promise<RebuildTagsResponse> {
     throw createNaiVaultError('not_implemented')
   }
+  /**
+   * PNGs travel without their NovelAI comment chunk: the vault stores that
+   * JSON on its own and `loadFullImage` re-attaches it, so sending it twice
+   * would only cost bytes on the wire and in the vault.
+   */
   async insertImage(request: InsertImageRequest): Promise<InsertImageResponse> {
+    const strip = (bytes: Uint8Array): Uint8Array =>
+      request.imageType === 'image/png'
+        ? stripNovelAiMetadataFromPng(bytes, request.metadataCommentJson)
+        : bytes
     const body: RemoteInsertImagePayload = {
       imageId: request.imageId,
       metadataCommentJson: request.metadataCommentJson,
       imageType: request.imageType,
-      image: request.image,
-      thumbnail: request.thumbnail,
+      image: strip(request.image),
+      thumbnail: strip(request.thumbnail),
       createdAt: request.createdAt
     }
     return this.call('/v1/images', { method: 'POST', body })

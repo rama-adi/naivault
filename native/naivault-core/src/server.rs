@@ -19,8 +19,9 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock, RwLockReadGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
@@ -245,6 +246,42 @@ impl AccessPolicy {
     }
 }
 
+/// The owner's fixed policy: write (and with it read) on every item.
+static OWNER_POLICY: LazyLock<AccessPolicy> = LazyLock::new(|| AccessPolicy {
+    default_permission: RemotePermission::Write,
+    item_permissions: HashMap::new(),
+});
+
+/// Who a request speaks for, decided once per request from its bearer token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Caller {
+    /// No valid token: only `/v1/info` and `/v1/auth` answer.
+    Anonymous,
+    /// Holds the `/v1/auth` token and is bound by the host's access policy.
+    Client,
+    /// The embedding host app, holding the owner token: it acts on its own
+    /// vault with full read and write rights, whatever the LAN policy says.
+    Owner,
+}
+
+/// The policy one request is checked against. The owner's never changes; a
+/// client's is a short read lock on the live, host-editable policy.
+enum PolicyRef<'a> {
+    Owner,
+    Client(RwLockReadGuard<'a, AccessPolicy>),
+}
+
+impl Deref for PolicyRef<'_> {
+    type Target = AccessPolicy;
+
+    fn deref(&self) -> &AccessPolicy {
+        match self {
+            Self::Owner => &OWNER_POLICY,
+            Self::Client(policy) => policy,
+        }
+    }
+}
+
 fn parse_permission(value: &str) -> std::result::Result<RemotePermission, StoreError> {
     match value {
         "none" => Ok(RemotePermission::None),
@@ -275,6 +312,13 @@ impl ServerHandle {
     /// the ports before returning.
     pub fn stop(self) {}
 
+    /// The token the embedding host uses to act on its own vault. It is
+    /// never served by `/v1/auth`; only the host process that started the
+    /// server can read it from here.
+    pub fn owner_token(&self) -> &str {
+        &self.state.owner_token
+    }
+
     /// Replaces the access policy without restarting: the port, discovery
     /// announcement, and bearer token stay exactly as clients know them.
     pub fn update_access(
@@ -289,13 +333,6 @@ impl ServerHandle {
         })?;
         self.state.set_policy(policy);
         Ok(())
-    }
-
-    /// Reports an embedder-side mutation. Host apps write through the shared
-    /// store directly, bypassing HTTP, so without this nudge the server could
-    /// not tell long-poll watchers that anything happened.
-    pub fn notify_change(&self) {
-        self.state.changes.publish();
     }
 }
 
@@ -359,7 +396,12 @@ pub enum ServerEvent {
 struct ServerState {
     store: Arc<Mutex<Option<VaultStore>>>,
     password_hash: Option<[u8; 32]>,
+    /// Handed to LAN clients by `/v1/auth`; requests bearing it are checked
+    /// against `policy`.
     bearer_token: String,
+    /// Held only by the embedding host (see [`ServerHandle::owner_token`]);
+    /// requests bearing it bypass `policy`.
+    owner_token: String,
     /// Guarded by a lock so hosts can tighten or relax access while the
     /// server keeps serving on the same port with the same bearer token.
     policy: RwLock<AccessPolicy>,
@@ -374,10 +416,17 @@ struct ServerState {
 }
 
 impl ServerState {
-    fn policy(&self) -> RwLockReadGuard<'_, AccessPolicy> {
-        self.policy
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    /// The policy `caller` is held to. Anonymous callers never reach a data
+    /// route (they are answered 401 first), so they share the client policy.
+    fn policy(&self, caller: Caller) -> PolicyRef<'_> {
+        match caller {
+            Caller::Owner => PolicyRef::Owner,
+            Caller::Client | Caller::Anonymous => PolicyRef::Client(
+                self.policy
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            ),
+        }
     }
 
     fn set_policy(&self, policy: AccessPolicy) {
@@ -403,9 +452,6 @@ pub fn start(
     let bound_port = listener.local_addr().map_err(StoreError::server)?.port();
 
     let policy = AccessPolicy::from_config(&config)?;
-    let mut token_bytes = [0_u8; 32];
-    rand::thread_rng().fill_bytes(&mut token_bytes);
-    let bearer_token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token_bytes);
     let password_hash = config
         .password
         .filter(|value| !value.is_empty())
@@ -419,7 +465,8 @@ pub fn start(
     let state = Arc::new(ServerState {
         store,
         password_hash,
-        bearer_token,
+        bearer_token: random_token(),
+        owner_token: random_token(),
         policy: RwLock::new(policy),
         changes: ChangeFeed::default(),
         events: config.events,
@@ -476,6 +523,13 @@ pub fn start(
             discoverable_as,
         },
     })
+}
+
+/// 32 random bytes as URL-safe base64.
+fn random_token() -> String {
+    let mut token_bytes = [0_u8; 32];
+    rand::thread_rng().fill_bytes(&mut token_bytes);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token_bytes)
 }
 
 fn serve(
@@ -779,11 +833,12 @@ fn comma_list(query: &HashMap<String, String>, key: &str) -> Option<Vec<String>>
 
 fn route(request: Request, state: &ServerState, client: &str) -> Response {
     let segments: Vec<&str> = request.path.trim_start_matches('/').split('/').collect();
+    let caller = authorize(&request, state);
     let result = match (request.method.as_str(), segments.as_slice()) {
         ("GET", ["v1", "info"]) => info_route(state),
         ("POST", ["v1", "auth"]) => authenticate(&request.body, state, client),
-        _ if !is_authorized(&request, state) => Ok(error_response(401, "unauthorized")),
-        ("POST", ["v1", "images"]) => write_route(state, |store| {
+        _ if caller == Caller::Anonymous => Ok(error_response(401, "unauthorized")),
+        ("POST", ["v1", "images"]) => write_route(state, caller, |store| {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
             struct InsertRequest {
@@ -812,7 +867,7 @@ fn route(request: Request, state: &ServerState, client: &str) -> Response {
             }
             cbor_response(&Inserted { image_id })
         }),
-        ("POST", ["v1", "categories"]) => write_route(state, |store| {
+        ("POST", ["v1", "categories"]) => write_route(state, caller, |store| {
             #[derive(Deserialize)]
             struct CategoryRequest {
                 title: String,
@@ -822,17 +877,17 @@ fn route(request: Request, state: &ServerState, client: &str) -> Response {
                 category_id: store.add_category(&body.title)?,
             })
         }),
-        ("DELETE", ["v1", "images", id]) => write_route(state, |store| {
+        ("DELETE", ["v1", "images", id]) => write_route(state, caller, |store| {
             cbor_response(&Deleted {
                 deleted: store.delete_image(id)?,
             })
         }),
-        ("DELETE", ["v1", "categories", id]) => write_route(state, |store| {
+        ("DELETE", ["v1", "categories", id]) => write_route(state, caller, |store| {
             cbor_response(&Deleted {
                 deleted: store.delete_category(id)?,
             })
         }),
-        ("POST", ["v1", "images", image_id, "categories"]) => write_route(state, |store| {
+        ("POST", ["v1", "images", image_id, "categories"]) => write_route(state, caller, |store| {
             let body: CategoryId = decode(&request.body)?;
             store.assign_image_to_category(image_id, &body.category_id)?;
             #[derive(Serialize)]
@@ -848,7 +903,7 @@ fn route(request: Request, state: &ServerState, client: &str) -> Response {
                 None => store.load_thumbnail_summary(limit, offset, category.as_deref())?,
             };
             retain_readable(
-                &state.policy(),
+                &state.policy(caller),
                 &mut page.items,
                 &mut page.total,
                 &mut page.next_offset,
@@ -866,7 +921,7 @@ fn route(request: Request, state: &ServerState, client: &str) -> Response {
                 category.as_deref(),
             )?;
             retain_readable(
-                &state.policy(),
+                &state.policy(caller),
                 &mut page.items,
                 &mut page.total,
                 &mut page.next_offset,
@@ -884,7 +939,7 @@ fn route(request: Request, state: &ServerState, client: &str) -> Response {
                 (None, None) => store.load_thumbnails(limit, offset)?,
             };
             retain_readable(
-                &state.policy(),
+                &state.policy(caller),
                 &mut page.items,
                 &mut page.total,
                 &mut page.next_offset,
@@ -896,7 +951,7 @@ fn route(request: Request, state: &ServerState, client: &str) -> Response {
             // Category rows currently expose aggregate counts without their
             // member IDs. Until ACL predicates move into SQL, suppress this
             // aggregate under a restrictive item policy rather than leak it.
-            if state.policy().is_unrestricted() {
+            if state.policy(caller).is_unrestricted() {
                 cbor_response(&store.load_categories()?)
             } else {
                 cbor_response(&Vec::<CategoryRecord>::new())
@@ -904,7 +959,7 @@ fn route(request: Request, state: &ServerState, client: &str) -> Response {
         }),
         ("GET", ["v1", "tags"]) => with_store(state, |store| {
             let mut tags = store.load_tag_summaries()?;
-            let policy = state.policy();
+            let policy = state.policy(caller);
             for tag in &mut tags {
                 tag.image_ids
                     .retain(|image_id| policy.permits_item(image_id, RemotePermission::Read));
@@ -915,13 +970,13 @@ fn route(request: Request, state: &ServerState, client: &str) -> Response {
         }),
         ("GET", ["v1", "captions"]) => with_store(state, |store| {
             let mut captions = store.load_captions()?;
-            let policy = state.policy();
+            let policy = state.policy(caller);
             captions
                 .retain(|caption| policy.permits_item(&caption.image_id, RemotePermission::Read));
             cbor_response(&captions)
         }),
         ("GET", ["v1", "changes"]) => changes_route(state, &request.query),
-        ("GET", ["v1", "images", id, "metadata"]) if is_readable(state, id) => {
+        ("GET", ["v1", "images", id, "metadata"]) if is_readable(state, caller, id) => {
             with_store(state, |store| match store.load_image_metadata_json(id)? {
                 // The stored JSON text travels verbatim as a CBOR string: clients
                 // re-embed it in PNGs, so key order and spacing must survive.
@@ -929,7 +984,7 @@ fn route(request: Request, state: &ServerState, client: &str) -> Response {
                 None => Ok(error_response(404, "not_found")),
             })
         }
-        ("GET", ["v1", "images", id, "full"]) if is_readable(state, id) => {
+        ("GET", ["v1", "images", id, "full"]) if is_readable(state, caller, id) => {
             with_store(state, |store| {
                 let (mime, bytes, _) = store.load_full_image_bytes(id)?;
                 Ok((200, content_type(&mime), bytes))
@@ -969,8 +1024,9 @@ fn info_route(state: &ServerState) -> std::result::Result<Response, StoreError> 
         #[serde(skip_serializing_if = "Option::is_none")]
         file_name: Option<&'a str>,
     }
+    // `mode` describes what LAN clients may do; the owner always writes.
     let writable = state
-        .policy()
+        .policy(Caller::Client)
         .permits_item("__vault_write__", RemotePermission::Write);
     cbor_response(&Info {
         protocol_version: PROTOCOL_VERSION,
@@ -999,18 +1055,22 @@ fn retain_readable<T>(
     *next_offset = None;
 }
 
-fn is_readable(state: &ServerState, id: &str) -> bool {
-    !id.is_empty() && state.policy().permits_item(id, RemotePermission::Read)
+fn is_readable(state: &ServerState, caller: Caller, id: &str) -> bool {
+    !id.is_empty()
+        && state
+            .policy(caller)
+            .permits_item(id, RemotePermission::Read)
 }
 
-/// Gates mutation routes behind the vault-level write permission, which only
-/// takes effect when the host selects the read/write access policy.
+/// Gates mutation routes behind the vault-level write permission: LAN
+/// clients get it only under the read/write access policy, the owner always.
 fn write_route<T>(
     state: &ServerState,
+    caller: Caller,
     action: impl FnOnce(&VaultStore) -> std::result::Result<T, StoreError>,
 ) -> std::result::Result<T, StoreError> {
     if !state
-        .policy()
+        .policy(caller)
         .permits_item("__vault_write__", RemotePermission::Write)
     {
         return Err(StoreError::WriteDenied);
@@ -1103,11 +1163,25 @@ fn authenticate(
     })
 }
 
-fn is_authorized(request: &Request, state: &ServerState) -> bool {
-    request
+/// Matches the bearer token against the owner and client tokens. Both
+/// comparisons are constant-time, so response timing reveals nothing about
+/// either token.
+fn authorize(request: &Request, state: &ServerState) -> Caller {
+    let Some(token) = request
         .headers
         .get("authorization")
-        .is_some_and(|header| header.strip_prefix("Bearer ") == Some(state.bearer_token.as_str()))
+        .and_then(|header| header.strip_prefix("Bearer "))
+    else {
+        return Caller::Anonymous;
+    };
+    let token = token.as_bytes();
+    if bool::from(token.ct_eq(state.owner_token.as_bytes())) {
+        Caller::Owner
+    } else if bool::from(token.ct_eq(state.bearer_token.as_bytes())) {
+        Caller::Client
+    } else {
+        Caller::Anonymous
+    }
 }
 
 fn page_params(
@@ -1455,6 +1529,7 @@ mod tests {
             store: Arc::new(Mutex::new(None)),
             password_hash: Some(Sha256::digest(b"gate").into()),
             bearer_token: "token".to_string(),
+            owner_token: "owner".to_string(),
             policy: RwLock::new(AccessPolicy::default()),
             changes: ChangeFeed::default(),
             events: None,
@@ -1778,8 +1853,7 @@ mod tests {
         // Baseline: no `since` answers immediately with the current cursor.
         let baseline = cursor(client.get("/v1/changes"));
 
-        // An embedder-side mutation (host app writes bypass HTTP) wakes the
-        // parked poll long before its timeout.
+        // A committed HTTP write wakes the parked poll long before its timeout.
         let watcher = {
             let client = client.clone();
             thread::spawn(move || {
@@ -1789,7 +1863,8 @@ mod tests {
             })
         };
         thread::sleep(Duration::from_millis(150));
-        server.notify_change();
+        let category = client.send("POST", "/v1/categories", &json!({ "title": "wake" }));
+        assert_eq!(category.status, 200);
         let (elapsed, reply) = watcher.join().unwrap();
         assert!(
             elapsed < Duration::from_secs(5),
@@ -1818,6 +1893,141 @@ mod tests {
             cursor(client.get(&format!("/v1/changes?since={current}&timeoutMs=200")));
         assert!(after_insert > current);
 
+        server.stop();
+    }
+
+    #[test]
+    fn owner_token_bypasses_a_restrictive_policy_and_wrong_tokens_are_rejected() {
+        let dir = tempdir().unwrap();
+        let (server, port) = serve_vault(
+            &dir,
+            "server-owner.naivl",
+            &[("hidden", r#"{"prompt":"hidden"}"#, 1)],
+            ServerConfig {
+                password: Some("gate".to_string()),
+                default_access: Some("none".to_string()),
+                ..ServerConfig::default()
+            },
+        );
+        // The host never runs the password handshake: it already unlocked
+        // the vault, and the owner token alone authorizes it.
+        let owner = Client {
+            port,
+            token: server.owner_token().to_string(),
+        };
+        let page = owner.get("/v1/summaries").value();
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["items"][0]["id"], "hidden");
+        assert_eq!(owner.get("/v1/images/hidden/full").status, 200);
+        assert_eq!(owner.get("/v1/images/hidden/metadata").status, 200);
+        assert_eq!(
+            owner.get("/v1/captions").value().as_array().unwrap().len(),
+            1
+        );
+        let category = owner.send("POST", "/v1/categories", &json!({ "title": "mine" }));
+        assert_eq!(category.status, 200, "the owner writes under any policy");
+        assert_eq!(owner.get("/v1/categories").value()[0]["title"], "mine");
+        let inserted = owner.send("POST", "/v1/images", &insert_body(Some("new"), "{}", b"i"));
+        assert_eq!(inserted.status, 200);
+
+        // `/v1/auth` hands out the client token, never the owner's.
+        let auth = request(
+            port,
+            &http(
+                "POST",
+                "/v1/auth",
+                None,
+                &cbor(&json!({ "password": "gate" })),
+            ),
+        );
+        let client_token = auth.value()["token"].as_str().unwrap().to_string();
+        assert_ne!(client_token, server.owner_token());
+        assert!(!String::from_utf8_lossy(&auth.body).contains(server.owner_token()));
+
+        // A token that is not exactly the owner's earns nothing.
+        let mut forged = server.owner_token().to_string();
+        forged.pop();
+        for token in [forged.clone(), format!("{forged}x"), String::new()] {
+            let reply = request(port, &http("GET", "/v1/summaries", Some(&token), b""));
+            assert_eq!(reply.status, 401, "{token:?} must not authorize");
+        }
+        server.stop();
+    }
+
+    #[test]
+    fn lan_clients_stay_bound_by_the_policy_while_the_owner_is_not() {
+        let dir = tempdir().unwrap();
+        let (server, port) = serve_vault(
+            &dir,
+            "server-owner-lan.naivl",
+            &[("visible", "{}", 1), ("hidden", "{}", 2)],
+            ServerConfig {
+                item_rules: vec![ServerAccessRule {
+                    image_id: "hidden".to_string(),
+                    access: "none".to_string(),
+                }],
+                ..ServerConfig::default() // read-only for everything else
+            },
+        );
+        let lan = Client::auth(port);
+        let owner = Client {
+            port,
+            token: server.owner_token().to_string(),
+        };
+
+        let page = lan.get("/v1/summaries").value();
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["items"][0]["id"], "visible");
+        assert_eq!(lan.get("/v1/images/hidden/full").status, 404);
+        assert_eq!(lan.get("/v1/categories").value(), json!([]));
+        let denied = lan.send("POST", "/v1/categories", &json!({ "title": "nope" }));
+        assert_eq!(denied.status, 403);
+        assert_eq!(
+            lan.send("DELETE", "/v1/images/visible", &json!(null))
+                .status,
+            403
+        );
+        // `/v1/info` keeps describing the LAN client's mode.
+        let info = request(port, &http("GET", "/v1/info", None, b"")).value();
+        assert_eq!(info["mode"], "read");
+
+        assert_eq!(owner.get("/v1/summaries").value()["total"], 2);
+        let deleted = owner.send("DELETE", "/v1/images/hidden", &json!(null));
+        assert_eq!(deleted.value(), json!({ "deleted": true }));
+        server.stop();
+    }
+
+    #[test]
+    fn owner_writes_wake_lan_watchers() {
+        let dir = tempdir().unwrap();
+        let (server, port) = serve_vault(
+            &dir,
+            "server-owner-changes.naivl",
+            &[],
+            ServerConfig::default(),
+        );
+        let lan = Client::auth(port);
+        let owner = Client {
+            port,
+            token: server.owner_token().to_string(),
+        };
+        let baseline = lan.get("/v1/changes").value()["cursor"].as_u64().unwrap();
+        let watcher = thread::spawn(move || {
+            lan.get(&format!("/v1/changes?since={baseline}&timeoutMs=10000"))
+                .value()["cursor"]
+                .as_u64()
+                .unwrap()
+        });
+        thread::sleep(Duration::from_millis(150));
+        let started = Instant::now();
+        assert_eq!(
+            owner
+                .send("POST", "/v1/categories", &json!({ "title": "host" }))
+                .status,
+            200
+        );
+        assert!(watcher.join().unwrap() > baseline);
+        assert!(started.elapsed() < Duration::from_secs(5));
         server.stop();
     }
 

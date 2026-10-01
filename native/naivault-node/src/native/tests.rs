@@ -1,5 +1,4 @@
 use super::*;
-use napi::bindgen_prelude::Buffer;
 use tempfile::tempdir;
 
 fn metadata() -> String {
@@ -49,37 +48,38 @@ fn create_open_password_failure_and_close() {
     assert!(error.reason.starts_with("closed_session:"));
 }
 
-#[test]
-fn insert_load_delete_image_and_categories() {
-    let dir = tempdir().unwrap();
+/// Writes go over HTTP now, so the fixture is seeded straight through the
+/// core store, as the server's write routes would.
+fn seeded_vault_path(dir: &tempfile::TempDir) -> String {
     let path = dir.path().join("vault.naivl");
-    let vault = NativeVaultStore::create_vault(
-        path.to_string_lossy().to_string(),
-        "open".to_string(),
-        None,
-    )
-    .unwrap();
-
-    let image_id = vault
-        .insert_image(
-            Some("image-1".to_string()),
-            metadata(),
-            "image/png".to_string(),
-            Buffer::from(vec![1, 2, 3, 4]),
-            Buffer::from(vec![9, 8, 7]),
-            Some(10),
-        )
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    core::configure_connection(&conn).unwrap();
+    let store = core::VaultStore::create(conn, core::LockMode::Open, None).unwrap();
+    store
+        .insert_image(core::ImageInput {
+            id: Some("image-1"),
+            metadata_comment_json: &metadata(),
+            image_type: "image/png",
+            image_bytes: &[1, 2, 3, 4],
+            thumbnail_bytes: &[9, 8, 7],
+            created_at: Some(10),
+        })
         .unwrap();
-    assert_eq!(image_id, "image-1");
+    let category_id = store.add_category("Favorites").unwrap();
+    store
+        .assign_image_to_category("image-1", &category_id)
+        .unwrap();
+    path.to_string_lossy().to_string()
+}
 
-    let category_id = vault.add_category("Favorites".to_string()).unwrap();
-    assert!(
-        vault
-            .assign_category(image_id.clone(), category_id.clone())
-            .unwrap()
-    );
+#[test]
+fn loads_images_captions_tags_and_categories() {
+    let dir = tempdir().unwrap();
+    let vault = NativeVaultStore::open_vault(seeded_vault_path(&dir), None).unwrap();
+
     let categories = vault.load_categories().unwrap();
     assert_eq!(categories[0].image_count, Some(1));
+    let category_id = categories[0].id.clone();
 
     let page = vault.load_thumbnail_page(1, 0, None).unwrap();
     assert_eq!(page.items.len(), 1);
@@ -88,12 +88,10 @@ fn insert_load_delete_image_and_categories() {
     assert_eq!(page.items[0].captions.len(), 3);
     assert_eq!(page.items[0].categories[0].title, "Favorites");
 
-    let category_page = vault
-        .load_thumbnail_page(10, 0, Some(category_id.clone()))
-        .unwrap();
+    let category_page = vault.load_thumbnail_page(10, 0, Some(category_id)).unwrap();
     assert_eq!(category_page.items.len(), 1);
 
-    let full = vault.load_full_image(image_id.clone()).unwrap();
+    let full = vault.load_full_image("image-1".to_string()).unwrap();
     assert_eq!(full.mime_type, "image/png");
     assert_eq!(full.data.as_ref(), &[1, 2, 3, 4]);
 
@@ -103,11 +101,44 @@ fn insert_load_delete_image_and_categories() {
     let cat_tag = tags.iter().find(|tag| tag.text == "cat").unwrap();
     assert_eq!(cat_tag.image_count, 1);
     assert_eq!(cat_tag.image_ids, vec!["image-1".to_string()]);
+}
 
-    assert!(vault.delete_category(category_id).unwrap());
-    assert!(vault.load_categories().unwrap().is_empty());
-    assert!(vault.delete_image(image_id).unwrap());
-    assert_eq!(vault.load_thumbnail_page(10, 0, None).unwrap().total, 0);
+#[test]
+fn server_info_carries_the_owner_token_only_while_running() {
+    let dir = tempdir().unwrap();
+    let vault = NativeVaultStore::open_vault(seeded_vault_path(&dir), None).unwrap();
+    assert_eq!(vault.server_status().unwrap().owner_token, None);
+
+    let started = vault
+        .start_server(NativeServerConfig {
+            port: None,
+            password: None,
+            default_access: None,
+            item_rules: None,
+            lan_enabled: None,
+            vault_file_name: None,
+        })
+        .unwrap();
+    let token = started
+        .owner_token
+        .clone()
+        .expect("running servers expose it");
+    assert!(!token.is_empty());
+    assert_eq!(
+        vault.server_status().unwrap().owner_token,
+        Some(token.clone())
+    );
+    assert_eq!(
+        vault
+            .update_server_access("none".to_string(), None)
+            .unwrap()
+            .owner_token,
+        Some(token)
+    );
+
+    assert!(vault.stop_server().unwrap());
+    assert_eq!(vault.server_status().unwrap().owner_token, None);
+    vault.close().unwrap();
 }
 
 #[test]

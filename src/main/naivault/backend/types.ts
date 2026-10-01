@@ -208,6 +208,11 @@ export interface NativeServerInfo {
   authRequired: boolean
   /** The exact name LAN devices see when scanning, set while LAN discovery is on. */
   discoverableAs?: string
+  /**
+   * Full-access bearer token for the host's own client, set while running.
+   * The server never hands it out over HTTP; it must not leave the main process.
+   */
+  ownerToken?: string
 }
 
 export interface NativeVaultScanResult {

@@ -32,19 +32,6 @@ export declare class NativeVaultStore {
   loadCategories(): Array<NativeCategory>
   loadFullImage(imageId: string): NativeFullImage
   loadImageMetadata(imageId: string): string | null
-  insertImage(imageId: string | undefined | null, metadataCommentJson: string, imageType: string, image: Buffer, thumbnail: Buffer, createdAt?: number | undefined | null): string
-  updateThumbnail(imageId: string, thumbnail: Buffer): boolean
-  deleteImage(imageId: string): boolean
-  addCategory(title: string): string
-  deleteCategory(categoryId: string): boolean
-  assignCategory(imageId: string, categoryId: string): boolean
-  /**
-   * Wakes every `/v1/changes` long-poll watcher. Host-local writes bypass
-   * the HTTP server (they share the store directly), so the embedder must
-   * report them or remote clients would never learn about host activity.
-   * A no-op while no server is running.
-   */
-  notifyServerMutation(): boolean
 }
 
 export declare function generateThumbnailPayload(image: Buffer, width: number, height: number, maxEdge: number, maxBytes: number): Buffer
@@ -131,6 +118,12 @@ export interface NativeServerInfo {
    * running with LAN discovery enabled.
    */
   discoverableAs?: string
+  /**
+   * Bearer token the host app itself uses against this server: full read
+   * and write, exempt from the LAN access policy. Set while running; never
+   * served over HTTP, so it must not leave the host process either.
+   */
+  ownerToken?: string
 }
 
 export interface NativeTagRebuildBatch {

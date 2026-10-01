@@ -196,6 +196,10 @@ pub struct NativeServerInfo {
     /// The exact name LAN devices see when scanning, set while the server is
     /// running with LAN discovery enabled.
     pub discoverable_as: Option<String>,
+    /// Bearer token the host app itself uses against this server: full read
+    /// and write, exempt from the LAN access policy. Set while running; never
+    /// served over HTTP, so it must not leave the host process either.
+    pub owner_token: Option<String>,
 }
 
 impl From<core::server::ServerInfo> for NativeServerInfo {
@@ -208,6 +212,16 @@ impl From<core::server::ServerInfo> for NativeServerInfo {
             lan_enabled: info.lan_enabled,
             auth_required: info.auth_required,
             discoverable_as: info.discoverable_as,
+            owner_token: None,
+        }
+    }
+}
+
+impl From<&core::server::ServerHandle> for NativeServerInfo {
+    fn from(handle: &core::server::ServerHandle) -> Self {
+        Self {
+            owner_token: Some(handle.owner_token().to_string()),
+            ..core::server::ServerInfo::from(handle).into()
         }
     }
 }

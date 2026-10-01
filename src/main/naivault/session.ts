@@ -238,9 +238,9 @@ export class NaiVaultSessionService {
 
   /**
    * Keeps one long-poll loop per open, unlocked vault. Both directions flow
-   * through it: remote-client writes bump the hosted server's cursor (seen via
-   * the loopback reader), and host-local writes are reported to that same
-   * server by the native layer. Remote sessions poll their host directly.
+   * through it: the host app and remote clients all write over the hosted
+   * server's HTTP routes, and every committed write bumps its cursor (seen
+   * via the host's loopback client). Remote sessions poll their host directly.
    * Each vault has its own server, so the loops never contend.
    */
   private ensureChangePump(entry: SessionEntry): void {
@@ -648,7 +648,7 @@ export class NaiVaultSessionService {
         : stoppedServerInfo()
       if (server.state !== 'running') throw createNaiVaultError('closed_session')
       // Locking must cut other devices off: drop the LAN listener (and with it
-      // the discovery announcement) while keeping the loopback reader this app
+      // the discovery announcement) while keeping the loopback server this app
       // itself uses. Unlocking restores the previous LAN mode.
       entry.lanBeforeLock = server.lanEnabled
         ? { port: server.port, defaultAccess: server.defaultAccess, itemRules: server.itemRules }

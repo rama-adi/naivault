@@ -66,7 +66,11 @@ function metadata(index: number): string {
   })
 }
 
-async function measure(name: string, runs: number, action: () => Promise<unknown>): Promise<Result> {
+async function measure(
+  name: string,
+  runs: number,
+  action: () => Promise<unknown>
+): Promise<Result> {
   await action() // warm-up
   const samples: number[] = []
   wireBytes = 0
@@ -140,7 +144,11 @@ describe.skipIf(!enabled)('transport benchmark', () => {
           const reader = new RemoteVaultBackend(String(address), { compress })
           await reader.connect()
           const suffix = compress ? ':zstd' : ':loopback'
-          const page = (limit: number, offset = 0, includeThumbnailBytes = true) =>
+          const page = (
+            limit: number,
+            offset = 0,
+            includeThumbnailBytes = true
+          ): ReturnType<typeof reader.loadThumbnailPage> =>
             reader.loadThumbnailPage({ sessionId, limit, offset, includeThumbnailBytes })
 
           results.push(await measure(`first_page_100${suffix}`, 15, () => page(100)))
@@ -190,9 +198,7 @@ describe.skipIf(!enabled)('transport benchmark', () => {
             )
           )
           results.push(
-            await measure(`tiny_request${suffix}`, 50, () =>
-              reader.waitForChanges(undefined, 0)
-            )
+            await measure(`tiny_request${suffix}`, 50, () => reader.waitForChanges(undefined, 0))
           )
           await reader.closeVault()
         }
@@ -223,7 +229,7 @@ describe.skipIf(!enabled)('transport benchmark', () => {
           cursor = update.cursor
         }
         await watcher.closeVault()
-        const median = (values: number[]) =>
+        const median = (values: number[]): number =>
           round([...values].sort((left, right) => left - right)[Math.floor(values.length / 2)])
         results.push({ name: 'host_write', medianMs: median(writes), p90Ms: 0, bytes: 0 })
         results.push({

@@ -71,7 +71,7 @@ impl NativeVaultStore {
             .lock()
             .map_err(|_| code_error("native_failure", "server mutex poisoned"))?;
         if let Some(existing) = server.as_ref() {
-            return Ok(core::server::ServerInfo::from(existing).into());
+            return Ok(existing.into());
         }
         // Fail before binding if this N-API object was already closed.
         if self
@@ -84,9 +84,9 @@ impl NativeVaultStore {
         }
         let handle = core::server::start(self.inner.clone(), js_server_config(config)?)
             .map_err(map_store_error)?;
-        let info = core::server::ServerInfo::from(&handle);
+        let info = NativeServerInfo::from(&handle);
         *server = Some(handle);
-        Ok(info.into())
+        Ok(info)
     }
 
     #[napi(js_name = "stopServer")]
@@ -129,7 +129,7 @@ impl NativeVaultStore {
         handle
             .update_access(&default_access, &rules)
             .map_err(map_store_error)?;
-        Ok(core::server::ServerInfo::from(handle).into())
+        Ok(handle.into())
     }
 
     #[napi(js_name = "serverStatus")]
@@ -139,7 +139,7 @@ impl NativeVaultStore {
             .lock()
             .map_err(|_| code_error("native_failure", "server mutex poisoned"))?;
         Ok(match server.as_ref() {
-            Some(handle) => core::server::ServerInfo::from(handle),
+            Some(handle) => handle.into(),
             None => core::server::ServerInfo {
                 running: false,
                 port: None,
@@ -148,9 +148,9 @@ impl NativeVaultStore {
                 lan_enabled: false,
                 auth_required: false,
                 discoverable_as: None,
-            },
-        }
-        .into())
+            }
+            .into(),
+        })
     }
 
     #[napi]
@@ -338,72 +338,6 @@ impl NativeVaultStore {
     pub fn load_image_metadata(&self, image_id: String) -> Result<Option<String>> {
         self.with_store(|store| store.load_image_metadata_json(&image_id))
     }
-
-    #[napi]
-    pub fn insert_image(
-        &self,
-        image_id: Option<String>,
-        metadata_comment_json: String,
-        image_type: String,
-        image: Buffer,
-        thumbnail: Buffer,
-        created_at: Option<i64>,
-    ) -> Result<String> {
-        self.mutate(|store| {
-            store.insert_image(core::ImageInput {
-                id: image_id.as_deref(),
-                metadata_comment_json: &metadata_comment_json,
-                image_type: &image_type,
-                image_bytes: image.as_ref(),
-                thumbnail_bytes: thumbnail.as_ref(),
-                created_at,
-            })
-        })
-    }
-
-    #[napi]
-    pub fn update_thumbnail(&self, image_id: String, thumbnail: Buffer) -> Result<bool> {
-        self.mutate(|store| store.update_thumbnail(&image_id, thumbnail.as_ref()))
-    }
-
-    #[napi]
-    pub fn delete_image(&self, image_id: String) -> Result<bool> {
-        self.mutate(|store| store.delete_image(&image_id))
-    }
-
-    #[napi]
-    pub fn add_category(&self, title: String) -> Result<String> {
-        self.mutate(|store| store.add_category(&title))
-    }
-
-    #[napi]
-    pub fn delete_category(&self, category_id: String) -> Result<bool> {
-        self.mutate(|store| store.delete_category(&category_id))
-    }
-
-    #[napi]
-    pub fn assign_category(&self, image_id: String, category_id: String) -> Result<bool> {
-        self.mutate(|store| {
-            store.assign_image_to_category(&image_id, &category_id)?;
-            Ok(true)
-        })
-    }
-
-    /// Wakes every `/v1/changes` long-poll watcher. Host-local writes bypass
-    /// the HTTP server (they share the store directly), so the embedder must
-    /// report them or remote clients would never learn about host activity.
-    /// A no-op while no server is running.
-    #[napi(js_name = "notifyServerMutation")]
-    pub fn notify_server_mutation(&self) -> bool {
-        let server = self.server.lock().ok();
-        match server.as_deref().and_then(|handle| handle.as_ref()) {
-            Some(handle) => {
-                handle.notify_change();
-                true
-            }
-            None => false,
-        }
-    }
 }
 
 impl NativeVaultStore {
@@ -426,14 +360,5 @@ impl NativeVaultStore {
             .as_ref()
             .ok_or_else(|| code_error("closed_session", "vault session is closed"))?;
         action(store).map_err(map_store_error)
-    }
-
-    fn mutate<T>(
-        &self,
-        action: impl FnOnce(&core::VaultStore) -> std::result::Result<T, core::StoreError>,
-    ) -> Result<T> {
-        let result = self.with_store(action)?;
-        self.notify_server_mutation();
-        Ok(result)
     }
 }

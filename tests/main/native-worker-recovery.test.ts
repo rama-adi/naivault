@@ -65,7 +65,8 @@ describe('native store worker crash recovery', () => {
     const session = await backend.createVault({ vaultPath, lockMode: 'password', password: 'pw' })
     await insertImages(backend, session, 5)
 
-    const inFlight = backend.addCategory({ sessionId: session.id, title: 'lost in the crash' })
+    // Data calls travel over HTTP; the worker still serves vault-level RPCs.
+    const inFlight = backend.getVaultCompression({ sessionId: session.id })
     await workers[0]?.terminate()
     await expect(inFlight).rejects.toMatchObject({ code: 'native_failure' })
 

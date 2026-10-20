@@ -12,16 +12,31 @@ import {
 } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
-import type { NovelAiConfig, NovelAiDownload, NovelAiPage as NovelAiTool } from '../../../../shared'
+import type {
+  Category,
+  NovelAiConfig,
+  NovelAiDownload,
+  NovelAiPage as NovelAiTool
+} from '../../../../shared'
+import { PrivacyText } from '../../components/privacy-text'
 import { useHideDetailSidebar } from '../../components/shell-layout'
 import { UiSlot } from '../../components/ui-slots'
 import { Button } from '../../components/ui/button'
 import { Checkbox } from '../../components/ui/checkbox'
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover'
 import { Progress } from '../../components/ui/progress'
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue
+} from '../../components/ui/select'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../../components/ui/tooltip'
 import { errorMessage, type CaughtError } from '../../lib/session-utils'
 import { cn } from '../../lib/utils'
+import { vaultLabel } from '../../lib/vault-identity'
 import {
   replaceNovelAiDownloads,
   setNovelAiPage,
@@ -29,6 +44,7 @@ import {
   useNovelAiDownloads,
   useNovelAiUnseenCount
 } from '../../stores/novelai'
+import { usePrivacyMode } from '../../stores/privacy-mode'
 import { useOpenVaults, useVaultSession } from '../session'
 
 /**
@@ -114,7 +130,7 @@ function DownloadsTray(): React.JSX.Element {
         </div>
         {downloads.length === 0 ? (
           <p className="px-3 py-6 text-center text-sm text-muted-foreground">
-            Images you download from NovelAI are saved straight into this vault.
+            Images you download from NovelAI are saved straight into your vault.
           </p>
         ) : (
           <ul className="flex max-h-96 flex-col overflow-y-auto py-1" aria-label="Downloads">
@@ -239,13 +255,137 @@ function isInFlight(download: NovelAiDownload): boolean {
 }
 
 function CaptureSettings(): React.JSX.Element {
-  const { session, categories } = useVaultSession()
-  const [config, setConfig] = useState<NovelAiConfig | null>(null)
-  const [autoCategorize, setAutoCategorize] = useState(false)
-  const sessionId = session?.id
+  return (
+    <Popover>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <PopoverTrigger asChild>
+            <Button variant="ghost" size="icon-sm" aria-label="Capture settings">
+              <Settings2Icon />
+            </Button>
+          </PopoverTrigger>
+        </TooltipTrigger>
+        <TooltipContent side="bottom">Capture settings</TooltipContent>
+      </Tooltip>
+      <PopoverContent align="end" className="flex w-80 flex-col gap-3 p-3">
+        {/* Mounted per open, so the capture vault is re-read each time. */}
+        <CaptureSettingsBody />
+      </PopoverContent>
+    </Popover>
+  )
+}
+
+/** The Select's value for "follow the active vault"; never a session id. */
+const FOLLOW_ACTIVE_VAULT = 'active'
+
+function CaptureSettingsBody(): React.JSX.Element {
+  const { sessions, activeSessionId, activeSession } = useOpenVaults()
+  const { categories: activeCategories } = useVaultSession()
+  const [privacyMode] = usePrivacyMode()
+  // undefined until main answers; null follows the active vault.
+  const [chosenId, setChosenId] = useState<string | null | undefined>(undefined)
 
   useEffect(() => {
-    if (!sessionId) return undefined
+    let cancelled = false
+    window.naivault
+      .getNovelAiCaptureVault()
+      .then((loaded) => {
+        if (!cancelled) setChosenId(loaded.sessionId)
+      })
+      .catch(() => {
+        if (!cancelled) setChosenId(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const unlocked = sessions.filter((session) => !session.locked)
+  // A chosen vault that closed or locked no longer receives captures; main follows the
+  // active vault again.
+  const chosen = unlocked.find((session) => session.id === chosenId)
+  const targetId = chosen?.id ?? activeSessionId
+
+  const choose = async (value: string): Promise<void> => {
+    const previous = chosenId
+    const next = value === FOLLOW_ACTIVE_VAULT ? null : value
+    setChosenId(next)
+    try {
+      setChosenId((await window.naivault.setNovelAiCaptureVault({ sessionId: next })).sessionId)
+    } catch (saveError) {
+      setChosenId(previous)
+      // SAFETY: IPC rejections are Error instances or structured-clone vault-error envelopes.
+      toast.error(errorMessage(saveError as CaughtError))
+    }
+  }
+
+  return (
+    <>
+      <div className="flex flex-col gap-0.5">
+        <p className="font-serif text-sm font-bold">Downloaded images</p>
+        <p className="text-xs text-muted-foreground">
+          Saved to {unlocked.length > 1 ? 'the vault below' : 'this vault'} as they download. Bulk
+          ZIPs are unpacked and duplicates skipped.
+        </p>
+      </div>
+      {unlocked.length > 1 && (
+        <Select
+          value={chosen ? chosen.id : FOLLOW_ACTIVE_VAULT}
+          onValueChange={(value) => void choose(value)}
+          disabled={chosenId === undefined}
+        >
+          <SelectTrigger aria-label="Save downloads to" className="w-full">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectGroup>
+              <SelectItem value={FOLLOW_ACTIVE_VAULT}>
+                Active vault
+                {activeSession && (
+                  <span className="text-muted-foreground">
+                    {' '}
+                    (<PrivacyText hidden={privacyMode}>{vaultLabel(activeSession)}</PrivacyText>)
+                  </span>
+                )}
+              </SelectItem>
+              {unlocked.map((session) => (
+                <SelectItem key={session.id} value={session.id}>
+                  <PrivacyText hidden={privacyMode}>{vaultLabel(session)}</PrivacyText>
+                </SelectItem>
+              ))}
+            </SelectGroup>
+          </SelectContent>
+        </Select>
+      )}
+      {targetId && chosenId !== undefined && (
+        <AutoCategorize
+          // Category ids are vault-local: a different target starts over.
+          key={targetId}
+          sessionId={targetId}
+          categories={targetId === activeSessionId ? activeCategories : undefined}
+        />
+      )}
+    </>
+  )
+}
+
+/**
+ * The capture vault's auto-categorize setting. The active vault's categories come from the
+ * session; any other vault's are read for this popover only.
+ */
+function AutoCategorize({
+  sessionId,
+  categories: knownCategories
+}: {
+  sessionId: string
+  categories?: Category[]
+}): React.JSX.Element {
+  const [config, setConfig] = useState<NovelAiConfig | null>(null)
+  const [autoCategorize, setAutoCategorize] = useState(false)
+  const [loadedCategories, setLoadedCategories] = useState<Category[]>([])
+  const categories = knownCategories ?? loadedCategories
+
+  useEffect(() => {
     let cancelled = false
     window.naivault
       .getNovelAiConfig(sessionId)
@@ -260,8 +400,21 @@ function CaptureSettings(): React.JSX.Element {
     }
   }, [sessionId])
 
+  useEffect(() => {
+    if (knownCategories) return undefined
+    let cancelled = false
+    window.naivault
+      .loadCategories(sessionId)
+      .then((loaded) => {
+        if (!cancelled) setLoadedCategories(loaded)
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [knownCategories, sessionId])
+
   const save = async (next: NovelAiConfig): Promise<void> => {
-    if (!sessionId) return
     const previous = config
     setConfig(next)
     try {
@@ -282,83 +435,65 @@ function CaptureSettings(): React.JSX.Element {
   }
 
   return (
-    <Popover>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <PopoverTrigger asChild>
-            <Button variant="ghost" size="icon-sm" aria-label="Capture settings">
-              <Settings2Icon />
-            </Button>
-          </PopoverTrigger>
-        </TooltipTrigger>
-        <TooltipContent side="bottom">Capture settings</TooltipContent>
-      </Tooltip>
-      <PopoverContent align="end" className="flex w-80 flex-col gap-3 p-3">
-        <div className="flex flex-col gap-0.5">
-          <p className="font-serif text-sm font-bold">Downloaded images</p>
-          <p className="text-xs text-muted-foreground">
-            Saved to this vault as they download. Bulk ZIPs are unpacked and duplicates skipped.
-          </p>
-        </div>
-        <label className="flex cursor-pointer items-start gap-2 rounded-item p-1.5 text-sm transition-colors hover:bg-muted">
-          <Checkbox
-            checked={autoCategorize}
-            disabled={!config}
-            onCheckedChange={(value) => {
-              const enabled = value === true
-              setAutoCategorize(enabled)
-              if (!enabled) void save({ autoCategoryIds: [] })
-            }}
-            className="mt-0.5"
-            aria-label="Auto-categorize downloads"
-          />
-          <span className="flex flex-col gap-0.5">
-            <span className="font-semibold">Auto-categorize</span>
-            <span className="text-xs text-muted-foreground">
-              Add every downloaded image to the categories below. Off keeps them uncategorized.
-            </span>
+    <>
+      <label className="flex cursor-pointer items-start gap-2 rounded-item p-1.5 text-sm transition-colors hover:bg-muted">
+        <Checkbox
+          checked={autoCategorize}
+          disabled={!config}
+          onCheckedChange={(value) => {
+            const enabled = value === true
+            setAutoCategorize(enabled)
+            if (!enabled) void save({ autoCategoryIds: [] })
+          }}
+          className="mt-0.5"
+          aria-label="Auto-categorize downloads"
+        />
+        <span className="flex flex-col gap-0.5">
+          <span className="font-semibold">Auto-categorize</span>
+          <span className="text-xs text-muted-foreground">
+            Add every downloaded image to the categories below. Off keeps them uncategorized.
           </span>
-        </label>
-        {autoCategorize && (
-          <div
-            role="group"
-            aria-label="Categories for downloaded images"
-            className="flex max-h-56 flex-col gap-0.5 overflow-y-auto animate-in fade-in-0 duration-200"
-          >
-            {categories.length === 0 && (
-              <p className="px-2 py-1 text-xs text-muted-foreground">
-                Create a category in Manage Categories first.
-              </p>
-            )}
-            {categories.map((category) => {
-              const isSelected = selected.has(category.id)
-              return (
-                <button
-                  key={category.id}
-                  type="button"
-                  aria-pressed={isSelected}
-                  onClick={() => toggleCategory(category.id)}
+        </span>
+      </label>
+      {autoCategorize && (
+        <div
+          role="group"
+          aria-label="Categories for downloaded images"
+          className="flex max-h-56 flex-col gap-0.5 overflow-y-auto animate-in fade-in-0 duration-200"
+        >
+          {categories.length === 0 && (
+            <p className="px-2 py-1 text-xs text-muted-foreground">
+              Create a category in Manage Categories first.
+            </p>
+          )}
+          {categories.map((category) => {
+            const isSelected = selected.has(category.id)
+            return (
+              <button
+                key={category.id}
+                type="button"
+                aria-pressed={isSelected}
+                onClick={() => toggleCategory(category.id)}
+                className={cn(
+                  'flex min-w-0 items-center gap-2 rounded-item px-2 py-1.5 text-left text-sm font-semibold transition-colors duration-150 ease-soft hover:bg-muted',
+                  isSelected && 'bg-muted text-secondary'
+                )}
+              >
+                <span
+                  aria-hidden
                   className={cn(
-                    'flex min-w-0 items-center gap-2 rounded-item px-2 py-1.5 text-left text-sm font-semibold transition-colors duration-150 ease-soft hover:bg-muted',
-                    isSelected && 'bg-muted text-secondary'
+                    'flex size-4 shrink-0 items-center justify-center rounded-[5px] border border-input transition-colors',
+                    isSelected && 'border-secondary bg-secondary text-secondary-foreground'
                   )}
                 >
-                  <span
-                    aria-hidden
-                    className={cn(
-                      'flex size-4 shrink-0 items-center justify-center rounded-[5px] border border-input transition-colors',
-                      isSelected && 'border-secondary bg-secondary text-secondary-foreground'
-                    )}
-                  >
-                    {isSelected && <CheckIcon className="size-3" />}
-                  </span>
-                  <span className="min-w-0 truncate">{category.title}</span>
-                </button>
-              )
-            })}
-          </div>
-        )}
-      </PopoverContent>
-    </Popover>
+                  {isSelected && <CheckIcon className="size-3" />}
+                </span>
+                <span className="min-w-0 truncate">{category.title}</span>
+              </button>
+            )
+          })}
+        </div>
+      )}
+    </>
   )
 }

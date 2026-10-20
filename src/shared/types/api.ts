@@ -73,6 +73,7 @@ import type {
 } from './migration'
 import type { NovelAIMetadata } from './novelai'
 import type {
+  NovelAiCaptureVault,
   NovelAiConfig,
   NovelAiDownload,
   NovelAiFileChooser,
@@ -143,6 +144,8 @@ export interface NaiVaultApi {
   clearNovelAiDownloads(): Promise<NovelAiDownload[]>
   getNovelAiConfig(sessionId: string): Promise<NovelAiConfig>
   setNovelAiConfig(request: SetNovelAiConfigRequest): Promise<NovelAiConfig>
+  getNovelAiCaptureVault(): Promise<NovelAiCaptureVault>
+  setNovelAiCaptureVault(request: NovelAiCaptureVault): Promise<NovelAiCaptureVault>
   /** Hands vault images to an embedded NovelAI page, original bytes and metadata intact. */
   insertNovelAiImages(request: InsertNovelAiImagesRequest): Promise<InsertNovelAiImagesResponse>
   onNovelAiDownload(listener: (download: NovelAiDownload) => void): () => void

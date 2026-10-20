@@ -401,6 +401,7 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
   const tagRebuildListeners = new Set<(event: TagRebuildProgressEvent) => void>()
   const sessionLostListeners = new Set<(event: SessionLostEvent) => void>()
   const novelAiDownloads = new Map<string, NovelAiDownload>()
+  let novelAiCaptureSessionId: string | null = null
   const dialogs: FakeVault['dialogs'] = {
     selectImportFiles: [],
     selectBulkIngestFolder: [],
@@ -948,6 +949,16 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
       data.novelAiConfig = { autoCategoryIds: [...request.config.autoCategoryIds] }
       return { autoCategoryIds: [...data.novelAiConfig.autoCategoryIds] }
     },
+    async getNovelAiCaptureVault() {
+      const open = openSessions.find((session) => session.id === novelAiCaptureSessionId)
+      if (!open || open.locked) novelAiCaptureSessionId = null
+      return { sessionId: novelAiCaptureSessionId }
+    },
+    async setNovelAiCaptureVault(request) {
+      if (request.sessionId !== null) requireSession(request.sessionId)
+      novelAiCaptureSessionId = request.sessionId
+      return { sessionId: novelAiCaptureSessionId }
+    },
     async insertNovelAiImages(request) {
       requireSession(request.sessionId)
       return { inserted: request.imageIds.length }
@@ -1083,6 +1094,8 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     clearNovelAiDownloads: wrap('clearNovelAiDownloads'),
     getNovelAiConfig: wrap('getNovelAiConfig'),
     setNovelAiConfig: wrap('setNovelAiConfig'),
+    getNovelAiCaptureVault: wrap('getNovelAiCaptureVault'),
+    setNovelAiCaptureVault: wrap('setNovelAiCaptureVault'),
     insertNovelAiImages: wrap('insertNovelAiImages'),
     resolveNovelAiFileChooser: wrap('resolveNovelAiFileChooser'),
     onNovelAiFileChooser: vi.fn<NaiVaultApi['onNovelAiFileChooser']>(subscribeNovelAiFileChooser)

@@ -296,7 +296,7 @@ describe('multi-vault: NovelAI', () => {
   }
 
   it('keeps the same warm webview across switches and loads the incoming vault config', async () => {
-    const { api } = renderApp('/novelai', { vault: twoVaults() })
+    const { api, user } = renderApp('/novelai', { vault: twoVaults() })
     await waitFor(() => expect(webviews()).toHaveLength(1))
     const original = webviews()[0]
     const handle = openVaults()
@@ -304,7 +304,9 @@ describe('multi-vault: NovelAI', () => {
     await switchTo(handle, IDEAS)
     expect(window.location.hash).toBe('#/novelai')
     expect(webviews()).toEqual([original])
+    await user.click(screen.getByRole('button', { name: 'Capture settings' }))
     await waitFor(() => expect(api.getNovelAiConfig).toHaveBeenCalledWith(IDEAS))
+    await user.keyboard('{Escape}')
 
     await switchTo(handle, MAIN)
     expect(webviews()).toEqual([original])

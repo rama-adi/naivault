@@ -77,6 +77,7 @@ import type {
   SetActiveVaultRequest,
   VerifyRemoteVaultRequest,
   VerifyRemoteVaultResponse,
+  NovelAiCaptureVault,
   NovelAiConfig,
   NovelAiDownload,
   NovelAiFileChooserChoice,
@@ -490,6 +491,20 @@ export function registerNaiVaultIpcHandlers(
         novelai.setConfig(openSessionFor(payload?.sessionId), parseNovelAiConfig(payload?.config)),
       [request]
     )
+  )
+  ipcMain.handle(naivaultIpcChannels.getNovelAiCaptureVault, () =>
+    asResult<[], NovelAiCaptureVault>(() => novelai.getCaptureVault(), [])
+  )
+  ipcMain.handle(
+    naivaultIpcChannels.setNovelAiCaptureVault,
+    (_event, request: NovelAiCaptureVault) =>
+      asResult<[NovelAiCaptureVault], NovelAiCaptureVault>(
+        (payload) =>
+          novelai.setCaptureVault(
+            isString(payload?.sessionId) ? openSessionFor(payload.sessionId) : null
+          ),
+        [request]
+      )
   )
   ipcMain.handle(
     naivaultIpcChannels.insertNovelAiImages,

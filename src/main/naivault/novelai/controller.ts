@@ -1,4 +1,5 @@
 import type {
+  NovelAiCaptureVault,
   NovelAiConfig,
   NovelAiDownload,
   NovelAiFileChooser,
@@ -12,7 +13,7 @@ import type { NovelAiConfigStore } from './config-store'
 import { NovelAiDownloadManager } from './download-manager'
 import { NovelAiGuestBridge, type GuestFile, type NovelAiGuestPort } from './guest-bridge'
 import {
-  activeImportTarget,
+  captureImportTarget,
   createVaultImporter,
   type NovelAiImporter,
   type NovelAiVaultPort
@@ -24,6 +25,9 @@ export interface NovelAiHost {
   clearDownloads(): NovelAiDownload[]
   getConfig(session: VaultSession): NovelAiConfig
   setConfig(session: VaultSession, config: NovelAiConfig): Promise<NovelAiConfig>
+  getCaptureVault(): NovelAiCaptureVault
+  /** `session` null follows the active vault. */
+  setCaptureVault(session: VaultSession | null): NovelAiCaptureVault
   insertImages(
     session: VaultSession,
     page: NovelAiPage,
@@ -45,6 +49,8 @@ export const inertNovelAiHost: NovelAiHost = {
   clearDownloads: () => [],
   getConfig: () => ({ autoCategoryIds: [] }),
   setConfig: async (_session, config) => config,
+  getCaptureVault: () => ({ sessionId: null }),
+  setCaptureVault: () => ({ sessionId: null }),
   insertImages: async () => {
     throw createNaiVaultError('novelai_unavailable')
   },
@@ -69,6 +75,8 @@ export class NovelAiController implements NovelAiHost {
   readonly downloads: NovelAiDownloadManager
   private readonly guests: NovelAiGuestBridge
   private vault: NovelAiVaultPort | null = null
+  /** Kept for this app run only: session ids do not outlive the vault being open. */
+  private captureSessionId: string | null = null
 
   constructor(private readonly options: NovelAiControllerOptions) {
     const importer: NovelAiImporter = (filePath, target) => {
@@ -79,7 +87,8 @@ export class NovelAiController implements NovelAiHost {
       tempRoot: options.tempRoot,
       emit: options.emit,
       importer,
-      resolveTarget: () => (this.vault ? activeImportTarget(this.vault) : null)
+      resolveTarget: () =>
+        this.vault ? captureImportTarget(this.vault, this.getCaptureVault().sessionId) : null
     })
     this.guests = new NovelAiGuestBridge({
       emitFileChooser: options.emitFileChooser,
@@ -109,6 +118,19 @@ export class NovelAiController implements NovelAiHost {
 
   setConfig(session: VaultSession, config: NovelAiConfig): Promise<NovelAiConfig> {
     return this.options.config.set(vaultKey(session), config)
+  }
+
+  getCaptureVault(): NovelAiCaptureVault {
+    // A chosen vault that closed or locked reverts to following the active one.
+    if (this.captureSessionId && !this.vault?.getOpenSession(this.captureSessionId)) {
+      this.captureSessionId = null
+    }
+    return { sessionId: this.captureSessionId }
+  }
+
+  setCaptureVault(session: VaultSession | null): NovelAiCaptureVault {
+    this.captureSessionId = session?.id ?? null
+    return this.getCaptureVault()
   }
 
   async insertImages(

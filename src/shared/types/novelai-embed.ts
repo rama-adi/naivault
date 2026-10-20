@@ -50,6 +50,14 @@ export interface NovelAiConfig {
   autoCategoryIds: string[]
 }
 
+/**
+ * Where images captured from NovelAI are saved. `sessionId` is an open vault, or null to
+ * follow the active vault. A chosen vault that closes or locks reverts to null.
+ */
+export interface NovelAiCaptureVault {
+  sessionId: string | null
+}
+
 export interface SetNovelAiConfigRequest {
   sessionId: string
   config: NovelAiConfig

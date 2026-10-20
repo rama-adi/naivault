@@ -28,6 +28,7 @@ import {
 } from '../../src/main/naivault/novelai/navigation-policy'
 import {
   activeImportTarget,
+  captureImportTarget,
   contentImageId,
   createVaultImporter,
   type ImportTarget,
@@ -357,6 +358,34 @@ describe('NovelAI downloads across vault switches', () => {
 
     expect(latest(updates, 'switch.png')).toMatchObject({ state: 'imported', imported: 1 })
     expect(vault.inserted.map((insert) => insert.sessionId)).toEqual(['session-1'])
+  })
+
+  it('imports into the chosen capture vault, even when another vault is active', async () => {
+    const vault = new FakeVault()
+    vault.sessions = [vault.session ?? OTHER_SESSION, OTHER_SESSION]
+    const updates: NovelAiDownload[] = []
+    const manager = new NovelAiDownloadManager({
+      tempRoot,
+      importer: createVaultImporter(vault, () => ({ autoCategoryIds: [] })),
+      resolveTarget: () => captureImportTarget(vault, OTHER_SESSION.id),
+      emit: (download) => updates.push(download)
+    })
+    const item = new FakeDownloadItem('chosen.png', BLOB_URL)
+    manager.handle(item)
+    await item.finish(png('chosen vault'))
+    await settle(updates, 'chosen.png')
+
+    expect(latest(updates, 'chosen.png')).toMatchObject({
+      state: 'imported',
+      sessionId: OTHER_SESSION.id
+    })
+    expect(vault.inserted.map((insert) => insert.sessionId)).toEqual([OTHER_SESSION.id])
+  })
+
+  it('falls back to the active vault when the chosen capture vault is not open', () => {
+    const vault = new FakeVault()
+    expect(captureImportTarget(vault, OTHER_SESSION.id)).toEqual(activeImportTarget(vault))
+    expect(captureImportTarget(vault, null)).toEqual(activeImportTarget(vault))
   })
 
   it('fails the download with a clear reason when its vault closed before import', async () => {

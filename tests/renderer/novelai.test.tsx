@@ -317,6 +317,86 @@ describe('NovelAI capture settings', () => {
   })
 })
 
+describe('NovelAI capture vault', () => {
+  function twoVaults(): FakeVault {
+    return createFakeVault({
+      categories,
+      vaults: [
+        {
+          vaultPath: '/vaults/references.naivl',
+          sessionId: 'references',
+          displayName: 'References',
+          open: true,
+          categories: [{ id: 'reference-category', title: 'Reference category' }]
+        }
+      ]
+    })
+  }
+
+  it('follows the active vault until another vault is chosen', async () => {
+    const { user } = renderApp('/novelai', { vault: createFakeVault({ categories }) })
+    await user.click(await screen.findByRole('button', { name: 'Capture settings' }))
+    await screen.findByRole('checkbox', { name: 'Auto-categorize downloads' })
+    // One vault open: nothing to choose.
+    expect(screen.queryByRole('combobox', { name: 'Save downloads to' })).toBeNull()
+  })
+
+  it('saves downloads to the chosen vault and auto-categorizes with its categories', async () => {
+    const vault = twoVaults()
+    const { user } = renderApp('/novelai', { vault })
+
+    await user.click(await screen.findByRole('button', { name: 'Capture settings' }))
+    const target = await screen.findByRole('combobox', { name: 'Save downloads to' })
+    await waitFor(() => expect(target).toBeEnabled())
+    expect(target).toHaveTextContent('Active vault')
+    await user.click(target)
+    await user.click(await screen.findByRole('option', { name: 'References' }))
+    await waitFor(() =>
+      expect(vault.api.setNovelAiCaptureVault).toHaveBeenLastCalledWith({
+        sessionId: 'references'
+      })
+    )
+
+    const toggle = await screen.findByRole('checkbox', { name: 'Auto-categorize downloads' })
+    await waitFor(() => expect(toggle).toBeEnabled())
+    await user.click(toggle)
+    const group = await screen.findByRole('group', { name: 'Categories for downloaded images' })
+    await user.click(await within(group).findByRole('button', { name: 'Reference category' }))
+    expect(within(group).queryByRole('button', { name: 'Landscapes' })).toBeNull()
+    await waitFor(() =>
+      expect(vault.api.setNovelAiConfig).toHaveBeenLastCalledWith({
+        sessionId: 'references',
+        config: { autoCategoryIds: ['reference-category'] }
+      })
+    )
+    expect(vault.state.activeSessionId).toBe('session-1')
+
+    // Reopening shows the saved choice.
+    await user.keyboard('{Escape}')
+    await user.click(screen.getByRole('button', { name: 'Capture settings' }))
+    await waitFor(() =>
+      expect(screen.getByRole('combobox', { name: 'Save downloads to' })).toHaveTextContent(
+        'References'
+      )
+    )
+  })
+
+  it('goes back to the active vault when the chosen vault closes', async () => {
+    const vault = twoVaults()
+    await vault.api.setNovelAiCaptureVault({ sessionId: 'references' })
+    const { user } = renderApp('/novelai', { vault })
+    await act(() => vault.api.closeVault({ sessionId: 'references' }))
+
+    await user.click(await screen.findByRole('button', { name: 'Capture settings' }))
+    const toggle = await screen.findByRole('checkbox', { name: 'Auto-categorize downloads' })
+    await waitFor(() => expect(toggle).toBeEnabled())
+    expect(screen.queryByRole('combobox', { name: 'Save downloads to' })).toBeNull()
+    await user.click(toggle)
+    const group = await screen.findByRole('group', { name: 'Categories for downloaded images' })
+    expect(within(group).getByRole('button', { name: 'Landscapes' })).toBeInTheDocument()
+  })
+})
+
 describe('NovelAI tools', () => {
   it('opens inspect from its own rail item, keeping each page warm', async () => {
     const { user } = renderApp('/novelai', { vault: createFakeVault({ categories }) })

@@ -45,6 +45,20 @@ export function activeImportTarget(vault: NovelAiVaultPort): ImportTarget | null
   return session ? { sessionId: session.id, vaultName: vaultDisplayName(session) } : null
 }
 
+/**
+ * The vault captures should land in: the chosen one while it is open and unlocked,
+ * otherwise the active vault.
+ */
+export function captureImportTarget(
+  vault: NovelAiVaultPort,
+  chosenSessionId: string | null
+): ImportTarget | null {
+  const chosen = chosenSessionId ? vault.getOpenSession(chosenSessionId) : null
+  return chosen
+    ? { sessionId: chosen.id, vaultName: vaultDisplayName(chosen) }
+    : activeImportTarget(vault)
+}
+
 export function vaultDisplayName(session: VaultSession): string {
   return session.displayName ?? basename(session.vaultPath)
 }

@@ -426,6 +426,14 @@ describe('NovelAI controller: images for the page', () => {
     return { controller, loadFullImage, guest }
   }
 
+  it('keeps the chosen capture vault until it closes, then follows the active vault', () => {
+    const { controller } = createController()
+    expect(controller.getCaptureVault()).toEqual({ sessionId: null })
+    expect(controller.setCaptureVault(session)).toEqual({ sessionId: 'session-1' })
+    expect(controller.setCaptureVault({ ...session, id: 'closed' })).toEqual({ sessionId: null })
+    expect(controller.setCaptureVault(null)).toEqual({ sessionId: null })
+  })
+
   it('sends full images with their NovelAI metadata re-attached, once each', async () => {
     const { controller, loadFullImage, guest } = createController()
 

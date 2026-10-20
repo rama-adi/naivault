@@ -112,6 +112,7 @@ describe('vault view memory', () => {
     expect(locationForVaultSwitch('/settings', '/uncategorized')).toBe('/uncategorized')
     // NovelAI's webviews are shared by every vault; switching never leaves it.
     expect(locationForVaultSwitch('/novelai', '/tags')).toBe('/novelai')
+    expect(locationForVaultSwitch('/inspect', '/tags')).toBe('/inspect')
   })
 
   it('remembers only shell routes and forgets a closed vault', () => {

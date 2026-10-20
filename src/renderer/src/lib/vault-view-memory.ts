@@ -11,8 +11,12 @@ const SECTION_ROOTS = new Set([
   '/categories',
   '/bulk-ingest',
   '/settings',
-  '/novelai'
+  '/novelai',
+  '/inspect'
 ])
+
+/** The embedded NovelAI pages, one route per tool. */
+const NOVELAI_ROUTES = new Set(['/novelai', '/inspect'])
 
 const locations = new Map<string, string>()
 const scrollOffsets = new Map<string, number>()
@@ -31,11 +35,12 @@ export function recallVaultLocation(sessionId: string): string | undefined {
 /**
  * Where to go when the active vault changes while the user is at `current`: the incoming
  * vault's remembered page, or on a first visit the same section with vault-specific parts
- * (ids, search params) dropped. NovelAI stays put: its webviews are shared by every vault.
+ * (ids, search params) dropped. NovelAI's pages stay put: their webviews are shared by every
+ * vault.
  */
 export function locationForVaultSwitch(current: string, remembered: string | undefined): string {
   const pathname = pathnameOf(current)
-  if (pathname === '/novelai') return current
+  if (NOVELAI_ROUTES.has(pathname)) return current
   return remembered ?? sectionRoot(current)
 }
 

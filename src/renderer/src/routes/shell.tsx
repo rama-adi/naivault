@@ -9,6 +9,7 @@ import {
   PanelLeftCloseIcon,
   PanelLeftOpenIcon,
   RefreshCwIcon,
+  ScanSearchIcon,
   SettingsIcon,
   TagsIcon,
   UploadIcon,
@@ -201,6 +202,7 @@ function IconRail(): React.JSX.Element {
       <RailLink to="/categories" label="Manage Categories" icon={BoxesIcon} />
       <RailLink to="/bulk-ingest" label="Bulk Ingest" icon={UploadIcon} />
       <RailLink to="/novelai" label="NovelAI" icon={WandSparklesIcon} />
+      <RailLink to="/inspect" label="Inspect" icon={ScanSearchIcon} />
       <div className="mt-auto flex flex-col items-center gap-1">
         {session?.needsMigration && (
           <RailLink to="/migration" label="Upgrade vault" icon={ArrowUpCircleIcon} />
@@ -437,6 +439,8 @@ function resolvePageTitle(pathname: string, categories: Category[]): PageTitleIn
       return { label: 'Vault Settings' }
     case 'novelai':
       return { label: 'NovelAI' }
+    case 'inspect':
+      return { label: 'Inspect' }
     case 'categories': {
       if (!sub) return { label: 'Manage Categories' }
       const category = categories.find((entry) => entry.id === sub)

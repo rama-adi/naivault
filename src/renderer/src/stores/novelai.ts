@@ -45,12 +45,7 @@ export function useNovelAiPage(): NovelAiPage {
   return useNovelAiStore((state) => state.page)
 }
 
-/** Marks the showing tool opened, so its webview mounts and then stays warm. */
-export function markNovelAiVisited(): void {
-  const { visited, page } = useNovelAiStore.getState()
-  if (!visited.includes(page)) useNovelAiStore.setState({ visited: [...visited, page] })
-}
-
+/** Shows a tool and marks it opened, so its webview mounts and then stays warm. */
 export function setNovelAiPage(page: NovelAiPage): void {
   const { visited } = useNovelAiStore.getState()
   useNovelAiStore.setState({

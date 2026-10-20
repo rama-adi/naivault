@@ -55,7 +55,9 @@ type GuestStatus = 'loading' | 'ready' | 'failed' | 'crashed'
 export function NovelAiHost(): React.JSX.Element | null {
   const visited = useNovelAiVisited()
   const current = useNovelAiPage()
-  const active = Boolean(useMatch('/novelai'))
+  const generating = useMatch('/novelai')
+  const inspecting = useMatch('/inspect')
+  const active = Boolean(generating || inspecting)
 
   // Locking unmounts the shell; the next unlock starts cold until the page is opened.
   useEffect(() => resetNovelAiVisited, [])

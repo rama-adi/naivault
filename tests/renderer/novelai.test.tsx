@@ -318,21 +318,32 @@ describe('NovelAI capture settings', () => {
 })
 
 describe('NovelAI tools', () => {
-  it('switches between generation and inspect, keeping each page warm', async () => {
+  it('opens inspect from its own rail item, keeping each page warm', async () => {
     const { user } = renderApp('/novelai', { vault: createFakeVault({ categories }) })
     await waitFor(() => expect(webviews()).toHaveLength(1))
     const generation = webviews()[0]
+    expect(screen.queryByRole('radio', { name: 'Inspect' })).toBeNull()
 
-    await user.click(await screen.findByRole('radio', { name: 'Inspect' }))
+    await user.click(screen.getByRole('link', { name: 'Inspect' }))
     await waitFor(() => expect(webviews()).toHaveLength(2))
+    expect(screen.getByTestId('page-title')).toHaveTextContent('Inspect')
     const inspect = webviews().find((webview) => webview !== generation)
     expect(inspect?.getAttribute('src')).toBe(NOVELAI_PAGE_URLS.inspect)
     expect(generation.closest('[data-novelai-page]')).toHaveAttribute('inert')
     expect(inspect?.closest('[data-novelai-page]')).not.toHaveAttribute('inert')
+    expect(host()).not.toHaveAttribute('inert')
 
-    await user.click(screen.getByRole('radio', { name: 'Image generation' }))
+    await user.click(screen.getByRole('link', { name: 'NovelAI' }))
+    await waitFor(() =>
+      expect(generation.closest('[data-novelai-page]')).not.toHaveAttribute('inert')
+    )
     expect(webviews()).toEqual([generation, inspect])
-    expect(generation.closest('[data-novelai-page]')).not.toHaveAttribute('inert')
+  })
+
+  it('loads only inspect when it is opened first', async () => {
+    renderApp('/inspect', { vault: createFakeVault({ categories }) })
+    await waitFor(() => expect(webviews()).toHaveLength(1))
+    expect(webviews()[0].getAttribute('src')).toBe(NOVELAI_PAGE_URLS.inspect)
   })
 })
 

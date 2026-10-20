@@ -45,7 +45,8 @@ function App(): React.JSX.Element {
                     <Route path="categories/:categoryId" element={<CategoryGalleryPage />} />
                     <Route path="uncategorized" element={<UncategorizedGalleryPage />} />
                     <Route path="settings" element={<SettingsPage />} />
-                    <Route path="novelai" element={<NovelAiPage />} />
+                    <Route path="novelai" element={<NovelAiPage page="image" />} />
+                    <Route path="inspect" element={<NovelAiPage page="inspect" />} />
                   </Route>
                 </Route>
               </Route>

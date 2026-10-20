@@ -1,5 +1,5 @@
 /* @vitest-environment jsdom */
-import { createFakeVault, dummyImages, renderApp } from './harness'
+import { createFakeVault, dummyImages, renderApp, type FakeVault } from './harness'
 import { act, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { NovelAiDownload } from '../../src/shared'
@@ -9,6 +9,10 @@ import {
   replaceNovelAiDownloads,
   setNovelAiTrayOpen
 } from '../../src/renderer/src/stores/novelai'
+import {
+  ensureAllGalleryItems,
+  getGalleryCacheSnapshot
+} from '../../src/renderer/src/stores/gallery-cache'
 
 const categories = [
   { id: 'favorites', title: 'Favorites' },
@@ -322,12 +326,94 @@ describe('NovelAI tools', () => {
 })
 
 describe('NovelAI vault image picker', () => {
+  function crossVaultPicker(): ReturnType<typeof renderApp> & { vault: FakeVault } {
+    const vault = createFakeVault({
+      categories,
+      images: pickerImages,
+      vaults: [
+        {
+          vaultPath: '/vaults/references.naivl',
+          sessionId: 'references',
+          displayName: 'References',
+          open: true,
+          categories: [{ id: 'reference-category', title: 'Reference category' }],
+          // The same id in both vaults must resolve against the chosen source.
+          images: dummyImages(1, () => ({
+            captions: [{ type: 'generic', text: 'Reference image' }],
+            categoryIds: ['reference-category']
+          }))
+        }
+      ]
+    })
+    return { vault, ...renderApp('/novelai', { vault }) }
+  }
+
+  it('browses another vault for generation while keeping the current vault active', async () => {
+    const { vault, user } = crossVaultPicker()
+    await user.click(await screen.findByRole('button', { name: 'Insert from vault' }))
+    await waitFor(() => expect(tiles()).toHaveLength(4))
+    await act(() => ensureAllGalleryItems('session-1'))
+    const gallery = getGalleryCacheSnapshot('session-1')
+    await user.click(within(pickerDialog()).getByRole('option', { name: 'Prompt 2' }))
+    await user.click(screen.getByRole('combobox', { name: 'Source vault' }))
+    await user.click(await screen.findByRole('option', { name: 'References' }))
+    await waitFor(() => expect(tiles()).toEqual(['Reference image']))
+    expect(screen.getByRole('button', { name: 'Insert' })).toBeDisabled()
+    expect(await screen.findByRole('button', { name: /Reference category/ })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Landscapes/ })).toBeNull()
+
+    await user.dblClick(within(pickerDialog()).getByRole('option', { name: 'Reference image' }))
+    expect(vault.api.insertNovelAiImages).toHaveBeenCalledWith({
+      sessionId: 'references',
+      page: 'image',
+      imageIds: ['image-0']
+    })
+    expect(vault.state.activeSessionId).toBe('session-1')
+    expect(vault.api.setActiveVault).not.toHaveBeenCalled()
+    expect(getGalleryCacheSnapshot('session-1')).toBe(gallery)
+
+    await user.click(screen.getByRole('button', { name: 'Insert from vault' }))
+    await waitFor(() => expect(tiles()).toHaveLength(4))
+    expect(screen.getByRole('button', { name: 'Insert' })).toBeDisabled()
+  })
+
+  it('answers a webview file chooser using the selected source vault', async () => {
+    const { vault, user } = crossVaultPicker()
+    await waitFor(() => expect(webviews()).toHaveLength(1))
+    act(() => vault.emit.novelAiFileChooser({ id: 'cross-vault', multiple: false }))
+    await user.click(await screen.findByRole('combobox', { name: 'Source vault' }))
+    await user.click(await screen.findByRole('option', { name: 'References' }))
+    await waitFor(() => expect(tiles()).toEqual(['Reference image']))
+    await user.dblClick(within(pickerDialog()).getByRole('option', { name: 'Reference image' }))
+    expect(vault.api.resolveNovelAiFileChooser).toHaveBeenCalledWith({
+      sessionId: 'references',
+      chooserId: 'cross-vault',
+      choice: { kind: 'vault', imageIds: ['image-0'] }
+    })
+    expect(vault.state.activeSessionId).toBe('session-1')
+    expect(vault.api.setActiveVault).not.toHaveBeenCalled()
+  })
+
+  it('falls back to the current vault if the source vault closes', async () => {
+    const { vault, user } = crossVaultPicker()
+    await user.click(await screen.findByRole('button', { name: 'Insert from vault' }))
+    await user.click(screen.getByRole('combobox', { name: 'Source vault' }))
+    await user.click(await screen.findByRole('option', { name: 'References' }))
+    await waitFor(() => expect(tiles()).toEqual(['Reference image']))
+    await user.click(within(pickerDialog()).getByRole('option', { name: 'Reference image' }))
+    await act(() => vault.api.closeVault({ sessionId: 'references' }))
+    await waitFor(() => expect(tiles()).toHaveLength(4))
+    expect(screen.queryByRole('combobox', { name: 'Source vault' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Insert' })).toBeDisabled()
+  })
+
   it('inserts several images into generation, in the order they were picked', async () => {
     const vault = createFakeVault({ categories, images: pickerImages })
     const { user } = renderApp('/novelai', { vault })
 
     await user.click(await screen.findByRole('button', { name: 'Insert from vault' }))
     await waitFor(() => expect(tiles()).toHaveLength(4))
+    expect(screen.queryByRole('combobox', { name: 'Source vault' })).toBeNull()
     await user.click(within(pickerDialog()).getByRole('option', { name: 'Prompt 3' }))
     await user.click(within(pickerDialog()).getByRole('option', { name: 'Prompt 1' }))
     await user.click(within(pickerDialog()).getByRole('button', { name: 'Insert 2 images' }))

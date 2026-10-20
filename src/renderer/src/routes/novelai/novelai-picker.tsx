@@ -16,31 +16,35 @@ import { ImagePicker } from './image-picker'
  */
 export function NovelAiPickerHost(): React.JSX.Element | null {
   const request = useNovelAiPicker()
-  const { session, categories } = useVaultSession()
+  const { session, sessions, categories } = useVaultSession()
   if (!session) return null
 
   const copy = pickerCopy(request)
   const sessionId = session.id
 
-  const answerChooser = (choice: NovelAiFileChooserChoice): void => {
+  const answerChooser = (choice: NovelAiFileChooserChoice, sourceSessionId = sessionId): void => {
     if (request?.kind !== 'chooser') return
     void window.naivault
-      .resolveNovelAiFileChooser({ sessionId, chooserId: request.chooser.id, choice })
+      .resolveNovelAiFileChooser({
+        sessionId: sourceSessionId,
+        chooserId: request.chooser.id,
+        choice
+      })
       .catch((resolveError) => {
         // SAFETY: IPC rejections are Error instances or structured-clone vault-error envelopes.
         toast.error(errorMessage(resolveError as CaughtError))
       })
   }
 
-  const pick = (imageIds: string[]): void => {
+  const pick = (imageIds: string[], sourceSessionId: string): void => {
     closeNovelAiPicker()
     if (request?.kind === 'chooser') {
-      answerChooser({ kind: 'vault', imageIds })
+      answerChooser({ kind: 'vault', imageIds }, sourceSessionId)
       return
     }
     if (request?.kind !== 'insert') return
     void window.naivault
-      .insertNovelAiImages({ sessionId, page: request.page, imageIds })
+      .insertNovelAiImages({ sessionId: sourceSessionId, page: request.page, imageIds })
       .catch((insertError) => {
         // SAFETY: IPC rejections are Error instances or structured-clone vault-error envelopes.
         toast.error(errorMessage(insertError as CaughtError))
@@ -57,6 +61,7 @@ export function NovelAiPickerHost(): React.JSX.Element | null {
       open={request !== null}
       sessionId={sessionId}
       categories={categories}
+      vaults={sessions}
       multiple={copy.multiple}
       title={copy.title}
       description={copy.description}

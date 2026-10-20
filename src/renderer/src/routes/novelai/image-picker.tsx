@@ -1,7 +1,7 @@
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { CheckIcon, FolderOpenIcon, ImageIcon, Loader2Icon, SearchIcon } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
-import type { Category, TagSummary, Thumbnail } from '../../../../shared'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import type { Category, TagSummary, Thumbnail, VaultSession } from '../../../../shared'
 import { PrivacyText } from '../../components/privacy-text'
 import { Button } from '../../components/ui/button'
 import {
@@ -13,9 +13,18 @@ import {
   DialogTitle
 } from '../../components/ui/dialog'
 import { Input } from '../../components/ui/input'
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue
+} from '../../components/ui/select'
 import { ToggleGroup, ToggleGroupItem } from '../../components/ui/toggle-group'
 import { cn } from '../../lib/utils'
-import { ensureAllGalleryItems, useGalleryCache, useGalleryItems } from '../../stores/gallery-cache'
+import { vaultLabel } from '../../lib/vault-identity'
+import { errorMessage, type CaughtError } from '../../lib/session-utils'
 import { usePrivacyMode } from '../../stores/privacy-mode'
 import { ensureTagsCache, useTagImageIds, useTagsCache } from '../../stores/tags-cache'
 import { PRIVATE_THUMBNAIL_IMAGE_CLASS, thumbnailLabel, thumbnailSourceUrl } from '../gallery/utils'
@@ -29,12 +38,13 @@ export interface ImagePickerProps {
   open: boolean
   sessionId: string
   categories: Category[]
+  vaults: VaultSession[]
   multiple: boolean
   title: string
   description: string
   /** The confirm button's verb, e.g. "Insert". */
   confirmLabel: string
-  onPick: (imageIds: string[]) => void
+  onPick: (imageIds: string[], sourceSessionId: string) => void
   onCancel: () => void
   /** Offered when the operating system's file dialog is an alternative. */
   onBrowseSystem?: () => void
@@ -67,9 +77,55 @@ export function ImagePicker({
         onCloseAutoFocus={onCloseAutoFocus}
       >
         {/* Mounted per open, so every open starts with a fresh selection and search. */}
-        {open && <PickerBody onCancel={onCancel} {...props} />}
+        {open && <VaultPickerBody onCancel={onCancel} {...props} />}
       </DialogContent>
     </Dialog>
+  )
+}
+
+function VaultPickerBody({
+  sessionId,
+  categories,
+  vaults,
+  onPick,
+  ...props
+}: Omit<ImagePickerProps, 'open' | 'onCloseAutoFocus'>): React.JSX.Element {
+  const [requestedSourceId, setSourceId] = useState<string | null>(null)
+  const [privacyMode] = usePrivacyMode()
+  const availableVaults = vaults.filter((vault) => !vault.locked)
+  // A source that closes or locks falls back to the current vault.
+  const sourceId = availableVaults.find((vault) => vault.id === requestedSourceId)?.id ?? sessionId
+  return (
+    <PickerBody
+      {...props}
+      key={sourceId}
+      sessionId={sourceId}
+      categories={sourceId === sessionId ? categories : undefined}
+      onPick={(imageIds) => onPick(imageIds, sourceId)}
+      sourceSelector={
+        availableVaults.length > 1 ? (
+          <div className="flex items-center gap-3">
+            <Select value={sourceId} onValueChange={setSourceId}>
+              <SelectTrigger aria-label="Source vault" className="max-w-72">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectGroup>
+                  {availableVaults.map((vault) => (
+                    <SelectItem key={vault.id} value={vault.id}>
+                      <PrivacyText hidden={privacyMode}>{vaultLabel(vault)}</PrivacyText>
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+            <span className="text-xs text-muted-foreground">
+              Generated images save to the current vault.
+            </span>
+          </div>
+        ) : undefined
+      }
+    />
   )
 }
 
@@ -82,16 +138,54 @@ function PickerBody({
   confirmLabel,
   onPick,
   onCancel,
-  onBrowseSystem
-}: Omit<ImagePickerProps, 'open' | 'onCloseAutoFocus'>): React.JSX.Element {
-  const items = useGalleryItems(sessionId)
-  const cache = useGalleryCache(sessionId)
+  onBrowseSystem,
+  sourceSelector
+}: Omit<ImagePickerProps, 'open' | 'onCloseAutoFocus' | 'vaults' | 'categories' | 'onPick'> & {
+  categories?: Category[]
+  onPick: (imageIds: string[]) => void
+  sourceSelector?: ReactNode
+}): React.JSX.Element {
+  const [items, setItems] = useState<Thumbnail[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
   const [privacyMode] = usePrivacyMode()
   const [scope, setScope] = useState<Scope>({ kind: 'all' })
   const [selected, setSelected] = useState<string[]>([])
+  const [sourceCategories, setSourceCategories] = useState<Category[]>([])
+  const [categoriesError, setCategoriesError] = useState<string | null>(null)
 
   useEffect(() => {
-    void ensureAllGalleryItems(sessionId)
+    if (categories) return
+    let cancelled = false
+    void window.naivault.loadCategories(sessionId).then(
+      (next) => {
+        if (!cancelled) setSourceCategories(next)
+      },
+      () => {
+        if (!cancelled) setCategoriesError('Could not load categories for this vault.')
+      }
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [categories, sessionId])
+
+  useEffect(() => {
+    let cancelled = false
+    void loadPickerImages(sessionId, () => cancelled, setItems).then(
+      () => {
+        if (!cancelled) setLoading(false)
+      },
+      (loadError: CaughtError) => {
+        if (!cancelled) {
+          setError(errorMessage(loadError))
+          setLoading(false)
+        }
+      }
+    )
+    return () => {
+      cancelled = true
+    }
   }, [sessionId])
 
   // A tag's images load when it is picked; until then its scope shows as loading.
@@ -100,7 +194,7 @@ function PickerBody({
     () => filterByScope(items, scope, tagImages.imageIds),
     [items, scope, tagImages.imageIds]
   )
-  // Selection survives moving between lists, but only items that still exist count.
+  // Selection survives moving between lists within the source vault.
   const selectedIds = useMemo(() => new Set(selected), [selected])
 
   const toggle = (item: Thumbnail): void => {
@@ -117,7 +211,7 @@ function PickerBody({
 
   const count = selected.length
   const loadingFirstPage =
-    (cache.loading && items.length === 0) ||
+    (loading && items.length === 0) ||
     (scope.kind === 'tag' && !tagImages.imageIds && !tagImages.error)
 
   return (
@@ -125,12 +219,14 @@ function PickerBody({
       <DialogHeader className="border-b px-5 py-4">
         <DialogTitle className="font-serif text-base">{title}</DialogTitle>
         <DialogDescription>{description}</DialogDescription>
+        {sourceSelector}
+        {categoriesError && <p role="status">{categoriesError}</p>}
       </DialogHeader>
       <div className="flex min-h-0 flex-1">
         <PickerSidebar
           sessionId={sessionId}
           items={items}
-          categories={categories}
+          categories={categories ?? sourceCategories}
           scope={scope}
           onScopeChange={setScope}
           privacyMode={privacyMode}
@@ -144,7 +240,7 @@ function PickerBody({
           ) : scopedItems.length === 0 ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-2 text-muted-foreground">
               <ImageIcon className="size-6" aria-hidden />
-              <p className="text-sm">{cache.error ?? tagImages.error ?? 'No images here yet.'}</p>
+              <p className="text-sm">{error ?? tagImages.error ?? 'No images here yet.'}</p>
             </div>
           ) : (
             <PickerGrid
@@ -187,6 +283,31 @@ function PickerBody({
       </DialogFooter>
     </>
   )
+}
+
+/** Reads independently of the active gallery; cancelled sources never publish another page. */
+async function loadPickerImages(
+  sessionId: string,
+  isCancelled: () => boolean,
+  onPage: (items: Thumbnail[]) => void
+): Promise<void> {
+  let offset = 0
+  const loaded = new Map<string, Thumbnail>()
+  while (!isCancelled()) {
+    const page = await window.naivault.loadThumbnailPage({ sessionId, limit: 1000, offset })
+    if (isCancelled()) return
+    for (const item of page.items) loaded.set(item.imageId, item)
+    onPage([...loaded.values()])
+    const nextOffset = page.nextOffset ?? page.offset + page.items.length
+    if (
+      page.items.length === 0 ||
+      nextOffset <= offset ||
+      (page.nextOffset === undefined &&
+        (page.items.length < page.limit || (page.total !== undefined && nextOffset >= page.total)))
+    )
+      return
+    offset = nextOffset
+  }
 }
 
 function PickerSidebar({

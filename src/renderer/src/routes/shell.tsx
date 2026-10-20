@@ -1,6 +1,8 @@
 import {
   ArrowUpCircleIcon,
   BoxesIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   FolderIcon,
   FolderOpenIcon,
   ImageIcon,
@@ -38,6 +40,7 @@ import { PrivacyText } from '../components/privacy-text'
 import { VaultSwitcher } from '../components/vault-switcher'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/tooltip'
 import { useIsFullscreen } from '../hooks/use-fullscreen'
+import { useHistoryNavigation } from '../hooks/use-history-navigation'
 import { usePlatform } from '../hooks/use-platform'
 import { useVaultSwitchShortcuts } from '../hooks/use-vault-switch-shortcuts'
 import { cn } from '../lib/utils'
@@ -168,6 +171,7 @@ function ShellHeader(): React.JSX.Element {
             {open ? 'Hide sidebar' : 'Show sidebar'} (⌘B)
           </TooltipContent>
         </Tooltip>
+        <HistoryButtons />
       </div>
       <UiSlotOutlet
         name="navigationToolbarStart"
@@ -182,6 +186,55 @@ function ShellHeader(): React.JSX.Element {
         )}
       />
     </header>
+  )
+}
+
+function HistoryButtons(): React.JSX.Element {
+  const { canGoBack, canGoForward, goBack, goForward } = useHistoryNavigation()
+  return (
+    <div className="flex items-center">
+      <HeaderIconButton
+        label="Back"
+        icon={ChevronLeftIcon}
+        disabled={!canGoBack}
+        onClick={goBack}
+      />
+      <HeaderIconButton
+        label="Forward"
+        icon={ChevronRightIcon}
+        disabled={!canGoForward}
+        onClick={goForward}
+      />
+    </div>
+  )
+}
+
+function HeaderIconButton({
+  label,
+  icon: Icon,
+  disabled,
+  onClick
+}: {
+  label: string
+  icon: LucideIcon
+  disabled: boolean
+  onClick: () => void
+}): React.JSX.Element {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          aria-label={label}
+          disabled={disabled}
+          onClick={onClick}
+          className="app-no-drag flex size-8 items-center justify-center rounded-item text-sidebar-foreground/70 transition-[background-color,color,opacity] duration-200 ease-soft hover:bg-sidebar-accent hover:text-sidebar-foreground disabled:pointer-events-none disabled:opacity-35 [&_svg]:size-4"
+        >
+          <Icon aria-hidden />
+        </button>
+      </TooltipTrigger>
+      <TooltipContent side="bottom">{label}</TooltipContent>
+    </Tooltip>
   )
 }
 

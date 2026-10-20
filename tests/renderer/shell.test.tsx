@@ -84,6 +84,36 @@ describe('shell navigation', () => {
     }
   })
 
+  it('goes back and forward through visited pages from the top bar', async () => {
+    const { user } = renderApp('/items', { seed: { images: dummyImages(2), categories } })
+    await screen.findByRole('navigation', { name: 'Sections' })
+    const back = screen.getByRole('button', { name: 'Back' })
+    const forward = screen.getByRole('button', { name: 'Forward' })
+    expect(back).toBeDisabled()
+    expect(forward).toBeDisabled()
+
+    await user.click(within(rail()).getByRole('link', { name: 'All Tags' }))
+    await user.click(within(rail()).getByRole('link', { name: 'Vault Settings' }))
+    await waitFor(() => expect(window.location.hash).toBe('#/settings'))
+    expect(back).toBeEnabled()
+    expect(forward).toBeDisabled()
+
+    await user.click(back)
+    await waitFor(() => expect(window.location.hash).toBe('#/tags'))
+    await user.click(back)
+    await waitFor(() => expect(window.location.hash).toBe('#/items'))
+    expect(back).toBeDisabled()
+    expect(forward).toBeEnabled()
+
+    await user.click(forward)
+    await waitFor(() => expect(window.location.hash).toBe('#/tags'))
+    // A new page drops the forward entries.
+    await user.click(within(rail()).getByRole('link', { name: 'Manage Categories' }))
+    await waitFor(() => expect(window.location.hash).toBe('#/categories'))
+    expect(forward).toBeDisabled()
+    expect(back).toBeEnabled()
+  })
+
   it('shows page-specific navigation in the detail sidebar and restores the library after', async () => {
     const { user } = renderApp('/items', {
       seed: {

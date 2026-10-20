@@ -610,12 +610,12 @@ describe('NovelAI vault image picker', () => {
 
   it('reports a failed answer and stays usable', async () => {
     const vault = createFakeVault({ categories, images: pickerImages })
-    vault.faults.failTimes('resolveNovelAiFileChooser', 1, { code: 'novelai_unavailable' })
+    vault.faults.failTimes('resolveNovelAiFileChooser', 1, { code: 'novelai_too_large' })
     const { user } = renderApp('/novelai', { vault })
     await openChooser(vault, { id: 'fails', multiple: false })
     await user.dblClick(within(pickerDialog()).getByRole('option', { name: 'Prompt 0' }))
 
-    expect(await screen.findByText(/NovelAI is not ready for images yet/)).toBeInTheDocument()
+    expect(await screen.findByText(/more than NovelAI can take at once/)).toBeInTheDocument()
     await openChooser(vault, { id: 'retry', multiple: false })
     expect(
       await screen.findByRole('heading', { name: 'Choose from your vault' })

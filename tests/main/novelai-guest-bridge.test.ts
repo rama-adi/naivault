@@ -28,7 +28,6 @@ interface PageRecord {
  */
 interface FakePage {
   record: PageRecord
-  run: (code: string) => boolean
   call: (functionDeclaration: string, args: CdpValue[]) => string | number | boolean | null
 }
 
@@ -46,15 +45,11 @@ function createPage(input: { accept: string } | null = { accept: 'image/*' }): F
     }
   }
   class Event {
-    constructor(
-      readonly type: string,
-      readonly init: { clipboardData?: DataTransfer } = {}
-    ) {}
+    constructor(readonly type: string) {}
   }
   const target = (name: string): EventTargetStub => ({
     dispatchEvent(event) {
-      const files =
-        event.init.clipboardData?.files ?? (name === 'input' ? (record.input?.files ?? []) : [])
+      const files = record.input?.files ?? []
       record.events.push({ target: name, type: event.type, files: [...files] })
       return true
     }
@@ -76,19 +71,12 @@ function createPage(input: { accept: string } | null = { accept: 'image/*' }): F
     File,
     DataTransfer,
     Event,
-    ClipboardEvent: Event,
     String,
     Uint8Array,
-    inputNode,
-    document: {
-      body: target('body'),
-      documentElement: target('html'),
-      querySelector: (selector: string) => (selector.includes('type="file"') ? inputNode : null)
-    }
+    inputNode
   })
   return {
     record,
-    run: (code) => runInContext(code, context),
     call: (functionDeclaration, args) =>
       runInContext(`(${functionDeclaration}).apply(inputNode, ${JSON.stringify(args)})`, context)
   }
@@ -149,7 +137,6 @@ class FakeDebugger extends EventEmitter {
 class FakeGuest extends EventEmitter {
   readonly debugger: FakeDebugger
   destroyed = false
-  readonly worlds: number[] = []
 
   constructor(
     public url: string,
@@ -165,14 +152,6 @@ class FakeGuest extends EventEmitter {
 
   isDestroyed(): boolean {
     return this.destroyed
-  }
-
-  async executeJavaScriptInIsolatedWorld(
-    worldId: number,
-    scripts: { code: string }[]
-  ): Promise<boolean> {
-    this.worlds.push(worldId)
-    return this.page.run(scripts[0].code)
   }
 
   destroy(): void {
@@ -212,66 +191,6 @@ async function settle(): Promise<void> {
   for (let index = 0; index < 5; index += 1) await Promise.resolve()
   await new Promise((resolve) => setImmediate(resolve))
 }
-
-describe('NovelAI guest bridge: inserting vault images', () => {
-  it('pastes into image generation with the exact bytes, from its own JS world', async () => {
-    const { bridge } = createBridge()
-    const guest = new FakeGuest('https://novelai.net/image')
-    bridge.attach(guest)
-
-    await bridge.insert('image', [vaultFile('a.png'), vaultFile('b.png')])
-
-    const [paste] = guest.page.record.events
-    expect(paste).toMatchObject({ target: 'body', type: 'paste' })
-    expect(paste.files.map((file) => [file.name, file.type])).toEqual([
-      ['a.png', 'image/png'],
-      ['b.png', 'image/png']
-    ])
-    expect(await bytesOf(paste.files[0])).toEqual([...PNG_BYTES])
-    expect(guest.worlds[0]).toBeGreaterThan(0)
-  })
-
-  it('fills the inspect page input and fires input and change', async () => {
-    const { bridge } = createBridge()
-    const generation = new FakeGuest('https://novelai.net/image')
-    const inspect = new FakeGuest('https://novelai.net/inspect')
-    bridge.attach(generation)
-    bridge.attach(inspect)
-
-    await bridge.insert('inspect', [vaultFile('a.png')])
-
-    expect(generation.page.record.events).toEqual([])
-    expect(inspect.page.record.events.map((event) => event.type)).toEqual(['input', 'change'])
-    const [filled] = inspect.page.record.input?.files ?? []
-    expect(await bytesOf(filled)).toEqual([...PNG_BYTES])
-  })
-
-  it('refuses when the page is missing, gone, signed out, or has no input', async () => {
-    const { bridge } = createBridge()
-    await expect(bridge.insert('image', [vaultFile('a.png')])).rejects.toMatchObject({
-      code: 'novelai_unavailable'
-    })
-
-    const login = new FakeGuest('https://novelai.net/login')
-    bridge.attach(login)
-    await expect(bridge.insert('image', [vaultFile('a.png')])).rejects.toMatchObject({
-      code: 'novelai_unavailable'
-    })
-
-    const inspect = new FakeGuest('https://novelai.net/inspect', createPage(null))
-    bridge.attach(inspect)
-    await expect(bridge.insert('inspect', [vaultFile('a.png')])).rejects.toMatchObject({
-      code: 'novelai_unavailable'
-    })
-
-    const generation = new FakeGuest('https://novelai.net/image')
-    bridge.attach(generation)
-    generation.destroy()
-    await expect(bridge.insert('image', [vaultFile('a.png')])).rejects.toMatchObject({
-      code: 'novelai_unavailable'
-    })
-  })
-})
 
 describe('NovelAI guest bridge: file choosers', () => {
   it('intercepts choosers through the debugger, and tolerates DevTools owning it', async () => {
@@ -398,14 +317,16 @@ describe('NovelAI controller: images for the page', () => {
     controller: NovelAiController
     loadFullImage: Mock<NovelAiVaultPort['loadFullImage']>
     guest: FakeGuest
+    choosers: NovelAiFileChooser[]
   }
 
   function createController(): ControllerFixture {
+    const choosers: NovelAiFileChooser[] = []
     const controller = new NovelAiController({
       config: new NovelAiConfigStore(join(tmpdir(), `naivault-missing-${Date.now()}.json`)),
       tempRoot: tmpdir(),
       emit: () => undefined,
-      emitFileChooser: () => undefined,
+      emitFileChooser: (chooser) => choosers.push(chooser),
       chooseSystemFiles: async () => []
     })
     const loadFullImage = vi.fn<NovelAiVaultPort['loadFullImage']>(async (request) => ({
@@ -423,7 +344,7 @@ describe('NovelAI controller: images for the page', () => {
     })
     const guest = new FakeGuest('https://novelai.net/image')
     controller.attachGuest(guest)
-    return { controller, loadFullImage, guest }
+    return { controller, loadFullImage, guest, choosers }
   }
 
   it('keeps the chosen capture vault until it closes, then follows the active vault', () => {
@@ -434,32 +355,34 @@ describe('NovelAI controller: images for the page', () => {
     expect(controller.setCaptureVault(null)).toEqual({ sessionId: null })
   })
 
-  it('sends full images with their NovelAI metadata re-attached, once each', async () => {
-    const { controller, loadFullImage, guest } = createController()
+  it('fills a chooser with full images, NovelAI metadata re-attached, once each', async () => {
+    const { controller, loadFullImage, guest, choosers } = createController()
+    guest.debugger.openChooser('selectMultiple')
+    await settle()
 
-    const result = await controller.insertImages(session, 'image', ['a', 'b', 'a'])
+    await controller.resolveFileChooser(session, choosers[0].id, {
+      kind: 'vault',
+      imageIds: ['a', 'b', 'a']
+    })
 
-    expect(result).toEqual({ inserted: 2 })
     expect(loadFullImage.mock.calls.map(([request]) => request)).toEqual([
       { sessionId: 'session-1', imageId: 'a', includeMetadata: true },
       { sessionId: 'session-1', imageId: 'b', includeMetadata: true }
     ])
-    expect(guest.page.record.events[0].files.map((file) => file.name)).toEqual(['a.png', 'b.png'])
+    const files = guest.page.record.input?.files ?? []
+    expect(files.map((file) => file.name)).toEqual(['a.png', 'b.png'])
+    expect(await bytesOf(files[0])).toEqual([...PNG_BYTES])
   })
 
-  it('sends one image to inspect, and refuses oversized batches before reading any', async () => {
-    const { controller, loadFullImage } = createController()
-    controller.attachGuest(new FakeGuest('https://novelai.net/inspect'))
-
-    await expect(controller.insertImages(session, 'inspect', ['a', 'b'])).resolves.toEqual({
-      inserted: 1
-    })
-    loadFullImage.mockClear()
+  it('refuses oversized picks before reading any image', async () => {
+    const { controller, loadFullImage, guest, choosers } = createController()
+    guest.debugger.openChooser('selectMultiple')
+    await settle()
 
     const tooMany = Array.from({ length: GUEST_FILE_LIMITS.maxFiles + 1 }, (_, i) => `id-${i}`)
-    await expect(controller.insertImages(session, 'image', tooMany)).rejects.toMatchObject({
-      code: 'novelai_too_large'
-    })
+    await expect(
+      controller.resolveFileChooser(session, choosers[0].id, { kind: 'vault', imageIds: tooMany })
+    ).rejects.toMatchObject({ code: 'novelai_too_large' })
     expect(loadFullImage).not.toHaveBeenCalled()
   })
 })

@@ -1,12 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { Buffer } from 'node:buffer'
-import { createNaiVaultError } from '../../../shared/errors'
-import {
-  type NovelAiFileChooser,
-  type NovelAiFileChooserChoice,
-  type NovelAiPage
-} from '../../../shared/types'
-import { novelAiPageForUrl } from './navigation-policy'
+import { type NovelAiFileChooser, type NovelAiFileChooserChoice } from '../../../shared/types'
 
 /** A vault image handed to the page, original bytes (and NovelAI metadata) intact. */
 export interface GuestFile {
@@ -45,13 +39,7 @@ export interface GuestDebuggerPort {
 /** The part of the NovelAI guest WebContents the bridge drives; tests pass a fake. */
 export interface NovelAiGuestPort {
   readonly debugger: GuestDebuggerPort
-  getURL(): string
   isDestroyed(): boolean
-  executeJavaScriptInIsolatedWorld(
-    worldId: number,
-    scripts: { code: string }[],
-    userGesture?: boolean
-  ): Promise<boolean>
   once(event: 'destroyed', listener: () => void): this
 }
 
@@ -69,13 +57,7 @@ interface PendingChooser {
   multiple: boolean
 }
 
-/** Our own JS world in the guest, so page scripts cannot see or tamper with the insert code. */
-const PASTE_WORLD_ID = 1_107
-
-/**
- * Runs in the page. Rebuilds the files from base64 into a DataTransfer, the object both
- * a paste event and a file input carry.
- */
+/** Runs in the page. Rebuilds the files from base64 into a DataTransfer for a file input. */
 const BUILD_TRANSFER = `(files) => {
   const transfer = new DataTransfer()
   for (const file of files) {
@@ -88,56 +70,21 @@ const BUILD_TRANSFER = `(files) => {
 }`
 
 /**
- * The vault app's side of the embedded NovelAI page: pastes vault images into it, and
- * answers the page's file choosers with the vault's image picker before the system
- * dialog. The page is untrusted, so it only ever receives the images the user picked.
+ * The vault app's side of the embedded NovelAI page: answers the page's file choosers with
+ * the vault's image picker before the system dialog. The page is untrusted, so it only
+ * ever receives the images the user picked.
  */
 export class NovelAiGuestBridge {
-  private readonly guests = new Set<NovelAiGuestPort>()
   private pending: PendingChooser | null = null
 
   constructor(private readonly options: NovelAiGuestBridgeOptions) {}
 
   /** Called for every NovelAI guest (one per embedded page, plus crash remounts). */
   attach(guest: NovelAiGuestPort): void {
-    this.guests.add(guest)
     guest.once('destroyed', () => {
-      this.guests.delete(guest)
       if (this.pending?.guest === guest) this.pending = null
     })
     void this.interceptFileChoosers(guest)
-  }
-
-  /**
-   * Image generation receives the files as a paste, exactly what its own paste handler
-   * reads (it then asks how to use them). Inspect has no paste handler, so the files go
-   * into its image input as if picked there.
-   */
-  async insert(page: NovelAiPage, files: GuestFile[]): Promise<void> {
-    const guest = [...this.guests].find(
-      (candidate) => !candidate.isDestroyed() && novelAiPageForUrl(candidate.getURL()) === page
-    )
-    if (!guest) throw createNaiVaultError('novelai_unavailable')
-    const transfer = `(${BUILD_TRANSFER})(${JSON.stringify(encodeFiles(files))})`
-    const code =
-      page === 'image'
-        ? `(() => {
-            const event = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: ${transfer} })
-            ;(document.body ?? document.documentElement).dispatchEvent(event)
-            return true
-          })()`
-        : `(() => {
-            const input =
-              document.querySelector('input[type="file"][accept*="image"]') ??
-              document.querySelector('input[type="file"]')
-            if (!input) return false
-            input.files = ${transfer}.files
-            input.dispatchEvent(new Event('input', { bubbles: true }))
-            input.dispatchEvent(new Event('change', { bubbles: true }))
-            return true
-          })()`
-    const delivered = await guest.executeJavaScriptInIsolatedWorld(PASTE_WORLD_ID, [{ code }], true)
-    if (!delivered) throw createNaiVaultError('novelai_unavailable')
   }
 
   /**

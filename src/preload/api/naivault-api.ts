@@ -65,8 +65,6 @@ import type {
   NovelAiConfig,
   NovelAiDownload,
   NovelAiFileChooser,
-  InsertNovelAiImagesRequest,
-  InsertNovelAiImagesResponse,
   ResolveNovelAiFileChooserRequest,
   SetNovelAiConfigRequest,
   BulkIngestPreviewFilesRequest,
@@ -171,8 +169,6 @@ export function createNaiVaultPreloadApi(
       call<NovelAiCaptureVault>(naivaultIpcChannels.getNovelAiCaptureVault),
     setNovelAiCaptureVault: (request: NovelAiCaptureVault) =>
       call<NovelAiCaptureVault>(naivaultIpcChannels.setNovelAiCaptureVault, request),
-    insertNovelAiImages: (request: InsertNovelAiImagesRequest) =>
-      call<InsertNovelAiImagesResponse>(naivaultIpcChannels.insertNovelAiImages, request),
     onNovelAiDownload: (listener) =>
       subscribe(naivaultIpcChannels.novelAiDownloadUpdated, listener),
     resolveNovelAiFileChooser: (request: ResolveNovelAiFileChooserRequest) =>

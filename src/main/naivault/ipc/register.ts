@@ -81,8 +81,6 @@ import type {
   NovelAiConfig,
   NovelAiDownload,
   NovelAiFileChooserChoice,
-  InsertNovelAiImagesRequest,
-  InsertNovelAiImagesResponse,
   ResolveNovelAiFileChooserRequest,
   SetNovelAiConfigRequest
 } from '../../../shared'
@@ -502,19 +500,6 @@ export function registerNaiVaultIpcHandlers(
         (payload) =>
           novelai.setCaptureVault(
             isString(payload?.sessionId) ? openSessionFor(payload.sessionId) : null
-          ),
-        [request]
-      )
-  )
-  ipcMain.handle(
-    naivaultIpcChannels.insertNovelAiImages,
-    (_event, request: InsertNovelAiImagesRequest) =>
-      asResult<[InsertNovelAiImagesRequest], InsertNovelAiImagesResponse>(
-        (payload) =>
-          novelai.insertImages(
-            openSessionFor(payload?.sessionId),
-            payload?.page === 'inspect' ? 'inspect' : 'image',
-            parseIdList(payload?.imageIds)
           ),
         [request]
       )

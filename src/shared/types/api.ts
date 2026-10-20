@@ -77,8 +77,6 @@ import type {
   NovelAiConfig,
   NovelAiDownload,
   NovelAiFileChooser,
-  InsertNovelAiImagesRequest,
-  InsertNovelAiImagesResponse,
   ResolveNovelAiFileChooserRequest,
   SetNovelAiConfigRequest
 } from './novelai-embed'
@@ -146,8 +144,6 @@ export interface NaiVaultApi {
   setNovelAiConfig(request: SetNovelAiConfigRequest): Promise<NovelAiConfig>
   getNovelAiCaptureVault(): Promise<NovelAiCaptureVault>
   setNovelAiCaptureVault(request: NovelAiCaptureVault): Promise<NovelAiCaptureVault>
-  /** Hands vault images to an embedded NovelAI page, original bytes and metadata intact. */
-  insertNovelAiImages(request: InsertNovelAiImagesRequest): Promise<InsertNovelAiImagesResponse>
   onNovelAiDownload(listener: (download: NovelAiDownload) => void): () => void
   /** Answers a file chooser the NovelAI page opened (see onNovelAiFileChooser). */
   resolveNovelAiFileChooser(request: ResolveNovelAiFileChooserRequest): Promise<void>

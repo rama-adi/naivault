@@ -19,8 +19,6 @@ export const naivaultErrorMessages = {
   missing_metadata: 'This PNG has no NovelAI metadata to import.',
   access_denied:
     'The host is blocking changes from other devices. On the host, set LAN default access to Read/write, then retry.',
-  novelai_unavailable:
-    'NovelAI is not ready for images yet. Open the image generator, sign in, and try again.',
   novelai_too_large: 'That is more than NovelAI can take at once. Choose fewer or smaller images.',
   invalid_request: 'NaiVault received a malformed request. Restart the app and try again.',
   native_failure:

@@ -65,7 +65,6 @@ export const naivaultIpcChannels = {
   setNovelAiConfig: 'naivault:novelai:set-config',
   getNovelAiCaptureVault: 'naivault:novelai:get-capture-vault',
   setNovelAiCaptureVault: 'naivault:novelai:set-capture-vault',
-  insertNovelAiImages: 'naivault:novelai:insert-images',
   resolveNovelAiFileChooser: 'naivault:novelai:resolve-file-chooser',
   novelAiDownloadUpdated: 'naivault:novelai:download-updated',
   novelAiFileChooserOpened: 'naivault:novelai:file-chooser-opened'

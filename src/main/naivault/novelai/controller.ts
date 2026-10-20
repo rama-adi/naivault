@@ -4,8 +4,6 @@ import type {
   NovelAiDownload,
   NovelAiFileChooser,
   NovelAiFileChooserChoice,
-  NovelAiPage,
-  InsertNovelAiImagesResponse,
   VaultSession
 } from '../../../shared/types'
 import { createNaiVaultError } from '../../../shared/errors'
@@ -28,11 +26,6 @@ export interface NovelAiHost {
   getCaptureVault(): NovelAiCaptureVault
   /** `session` null follows the active vault. */
   setCaptureVault(session: VaultSession | null): NovelAiCaptureVault
-  insertImages(
-    session: VaultSession,
-    page: NovelAiPage,
-    imageIds: string[]
-  ): Promise<InsertNovelAiImagesResponse>
   resolveFileChooser(
     session: VaultSession,
     chooserId: string,
@@ -40,7 +33,7 @@ export interface NovelAiHost {
   ): Promise<void>
 }
 
-/** At most this much image data goes to the page per paste or pick. */
+/** At most this much image data goes to the page per pick. */
 export const GUEST_FILE_LIMITS = { maxFiles: 16, maxTotalBytes: 128 * 1024 * 1024 }
 
 /** Used when the app runs without the embed wired up (unit tests, headless callers). */
@@ -51,9 +44,6 @@ export const inertNovelAiHost: NovelAiHost = {
   setConfig: async (_session, config) => config,
   getCaptureVault: () => ({ sessionId: null }),
   setCaptureVault: () => ({ sessionId: null }),
-  insertImages: async () => {
-    throw createNaiVaultError('novelai_unavailable')
-  },
   resolveFileChooser: async () => undefined
 }
 
@@ -131,20 +121,6 @@ export class NovelAiController implements NovelAiHost {
   setCaptureVault(session: VaultSession | null): NovelAiCaptureVault {
     this.captureSessionId = session?.id ?? null
     return this.getCaptureVault()
-  }
-
-  async insertImages(
-    session: VaultSession,
-    page: NovelAiPage,
-    imageIds: string[]
-  ): Promise<InsertNovelAiImagesResponse> {
-    // Inspect reads one image; generation takes several in one paste.
-    const files = await this.loadGuestFiles(
-      session,
-      page === 'image' ? imageIds : imageIds.slice(0, 1)
-    )
-    await this.guests.insert(page, files)
-    return { inserted: files.length }
   }
 
   resolveFileChooser(

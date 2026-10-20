@@ -959,10 +959,6 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
       novelAiCaptureSessionId = request.sessionId
       return { sessionId: novelAiCaptureSessionId }
     },
-    async insertNovelAiImages(request) {
-      requireSession(request.sessionId)
-      return { inserted: request.imageIds.length }
-    },
     async resolveNovelAiFileChooser(request) {
       requireSession(request.sessionId)
     },
@@ -1096,7 +1092,6 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     setNovelAiConfig: wrap('setNovelAiConfig'),
     getNovelAiCaptureVault: wrap('getNovelAiCaptureVault'),
     setNovelAiCaptureVault: wrap('setNovelAiCaptureVault'),
-    insertNovelAiImages: wrap('insertNovelAiImages'),
     resolveNovelAiFileChooser: wrap('resolveNovelAiFileChooser'),
     onNovelAiFileChooser: vi.fn<NaiVaultApi['onNovelAiFileChooser']>(subscribeNovelAiFileChooser)
   }

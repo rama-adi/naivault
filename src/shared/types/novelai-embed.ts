@@ -63,20 +63,6 @@ export interface SetNovelAiConfigRequest {
   config: NovelAiConfig
 }
 
-/**
- * Vault images to hand to a NovelAI page: pasted into image generation (which then asks
- * how to use them), or put into the inspect page's image input.
- */
-export interface InsertNovelAiImagesRequest {
-  sessionId: string
-  page: NovelAiPage
-  imageIds: string[]
-}
-
-export interface InsertNovelAiImagesResponse {
-  inserted: number
-}
-
 /** A file chooser the NovelAI page opened; the vault app offers its image picker first. */
 export interface NovelAiFileChooser {
   id: string

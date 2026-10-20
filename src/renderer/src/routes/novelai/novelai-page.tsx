@@ -6,7 +6,6 @@ import {
   DownloadIcon,
   FileArchiveIcon,
   ImageIcon,
-  ImagePlusIcon,
   Loader2Icon,
   ScanSearchIcon,
   Settings2Icon,
@@ -28,7 +27,6 @@ import { errorMessage, type CaughtError } from '../../lib/session-utils'
 import { cn } from '../../lib/utils'
 import {
   markNovelAiVisited,
-  openNovelAiPicker,
   replaceNovelAiDownloads,
   setNovelAiPage,
   setNovelAiTrayOpen,
@@ -51,7 +49,6 @@ export function NovelAiPage(): React.JSX.Element {
   const toolbar = useMemo(
     () => (
       <div className="flex items-center gap-1" data-app-shortcuts="ignore">
-        <InsertFromVaultButton />
         <DownloadsTray />
         <CaptureSettings />
       </div>
@@ -96,26 +93,6 @@ function ToolSwitch(): React.JSX.Element {
         Inspect
       </ToggleGroupItem>
     </ToggleGroup>
-  )
-}
-
-function InsertFromVaultButton(): React.JSX.Element {
-  const page = useNovelAiPage()
-  const label = page === 'inspect' ? 'Inspect an image from the vault' : 'Insert from vault'
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          aria-label={label}
-          onClick={() => openNovelAiPicker({ kind: 'insert', page })}
-        >
-          <ImagePlusIcon />
-        </Button>
-      </TooltipTrigger>
-      <TooltipContent side="bottom">{label}</TooltipContent>
-    </Tooltip>
   )
 }
 

@@ -1,12 +1,11 @@
 import { create } from 'zustand'
 import type { NovelAiDownload, NovelAiFileChooser, NovelAiPage } from '../../../shared'
 
-/** Why the vault image picker is open over the NovelAI page. */
-export type NovelAiPickerRequest =
-  /** The top bar's insert button: send the pick to that page. */
-  | { kind: 'insert'; page: NovelAiPage }
-  /** The page opened a file chooser; the pick (or the system dialog) answers it. */
-  | { kind: 'chooser'; chooser: NovelAiFileChooser }
+/** The page opened a file chooser; the vault pick (or the system dialog) answers it. */
+export interface NovelAiPickerRequest {
+  kind: 'chooser'
+  chooser: NovelAiFileChooser
+}
 
 interface NovelAiState {
   /** Tools opened this unlock; each keeps its webview mounted (warm) once opened. */

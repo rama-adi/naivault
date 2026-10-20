@@ -3,6 +3,7 @@ import {
   CheckIcon,
   ChevronsUpDownIcon,
   LockIcon,
+  LockKeyholeIcon,
   NetworkIcon,
   PlusIcon,
   ServerIcon,
@@ -19,6 +20,7 @@ import { cn } from '../lib/utils'
 import { vaultAccent, vaultLabel, vaultSubtitle } from '../lib/vault-identity'
 import { useOpenVaults } from '../routes/session'
 import { openNetworkVaultsDialog } from '../stores/network-vaults-dialog'
+import { AppLockDialog } from './app-lock'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -54,6 +56,7 @@ export function VaultSwitcher({
   const [unlockTarget, setUnlockTarget] = useState<VaultSession | null>(null)
   const [unlockOpen, setUnlockOpen] = useState(false)
   const [lockAllOpen, setLockAllOpen] = useState(false)
+  const [lockAppOpen, setLockAppOpen] = useState(false)
 
   const requestUnlock = (session: VaultSession): void => {
     setUnlockTarget(session)
@@ -122,6 +125,10 @@ export function VaultSwitcher({
               setMenuOpen(false)
               openNetworkVaultsDialog()
             }}
+            onLockApp={() => {
+              setMenuOpen(false)
+              setLockAppOpen(true)
+            }}
             onLockAll={() => {
               setMenuOpen(false)
               if (sessions.length > 1) setLockAllOpen(true)
@@ -132,6 +139,7 @@ export function VaultSwitcher({
       </Popover>
       <AddVaultDialog open={addOpen} onOpenChange={setAddOpen} onUnlockHosted={requestUnlock} />
       <UnlockHostedDialog open={unlockOpen} onOpenChange={setUnlockOpen} session={unlockTarget} />
+      <AppLockDialog open={lockAppOpen} onOpenChange={setLockAppOpen} />
       <AlertDialog open={lockAllOpen} onOpenChange={setLockAllOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
@@ -233,12 +241,14 @@ function VaultSwitcherMenu({
   onUnlock,
   onAddVault,
   onNetworkVaults,
+  onLockApp,
   onLockAll
 }: {
   onClose: () => void
   onUnlock: (session: VaultSession) => void
   onAddVault: () => void
   onNetworkVaults: () => void
+  onLockApp: () => void
   onLockAll: () => void
 }): React.JSX.Element {
   const { sessions, activeSessionId, switchVault, closeVault } = useOpenVaults()
@@ -286,6 +296,7 @@ function VaultSwitcherMenu({
       <hr className="-mx-1 my-1 h-px border-0 bg-sidebar-border" />
       <MenuAction icon={PlusIcon} label="Open or create vault…" onSelect={onAddVault} />
       <MenuAction icon={NetworkIcon} label="Network vaults…" onSelect={onNetworkVaults} />
+      <MenuAction icon={LockKeyholeIcon} label="Lock app…" onSelect={onLockApp} />
       <MenuAction icon={LockIcon} label="Lock all" onSelect={onLockAll} destructive />
     </div>
   )

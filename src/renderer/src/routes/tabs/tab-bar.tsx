@@ -67,7 +67,8 @@ export function TabBar(): React.JSX.Element {
   // Keep the active tab in view when the strip overflows.
   useEffect(() => {
     if (!activeTabId) return
-    document.getElementById(tabButtonId(activeTabId))?.scrollIntoView?.({
+    // The whole tab, close button included.
+    document.getElementById(tabButtonId(activeTabId))?.parentElement?.scrollIntoView?.({
       block: 'nearest',
       inline: 'nearest'
     })
@@ -220,7 +221,7 @@ function TabItem({
           onAuxClick={onAuxClick}
           data-active={active ? 'true' : undefined}
           className={cn(
-            'group/tab relative flex h-full min-w-30 max-w-56 shrink basis-48 items-center rounded-t-[10px] border border-b-0 transition-[background-color,color] duration-150 ease-soft',
+            'group/tab relative flex h-full min-w-24 max-w-60 shrink-0 items-center rounded-t-[10px] border border-b-0 transition-[background-color,color] duration-150 ease-soft',
             active
               ? 'border-sidebar-border/80 bg-background text-foreground'
               : 'border-transparent text-sidebar-foreground/60 hover:bg-sidebar-accent/50 hover:text-sidebar-foreground'

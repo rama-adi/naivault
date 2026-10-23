@@ -140,9 +140,9 @@ export function GalleryToolbar({
   const hasAnyActive = hasActiveFilters || Boolean(searchDraft.trim())
 
   return (
-    <div className="flex flex-col gap-2" data-app-shortcuts="ignore">
+    <div className="@container/toolbar flex flex-col gap-2" data-app-shortcuts="ignore">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="min-w-0">
+        <div className="min-w-0 shrink-0">
           {/* The shell sidebar carries the page title; embedded galleries (a tag's images)
               name their own subject here. */}
           {showTitle && (
@@ -169,8 +169,9 @@ export function GalleryToolbar({
             )}
           </div>
         </div>
-        <div className="flex min-w-0 flex-wrap items-center gap-2 [&_[data-slot=button]]:h-[30px] [&_[data-slot=button]]:rounded-item">
-          <div className="relative min-w-76">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2 [&_[data-slot=button]]:h-[30px] [&_[data-slot=button]]:rounded-item">
+          {/* Gives way first when the inspector narrows the page. */}
+          <div className="relative min-w-40 max-w-76 flex-1">
             <SearchIcon className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input
               value={searchDraft}
@@ -416,13 +417,14 @@ export const GalleryViewControls = memo(function GalleryViewControls({
         aria-label="Gallery mode"
         className="h-[30px] overflow-hidden rounded-item [&_[data-slot=toggle-group-item]]:h-[30px]"
       >
+        {/* Icons only while the toolbar is narrow. */}
         <ToggleGroupItem value="grid" aria-label="Grid mode">
           <Grid2X2Icon data-icon="inline-start" />
-          Grid
+          <span className="hidden @3xl/toolbar:inline">Grid</span>
         </ToggleGroupItem>
         <ToggleGroupItem value="gallery" aria-label="Gallery mode">
           <ImageIcon data-icon="inline-start" />
-          Gallery
+          <span className="hidden @3xl/toolbar:inline">Gallery</span>
         </ToggleGroupItem>
       </ToggleGroup>
       <Tooltip>

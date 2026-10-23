@@ -51,7 +51,7 @@ import {
 } from './utils'
 import {
   GalleryActionsMenu,
-  GalleryHeaderControls,
+  GalleryViewControls,
   GalleryToolbar,
   ThumbnailHydrationStatus
 } from './gallery-toolbar'
@@ -843,15 +843,6 @@ export function GalleryView({
 
   const galleryBody = (
     <>
-      <GalleryHeaderControls
-        mode={mode}
-        setMode={setMode}
-        privacyMode={privacyMode}
-        setPrivacyMode={setPrivacyMode}
-        onInspect={toggleInspector}
-        inspectorDisabled={selectedIds.size === 0}
-        inspectorOpen={inspectorOpen}
-      />
       <GalleryToolbar
         title={title}
         privacyTitle={Boolean(categoryId || tagFilter)}
@@ -870,6 +861,17 @@ export function GalleryView({
         filters={filters}
         setFilters={setFilters}
         hasActiveFilters={hasActiveFilters(filters)}
+        viewControls={
+          <GalleryViewControls
+            mode={mode}
+            setMode={setMode}
+            privacyMode={privacyMode}
+            setPrivacyMode={setPrivacyMode}
+            onInspect={toggleInspector}
+            inspectorDisabled={selectedIds.size === 0}
+            inspectorOpen={inspectorOpen}
+          />
+        }
       />
 
       {thumbnailCache.loading && items.length === 0 && <GalleryLoading />}

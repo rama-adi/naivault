@@ -21,7 +21,6 @@ import type { GalleryMode } from './types'
 import { categoryModeLabel, createdWithinLabel, sortLabel } from './utils'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
-import { UiSlot } from '../../components/ui-slots'
 import {
   ContextMenuContent,
   ContextMenuGroup,
@@ -90,7 +89,8 @@ export function GalleryToolbar({
   onAssign,
   filters,
   setFilters,
-  hasActiveFilters
+  hasActiveFilters,
+  viewControls
 }: {
   title: string
   privacyTitle: boolean
@@ -109,6 +109,8 @@ export function GalleryToolbar({
   filters: GalleryFilters
   setFilters: (filters: GalleryFilters) => void
   hasActiveFilters: boolean
+  /** Rendered at the end of the controls row. */
+  viewControls?: ReactNode
 }): React.JSX.Element {
   const [searchDraft, setSearchDraft] = useState(search)
   const [lastCommittedSearch, setLastCommittedSearch] = useState(search)
@@ -236,6 +238,7 @@ export function GalleryToolbar({
               variant="dropdown"
             />
           </DropdownMenu>
+          {viewControls}
         </div>
       </div>
       <ActiveFilterBadges
@@ -374,7 +377,11 @@ function FilterField({
   )
 }
 
-export const GalleryHeaderControls = memo(function GalleryHeaderControls({
+/**
+ * The gallery's view switches: grid or single-image mode, the privacy eye, and the inspector
+ * toggle. They sit at the end of the gallery's own toolbar, the only place they apply.
+ */
+export const GalleryViewControls = memo(function GalleryViewControls({
   mode,
   setMode,
   privacyMode,
@@ -390,78 +397,70 @@ export const GalleryHeaderControls = memo(function GalleryHeaderControls({
   onInspect: () => void
   inspectorDisabled: boolean
   inspectorOpen: boolean
-}): React.JSX.Element | null {
+}): React.JSX.Element {
   const InspectorToggleIcon = inspectorOpen ? PanelRightCloseIcon : PanelRightOpenIcon
+  const privacyLabel = privacyMode ? 'Show private gallery details' : 'Hide private gallery details'
   return (
-    <UiSlot name="navigationToolbar" id="gallery-header-controls">
-      <div
-        className="contents [&_[data-slot=button]]:h-[34px] [&_[data-slot=button]]:rounded-item [&_[data-slot=toggle-group]]:h-[34px] [&_[data-slot=toggle-group-item]]:h-[34px]"
-        data-app-shortcuts="ignore"
+    <div className="flex items-center gap-1.5">
+      <div aria-hidden role="separator" className="mx-0.5 h-5 w-px shrink-0 bg-border" />
+      <ToggleGroup
+        type="single"
+        value={mode}
+        onValueChange={(value) => {
+          if (!value) return
+          // SAFETY: the toggle items above enumerate exactly the GalleryMode variants
+          setMode(value as GalleryMode)
+        }}
+        variant="outline"
+        size="sm"
+        aria-label="Gallery mode"
+        className="h-[30px] overflow-hidden rounded-item [&_[data-slot=toggle-group-item]]:h-[30px]"
       >
-        <ToggleGroup
-          type="single"
-          value={mode}
-          onValueChange={(value) => {
-            if (!value) return
-            // SAFETY: the toggle items above enumerate exactly the GalleryMode variants
-            setMode(value as GalleryMode)
-          }}
-          variant="outline"
-          size="sm"
-          aria-label="Gallery mode"
-          className="h-[34px] overflow-hidden rounded-item"
-        >
-          <ToggleGroupItem value="grid" aria-label="Grid mode">
-            <Grid2X2Icon data-icon="inline-start" />
-            Grid
-          </ToggleGroupItem>
-          <ToggleGroupItem value="gallery" aria-label="Gallery mode">
-            <ImageIcon data-icon="inline-start" />
-            Gallery
-          </ToggleGroupItem>
-        </ToggleGroup>
-        <Tooltip>
-          <TooltipTrigger asChild>
+        <ToggleGroupItem value="grid" aria-label="Grid mode">
+          <Grid2X2Icon data-icon="inline-start" />
+          Grid
+        </ToggleGroupItem>
+        <ToggleGroupItem value="gallery" aria-label="Gallery mode">
+          <ImageIcon data-icon="inline-start" />
+          Gallery
+        </ToggleGroupItem>
+      </ToggleGroup>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            variant={privacyMode ? 'secondary' : 'ghost'}
+            size="icon-xs"
+            className="w-[30px]"
+            onClick={() => setPrivacyMode(!privacyMode)}
+            aria-pressed={privacyMode}
+            aria-label={privacyLabel}
+          >
+            {privacyMode ? <EyeOffIcon /> : <EyeIcon />}
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent>{privacyLabel}</TooltipContent>
+      </Tooltip>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span>
             <Button
-              variant={privacyMode ? 'secondary' : 'ghost'}
-              size="icon-sm"
-              onClick={() => setPrivacyMode(!privacyMode)}
-              aria-pressed={privacyMode}
-              aria-label={
-                privacyMode ? 'Show private gallery details' : 'Hide private gallery details'
-              }
+              variant={inspectorOpen ? 'secondary' : 'ghost'}
+              size="icon-xs"
+              className="w-[30px]"
+              onClick={onInspect}
+              disabled={inspectorDisabled}
+              aria-pressed={inspectorOpen}
+              aria-label="Inspector"
             >
-              {privacyMode ? <EyeOffIcon /> : <EyeIcon />}
+              <InspectorToggleIcon />
             </Button>
-          </TooltipTrigger>
-          <TooltipContent>
-            {privacyMode ? 'Show private gallery details' : 'Hide private gallery details'}
-          </TooltipContent>
-        </Tooltip>
-        <div aria-hidden role="separator" className="my-auto h-6 w-px shrink-0 bg-sidebar-border" />
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <span>
-              <Button
-                variant={inspectorOpen ? 'secondary' : 'ghost'}
-                size="sm"
-                onClick={onInspect}
-                disabled={inspectorDisabled}
-                aria-pressed={inspectorOpen}
-                aria-label="Inspector"
-                className="min-w-30 justify-start"
-              >
-                <InspectorToggleIcon data-icon="inline-start" />
-                Inspector
-              </Button>
-            </span>
-          </TooltipTrigger>
-          <TooltipContent>
-            {inspectorDisabled ? 'Select an image to inspect' : 'Toggle inspector'}
-          </TooltipContent>
-        </Tooltip>
-      </div>
-    </UiSlot>
+          </span>
+        </TooltipTrigger>
+        <TooltipContent>
+          {inspectorDisabled ? 'Select an image to inspect' : 'Toggle inspector'}
+        </TooltipContent>
+      </Tooltip>
+    </div>
   )
 })
 

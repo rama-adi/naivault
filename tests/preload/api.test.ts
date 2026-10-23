@@ -148,12 +148,10 @@ describe('preload ↔ main contract', () => {
 
   it('passes binary payloads through unchanged (no base64 round trip)', async () => {
     const image = new Uint8Array([0, 255, 1, 254])
-    const invoke = vi.fn(
-      async (): Promise<NaiVaultResult<{ imageId: string }>> => ({
-        ok: true,
-        value: { imageId: 'image-1' }
-      })
-    )
+    const invoke = vi.fn(async (): Promise<NaiVaultResult<{ imageId: string }>> => ({
+      ok: true,
+      value: { imageId: 'image-1' }
+    }))
     const api = createNaiVaultPreloadApi(invoke, new FakeEventSource())
     await api.insertImage({
       sessionId: 'session-1',

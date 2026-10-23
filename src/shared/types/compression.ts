@@ -36,12 +36,7 @@ export interface CompressVaultResponse extends VaultCompressionConfig {
 }
 
 export type CompressionProgressPhase =
-  | 'preparing'
-  | 'compressing'
-  | 'finalizing'
-  | 'reopening'
-  | 'completed'
-  | 'error'
+  'preparing' | 'compressing' | 'finalizing' | 'reopening' | 'completed' | 'error'
 
 export interface CompressionProgressEvent extends CompressVaultResponse {
   sessionId: string

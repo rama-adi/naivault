@@ -134,9 +134,10 @@ describe('webview attach gate', () => {
 
 describe('NovelAI download capture', () => {
   it('saves a NovelAI PNG to a private temp path, imports it, and removes the temp file', async () => {
-    const importer = vi.fn(
-      async (): Promise<ImportedImage> => ({ status: 'imported', imageId: 'nai_1' })
-    )
+    const importer = vi.fn(async (): Promise<ImportedImage> => ({
+      status: 'imported',
+      imageId: 'nai_1'
+    }))
     const { manager, updates } = createManager(importer)
     const item = new FakeDownloadItem('image.png', BLOB_URL)
 
@@ -216,9 +217,10 @@ describe('NovelAI download capture', () => {
   })
 
   it('rejects an archive entry that tries to escape the extraction folder', async () => {
-    const importer = vi.fn(
-      async (): Promise<ImportedImage> => ({ status: 'imported', imageId: 'x' })
-    )
+    const importer = vi.fn(async (): Promise<ImportedImage> => ({
+      status: 'imported',
+      imageId: 'x'
+    }))
     const { manager, updates } = createManager(importer)
     const item = new FakeDownloadItem('evil.zip', BLOB_URL)
     manager.handle(item)

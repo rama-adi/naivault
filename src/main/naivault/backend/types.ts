@@ -196,8 +196,7 @@ export interface WorkerTagRebuildRequest {
 }
 
 export type WorkerTagRebuildProgressMessage =
-  | { kind: 'opened' }
-  | ({ kind: 'batch' } & NativeTagRebuildBatch)
+  { kind: 'opened' } | ({ kind: 'batch' } & NativeTagRebuildBatch)
 
 export interface NativeServerAccessRule {
   imageId: string

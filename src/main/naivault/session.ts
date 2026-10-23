@@ -156,8 +156,7 @@ interface OperationQueue {
 
 /** An open of a path that is already open: either its session, or it is locked and needs unlocking. */
 type OpenOutcome =
-  | { kind: 'opened'; session: VaultSession }
-  | { kind: 'unlock'; entry: SessionEntry }
+  { kind: 'opened'; session: VaultSession } | { kind: 'unlock'; entry: SessionEntry }
 
 /** A close of the same vault started while an open waited for the queue; wait again. */
 const RELEASE_PENDING = Symbol('release pending')

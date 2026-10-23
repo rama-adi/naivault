@@ -12,11 +12,7 @@ export interface MigrateVaultSchemaResponse {
 export type MigrationProgressState = 'running' | 'completed' | 'error'
 
 export type MigrationWorkId =
-  | 'prepare'
-  | 'open_worker'
-  | 'backfill_metadata'
-  | 'compatibility'
-  | 'reopen_vault'
+  'prepare' | 'open_worker' | 'backfill_metadata' | 'compatibility' | 'reopen_vault'
 
 export interface MigrationProgressEvent {
   sessionId: string

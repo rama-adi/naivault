@@ -14,12 +14,7 @@ export const NOVELAI_PAGE_URLS = {
 export type NovelAiDownloadKind = 'image' | 'archive'
 
 export type NovelAiDownloadState =
-  | 'downloading'
-  | 'importing'
-  | 'imported'
-  | 'duplicate'
-  | 'failed'
-  | 'cancelled'
+  'downloading' | 'importing' | 'imported' | 'duplicate' | 'failed' | 'cancelled'
 
 /** One file NovelAI handed to the browser this app session, and what became of it. */
 export interface NovelAiDownload {

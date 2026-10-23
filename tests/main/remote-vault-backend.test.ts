@@ -51,13 +51,7 @@ async function grabAndReleasePort(): Promise<number> {
 
 /** What the fake servers answer with: the plain CBOR data model. */
 type WireValue =
-  | string
-  | number
-  | boolean
-  | null
-  | Uint8Array
-  | WireValue[]
-  | { [key: string]: WireValue }
+  string | number | boolean | null | Uint8Array | WireValue[] | { [key: string]: WireValue }
 
 function cborReply(
   value: WireValue,

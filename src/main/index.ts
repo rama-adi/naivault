@@ -12,6 +12,7 @@ import {
 import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
+import { installAppMenu } from './app-menu'
 import { createMainDependencies } from './composition'
 import { createFileDeviceCredentialStore } from './naivault/device-credentials'
 import { registerNaiVaultIpcHandlers } from './naivault/ipc'
@@ -57,7 +58,8 @@ function createWindow(): void {
   }
   if (process.platform === 'darwin') {
     windowOptions.titleBarStyle = 'hiddenInset'
-    windowOptions.trafficLightPosition = { x: 16, y: 18 }
+    // Centred on the tab strip's labels (src/renderer/src/routes/tabs/tab-bar.tsx).
+    windowOptions.trafficLightPosition = { x: 14, y: 15 }
   }
   if (process.platform === 'linux') {
     windowOptions.icon = icon
@@ -111,6 +113,8 @@ app.whenReady().then(async () => {
   app.on('browser-window-created', (_, window) => {
     optimizer.watchWindowShortcuts(window)
   })
+
+  installAppMenu()
 
   // IPC test
   ipcMain.on('ping', () => console.log('pong'))

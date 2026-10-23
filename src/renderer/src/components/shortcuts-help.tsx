@@ -7,6 +7,8 @@ import { Table, TableBody, TableCell, TableRow } from './ui/table'
 
 interface Shortcut {
   keys: string
+  /** Where Windows and Linux use a different chord, not just Ctrl for ⌘. */
+  otherKeys?: string
   description: string
 }
 
@@ -19,6 +21,12 @@ const shortcuts: Shortcut[] = [
   { keys: 'Esc', description: 'Clear selection' },
   { keys: '⌘ 1–9', description: 'Switch to open vault 1–9' },
   { keys: '⌘ ⇧ [ ]', description: 'Switch to previous / next open vault' },
+  { keys: '⌘ T', description: 'New tab' },
+  { keys: '⌘ W', description: 'Close tab' },
+  { keys: '⌘ ⇧ T', description: 'Reopen closed tab' },
+  { keys: '⌃ Tab', otherKeys: 'Ctrl Tab', description: 'Next tab (⇧ for previous)' },
+  { keys: '⌘ [ ]', otherKeys: 'Alt ← →', description: 'Back / forward in the tab' },
+  { keys: '⌘ click', description: 'Open a sidebar link in a new tab' },
   { keys: '?', description: 'Open this shortcut sheet' }
 ]
 
@@ -59,7 +67,9 @@ export function ShortcutsHelpProvider({
               {shortcuts.map((shortcut) => (
                 <TableRow key={shortcut.keys}>
                   <TableCell className="w-28 font-mono text-xs">
-                    {formatShortcut(shortcut.keys, platform)}
+                    {shortcut.otherKeys && platform !== 'darwin'
+                      ? shortcut.otherKeys
+                      : formatShortcut(shortcut.keys, platform)}
                   </TableCell>
                   <TableCell>{shortcut.description}</TableCell>
                 </TableRow>

@@ -12,11 +12,13 @@ import {
   useState
 } from 'react'
 import { toast } from 'sonner'
-import type { NovelAIMetadata, Thumbnail } from '../../../../shared'
+import type { GalleryFilters, NovelAIMetadata, Thumbnail } from '../../../../shared'
+import { useTabScope } from '../../components/tab-scope'
 import { shouldIgnoreAppShortcutTarget } from '../../lib/keyboard-shortcuts'
 import { errorMessage, type CaughtError } from '../../lib/session-utils'
 import { cn } from '../../lib/utils'
 import {
+  DEFAULT_GALLERY_VIEW,
   assignCachedCategory,
   configureGallerySession,
   defaultGalleryFilters,
@@ -99,11 +101,19 @@ export function GalleryView({
   initialFilters,
   className
 }: GalleryViewProps): React.JSX.Element {
-  const filters = useGalleryFilters()
-  const search = useGallerySearch()
-  const setFilters = setGalleryFilters
-  const setSearch = setGallerySearch
-  const visibleImageIds = useVisibleGalleryImageIds()
+  // Each tab filters the vault through its own view; a hidden tab keeps its state but does
+  // not fetch or hold hydration.
+  const tab = useTabScope()
+  const viewId = tab?.tabId ?? DEFAULT_GALLERY_VIEW
+  const active = tab?.active ?? true
+  const filters = useGalleryFilters(viewId)
+  const search = useGallerySearch(viewId)
+  const setFilters = useCallback(
+    (next: GalleryFilters) => setGalleryFilters(next, viewId),
+    [viewId]
+  )
+  const setSearch = useCallback((next: string) => setGallerySearch(next, viewId), [viewId])
+  const visibleImageIds = useVisibleGalleryImageIds(viewId)
   const thumbnailById = useGalleryThumbnailById()
   const thumbnailRequest = useMemo(
     () => ({
@@ -116,6 +126,7 @@ export function GalleryView({
   const thumbnailCache = useGalleryCache(sessionId)
   // One scroll memory per gallery view of a vault, so switching back lands where it was.
   const scrollMemoryKey = [
+    viewId,
     title,
     categoryId ?? '',
     tagFilter?.type ?? '',
@@ -200,12 +211,16 @@ export function GalleryView({
   })
 
   useLayoutEffect(() => {
-    configureGallerySession(sessionId, {
-      categoryId,
-      imageIds,
-      tagFilter,
-      initialFilters
-    })
+    configureGallerySession(
+      sessionId,
+      {
+        categoryId,
+        imageIds,
+        tagFilter,
+        initialFilters
+      },
+      viewId
+    )
     // Route props are often inline objects; depend on their stable fields instead.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
@@ -217,29 +232,39 @@ export function GalleryView({
     initialFilters?.sort,
     sessionId,
     tagFilter?.text,
-    tagFilter?.type
+    tagFilter?.type,
+    viewId
   ])
 
+  // Showing the tab again re-ensures its route: another tab may have loaded a different
+  // subset meanwhile. Only a real change of route or reload key forces a refetch.
+  const lastEnsureRef = useRef<{ reloadKey: number; request: typeof thumbnailRequest } | null>(null)
   useEffect(() => {
+    if (!active) return
+    const last = lastEnsureRef.current
+    const changed = !last || last.reloadKey !== reloadKey || last.request !== thumbnailRequest
+    lastEnsureRef.current = { reloadKey, request: thumbnailRequest }
     void ensureGalleryCache(sessionId, {
-      force: reloadKey > 0,
+      force: reloadKey > 0 && changed,
       request: thumbnailRequest
     })
-  }, [reloadKey, sessionId, thumbnailRequest])
+  }, [active, reloadKey, sessionId, thumbnailRequest])
 
   // Warm the Tags page only once thumbnails are in, so it never competes with hydration.
   useEffect(() => {
-    if (!thumbnailCache.complete) return undefined
+    if (!active || !thumbnailCache.complete) return undefined
     const handle = window.setTimeout(() => void ensureTagsCache(sessionId), 1500)
     return () => window.clearTimeout(handle)
-  }, [sessionId, thumbnailCache.complete])
+  }, [active, sessionId, thumbnailCache.complete])
 
   useEffect(() => {
+    if (!active) return
     if (visibleItems.length > 0) return
     if (items.length === 0) return
     if (thumbnailCache.loading || thumbnailCache.complete) return
     void loadNextGalleryCachePage(sessionId, thumbnailRequest)
   }, [
+    active,
     items.length,
     sessionId,
     thumbnailCache.complete,
@@ -283,9 +308,9 @@ export function GalleryView({
   }, [mode])
 
   useEffect(() => {
-    if (mode !== 'gallery') return undefined
+    if (mode !== 'gallery' || !active) return undefined
     return pauseGalleryCacheHydration(sessionId)
-  }, [mode, sessionId])
+  }, [active, mode, sessionId])
 
   // Load the selected full image. Keep full-image reads demand-driven; external HDD vaults are
   // noticeably slower when adjacent images are decoded speculatively.

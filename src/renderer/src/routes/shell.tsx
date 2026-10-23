@@ -18,9 +18,24 @@ import {
   WandSparklesIcon,
   type LucideIcon
 } from 'lucide-react'
-import { forwardRef, useCallback, useEffect, useMemo, useState, type ComponentProps } from 'react'
-import { Link, Navigate, NavLink, Outlet, useLocation, useMatch } from 'react-router-dom'
-import type { Category } from '../../../shared'
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type ComponentProps,
+  type MouseEvent
+} from 'react'
+import {
+  Link,
+  Navigate,
+  NavLink,
+  Outlet,
+  useLocation,
+  useMatch,
+  useNavigate
+} from 'react-router-dom'
 import { LockConfirmDialog } from '../components/lock-confirm-dialog'
 import { useDetailSidebarHiddenByPage } from '../components/shell-layout'
 import { UiSlotOutlet, UiSlotsProvider } from '../components/ui-slots'
@@ -39,16 +54,23 @@ import {
 import { PrivacyText } from '../components/privacy-text'
 import { VaultSwitcher } from '../components/vault-switcher'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/tooltip'
-import { useIsFullscreen } from '../hooks/use-fullscreen'
 import { useHistoryNavigation } from '../hooks/use-history-navigation'
 import { usePlatform } from '../hooks/use-platform'
 import { useVaultSwitchShortcuts } from '../hooks/use-vault-switch-shortcuts'
+import { modifierShortcutHint } from '../lib/keyboard-shortcuts'
 import { cn } from '../lib/utils'
 import { useGalleryItems } from '../stores/gallery-cache'
 import { usePrivacyMode } from '../stores/privacy-mode'
+import { openTab, useActiveTab, useActiveTabId } from '../stores/tabs'
 import { BootScreen } from './locked'
 import { NovelAiHost } from './novelai/novelai-host'
 import { useVaultSession } from './session'
+import { useShellCommands } from './tabs/shell-commands'
+import { TabBar } from './tabs/tab-bar'
+import { describePage } from './tabs/tab-pages'
+import { TabPanels } from './tabs/tab-panels'
+import { TabRouter } from './tabs/tab-router'
+import { useActiveTabHashSync } from './tabs/use-active-tab-hash-sync'
 
 const DETAIL_SIDEBAR_STORAGE_KEY = 'naivault.shell.detail-sidebar-open'
 
@@ -68,9 +90,10 @@ export function UnlockedRoute(): React.JSX.Element {
 }
 
 /**
- * Two-level navigation: an icon rail for the app's sections and a collapsible detail
- * sidebar that carries the current page title and the vault library. The detail sidebar
- * and the page share one rounded panel inset from the window frame.
+ * The window is a tab bar over two-level navigation: an icon rail for the app's sections and
+ * a collapsible detail sidebar that carries the page title and the vault library, both driving
+ * the active tab. The detail sidebar and the tabs' pages share one rounded panel inset from
+ * the window frame.
  */
 export function VaultShell(): React.JSX.Element {
   const [detailOpen, setDetailOpen] = useState(readDetailSidebarOpen)
@@ -78,9 +101,13 @@ export function VaultShell(): React.JSX.Element {
     setDetailOpen(open)
     writeDetailSidebarOpen(open)
   }, [])
-  const hiddenByPage = useDetailSidebarHiddenByPage()
+  const activeTabId = useActiveTabId()
+  const hiddenByPage = useDetailSidebarHiddenByPage(activeTabId)
   const showDetail = detailOpen && !hiddenByPage
+  const navigateWindow = useNavigate()
   useVaultSwitchShortcuts()
+  useActiveTabHashSync()
+  useShellCommands()
 
   return (
     <UiSlotsProvider>
@@ -89,9 +116,14 @@ export function VaultShell(): React.JSX.Element {
         onOpenChange={handleDetailOpenChange}
         className="h-svh min-h-0 min-w-0 flex-col overflow-hidden bg-sidebar text-sidebar-foreground"
       >
-        <ShellHeader />
+        <TabBar />
         <div className="flex min-h-0 min-w-0 flex-1">
-          <IconRail />
+          <ActiveTabRouter>
+            <IconRail
+              onUpgrade={() => void navigateWindow('/migration')}
+              hiddenByPage={hiddenByPage}
+            />
+          </ActiveTabRouter>
           <div className="mr-2 mb-2 flex min-h-0 min-w-0 flex-1 overflow-hidden rounded-panel border border-sidebar-border/80 shadow-[0_1px_0_color-mix(in_srgb,#ffffff_4%,transparent)_inset,0_12px_32px_-16px_rgb(0_0_0/0.6)]">
             {/* Stays mounted so collapsing animates its width instead of popping. */}
             <div
@@ -102,20 +134,13 @@ export function VaultShell(): React.JSX.Element {
               aria-hidden={!showDetail}
               inert={!showDetail}
             >
-              <DetailSidebar />
+              <ActiveTabRouter>
+                <DetailSidebar activeTabId={activeTabId} />
+              </ActiveTabRouter>
             </div>
-            {/* isolate: the warm NovelAI webview parks at a negative z-index behind the
-                opaque page when another route is showing. */}
+            {/* isolate: hidden tabs and the warm NovelAI webviews stack behind the showing page. */}
             <div className="relative isolate flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background text-foreground">
-              <main
-                data-slot="shell-content"
-                className="min-h-0 min-w-0 flex-1 overflow-auto bg-background p-4 sm:p-5 xl:p-6"
-              >
-                <RouteTransition>
-                  <Outlet />
-                </RouteTransition>
-              </main>
-              <UiSlotOutlet name="inspector" className="flex shrink-0" />
+              <TabPanels />
               <NovelAiHost />
             </div>
           </div>
@@ -125,82 +150,56 @@ export function VaultShell(): React.JSX.Element {
   )
 }
 
-/** Each page eases in when the route changes; params-only changes animate too. */
-function RouteTransition({ children }: { children: React.ReactNode }): React.JSX.Element {
-  const { pathname } = useLocation()
-  return (
-    <div
-      key={pathname}
-      className="mx-auto h-full min-h-full w-full max-w-screen-2xl animate-in fade-in-0 slide-in-from-bottom-1 duration-300 ease-soft"
-    >
-      {children}
-    </div>
-  )
+/** Gives the rail and the detail sidebar the active tab's router, so their links move it. */
+function ActiveTabRouter({ children }: { children: React.ReactNode }): React.JSX.Element {
+  const tab = useActiveTab()
+  // Before the first tab opens (one layout pass) they follow the window's router.
+  if (!tab) return <>{children}</>
+  return <TabRouter tab={tab}>{children}</TabRouter>
 }
 
-function ShellHeader(): React.JSX.Element {
-  const platform = usePlatform()
-  const isFullscreen = useIsFullscreen()
-  const macTrafficLightInset = platform === 'darwin' && !isFullscreen
-  const { open, toggleSidebar } = useSidebar()
-  // Full-width pages hide the detail sidebar themselves; the toggle would do nothing there.
-  const hiddenByPage = useDetailSidebarHiddenByPage()
-  const ToggleIcon = open ? PanelLeftCloseIcon : PanelLeftOpenIcon
-
-  return (
-    <header className="app-drag-region flex h-12 shrink-0 select-none items-center gap-2">
-      <div className={cn('flex shrink-0 items-center', macTrafficLightInset ? 'pl-22' : 'pl-2.5')}>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              onClick={toggleSidebar}
-              aria-label={open ? 'Hide sidebar' : 'Show sidebar'}
-              aria-expanded={open}
-              disabled={hiddenByPage}
-              className={cn(
-                'app-no-drag flex size-8 items-center justify-center overflow-hidden rounded-item text-sidebar-foreground/70 transition-[background-color,color,opacity,width] duration-200 ease-soft hover:bg-sidebar-accent hover:text-sidebar-foreground',
-                // Collapsed too, so a page's own top-bar switch sits where the toggle was.
-                hiddenByPage && 'pointer-events-none w-0 opacity-0'
-              )}
-            >
-              <ToggleIcon className="size-4" />
-            </button>
-          </TooltipTrigger>
-          <TooltipContent side="bottom">
-            {open ? 'Hide sidebar' : 'Show sidebar'} (⌘B)
-          </TooltipContent>
-        </Tooltip>
-        <HistoryButtons />
-      </div>
-      <UiSlotOutlet
-        name="navigationToolbarStart"
-        className="app-no-drag flex h-12 shrink-0 items-center gap-2"
-      />
-      <div className="min-w-0 flex-1" />
-      <UiSlotOutlet
-        name="navigationToolbar"
-        className={cn(
-          'app-no-drag ml-auto flex h-12 shrink-0 items-center gap-2',
-          platform === 'win32' ? 'pr-[9rem]' : 'pr-2'
-        )}
-      />
-    </header>
-  )
+/**
+ * ⌘/Ctrl-click and middle-click open a link in a new background tab, ⇧⌘-click in a new tab
+ * that shows, as in a browser.
+ */
+function useOpenInNewTab(to: string): {
+  onClick: (event: MouseEvent<HTMLElement>) => void
+  onAuxClick: (event: MouseEvent<HTMLElement>) => void
+} {
+  return {
+    onClick: (event) => {
+      if (!(event.metaKey || event.ctrlKey) || event.button !== 0) return
+      event.preventDefault()
+      openTab(to, { activate: event.shiftKey })
+    },
+    onAuxClick: (event) => {
+      if (event.button !== 1) return
+      event.preventDefault()
+      openTab(to, { activate: false })
+    }
+  }
 }
 
 function HistoryButtons(): React.JSX.Element {
   const { canGoBack, canGoForward, goBack, goForward } = useHistoryNavigation()
+  const platform = usePlatform()
+  const mac = platform === 'darwin'
   return (
-    <div className="flex items-center">
-      <HeaderIconButton
+    <div
+      role="group"
+      aria-label="History"
+      className="mb-1 flex h-8 items-center rounded-item bg-sidebar-accent/35 p-0.5"
+    >
+      <HistoryButton
         label="Back"
+        hint={mac ? '⌘[' : 'Alt+←'}
         icon={ChevronLeftIcon}
         disabled={!canGoBack}
         onClick={goBack}
       />
-      <HeaderIconButton
+      <HistoryButton
         label="Forward"
+        hint={mac ? '⌘]' : 'Alt+→'}
         icon={ChevronRightIcon}
         disabled={!canGoForward}
         onClick={goForward}
@@ -209,13 +208,15 @@ function HistoryButtons(): React.JSX.Element {
   )
 }
 
-function HeaderIconButton({
+function HistoryButton({
   label,
+  hint,
   icon: Icon,
   disabled,
   onClick
 }: {
   label: string
+  hint: string
   icon: LucideIcon
   disabled: boolean
   onClick: () => void
@@ -228,28 +229,34 @@ function HeaderIconButton({
           aria-label={label}
           disabled={disabled}
           onClick={onClick}
-          className="app-no-drag flex size-8 items-center justify-center rounded-item text-sidebar-foreground/70 transition-[background-color,color,opacity] duration-200 ease-soft hover:bg-sidebar-accent hover:text-sidebar-foreground disabled:pointer-events-none disabled:opacity-35 [&_svg]:size-4"
+          className="app-no-drag flex h-7 w-5.5 items-center justify-center rounded-[7px] text-sidebar-foreground/70 outline-hidden transition-[background-color,color,opacity] duration-200 ease-soft hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring disabled:pointer-events-none disabled:opacity-35 [&_svg]:size-4"
         >
           <Icon aria-hidden />
         </button>
       </TooltipTrigger>
-      <TooltipContent side="bottom">{label}</TooltipContent>
+      <TooltipContent side="right">
+        {label} ({hint})
+      </TooltipContent>
     </Tooltip>
   )
 }
 
-function IconRail(): React.JSX.Element {
+function IconRail({
+  onUpgrade,
+  hiddenByPage
+}: {
+  onUpgrade: () => void
+  hiddenByPage: boolean
+}): React.JSX.Element {
   const { session } = useVaultSession()
   const libraryMatch = useLibraryRouteMatch()
 
   return (
     <nav
       aria-label="Sections"
-      className="flex w-14 shrink-0 select-none flex-col items-center gap-1 pb-2"
+      className="flex w-14 shrink-0 select-none flex-col items-center gap-1 pt-0.5 pb-2"
     >
-      {/* Always visible, unlike the sidebar card: NovelAI hides the sidebar, and its captures
-          land in whichever vault is active. */}
-      <VaultSwitcher placement="rail" />
+      <HistoryButtons />
       <RailLink to="/items" label="Library" icon={LibraryIcon} active={libraryMatch} />
       <RailLink to="/tags" label="All Tags" icon={TagsIcon} />
       <RailLink to="/categories" label="Manage Categories" icon={BoxesIcon} />
@@ -257,8 +264,25 @@ function IconRail(): React.JSX.Element {
       <RailLink to="/novelai" label="NovelAI" icon={WandSparklesIcon} />
       <RailLink to="/inspect" label="Inspect" icon={ScanSearchIcon} />
       <div className="mt-auto flex flex-col items-center gap-1">
+        <SidebarToggle hiddenByPage={hiddenByPage} />
         {session?.needsMigration && (
-          <RailLink to="/migration" label="Upgrade vault" icon={ArrowUpCircleIcon} />
+          <Tooltip>
+            <TooltipTrigger asChild>
+              {/* Migration replaces the whole shell, so it moves the window, not a tab. */}
+              <a
+                href="#/migration"
+                aria-label="Upgrade vault"
+                onClick={(event) => {
+                  event.preventDefault()
+                  onUpgrade()
+                }}
+                className={railItemClassName}
+              >
+                <ArrowUpCircleIcon aria-hidden />
+              </a>
+            </TooltipTrigger>
+            <TooltipContent side="right">Upgrade vault</TooltipContent>
+          </Tooltip>
         )}
         <RailLink to="/settings" label="Vault Settings" icon={SettingsIcon} />
         <LockConfirmDialog
@@ -267,6 +291,33 @@ function IconRail(): React.JSX.Element {
         />
       </div>
     </nav>
+  )
+}
+
+function SidebarToggle({ hiddenByPage }: { hiddenByPage: boolean }): React.JSX.Element {
+  const { open, toggleSidebar } = useSidebar()
+  const platform = usePlatform()
+  const ToggleIcon = open ? PanelLeftCloseIcon : PanelLeftOpenIcon
+  const label = open ? 'Hide sidebar' : 'Show sidebar'
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          onClick={toggleSidebar}
+          aria-label={label}
+          aria-expanded={open}
+          // Full-width pages hide the detail sidebar themselves; the toggle would do nothing.
+          disabled={hiddenByPage}
+          className={cn(railItemClassName, 'disabled:pointer-events-none disabled:opacity-35')}
+        >
+          <ToggleIcon aria-hidden />
+        </button>
+      </TooltipTrigger>
+      <TooltipContent side="right">
+        {label} ({modifierShortcutHint('B', platform)})
+      </TooltipContent>
+    </Tooltip>
   )
 }
 
@@ -286,6 +337,7 @@ function RailLink({
 }): React.JSX.Element {
   const match = useMatch(to)
   const isActive = active ?? Boolean(match)
+  const openInNewTab = useOpenInNewTab(to)
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -293,6 +345,7 @@ function RailLink({
           to={to}
           aria-label={label}
           aria-current={isActive ? 'page' : undefined}
+          {...openInNewTab}
           className={cn(
             railItemClassName,
             isActive && 'bg-sidebar-accent text-sidebar-accent-foreground'
@@ -328,7 +381,7 @@ const RailButton = forwardRef<
   )
 })
 
-function DetailSidebar(): React.JSX.Element {
+function DetailSidebar({ activeTabId }: { activeTabId: string | null }): React.JSX.Element {
   return (
     <aside
       aria-label="Page navigation"
@@ -342,6 +395,7 @@ function DetailSidebar(): React.JSX.Element {
           routes and pages without one show the vault library. */}
       <UiSlotOutlet
         name="detailSidebar"
+        scope={activeTabId}
         empty={<LibraryNav />}
         className="flex min-h-0 flex-1 flex-col"
       />
@@ -457,11 +511,12 @@ function DetailNavItem({
   privacyMode?: boolean
 }): React.JSX.Element {
   const isActive = Boolean(useMatch(to))
+  const openInNewTab = useOpenInNewTab(to)
 
   return (
     <SidebarMenuItem>
       <SidebarMenuButton asChild isActive={isActive}>
-        <NavLink to={to} end>
+        <NavLink to={to} end {...openInNewTab}>
           <Icon />
           <PrivacyText hidden={privacyMode}>{label}</PrivacyText>
         </NavLink>
@@ -471,44 +526,11 @@ function DetailNavItem({
   )
 }
 
-interface PageTitleInfo {
-  label: string
-  private?: boolean
-}
-
-function resolvePageTitle(pathname: string, categories: Category[]): PageTitleInfo {
-  const [root, sub] = pathname.split('/').filter(Boolean)
-  switch (root) {
-    case undefined:
-    case 'items':
-      return { label: 'All Items' }
-    case 'bulk-ingest':
-      return { label: 'Bulk Ingest' }
-    case 'tags':
-      return { label: 'All Tags' }
-    case 'uncategorized':
-      return { label: 'Uncategorized' }
-    case 'settings':
-      return { label: 'Vault Settings' }
-    case 'novelai':
-      return { label: 'NovelAI' }
-    case 'inspect':
-      return { label: 'Inspect' }
-    case 'categories': {
-      if (!sub) return { label: 'Manage Categories' }
-      const category = categories.find((entry) => entry.id === sub)
-      return { label: category?.title ?? 'Category', private: true }
-    }
-    default:
-      return { label: 'NaiVault' }
-  }
-}
-
 function PageTitle({ className }: { className?: string }): React.JSX.Element {
   const { pathname } = useLocation()
   const { categories } = useVaultSession()
   const [privacyMode] = usePrivacyMode()
-  const title = resolvePageTitle(pathname, categories)
+  const title = describePage(pathname, categories)
 
   return (
     <h1

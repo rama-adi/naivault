@@ -1,12 +1,6 @@
 import { AlertCircleIcon, Loader2Icon, RefreshCwIcon } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import { useMatch } from 'react-router-dom'
-import {
-  NOVELAI_PAGE_URLS,
-  NOVELAI_PAGES,
-  NOVELAI_PARTITION,
-  type NovelAiPage
-} from '../../../../shared'
+import { NOVELAI_PAGE_URLS, NOVELAI_PARTITION, type NovelAiPage } from '../../../../shared'
 import { Button } from '../../components/ui/button'
 import {
   Empty,
@@ -18,11 +12,12 @@ import {
 } from '../../components/ui/empty'
 import { cn } from '../../lib/utils'
 import {
+  novelAiGuestKey,
   resetNovelAiVisited,
   useNovelAiFocusRequest,
-  useNovelAiPage,
   useNovelAiVisited
 } from '../../stores/novelai'
+import { currentEntry, useActiveTab, useTabs } from '../../stores/tabs'
 import { NovelAiPickerHost } from './novelai-picker'
 
 /** Parsed by Electron as comma-separated `key=true|false`; no spaces allowed. */
@@ -46,18 +41,29 @@ interface WebviewLoadFailure extends Event {
 
 type GuestStatus = 'loading' | 'ready' | 'failed' | 'crashed'
 
+/** The NovelAI tool a tab location shows, if any. */
+function novelAiPageAt(pathname: string): NovelAiPage | null {
+  if (pathname === '/novelai') return 'image'
+  if (pathname === '/inspect') return 'inspect'
+  return null
+}
+
 /**
- * Keeps each opened NovelAI tool warm for the whole unlock. Mounted once by the shell
- * (never by the route, never reparented: moving a <webview> in the DOM reloads it) after
- * the tool is first opened. Hidden tools and routes stay laid out behind the opaque page
- * instead of `display: none`, which Electron can leave blank after re-showing.
+ * Keeps each NovelAI tool opened in a tab warm until that tab closes, so several tabs can run
+ * their own NovelAI session. Mounted once by the shell (never by the route, never reparented:
+ * moving a <webview> in the DOM reloads it) after a tool is first opened. Hidden webviews
+ * stay laid out behind the opaque page instead of `display: none`, which Electron can leave
+ * blank after re-showing.
  */
 export function NovelAiHost(): React.JSX.Element | null {
   const visited = useNovelAiVisited()
-  const current = useNovelAiPage()
-  const generating = useMatch('/novelai')
-  const inspecting = useMatch('/inspect')
-  const active = Boolean(generating || inspecting)
+  const tabs = useTabs()
+  const activeTab = useActiveTab()
+  const activePage = activeTab ? novelAiPageAt(currentEntry(activeTab).pathname) : null
+  const showingKey =
+    activeTab && activePage ? novelAiGuestKey({ tabId: activeTab.id, page: activePage }) : null
+  const active = showingKey !== null
+  const liveTabIds = new Set(tabs.map((tab) => tab.id))
 
   // Locking unmounts the shell; the next unlock starts cold until the page is opened.
   useEffect(() => resetNovelAiVisited, [])
@@ -73,20 +79,24 @@ export function NovelAiHost(): React.JSX.Element | null {
       inert={!active}
       data-testid="novelai-host"
     >
-      {NOVELAI_PAGES.filter((page) => visited.includes(page)).map((page) => {
-        const showing = page === current
+      {visited.map((guest) => {
+        const key = novelAiGuestKey(guest)
+        // A closing tab's guest goes in the same render as the tab.
+        if (!liveTabIds.has(guest.tabId)) return null
+        const showing = key === showingKey
         return (
           <div
-            key={page}
+            key={key}
             className={cn(
               'absolute inset-0 flex flex-col bg-background',
               showing ? 'z-10' : 'z-0 pointer-events-none'
             )}
             aria-hidden={!showing}
             inert={!showing}
-            data-novelai-page={page}
+            data-novelai-page={guest.page}
+            data-tab-id={guest.tabId}
           >
-            <NovelAiWebview page={page} active={active && showing} />
+            <NovelAiWebview page={guest.page} active={showing} />
           </div>
         )
       })}

@@ -10,12 +10,13 @@ import {
 } from '../../src/renderer/src/lib/vault-identity'
 import {
   clearVaultViews,
+  forgetTabViews,
   forgetVaultViews,
   locationForVaultSwitch,
   recallGalleryScroll,
-  recallVaultLocation,
+  recallVaultTab,
   rememberGalleryScroll,
-  rememberVaultLocation
+  rememberVaultTab
 } from '../../src/renderer/src/lib/vault-view-memory'
 
 function local(vaultPath: string, overrides: Partial<VaultSession> = {}): VaultSession {
@@ -115,18 +116,35 @@ describe('vault view memory', () => {
     expect(locationForVaultSwitch('/inspect', '/tags')).toBe('/inspect')
   })
 
-  it('remembers only shell routes and forgets a closed vault', () => {
+  it('remembers each tab per vault, keeping only shell routes, and forgets a closed vault', () => {
     clearVaultViews()
-    rememberVaultLocation('a', '/categories/favorites')
-    rememberVaultLocation('a', '/migration')
-    rememberVaultLocation('b', '/')
+    rememberVaultTab('a', 'tab-1', { entries: ['/migration', '/categories/favorites'], index: 1 })
+    rememberVaultTab('b', 'tab-1', { entries: ['/'], index: 0 })
     rememberGalleryScroll('a', 'All Items', 480)
-    expect(recallVaultLocation('a')).toBe('/categories/favorites')
-    expect(recallVaultLocation('b')).toBeUndefined()
+    expect(recallVaultTab('a', 'tab-1')).toEqual({
+      entries: ['/items', '/categories/favorites'],
+      index: 1
+    })
+    expect(recallVaultTab('b', 'tab-1')).toEqual({ entries: ['/items'], index: 0 })
+    expect(recallVaultTab('a', 'tab-2')).toBeUndefined()
     expect(recallGalleryScroll('a', 'All Items')).toBe(480)
 
     forgetVaultViews('a')
-    expect(recallVaultLocation('a')).toBeUndefined()
+    expect(recallVaultTab('a', 'tab-1')).toBeUndefined()
     expect(recallGalleryScroll('a', 'All Items')).toBe(0)
+  })
+
+  it('forgets a closed tab in every vault', () => {
+    clearVaultViews()
+    rememberVaultTab('a', 'tab-1', { entries: ['/tags'], index: 0 })
+    rememberVaultTab('b', 'tab-1', { entries: ['/settings'], index: 0 })
+    rememberVaultTab('a', 'tab-2', { entries: ['/items'], index: 0 })
+    rememberGalleryScroll('a', 'tab-1\x01All Items', 120)
+
+    forgetTabViews('tab-1')
+    expect(recallVaultTab('a', 'tab-1')).toBeUndefined()
+    expect(recallVaultTab('b', 'tab-1')).toBeUndefined()
+    expect(recallVaultTab('a', 'tab-2')).toEqual({ entries: ['/items'], index: 0 })
+    expect(recallGalleryScroll('a', 'tab-1\x01All Items')).toBe(0)
   })
 })

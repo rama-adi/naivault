@@ -21,6 +21,10 @@ export function useAppLocked(): boolean {
   return useAppLockStore((state) => state.lock !== null)
 }
 
+export function getAppLocked(): boolean {
+  return useAppLockStore.getState().lock !== null
+}
+
 export async function lockApp(passcode: string): Promise<void> {
   if (passcode.length < APP_PASSCODE_MIN_LENGTH) {
     throw new Error(`Use at least ${APP_PASSCODE_MIN_LENGTH} characters.`)

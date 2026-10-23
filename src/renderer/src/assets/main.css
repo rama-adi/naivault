@@ -144,7 +144,11 @@
     min-width: 0;
     overflow: hidden;
     background:
-      radial-gradient(circle at 18% 12%, color-mix(in srgb, var(--accent) 36%, transparent) 0 16rem, transparent 24rem),
+      radial-gradient(
+        circle at 18% 12%,
+        color-mix(in srgb, var(--accent) 36%, transparent) 0 16rem,
+        transparent 24rem
+      ),
       linear-gradient(180deg, #141536 0%, var(--background) 42%, #101224 100%);
   }
 

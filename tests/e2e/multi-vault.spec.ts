@@ -89,7 +89,7 @@ test.describe('multi-vault', () => {
     expect(await openVaultIds(naivault)).toEqual([])
   })
 
-  test('the rail tile switches vaults on the NovelAI page without reloading its webview', async ({
+  test('vault shortcuts switch vaults on the NovelAI page without reloading its webview', async ({
     naivault
   }) => {
     const { page } = naivault
@@ -103,17 +103,12 @@ test.describe('multi-vault', () => {
     // Tag the live element: a remount would replace it with an untagged one.
     await webview.evaluate((element) => element.setAttribute('data-e2e-warm', '1'))
 
-    const rail = page.getByRole('navigation', { name: 'Sections' })
-    const tile = rail.getByRole('button', { name: 'Vault switcher' })
-    await expect(tile).toContainText('2')
-    await tile.click()
-    const menu = page.getByRole('dialog', { name: 'Open vaults' })
-    await menu
-      .getByRole('button', { name: /alpha\.naivl/ })
-      .first()
-      .click()
-    await expect(menu).toBeHidden()
-
+    // The page hides the detail sidebar's switcher card; the shortcut still switches.
+    await page
+      .getByRole('navigation', { name: 'Sections' })
+      .getByRole('link', { name: 'NovelAI' })
+      .focus()
+    await page.keyboard.press('ControlOrMeta+1')
     await expect
       .poll(() => page.evaluate(() => window.naivault.getSession().then((s) => s?.vaultPath)))
       .toMatch(/alpha\.naivl$/)

@@ -40,16 +40,10 @@ import { UnlockHostedDialog } from './vault-dialogs/unlock-hosted-dialog'
 const SHORTCUT_SLOTS = 9
 
 /**
- * The active vault, opening a list of every open vault to switch between, lock one, or add
- * another. `sidebar` is the card at the bottom of the detail sidebar; `rail` is the compact
- * tile at the top of the icon rail, which stays visible on pages that hide the sidebar
- * (NovelAI, where captures import into the active vault).
+ * The active vault, as a card at the bottom of the detail sidebar, opening a list of every
+ * open vault to switch between, lock one, or add another.
  */
-export function VaultSwitcher({
-  placement = 'sidebar'
-}: {
-  placement?: 'sidebar' | 'rail'
-}): React.JSX.Element {
+export function VaultSwitcher(): React.JSX.Element {
   const { sessions, activeSession, closeAllVaults } = useOpenVaults()
   const [menuOpen, setMenuOpen] = useState(false)
   const [addOpen, setAddOpen] = useState(false)
@@ -72,7 +66,6 @@ export function VaultSwitcher({
     }
   }
 
-  const rail = placement === 'rail'
   return (
     <>
       <Popover open={menuOpen} onOpenChange={setMenuOpen}>
@@ -80,26 +73,19 @@ export function VaultSwitcher({
         <Tooltip open={menuOpen ? false : undefined}>
           <TooltipTrigger asChild>
             <PopoverTrigger asChild>
-              <SwitcherTrigger
-                placement={placement}
-                session={activeSession}
-                openCount={sessions.length}
-              />
+              <SwitcherTrigger session={activeSession} openCount={sessions.length} />
             </PopoverTrigger>
           </TooltipTrigger>
-          <TooltipContent side={rail ? 'right' : 'top'} className="max-w-md break-all">
-            {switcherTooltip(rail, activeSession, sessions.length)}
+          <TooltipContent side="top" className="max-w-md break-all">
+            {switcherTooltip(activeSession)}
           </TooltipContent>
         </Tooltip>
         <PopoverContent
-          side={rail ? 'right' : 'top'}
+          side="top"
           align="start"
-          sideOffset={rail ? 10 : 6}
+          sideOffset={6}
           aria-label="Open vaults"
-          className={cn(
-            'min-w-56 border-0 bg-sidebar p-1 text-sidebar-foreground ring-sidebar-border',
-            rail ? 'w-60' : 'w-(--radix-popover-trigger-width)'
-          )}
+          className="w-(--radix-popover-trigger-width) min-w-56 border-0 bg-sidebar p-1 text-sidebar-foreground ring-sidebar-border"
           onKeyDown={moveFocusWithArrows}
           onOpenAutoFocus={(event) => {
             // Start on the active vault rather than the first row.
@@ -163,38 +149,16 @@ export function VaultSwitcher({
 }
 
 type SwitcherTriggerProps = ComponentProps<'button'> & {
-  placement: 'sidebar' | 'rail'
   session: VaultSession | null
   openCount: number
 }
 
 /** The button that opens the list; Radix's triggers pass their props and ref through. */
 function SwitcherTrigger({
-  placement,
   session,
   openCount,
   ...props
 }: SwitcherTriggerProps): React.JSX.Element {
-  if (placement === 'rail') {
-    return (
-      <button
-        type="button"
-        aria-label="Vault switcher"
-        className="app-no-drag relative mb-1 flex size-9 items-center justify-center rounded-item outline-hidden transition-transform duration-200 ease-soft hover:scale-105 focus-visible:ring-2 focus-visible:ring-sidebar-ring active:scale-95"
-        {...props}
-      >
-        {session && <VaultTile session={session} className="size-8" />}
-        {openCount > 1 && (
-          <span
-            aria-hidden
-            className="absolute -top-0.5 -right-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-secondary px-0.5 text-[9px] font-bold tabular-nums text-secondary-foreground ring-2 ring-sidebar"
-          >
-            {openCount}
-          </span>
-        )}
-      </button>
-    )
-  }
   return (
     <button
       type="button"
@@ -217,10 +181,8 @@ function SwitcherTrigger({
   )
 }
 
-/** The rail tile names the vault and the count; the card shows where the vault lives. */
-function switcherTooltip(rail: boolean, session: VaultSession | null, openCount: number): string {
-  const count = openCount > 1 ? `${openCount} vaults open` : 'Switch vault'
-  if (rail) return session ? `${vaultLabel(session)} · ${count}` : count
+/** Where the vault lives: its path, or the host it connects to. */
+function switcherTooltip(session: VaultSession | null): string {
   if (!session) return ''
   return session.source === 'remote' ? (session.remoteHost ?? session.vaultPath) : session.vaultPath
 }

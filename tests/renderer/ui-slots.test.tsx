@@ -23,15 +23,15 @@ function SlotHarness({
 }): React.JSX.Element {
   return (
     <UiSlotsProvider>
-      <UiSlotOutlet name="navigationToolbar" data-testid="toolbar" />
+      <UiSlotOutlet name="tabActions" data-testid="toolbar" />
       <UiSlotOutlet name="inspector" data-testid="inspector" />
       {showFirst && (
-        <UiSlot name="navigationToolbar" id="first" order={firstOrder}>
+        <UiSlot name="tabActions" id="first" order={firstOrder}>
           <button>{firstLabel}</button>
         </UiSlot>
       )}
       {showSecond && (
-        <UiSlot name="navigationToolbar" id="second" order={0}>
+        <UiSlot name="tabActions" id="second" order={0}>
           <button>Second</button>
         </UiSlot>
       )}
@@ -76,7 +76,7 @@ describe('UiSlots', () => {
     function InteractiveContribution(): React.JSX.Element {
       const [count, setCount] = React.useState(0)
       return (
-        <UiSlot name="navigationToolbar" id="counter">
+        <UiSlot name="tabActions" id="counter">
           <button onClick={() => setCount((current) => current + 1)}>Count {count}</button>
         </UiSlot>
       )
@@ -84,7 +84,7 @@ describe('UiSlots', () => {
 
     render(
       <UiSlotsProvider>
-        <UiSlotOutlet name="navigationToolbar" />
+        <UiSlotOutlet name="tabActions" />
         <InteractiveContribution />
       </UiSlotsProvider>
     )

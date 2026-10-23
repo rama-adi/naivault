@@ -20,6 +20,7 @@ import type {
 } from '../../../../shared'
 import { PrivacyText } from '../../components/privacy-text'
 import { useHideDetailSidebar } from '../../components/shell-layout'
+import { useTabScope } from '../../components/tab-scope'
 import { UiSlot } from '../../components/ui-slots'
 import { Button } from '../../components/ui/button'
 import { Checkbox } from '../../components/ui/checkbox'
@@ -38,8 +39,8 @@ import { errorMessage, type CaughtError } from '../../lib/session-utils'
 import { cn } from '../../lib/utils'
 import { vaultLabel } from '../../lib/vault-identity'
 import {
+  markNovelAiVisited,
   replaceNovelAiDownloads,
-  setNovelAiPage,
   setNovelAiTrayOpen,
   useNovelAiDownloads,
   useNovelAiUnseenCount
@@ -49,12 +50,13 @@ import { useOpenVaults, useVaultSession } from '../session'
 
 /**
  * One NovelAI tool (image generation at /novelai, inspect at /inspect), full width. The
- * page itself only claims the route and the top bar; the warm <webview>s are owned by the
- * shell (NovelAiHost) and shown over it.
+ * page itself only claims the route and the tab bar's actions; the warm <webview>s, one per
+ * tab and tool, are owned by the shell (NovelAiHost) and shown over it.
  */
 export function NovelAiPage({ page }: { page: NovelAiTool }): React.JSX.Element {
   useHideDetailSidebar()
-  useLayoutEffect(() => setNovelAiPage(page), [page])
+  const tabId = useTabScope()?.tabId ?? 'default'
+  useLayoutEffect(() => markNovelAiVisited(tabId, page), [page, tabId])
 
   const toolbar = useMemo(
     () => (
@@ -68,7 +70,7 @@ export function NovelAiPage({ page }: { page: NovelAiTool }): React.JSX.Element 
 
   return (
     <>
-      <UiSlot name="navigationToolbar" id="novelai-toolbar">
+      <UiSlot name="tabActions" id="novelai-toolbar">
         {toolbar}
       </UiSlot>
       <div className="h-full" aria-hidden />

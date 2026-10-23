@@ -1,6 +1,7 @@
 /**
- * Where the user was in each open vault, so switching back lands on the same page and scroll
- * position. Everything here is renderer-memory only and dropped when the vault closes.
+ * Where the user was in each open vault, so switching back lands every tab on the same page
+ * (with its back and forward history) and scroll position. Everything here is renderer-memory
+ * only and dropped when the vault closes.
  */
 
 /** Routes that live in the shell; `/` (splash) and anything unknown are never remembered. */
@@ -18,18 +19,48 @@ const SECTION_ROOTS = new Set([
 /** The embedded NovelAI pages, one route per tool. */
 const NOVELAI_ROUTES = new Set(['/novelai', '/inspect'])
 
-const locations = new Map<string, string>()
+/** A tab's history as locations (pathname + search), and which one it shows. */
+export interface TabHistory {
+  entries: string[]
+  index: number
+}
+
+/** Per vault, per tab. */
+const tabHistories = new Map<string, Map<string, TabHistory>>()
 const scrollOffsets = new Map<string, number>()
 const SCROLL_MEMORY_LIMIT = 64
 
-/** Records the current route (pathname + search) as the vault's last location. */
-export function rememberVaultLocation(sessionId: string, location: string): void {
-  const remembered = rememberableLocation(location)
-  if (remembered) locations.set(sessionId, remembered)
+/**
+ * Records a tab's history as the vault's, for when the vault is shown again. Entries outside
+ * the shell (the splash, migration) are kept as their section instead.
+ */
+export function rememberVaultTab(sessionId: string, tabId: string, history: TabHistory): void {
+  const entries = history.entries.map((entry) => rememberableLocation(entry) ?? sectionRoot(entry))
+  if (entries.length === 0) return
+  let tabs = tabHistories.get(sessionId)
+  if (!tabs) {
+    tabs = new Map()
+    tabHistories.set(sessionId, tabs)
+  }
+  tabs.set(tabId, { entries, index: Math.min(Math.max(history.index, 0), entries.length - 1) })
 }
 
-export function recallVaultLocation(sessionId: string): string | undefined {
-  return locations.get(sessionId)
+export function recallVaultTab(sessionId: string, tabId: string): TabHistory | undefined {
+  return tabHistories.get(sessionId)?.get(tabId)
+}
+
+/** Drops a closed tab from every vault's memory. */
+export function forgetTabViews(tabId: string): void {
+  for (const tabs of tabHistories.values()) tabs.delete(tabId)
+  const prefix = `${tabId}\x01`
+  for (const key of Array.from(scrollOffsets.keys())) {
+    if (scrollViewKey(key).startsWith(prefix)) scrollOffsets.delete(key)
+  }
+}
+
+/** The embedded NovelAI pages, which every vault shares. */
+export function isNovelAiLocation(location: string): boolean {
+  return NOVELAI_ROUTES.has(pathnameOf(location))
 }
 
 /**
@@ -68,7 +99,7 @@ export function recallGalleryScroll(sessionId: string, viewKey: string): number 
 
 /** Drops everything remembered for a vault that closed. */
 export function forgetVaultViews(sessionId: string): void {
-  locations.delete(sessionId)
+  tabHistories.delete(sessionId)
   const prefix = scrollKey(sessionId, '')
   for (const key of Array.from(scrollOffsets.keys())) {
     if (key.startsWith(prefix)) scrollOffsets.delete(key)
@@ -76,7 +107,7 @@ export function forgetVaultViews(sessionId: string): void {
 }
 
 export function clearVaultViews(): void {
-  locations.clear()
+  tabHistories.clear()
   scrollOffsets.clear()
 }
 
@@ -92,5 +123,9 @@ function pathnameOf(location: string): string {
 }
 
 function scrollKey(sessionId: string, viewKey: string): string {
-  return `${sessionId}\x01${viewKey}`
+  return `${sessionId}\x00${viewKey}`
+}
+
+function scrollViewKey(key: string): string {
+  return key.slice(key.indexOf('\x00') + 1)
 }

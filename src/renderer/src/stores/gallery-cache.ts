@@ -6,6 +6,7 @@ import type {
   ThumbnailPage,
   ThumbnailPageRequest
 } from '../../../shared'
+import { onTabClosed } from './tabs'
 import { invalidateTagsCache } from './tags-cache'
 
 const HYDRATE_PAGE_SIZE = 1000
@@ -46,15 +47,27 @@ interface HydrationControl {
   hydrationResumeListeners: Set<() => void>
 }
 
-interface GalleryStoreState {
-  sessionId: string | null
+/**
+ * One gallery on screen: its route, the user's filters and search, and the ids they match.
+ * Each shell tab has its own view over the vault's shared items, so two tabs can filter the
+ * same vault differently.
+ */
+interface GalleryViewState {
   routeKey: string
-  items: Thumbnail[]
-  byId: Map<string, Thumbnail>
-  visibleImageIds: string[]
   filters: GalleryFilters
   search: string
   routeFilter: GalleryRouteFilter
+  visibleImageIds: string[]
+}
+
+/** The view galleries use outside the tabbed shell. */
+export const DEFAULT_GALLERY_VIEW = 'default'
+
+interface GalleryStoreState {
+  sessionId: string | null
+  items: Thumbnail[]
+  byId: Map<string, Thumbnail>
+  views: Record<string, GalleryViewState>
   total: number | null
   nextOffset: number | null
   complete: boolean
@@ -94,13 +107,9 @@ const initialControl = (): HydrationControl => ({
 
 const initialState = (): GalleryStoreState => ({
   sessionId: null,
-  routeKey: '',
   items: [],
   byId: new Map(),
-  visibleImageIds: [],
-  filters: defaultGalleryFilters,
-  search: '',
-  routeFilter: {},
+  views: {},
   total: null,
   nextOffset: null,
   complete: false,
@@ -145,16 +154,18 @@ export function useGalleryItems(sessionId: string): Thumbnail[] {
   return useGalleryStore((state) => (state.sessionId === sessionId ? state.items : noItems))
 }
 
-export function useGalleryFilters(): GalleryFilters {
-  return useGalleryStore((state) => state.filters)
+const noIds: string[] = []
+
+export function useGalleryFilters(viewId = DEFAULT_GALLERY_VIEW): GalleryFilters {
+  return useGalleryStore((state) => state.views[viewId]?.filters ?? defaultGalleryFilters)
 }
 
-export function useGallerySearch(): string {
-  return useGalleryStore((state) => state.search)
+export function useGallerySearch(viewId = DEFAULT_GALLERY_VIEW): string {
+  return useGalleryStore((state) => state.views[viewId]?.search ?? '')
 }
 
-export function useVisibleGalleryImageIds(): string[] {
-  return useGalleryStore((state) => state.visibleImageIds)
+export function useVisibleGalleryImageIds(viewId = DEFAULT_GALLERY_VIEW): string[] {
+  return useGalleryStore((state) => state.views[viewId]?.visibleImageIds ?? noIds)
 }
 
 export function useGalleryThumbnailById(): Map<string, Thumbnail> {
@@ -163,11 +174,12 @@ export function useGalleryThumbnailById(): Map<string, Thumbnail> {
 
 export function configureGallerySession(
   sessionId: string,
-  options: GalleryRouteFilter & { initialFilters?: Partial<GalleryFilters> } = {}
+  options: GalleryRouteFilter & { initialFilters?: Partial<GalleryFilters> } = {},
+  viewId = DEFAULT_GALLERY_VIEW
 ): void {
   const routeKey = galleryRouteKey(sessionId, options)
   const state = useGalleryStore.getState()
-  if (state.sessionId === sessionId && state.routeKey === routeKey) return
+  if (state.sessionId === sessionId && state.views[viewId]?.routeKey === routeKey) return
 
   const nextFilters = {
     ...defaultGalleryFilters,
@@ -177,44 +189,63 @@ export function configureGallerySession(
 
   if (state.sessionId !== sessionId) {
     activateGallerySession(sessionId)
-    if (useGalleryStore.getState().routeKey === routeKey) return
+    if (useGalleryStore.getState().views[viewId]?.routeKey === routeKey) return
   }
 
   useGalleryStore.setState((current) =>
-    publish({
-      ...current,
-      routeKey,
-      filters: nextFilters,
-      search: '',
-      routeFilter: nextRouteFilter,
-      visibleImageIds: filterThumbnails(current.items, nextFilters, '', nextRouteFilter)
-    })
+    publish(
+      withView(current, viewId, {
+        routeKey,
+        filters: nextFilters,
+        search: '',
+        routeFilter: nextRouteFilter,
+        visibleImageIds: filterThumbnails(current.items, nextFilters, '', nextRouteFilter)
+      })
+    )
   )
 }
 
-export function setGallerySearch(search: string): void {
-  useGalleryStore.setState((state) =>
-    publish({
-      ...state,
-      search,
-      visibleImageIds: filterThumbnails(state.items, state.filters, search, state.routeFilter)
-    })
-  )
+export function setGallerySearch(search: string, viewId = DEFAULT_GALLERY_VIEW): void {
+  useGalleryStore.setState((state) => {
+    const view = state.views[viewId] ?? emptyView()
+    return publish(
+      withView(state, viewId, {
+        ...view,
+        search,
+        visibleImageIds: filterThumbnails(state.items, view.filters, search, view.routeFilter)
+      })
+    )
+  })
 }
 
-export function setGalleryFilters(filters: GalleryFilters): void {
-  useGalleryStore.setState((state) =>
-    publish({
-      ...state,
-      filters,
-      visibleImageIds: filterThumbnails(state.items, filters, state.search, state.routeFilter)
-    })
-  )
+export function setGalleryFilters(filters: GalleryFilters, viewId = DEFAULT_GALLERY_VIEW): void {
+  useGalleryStore.setState((state) => {
+    const view = state.views[viewId] ?? emptyView()
+    return publish(
+      withView(state, viewId, {
+        ...view,
+        filters,
+        visibleImageIds: filterThumbnails(state.items, filters, view.search, view.routeFilter)
+      })
+    )
+  })
 }
 
-export function patchGalleryFilters(patch: Partial<GalleryFilters>): void {
-  const filters = useGalleryStore.getState().filters
-  setGalleryFilters({ ...filters, ...patch })
+export function patchGalleryFilters(
+  patch: Partial<GalleryFilters>,
+  viewId = DEFAULT_GALLERY_VIEW
+): void {
+  const filters = useGalleryStore.getState().views[viewId]?.filters ?? defaultGalleryFilters
+  setGalleryFilters({ ...filters, ...patch }, viewId)
+}
+
+/** Drops a view whose tab closed, from the live gallery and every parked one. */
+export function forgetGalleryView(viewId: string): void {
+  for (const parked of parkedGalleries.values()) {
+    if (viewId in parked.state.views) parked.state = withoutView(parked.state, viewId)
+  }
+  const state = useGalleryStore.getState()
+  if (viewId in state.views) useGalleryStore.setState(withoutView(state, viewId))
 }
 
 export function getGalleryCacheSnapshot(sessionId: string): GalleryCacheSnapshot {
@@ -264,7 +295,7 @@ export function ensureGalleryCache(
             ...current,
             items: [],
             byId: new Map(),
-            visibleImageIds: [],
+            views: mapViews(current.views, (view) => ({ ...view, visibleImageIds: [] })),
             total: null,
             nextOffset: null,
             complete: false
@@ -431,12 +462,7 @@ export function removeCachedThumbnails(sessionId: string, imageIds: string[]): v
       ...current,
       items: nextItems,
       byId: nextById,
-      visibleImageIds: filterThumbnails(
-        nextItems,
-        current.filters,
-        current.search,
-        current.routeFilter
-      ),
+      views: refilterViews(current.views, nextItems),
       total: current.total === null ? null : Math.max(0, current.total - removedIds.size)
     })
   )
@@ -470,12 +496,7 @@ export function assignCachedCategory(
       ...current,
       items: nextItems,
       byId: nextById,
-      visibleImageIds: filterThumbnails(
-        nextItems,
-        current.filters,
-        current.search,
-        current.routeFilter
-      )
+      views: refilterViews(current.views, nextItems)
     })
   )
 }
@@ -515,23 +536,24 @@ async function hydrateThumbnailCache(
         const nextOffset = resolveNextOffset(page)
         const complete = nextOffset === null
         const newItems = merged.items.slice(replaceNextPage ? 0 : current.items.length)
-        const baseVisible = replaceNextPage ? [] : current.visibleImageIds
-        const incrementalVisible = appendMatchingIds(
-          baseVisible,
-          newItems,
-          current.filters,
-          current.search,
-          current.routeFilter
-        )
-        const visibleImageIds =
-          complete && current.filters.sort !== 'newest'
-            ? filterThumbnails(merged.items, current.filters, current.search, current.routeFilter)
-            : incrementalVisible
+        const views = mapViews(current.views, (view) => {
+          const visibleImageIds =
+            complete && view.filters.sort !== 'newest'
+              ? filterThumbnails(merged.items, view.filters, view.search, view.routeFilter)
+              : appendMatchingIds(
+                  replaceNextPage ? [] : view.visibleImageIds,
+                  newItems,
+                  view.filters,
+                  view.search,
+                  view.routeFilter
+                )
+          return { ...view, visibleImageIds }
+        })
         return publish({
           ...current,
           items: merged.items,
           byId: merged.byId,
-          visibleImageIds,
+          views,
           total: page.total ?? current.total,
           nextOffset,
           complete,
@@ -608,12 +630,7 @@ async function revalidateThumbnailCache(
         ...current,
         items: preserveUnchangedItems(current.byId, items, byId),
         byId,
-        visibleImageIds: filterThumbnails(
-          items,
-          current.filters,
-          current.search,
-          current.routeFilter
-        ),
+        views: refilterViews(current.views, items),
         total: total ?? items.length,
         nextOffset: null,
         complete: true,
@@ -700,6 +717,49 @@ function sameIds(left: string[] | undefined, right: string[] | undefined): boole
   if (left === right) return true
   if (!left || !right || left.length !== right.length) return false
   return left.every((id, index) => id === right[index])
+}
+
+function emptyView(): GalleryViewState {
+  return {
+    routeKey: '',
+    filters: defaultGalleryFilters,
+    search: '',
+    routeFilter: {},
+    visibleImageIds: []
+  }
+}
+
+function withView(
+  state: GalleryStoreState,
+  viewId: string,
+  view: GalleryViewState
+): GalleryStoreState {
+  return { ...state, views: { ...state.views, [viewId]: view } }
+}
+
+function withoutView(state: GalleryStoreState, viewId: string): GalleryStoreState {
+  const views = { ...state.views }
+  delete views[viewId]
+  return { ...state, views }
+}
+
+function mapViews(
+  views: Record<string, GalleryViewState>,
+  update: (view: GalleryViewState) => GalleryViewState
+): Record<string, GalleryViewState> {
+  const next: Record<string, GalleryViewState> = {}
+  for (const [viewId, view] of Object.entries(views)) next[viewId] = update(view)
+  return next
+}
+
+function refilterViews(
+  views: Record<string, GalleryViewState>,
+  items: Thumbnail[]
+): Record<string, GalleryViewState> {
+  return mapViews(views, (view) => ({
+    ...view,
+    visibleImageIds: filterThumbnails(items, view.filters, view.search, view.routeFilter)
+  }))
 }
 
 interface MergedGalleryItems {
@@ -989,3 +1049,4 @@ function installVaultChangeListener(): void {
 }
 
 installVaultChangeListener()
+onTabClosed(forgetGalleryView)

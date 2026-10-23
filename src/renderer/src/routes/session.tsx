@@ -1,7 +1,7 @@
 /* eslint-disable react-refresh/only-export-components */
-import { Fragment, ReactNode, useEffect, useLayoutEffect } from 'react'
+import { Fragment, ReactNode, useEffect } from 'react'
 import { flushSync } from 'react-dom'
-import { Outlet, useLocation, useNavigate } from 'react-router-dom'
+import { Outlet } from 'react-router-dom'
 import { toast } from 'sonner'
 import { create } from 'zustand'
 import type {
@@ -21,14 +21,9 @@ import {
   type CaughtError
 } from '../lib/session-utils'
 import { vaultLabel } from '../lib/vault-identity'
-import {
-  clearVaultViews,
-  forgetVaultViews,
-  locationForVaultSwitch,
-  recallVaultLocation,
-  rememberVaultLocation
-} from '../lib/vault-view-memory'
+import { clearVaultViews, forgetVaultViews } from '../lib/vault-view-memory'
 import { activateGallerySession, clearGalleryCache } from '../stores/gallery-cache'
+import { getTabsState, resetTabs, retargetTabsForVault } from '../stores/tabs'
 import { clearTagsCache } from '../stores/tags-cache'
 import { rememberRecentRemoteClient } from '../stores/remote-clients'
 
@@ -129,10 +124,6 @@ let switchToken = 0
 const parkedCategories = new Map<string, CategoriesState>()
 let categoriesReloadTimer: ReturnType<typeof setTimeout> | undefined
 
-/** Set by {@link VaultRouteSync} so a vault switch can move the route in the same render. */
-let routeNavigator: ((to: string) => void) | null = null
-let currentLocation = '/'
-
 function receiveBroadcast(state: OpenVaultsState): void {
   broadcastEpoch += 1
   mainState = state
@@ -191,7 +182,7 @@ function renderOpenVaults(): void {
 /**
  * Diffs the open-vault list against what is showing: forgets closed (and app-locked) vaults,
  * parks the outgoing vault's gallery and categories and restores the incoming one's, and
- * moves the route to where the user last was in the incoming vault, all in one render.
+ * moves every tab to where the user last was in the incoming vault, all in one render.
  */
 function applyOpenVaults(incoming: VaultSession[], requestedActiveId: string | null): void {
   const current = useSessionStore.getState()
@@ -213,6 +204,7 @@ function applyOpenVaults(incoming: VaultSession[], requestedActiveId: string | n
     clearTagsCache()
     parkedCategories.clear()
     clearVaultViews()
+    resetTabs()
     categories = noCategories()
   } else if (switching) {
     if (previousActiveId && usableIds.has(previousActiveId)) {
@@ -233,16 +225,12 @@ function applyOpenVaults(incoming: VaultSession[], requestedActiveId: string | n
     })
   }
 
-  const navigate = routeNavigator
-  const target =
-    switching && previousActiveId && activeId && navigate
-      ? locationForVaultSwitch(currentLocation, recallVaultLocation(activeId))
-      : null
-  if (navigate && target && target !== currentLocation) {
+  if (switching && previousActiveId && activeId && getTabsState().tabs.length > 0) {
     // One synchronous render for both, so the incoming vault never paints on the outgoing
-    // vault's route (a category id from the other vault, say).
+    // vault's routes (a category id from the other vault, say).
     flushSync(() => {
-      navigate(target)
+      // A vault that closed is already forgotten; only a parked one keeps its tabs' pages.
+      retargetTabsForVault(usableIds.has(previousActiveId) ? previousActiveId : null, activeId)
       commit()
     })
   } else {
@@ -533,6 +521,7 @@ function resetSessionStore(): void {
   clearTimeout(categoriesReloadTimer)
   parkedCategories.clear()
   clearVaultViews()
+  resetTabs()
   useSessionStore.setState(initialSessionState())
 }
 
@@ -598,31 +587,6 @@ export function SessionProvider({ children }: { children: ReactNode }): React.JS
 }
 
 /**
- * Tracks the route per open vault and lends the router's navigate to vault switches. Render
- * it once inside the router.
- */
-export function VaultRouteSync(): null {
-  const { pathname, search } = useLocation()
-  const navigate = useNavigate()
-  const activeSessionId = useSessionStore((state) => state.activeSessionId)
-
-  useLayoutEffect(() => {
-    routeNavigator = (to) => navigate(to, { replace: true })
-    return () => {
-      routeNavigator = null
-    }
-  }, [navigate])
-
-  useLayoutEffect(() => {
-    const location = `${pathname}${search}`
-    currentLocation = location
-    if (activeSessionId) rememberVaultLocation(activeSessionId, location)
-  }, [activeSessionId, pathname, search])
-
-  return null
-}
-
-/**
  * Remounts vault-scoped pages when the active vault changes, so no page carries one vault's
  * local state (selection, a running rebuild's progress, a loaded config) into another. The
  * shell around it, and the warm NovelAI webviews in it, stay mounted.
@@ -634,6 +598,10 @@ export function VaultScopedOutlet(): React.JSX.Element {
       <Outlet />
     </Fragment>
   )
+}
+
+export function useActiveSessionId(): string | null {
+  return useSessionStore((state) => state.activeSessionId)
 }
 
 export function useVaultSession(): SessionContextValue {

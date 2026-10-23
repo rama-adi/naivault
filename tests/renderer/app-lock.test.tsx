@@ -16,7 +16,7 @@ beforeEach(() => {
 })
 
 async function lockWith(user: RenderedApp['user'], passcode: string): Promise<void> {
-  await user.click(await screen.findByRole('button', { name: 'Vault switcher' }))
+  await user.click(await screen.findByRole('button', { name: 'Switch vault' }))
   const menu = await screen.findByRole('dialog', { name: 'Open vaults' })
   await user.click(within(menu).getByRole('button', { name: 'Lock app…' }))
   const dialog = await screen.findByRole('dialog', { name: 'Lock the app' })
@@ -56,7 +56,7 @@ describe('app lock', () => {
   it('checks the new passcode before locking', async () => {
     const { user } = renderApp('/items')
     await screen.findByRole('navigation', { name: 'Sections' })
-    await user.click(screen.getByRole('button', { name: 'Vault switcher' }))
+    await user.click(screen.getByRole('button', { name: 'Switch vault' }))
     await user.click(await screen.findByRole('button', { name: 'Lock app…' }))
     const dialog = await screen.findByRole('dialog', { name: 'Lock the app' })
 

@@ -1,14 +1,12 @@
-import { useEffect, useState, type HTMLAttributes, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type HTMLAttributes, type ReactNode } from 'react'
 import { create } from 'zustand'
 
 import { cn } from '../lib/utils'
+import { useTabScope } from './tab-scope'
 
 export type UiSlotName =
-  | 'navigationToolbar'
-  /** Left side of the top bar, for page-level switches. */
-  | 'navigationToolbarStart'
-  | 'inspector'
-  | 'detailSidebar'
+  /** Page actions at the right end of the tab bar, for the active tab. */
+  'tabActions' | 'inspector' | 'detailSidebar'
 
 export interface UiSlotItemOptions {
   id?: string
@@ -17,6 +15,8 @@ export interface UiSlotItemOptions {
 
 interface UiSlotItemRegistration {
   id: string
+  /** The tab that contributed it; null outside the tabbed shell. */
+  scope: string | null
   node: ReactNode
   order: number
   sequence: number
@@ -24,8 +24,7 @@ interface UiSlotItemRegistration {
 
 /** The outlets exposed for every UI slot name, keyed by that name. */
 interface UiSlotOutlets {
-  navigationToolbar: UiSlotItemRegistration[]
-  navigationToolbarStart: UiSlotItemRegistration[]
+  tabActions: UiSlotItemRegistration[]
   inspector: UiSlotItemRegistration[]
   detailSidebar: UiSlotItemRegistration[]
 }
@@ -39,8 +38,7 @@ interface UiSlotsStore {
 }
 
 const emptyOutlets = (): UiSlotOutlets => ({
-  navigationToolbar: [],
-  navigationToolbarStart: [],
+  tabActions: [],
   inspector: [],
   detailSidebar: []
 })
@@ -52,7 +50,7 @@ const useUiSlotsStore = create<UiSlotsStore>((set, get) => ({
     set((state) => {
       const slots = new Map(state.slots)
       const slotItems = new Map(slots.get(slot))
-      slotItems.set(item.id, item)
+      slotItems.set(itemKey(item), item)
       slots.set(slot, slotItems)
       return { slots, outlets: rebuildOutlet(state.outlets, slots, slot) }
     })
@@ -61,12 +59,12 @@ const useUiSlotsStore = create<UiSlotsStore>((set, get) => ({
       set((state) => {
         const currentSlotItems = state.slots.get(slot)
         if (!currentSlotItems) return state
-        const current = currentSlotItems.get(item.id)
+        const current = currentSlotItems.get(itemKey(item))
         if (current?.sequence !== item.sequence) return state
 
         const slots = new Map(state.slots)
         const slotItems = new Map(currentSlotItems)
-        slotItems.delete(item.id)
+        slotItems.delete(itemKey(item))
         if (slotItems.size === 0) {
           slots.delete(slot)
         } else {
@@ -79,12 +77,12 @@ const useUiSlotsStore = create<UiSlotsStore>((set, get) => ({
   updateItem(slot, item): void {
     set((state) => {
       const currentSlotItems = state.slots.get(slot)
-      const current = currentSlotItems?.get(item.id)
+      const current = currentSlotItems?.get(itemKey(item))
       if (!current || current.sequence !== item.sequence || current.node === item.node) return state
 
       const slots = new Map(state.slots)
       const slotItems = new Map(currentSlotItems)
-      slotItems.set(item.id, item)
+      slotItems.set(itemKey(item), item)
       slots.set(slot, slotItems)
       return { slots, outlets: rebuildOutlet(state.outlets, slots, slot) }
     })
@@ -97,6 +95,11 @@ const useUiSlotsStore = create<UiSlotsStore>((set, get) => ({
 
 let nextSlotItemId = 0
 let nextSlotItemSequence = 0
+
+/** Tabs can mount the same page twice, so an id is only unique within its tab. */
+function itemKey(item: UiSlotItemRegistration): string {
+  return `${item.scope ?? ''}\x01${item.id}`
+}
 
 export function UiSlotsProvider({ children }: { children: ReactNode }): React.JSX.Element {
   useEffect(() => useUiSlotsStore.getState().resetSlots, [])
@@ -123,6 +126,7 @@ export function useUiSlotItem(
   { id, order = 0 }: UiSlotItemOptions = {}
 ): void {
   const registerItem = useUiSlotsStore((state) => state.registerItem)
+  const scope = useTabScope()?.tabId ?? null
   // One-time identity per mounted item. useState's lazy initializer replaces the old
   // null-guarded ref write during render so render stays pure under Strict Mode replays.
   const [item] = useState(() => ({
@@ -133,6 +137,7 @@ export function useUiSlotItem(
   useEffect(() => {
     return registerItem(name, {
       id: item.id,
+      scope,
       sequence: item.sequence,
       order,
       node
@@ -140,29 +145,40 @@ export function useUiSlotItem(
     // Registration owns the slot lifetime. Node updates below only replace its content, avoiding
     // the remove-and-add store churn caused by a new JSX identity on every parent render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [registerItem, name, order])
+  }, [registerItem, name, order, scope])
 
   useEffect(() => {
     useUiSlotsStore.getState().updateItem(name, {
       id: item.id,
+      scope,
       sequence: item.sequence,
       order,
       node
     })
-  }, [name, node, order, item])
+  }, [name, node, order, item, scope])
 }
 
+/**
+ * Renders a slot's contributions. With `scope`, only those from that tab (a shell outlet passes
+ * the active tab, a tab's own outlet passes itself); without it, every contribution.
+ */
 export function UiSlotOutlet({
   name,
+  scope,
   className,
   empty = null,
   ...props
 }: {
   name: UiSlotName
+  scope?: string | null
   className?: string
   empty?: ReactNode
 } & Omit<HTMLAttributes<HTMLDivElement>, 'children'>): React.JSX.Element {
-  const items = useUiSlotsStore((state) => state.outlets[name])
+  const allItems = useUiSlotsStore((state) => state.outlets[name])
+  const items = useMemo(
+    () => (scope === undefined ? allItems : allItems.filter((item) => item.scope === scope)),
+    [allItems, scope]
+  )
   return (
     <div className={cn('contents', className)} {...props}>
       {items.length > 0

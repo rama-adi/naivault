@@ -4,20 +4,11 @@ import { NetworkVaultsDialogHost } from './components/network-vaults-dialog'
 import { ShortcutsHelpProvider } from './components/shortcuts-help'
 import { Toaster } from './components/ui/sonner'
 import { TooltipProvider } from './components/ui/tooltip'
-import { BulkIngestPage } from './routes/bulk-ingest/bulk-ingest'
-import { ManageCategoriesPage } from './routes/categories'
-import {
-  AllItemsPage,
-  CategoryGalleryPage,
-  UncategorizedGalleryPage
-} from './routes/gallery/gallery'
 import { LockedRoute, LockedSplash } from './routes/locked'
 import { MigrationPage } from './routes/migration'
-import { NovelAiPage } from './routes/novelai/novelai-page'
-import { SessionProvider, VaultRouteSync, VaultScopedOutlet } from './routes/session'
-import { SettingsPage } from './routes/settings'
+import { SessionProvider, VaultScopedOutlet } from './routes/session'
 import { UnlockedRoute, VaultShell } from './routes/shell'
-import { TagsPage } from './routes/tags'
+import { SHELL_ROUTE_PATHS } from './routes/tabs/tab-pages'
 
 function App(): React.JSX.Element {
   return (
@@ -28,7 +19,6 @@ function App(): React.JSX.Element {
             {/* Plain (non-transition) route updates, so a vault switch can move the route and
               the active vault in one synchronous render. */}
             <HashRouter useTransitions={false}>
-              <VaultRouteSync />
               <Routes>
                 <Route path="/" element={<LockedRoute />}>
                   <Route index element={<LockedSplash />} />
@@ -37,19 +27,12 @@ function App(): React.JSX.Element {
                   <Route element={<VaultScopedOutlet />}>
                     <Route path="migration" element={<MigrationPage />} />
                   </Route>
-                  {/* The shell stays mounted across vault switches; only its pages remount. */}
+                  {/* The window's hash is the active tab's address. The shell stays mounted
+                    across tabs and vault switches and routes each tab itself. */}
                   <Route element={<VaultShell />}>
-                    <Route element={<VaultScopedOutlet />}>
-                      <Route path="items" element={<AllItemsPage />} />
-                      <Route path="bulk-ingest" element={<BulkIngestPage />} />
-                      <Route path="tags" element={<TagsPage />} />
-                      <Route path="categories" element={<ManageCategoriesPage />} />
-                      <Route path="categories/:categoryId" element={<CategoryGalleryPage />} />
-                      <Route path="uncategorized" element={<UncategorizedGalleryPage />} />
-                      <Route path="settings" element={<SettingsPage />} />
-                      <Route path="novelai" element={<NovelAiPage page="image" />} />
-                      <Route path="inspect" element={<NovelAiPage page="inspect" />} />
-                    </Route>
+                    {SHELL_ROUTE_PATHS.map((path) => (
+                      <Route key={path} path={path} element={null} />
+                    ))}
                   </Route>
                 </Route>
                 <Route path="*" element={<Navigate to="/" replace />} />

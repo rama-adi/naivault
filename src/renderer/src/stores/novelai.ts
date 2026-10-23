@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import type { NovelAiDownload, NovelAiFileChooser, NovelAiPage } from '../../../shared'
+import { onTabClosed } from './tabs'
 
 /** The page opened a file chooser; the vault pick (or the system dialog) answers it. */
 export interface NovelAiPickerRequest {
@@ -7,10 +8,18 @@ export interface NovelAiPickerRequest {
   chooser: NovelAiFileChooser
 }
 
-interface NovelAiState {
-  /** Tools opened this unlock; each keeps its webview mounted (warm) once opened. */
-  visited: NovelAiPage[]
+/** A NovelAI tool opened in a shell tab. Each one has its own webview. */
+export interface NovelAiGuest {
+  tabId: string
   page: NovelAiPage
+}
+
+interface NovelAiState {
+  /**
+   * Tools opened this unlock, in opening order; each keeps its webview mounted (warm) until
+   * its tab closes. The order never changes, so no webview is ever moved in the DOM.
+   */
+  visited: NovelAiGuest[]
   picker: NovelAiPickerRequest | null
   /** Bumped to ask the showing webview to take keyboard focus. */
   focusRequest: number
@@ -22,7 +31,6 @@ interface NovelAiState {
 
 const useNovelAiStore = create<NovelAiState>(() => ({
   visited: [],
-  page: 'image',
   picker: null,
   focusRequest: 0,
   downloads: [],
@@ -37,27 +45,31 @@ const FINISHED_STATES = new Set<NovelAiDownload['state']>([
   'cancelled'
 ])
 
-export function useNovelAiVisited(): NovelAiPage[] {
+export function useNovelAiVisited(): NovelAiGuest[] {
   return useNovelAiStore((state) => state.visited)
 }
 
-export function useNovelAiPage(): NovelAiPage {
-  return useNovelAiStore((state) => state.page)
+export function novelAiGuestKey(guest: NovelAiGuest): string {
+  return `${guest.tabId}:${guest.page}`
 }
 
-/** Shows a tool and marks it opened, so its webview mounts and then stays warm. */
-export function setNovelAiPage(page: NovelAiPage): void {
+/** Marks a tool opened in a tab, so its webview mounts and then stays warm. */
+export function markNovelAiVisited(tabId: string, page: NovelAiPage): void {
   const { visited } = useNovelAiStore.getState()
-  useNovelAiStore.setState({
-    page,
-    visited: visited.includes(page) ? visited : [...visited, page]
-  })
+  if (visited.some((guest) => guest.tabId === tabId && guest.page === page)) return
+  useNovelAiStore.setState({ visited: [...visited, { tabId, page }] })
 }
 
 /** The shell unmounts on lock; the next unlock starts cold until the page is opened. */
 export function resetNovelAiVisited(): void {
-  useNovelAiStore.setState({ visited: [], page: 'image', picker: null })
+  useNovelAiStore.setState({ visited: [], picker: null })
 }
+
+onTabClosed((tabId) => {
+  const { visited } = useNovelAiStore.getState()
+  if (!visited.some((guest) => guest.tabId === tabId)) return
+  useNovelAiStore.setState({ visited: visited.filter((guest) => guest.tabId !== tabId) })
+})
 
 export function useNovelAiPicker(): NovelAiPickerRequest | null {
   return useNovelAiStore((state) => state.picker)

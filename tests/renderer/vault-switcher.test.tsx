@@ -193,25 +193,19 @@ describe('vault switcher', () => {
 })
 
 describe('vault switcher: on the NovelAI page', () => {
-  it('switches from the rail tile while the webview stays warm', async () => {
+  it('switches by shortcut while the webview stays warm', async () => {
     const { user, vault } = renderApp('/novelai', { vault: twoVaults() })
     await waitFor(() => expect(webviews()).toHaveLength(1))
     const warm = webviews()[0]
-    // The sidebar card is hidden on this page; the rail tile is the way in.
-    const tile = within(rail()).getByRole('button', { name: 'Vault switcher' })
-    expect(tile).toHaveTextContent('2')
+    // The page hides the detail sidebar and its switcher card; the shortcuts still reach it.
+    expect(screen.queryByRole('button', { name: 'Switch vault' })).toBeNull()
 
-    await user.click(tile)
-    const menu = await screen.findByRole('dialog', { name: 'Open vaults' })
-    await user.click(within(rows(menu)[1]).getAllByRole('button')[0])
-
+    within(rail()).getByRole('link', { name: 'NovelAI' }).focus()
+    await user.keyboard('{Meta>}2{/Meta}')
     await waitFor(() => expect(vault.state.activeSessionId).toBe(IDEAS))
     expect(window.location.hash).toBe('#/novelai')
     expect(webviews()).toEqual([warm])
-    expect(screen.queryByRole('dialog', { name: 'Open vaults' })).toBeNull()
 
-    // With focus on the chrome around the webview, the shortcut works too.
-    within(rail()).getByRole('link', { name: 'NovelAI' }).focus()
     await user.keyboard('{Meta>}1{/Meta}')
     await waitFor(() => expect(vault.state.activeSessionId).toBe(MAIN))
     expect(webviews()).toEqual([warm])

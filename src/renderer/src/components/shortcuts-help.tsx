@@ -27,6 +27,7 @@ const shortcuts: Shortcut[] = [
   { keys: '⌃ Tab', otherKeys: 'Ctrl Tab', description: 'Next tab (⇧ for previous)' },
   { keys: '⌘ [ ]', otherKeys: 'Alt ← →', description: 'Back / forward in the tab' },
   { keys: '⌘ click', description: 'Open a sidebar link in a new tab' },
+  { keys: '⌘ \\', description: 'Split view (drag a tab onto the page to snap it)' },
   { keys: '?', description: 'Open this shortcut sheet' }
 ]
 

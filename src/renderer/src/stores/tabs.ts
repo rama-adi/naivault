@@ -33,15 +33,35 @@ export interface ShellTab {
   action: TabNavigationType
 }
 
+/**
+ * Two tabs snapped side by side. The pair shows whenever either of its tabs is active and
+ * sits next to each other in the strip, left then right.
+ */
+export interface SplitPair {
+  left: string
+  right: string
+  /** The left pane's share of the width. */
+  ratio: number
+}
+
+export type SplitSide = 'left' | 'right'
+
 interface TabsState {
   tabs: ShellTab[]
   activeTabId: string | null
+  splits: SplitPair[]
+  /** Most recently active first, for picking a partner when a tab snaps beside itself. */
+  recent: string[]
 }
 
 export const DEFAULT_TAB_LOCATION = '/items'
 const CLOSED_TABS_LIMIT = 10
+export const SPLIT_RATIO_MIN = 0.2
+export const SPLIT_RATIO_MAX = 0.8
 
-const useTabsStore = create<TabsState>(() => ({ tabs: [], activeTabId: null }))
+const emptyTabsState = (): TabsState => ({ tabs: [], activeTabId: null, splits: [], recent: [] })
+
+const useTabsStore = create<TabsState>(() => emptyTabsState())
 
 /** Recently closed tabs, newest last, for Reopen Closed Tab. */
 let closedTabs: Array<{ history: TabHistory; position: number }> = []
@@ -64,6 +84,20 @@ export function getTabsState(): TabsState {
   return useTabsStore.getState()
 }
 
+/** The split pair showing, if the active tab is snapped beside another. */
+export function useActiveSplit(): SplitPair | null {
+  return useTabsStore((state) => splitOf(state.splits, state.activeTabId) ?? null)
+}
+
+export function useSplits(): SplitPair[] {
+  return useTabsStore((state) => state.splits)
+}
+
+export function splitOf(splits: SplitPair[], tabId: string | null): SplitPair | undefined {
+  if (!tabId) return undefined
+  return splits.find((pair) => pair.left === tabId || pair.right === tabId)
+}
+
 export function currentEntry(tab: ShellTab): TabEntry {
   return tab.entries[tab.index]
 }
@@ -82,7 +116,7 @@ export function onTabClosed(listener: (tabId: string) => void): () => void {
 export function ensureInitialTab(location: string): void {
   if (useTabsStore.getState().tabs.length > 0) return
   const tab = createTab({ entries: [location], index: 0 })
-  useTabsStore.setState({ tabs: [tab], activeTabId: tab.id })
+  useTabsStore.setState({ tabs: [tab], activeTabId: tab.id, recent: [tab.id] })
 }
 
 /**
@@ -98,25 +132,27 @@ export function openTab(
     const tabs = [...state.tabs]
     const activeIndex = tabs.findIndex((candidate) => candidate.id === state.activeTabId)
     tabs.splice(activeIndex < 0 ? tabs.length : activeIndex + 1, 0, tab)
-    return { tabs, activeTabId: activate || !state.activeTabId ? tab.id : state.activeTabId }
+    const next = { tabs: keepPairsTogether(tabs, state.splits) }
+    return activate || !state.activeTabId ? { ...next, ...activation(state, tab.id) } : next
   })
   return tab.id
 }
 
-export function duplicateTab(tabId: string): void {
+export function duplicateTab(tabId: string): string | null {
   const source = findTab(tabId)
-  if (!source) return
+  if (!source) return null
   const tab = createTab(historyOf(source))
   useTabsStore.setState((state) => {
     const tabs = [...state.tabs]
     tabs.splice(tabs.findIndex((candidate) => candidate.id === tabId) + 1, 0, tab)
-    return { tabs, activeTabId: tab.id }
+    return { tabs: keepPairsTogether(tabs, state.splits), ...activation(state, tab.id) }
   })
+  return tab.id
 }
 
 export function activateTab(tabId: string): void {
   if (!findTab(tabId)) return
-  useTabsStore.setState({ activeTabId: tabId })
+  useTabsStore.setState((state) => (state.activeTabId === tabId ? state : activation(state, tabId)))
 }
 
 /** Moves to the next (`1`) or previous (`-1`) tab, wrapping around. */
@@ -125,7 +161,7 @@ export function activateAdjacentTab(delta: 1 | -1): void {
   if (tabs.length < 2) return
   const index = tabs.findIndex((tab) => tab.id === activeTabId)
   const next = tabs[(index + delta + tabs.length) % tabs.length]
-  useTabsStore.setState({ activeTabId: next.id })
+  activateTab(next.id)
 }
 
 /**
@@ -179,7 +215,12 @@ function closeTabs(tabIds: string[], keepActive?: string): void {
   })
   closedTabs = closedTabs.slice(-CLOSED_TABS_LIMIT)
 
-  useTabsStore.setState({ tabs: remaining, activeTabId })
+  // A pair that loses a tab comes apart; the other tab stays open on its own.
+  useTabsStore.setState({
+    tabs: remaining,
+    splits: state.splits.filter((pair) => !closing.has(pair.left) && !closing.has(pair.right)),
+    ...activation({ ...state, recent: state.recent.filter((id) => !closing.has(id)) }, activeTabId)
+  })
   for (const tabId of closing) {
     forgetTabViews(tabId)
     for (const listener of closedListeners) listener(tabId)
@@ -197,20 +238,157 @@ export function reopenClosedTab(): void {
   useTabsStore.setState((state) => {
     const tabs = [...state.tabs]
     tabs.splice(Math.min(closed.position, tabs.length), 0, tab)
-    return { tabs, activeTabId: tab.id }
+    return { tabs: keepPairsTogether(tabs, state.splits), ...activation(state, tab.id) }
   })
 }
 
-/** Drag-reordering: puts `tabId` at `toIndex` among the tabs. */
+/**
+ * Drag-reordering: puts `tabId` at `toIndex` among the tabs. A snapped pair moves as one, and
+ * nothing lands between its two tabs.
+ */
 export function moveTab(tabId: string, toIndex: number): void {
   useTabsStore.setState((state) => {
     const from = state.tabs.findIndex((tab) => tab.id === tabId)
     if (from < 0) return state
-    const tabs = [...state.tabs]
-    const [tab] = tabs.splice(from, 1)
-    tabs.splice(Math.max(0, Math.min(toIndex, tabs.length)), 0, tab)
-    return { tabs }
+    // Place the dragged tab as asked, then put its whole pair before the same neighbour.
+    const simulated = state.tabs.filter((tab) => tab.id !== tabId)
+    simulated.splice(Math.max(0, Math.min(toIndex, simulated.length)), 0, state.tabs[from])
+    const pair = splitOf(state.splits, tabId)
+    const moving = new Set(pair ? [pair.left, pair.right] : [tabId])
+    const after = simulated.slice(simulated.indexOf(state.tabs[from]) + 1)
+    const anchor = after.find((tab) => !moving.has(tab.id))
+    const unit = state.tabs.filter((tab) => moving.has(tab.id))
+    const rest = state.tabs.filter((tab) => !moving.has(tab.id))
+    rest.splice(anchor ? rest.indexOf(anchor) : rest.length, 0, ...unit)
+    return { tabs: keepPairsTogether(rest, state.splits) }
   })
+}
+
+/**
+ * Snaps `tabId` to one side of the page. Beside a single tab, that tab takes the other side;
+ * in a split, `tabId` replaces that side's tab. A tab snapped beside itself pairs with the
+ * tab used before it, or a copy of itself when it is the only one.
+ */
+export function snapTab(tabId: string, side: SplitSide): void {
+  const state = useTabsStore.getState()
+  if (!findTab(tabId)) return
+  const showing = splitOf(state.splits, state.activeTabId)
+  if (showing) {
+    const current = side === 'left' ? showing.left : showing.right
+    const other = side === 'left' ? showing.right : showing.left
+    if (current === tabId) return activateTab(tabId)
+    if (other === tabId) return swapSplit(tabId)
+    setPair({ ...showing, [side]: tabId }, tabId)
+    return
+  }
+
+  let partner = state.activeTabId !== tabId ? state.activeTabId : null
+  partner ??= state.recent.find((id) => id !== tabId && findTab(id)) ?? null
+  partner ??= duplicateTab(tabId)
+  if (!partner) return
+  const pair =
+    side === 'left'
+      ? { left: tabId, right: partner, ratio: 0.5 }
+      : { left: partner, right: tabId, ratio: 0.5 }
+  setPair(pair, tabId)
+}
+
+/** Shows two tabs as `pair`, dropping any pair either one belonged to. */
+function setPair(pair: SplitPair, activeTabId: string): void {
+  useTabsStore.setState((state) => {
+    const members = new Set([pair.left, pair.right])
+    const splits = [
+      ...state.splits.filter((other) => !members.has(other.left) && !members.has(other.right)),
+      pair
+    ]
+    return {
+      splits,
+      tabs: keepPairsTogether(state.tabs, splits),
+      ...activation(state, activeTabId)
+    }
+  })
+}
+
+/** Separates a snapped pair; both tabs stay open. */
+export function unsplitTab(tabId: string): void {
+  useTabsStore.setState((state) => {
+    const pair = splitOf(state.splits, tabId)
+    return pair ? { splits: state.splits.filter((other) => other !== pair) } : state
+  })
+}
+
+export function swapSplit(tabId: string): void {
+  updateSplit(tabId, (pair) => ({ left: pair.right, right: pair.left, ratio: 1 - pair.ratio }))
+  useTabsStore.setState((state) => ({ tabs: keepPairsTogether(state.tabs, state.splits) }))
+  activateTab(tabId)
+}
+
+export function setSplitRatio(tabId: string, ratio: number): void {
+  const clamped = Math.min(SPLIT_RATIO_MAX, Math.max(SPLIT_RATIO_MIN, ratio))
+  updateSplit(tabId, (pair) => (pair.ratio === clamped ? pair : { ...pair, ratio: clamped }))
+}
+
+/**
+ * Splits the page with the active tab staying put: the tab used before it (or a copy of it)
+ * opens on `side`, as VSCode's Split Editor does.
+ */
+export function splitActiveTab(side: SplitSide): void {
+  const state = useTabsStore.getState()
+  const active = state.activeTabId
+  if (!active || splitOf(state.splits, active)) return
+  const partner =
+    state.recent.find((id) => id !== active && findTab(id) && !splitOf(state.splits, id)) ??
+    duplicateTab(active)
+  if (!partner) return
+  setPair(
+    side === 'right'
+      ? { left: active, right: partner, ratio: 0.5 }
+      : { left: partner, right: active, ratio: 0.5 },
+    active
+  )
+}
+
+/** ⌘\: separates the showing pair, or splits the active tab to the right. */
+export function toggleSplit(): void {
+  const { activeTabId, splits } = useTabsStore.getState()
+  if (!activeTabId) return
+  if (splitOf(splits, activeTabId)) unsplitTab(activeTabId)
+  else splitActiveTab('right')
+}
+
+function updateSplit(tabId: string, update: (pair: SplitPair) => SplitPair): void {
+  useTabsStore.setState((state) => {
+    const pair = splitOf(state.splits, tabId)
+    if (!pair) return state
+    const next = update(pair)
+    return next === pair
+      ? state
+      : { splits: state.splits.map((other) => (other === pair ? next : other)) }
+  })
+}
+
+function activation(state: TabsState, tabId: string): Pick<TabsState, 'activeTabId' | 'recent'> {
+  return { activeTabId: tabId, recent: [tabId, ...state.recent.filter((id) => id !== tabId)] }
+}
+
+/** Puts each pair's right tab straight after its left one, where the left one is. */
+function keepPairsTogether(tabs: ShellTab[], splits: SplitPair[]): ShellTab[] {
+  if (splits.length === 0) return tabs
+  const byId = new Map(tabs.map((tab) => [tab.id, tab]))
+  const placed = new Set<string>()
+  const ordered: ShellTab[] = []
+  for (const tab of tabs) {
+    if (placed.has(tab.id)) continue
+    const pair = splitOf(splits, tab.id)
+    const members = pair ? [pair.left, pair.right] : [tab.id]
+    for (const id of members) {
+      const member = byId.get(id)
+      if (!member || placed.has(id)) continue
+      placed.add(id)
+      ordered.push(member)
+    }
+  }
+  return ordered
 }
 
 /** Pushes (or replaces) an entry in one tab's history. */
@@ -293,7 +471,7 @@ export function retargetTabsForVault(previousVaultId: string | null, nextVaultId
 export function resetTabs(): void {
   closedTabs = []
   const { tabs } = useTabsStore.getState()
-  useTabsStore.setState({ tabs: [], activeTabId: null })
+  useTabsStore.setState(emptyTabsState())
   for (const tab of tabs) {
     for (const listener of closedListeners) listener(tab.id)
   }

@@ -24,6 +24,7 @@ import {
 import { Skeleton } from '../components/ui/skeleton'
 import { PrivacyText } from '../components/privacy-text'
 import { UiSlot } from '../components/ui-slots'
+import { SidebarToggleButton } from '../components/sidebar-toggle'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/tooltip'
 import { usePrivacyMode } from '../stores/privacy-mode'
 import {
@@ -106,7 +107,10 @@ export function TagsPage(): React.JSX.Element {
         {tagSidebar}
       </UiSlot>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-sm text-muted-foreground">{tags.length} indexed tags</p>
+        <div className="flex items-center gap-2">
+          <SidebarToggleButton className="-ml-1" />
+          <p className="text-sm text-muted-foreground">{tags.length} indexed tags</p>
+        </div>
         <Tooltip>
           <TooltipTrigger asChild>
             <Button

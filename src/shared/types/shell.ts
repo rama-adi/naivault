@@ -9,7 +9,8 @@ export const SHELL_COMMANDS = [
   'next-tab',
   'previous-tab',
   'back',
-  'forward'
+  'forward',
+  'toggle-split'
 ] as const
 
 export type ShellCommand = (typeof SHELL_COMMANDS)[number]

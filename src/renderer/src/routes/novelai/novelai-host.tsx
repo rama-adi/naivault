@@ -17,7 +17,14 @@ import {
   useNovelAiFocusRequest,
   useNovelAiVisited
 } from '../../stores/novelai'
-import { currentEntry, useActiveTab, useTabs } from '../../stores/tabs'
+import {
+  activateTab,
+  currentEntry,
+  useActiveSplit,
+  useActiveTabId,
+  useTabs
+} from '../../stores/tabs'
+import { paneStyle, placementOf } from '../tabs/tab-layout'
 import { NovelAiPickerHost } from './novelai-picker'
 
 /** Parsed by Electron as comma-separated `key=true|false`; no spaces allowed. */
@@ -58,49 +65,59 @@ function novelAiPageAt(pathname: string): NovelAiPage | null {
 export function NovelAiHost(): React.JSX.Element | null {
   const visited = useNovelAiVisited()
   const tabs = useTabs()
-  const activeTab = useActiveTab()
-  const activePage = activeTab ? novelAiPageAt(currentEntry(activeTab).pathname) : null
-  const showingKey =
-    activeTab && activePage ? novelAiGuestKey({ tabId: activeTab.id, page: activePage }) : null
-  const active = showingKey !== null
-  const liveTabIds = new Set(tabs.map((tab) => tab.id))
+  const activeTabId = useActiveTabId()
+  const split = useActiveSplit()
+  const tabsById = new Map(tabs.map((tab) => [tab.id, tab]))
+  const showing = visited.map((guest) => {
+    const tab = tabsById.get(guest.tabId)
+    const placement = tab ? placementOf(tab.id, activeTabId, split) : 'hidden'
+    const onPage = tab ? novelAiPageAt(currentEntry(tab).pathname) === guest.page : false
+    return onPage ? placement : 'hidden'
+  })
+  const anyShowing = showing.some((placement) => placement !== 'hidden')
 
   // Locking unmounts the shell; the next unlock starts cold until the page is opened.
   useEffect(() => resetNovelAiVisited, [])
 
   if (visited.length === 0) return null
   return (
+    // No stacking context of its own: a showing webview sits over its pane, a hidden one
+    // behind every page, and the other pane of a split stays clickable.
     <div
-      className={cn(
-        'absolute inset-0 flex flex-col bg-background',
-        active ? 'z-10' : '-z-10 pointer-events-none'
-      )}
-      aria-hidden={!active}
-      inert={!active}
+      className="pointer-events-none absolute inset-0"
+      aria-hidden={!anyShowing}
+      inert={!anyShowing}
       data-testid="novelai-host"
     >
-      {visited.map((guest) => {
-        const key = novelAiGuestKey(guest)
+      {visited.map((guest, index) => {
         // A closing tab's guest goes in the same render as the tab.
-        if (!liveTabIds.has(guest.tabId)) return null
-        const showing = key === showingKey
+        if (!tabsById.has(guest.tabId)) return null
+        const placement = showing[index]
+        const visible = placement !== 'hidden'
         return (
           <div
-            key={key}
+            key={novelAiGuestKey(guest)}
             className={cn(
-              'absolute inset-0 flex flex-col bg-background',
-              showing ? 'z-10' : 'z-0 pointer-events-none'
+              'absolute flex flex-col bg-background',
+              visible ? 'pointer-events-auto z-10' : '-z-10'
             )}
-            aria-hidden={!showing}
-            inert={!showing}
+            style={paneStyle(visible ? placement : 'single', split?.ratio ?? 0.5)}
+            aria-hidden={!visible}
+            inert={!visible}
+            // The guest's focus replays a pointerdown here; it makes that pane the focused one.
+            onPointerDown={
+              visible && guest.tabId !== activeTabId ? () => activateTab(guest.tabId) : undefined
+            }
             data-novelai-page={guest.page}
             data-tab-id={guest.tabId}
           >
-            <NovelAiWebview page={guest.page} active={showing} />
+            <NovelAiWebview page={guest.page} active={visible && guest.tabId === activeTabId} />
           </div>
         )
       })}
-      <NovelAiPickerHost />
+      <div className="pointer-events-auto">
+        <NovelAiPickerHost />
+      </div>
     </div>
   )
 }

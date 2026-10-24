@@ -8,7 +8,8 @@ import {
   getTabsState,
   goTab,
   openTab,
-  reopenClosedTab
+  reopenClosedTab,
+  toggleSplit
 } from '../../stores/tabs'
 
 interface ShellCommandIpcRenderer {
@@ -39,6 +40,9 @@ export function runShellCommand(command: ShellCommand): void {
       return
     case 'previous-tab':
       activateAdjacentTab(-1)
+      return
+    case 'toggle-split':
+      toggleSplit()
       return
   }
   if (!activeTabId) return

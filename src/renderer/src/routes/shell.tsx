@@ -1,15 +1,11 @@
 import {
   ArrowUpCircleIcon,
   BoxesIcon,
-  ChevronLeftIcon,
-  ChevronRightIcon,
   FolderIcon,
   FolderOpenIcon,
   ImageIcon,
   LibraryIcon,
   LockIcon,
-  PanelLeftCloseIcon,
-  PanelLeftOpenIcon,
   RefreshCwIcon,
   ScanSearchIcon,
   SettingsIcon,
@@ -48,16 +44,12 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarMenuSkeleton,
-  SidebarProvider,
-  useSidebar
+  SidebarProvider
 } from '../components/ui/sidebar'
 import { PrivacyText } from '../components/privacy-text'
 import { VaultSwitcher } from '../components/vault-switcher'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/tooltip'
-import { useHistoryNavigation } from '../hooks/use-history-navigation'
-import { usePlatform } from '../hooks/use-platform'
 import { useVaultSwitchShortcuts } from '../hooks/use-vault-switch-shortcuts'
-import { modifierShortcutHint } from '../lib/keyboard-shortcuts'
 import { cn } from '../lib/utils'
 import { useGalleryItems } from '../stores/gallery-cache'
 import { usePrivacyMode } from '../stores/privacy-mode'
@@ -119,10 +111,7 @@ export function VaultShell(): React.JSX.Element {
         <TabBar />
         <div className="flex min-h-0 min-w-0 flex-1">
           <ActiveTabRouter>
-            <IconRail
-              onUpgrade={() => void navigateWindow('/migration')}
-              hiddenByPage={hiddenByPage}
-            />
+            <IconRail onUpgrade={() => void navigateWindow('/migration')} />
           </ActiveTabRouter>
           <div className="mr-2 mb-2 flex min-h-0 min-w-0 flex-1 overflow-hidden rounded-panel border border-sidebar-border/80 shadow-[0_1px_0_color-mix(in_srgb,#ffffff_4%,transparent)_inset,0_12px_32px_-16px_rgb(0_0_0/0.6)]">
             {/* Stays mounted so collapsing animates its width instead of popping. */}
@@ -139,7 +128,10 @@ export function VaultShell(): React.JSX.Element {
               </ActiveTabRouter>
             </div>
             {/* isolate: hidden tabs and the warm NovelAI webviews stack behind the showing page. */}
-            <div className="relative isolate flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background text-foreground">
+            <div
+              data-tab-content-area
+              className="relative isolate flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background text-foreground"
+            >
               <TabPanels />
               <NovelAiHost />
             </div>
@@ -180,83 +172,15 @@ function useOpenInNewTab(to: string): {
   }
 }
 
-function HistoryButtons(): React.JSX.Element {
-  const { canGoBack, canGoForward, goBack, goForward } = useHistoryNavigation()
-  const platform = usePlatform()
-  const mac = platform === 'darwin'
-  return (
-    <div
-      role="group"
-      aria-label="History"
-      className="mb-1 flex h-8 items-center rounded-item bg-sidebar-accent/35 p-0.5"
-    >
-      <HistoryButton
-        label="Back"
-        hint={mac ? '⌘[' : 'Alt+←'}
-        icon={ChevronLeftIcon}
-        disabled={!canGoBack}
-        onClick={goBack}
-      />
-      <HistoryButton
-        label="Forward"
-        hint={mac ? '⌘]' : 'Alt+→'}
-        icon={ChevronRightIcon}
-        disabled={!canGoForward}
-        onClick={goForward}
-      />
-    </div>
-  )
-}
-
-function HistoryButton({
-  label,
-  hint,
-  icon: Icon,
-  disabled,
-  onClick
-}: {
-  label: string
-  hint: string
-  icon: LucideIcon
-  disabled: boolean
-  onClick: () => void
-}): React.JSX.Element {
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <button
-          type="button"
-          aria-label={label}
-          disabled={disabled}
-          onClick={onClick}
-          className="app-no-drag flex h-7 w-5.5 items-center justify-center rounded-[7px] text-sidebar-foreground/70 outline-hidden transition-[background-color,color,opacity] duration-200 ease-soft hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring disabled:pointer-events-none disabled:opacity-35 [&_svg]:size-4"
-        >
-          <Icon aria-hidden />
-        </button>
-      </TooltipTrigger>
-      <TooltipContent side="right">
-        {label} ({hint})
-      </TooltipContent>
-    </Tooltip>
-  )
-}
-
-function IconRail({
-  onUpgrade,
-  hiddenByPage
-}: {
-  onUpgrade: () => void
-  hiddenByPage: boolean
-}): React.JSX.Element {
+function IconRail({ onUpgrade }: { onUpgrade: () => void }): React.JSX.Element {
   const { session } = useVaultSession()
   const libraryMatch = useLibraryRouteMatch()
 
   return (
     <nav
       aria-label="Sections"
-      className="flex w-14 shrink-0 select-none flex-col items-center gap-1 pt-0.5 pb-2"
+      className="flex w-14 shrink-0 select-none flex-col items-center gap-1 pt-1 pb-2"
     >
-      <HistoryButtons />
       <RailLink to="/items" label="Library" icon={LibraryIcon} active={libraryMatch} />
       <RailLink to="/tags" label="All Tags" icon={TagsIcon} />
       <RailLink to="/categories" label="Manage Categories" icon={BoxesIcon} />
@@ -264,7 +188,6 @@ function IconRail({
       <RailLink to="/novelai" label="NovelAI" icon={WandSparklesIcon} />
       <RailLink to="/inspect" label="Inspect" icon={ScanSearchIcon} />
       <div className="mt-auto flex flex-col items-center gap-1">
-        <SidebarToggle hiddenByPage={hiddenByPage} />
         {session?.needsMigration && (
           <Tooltip>
             <TooltipTrigger asChild>
@@ -291,33 +214,6 @@ function IconRail({
         />
       </div>
     </nav>
-  )
-}
-
-function SidebarToggle({ hiddenByPage }: { hiddenByPage: boolean }): React.JSX.Element {
-  const { open, toggleSidebar } = useSidebar()
-  const platform = usePlatform()
-  const ToggleIcon = open ? PanelLeftCloseIcon : PanelLeftOpenIcon
-  const label = open ? 'Hide sidebar' : 'Show sidebar'
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <button
-          type="button"
-          onClick={toggleSidebar}
-          aria-label={label}
-          aria-expanded={open}
-          // Full-width pages hide the detail sidebar themselves; the toggle would do nothing.
-          disabled={hiddenByPage}
-          className={cn(railItemClassName, 'disabled:pointer-events-none disabled:opacity-35')}
-        >
-          <ToggleIcon aria-hidden />
-        </button>
-      </TooltipTrigger>
-      <TooltipContent side="right">
-        {label} ({modifierShortcutHint('B', platform)})
-      </TooltipContent>
-    </Tooltip>
   )
 }
 

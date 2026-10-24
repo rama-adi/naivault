@@ -1,6 +1,7 @@
 import { AlertCircleIcon, BoxesIcon, CheckCircle2Icon, Loader2Icon, Trash2Icon } from 'lucide-react'
 import { FormEvent, useEffect, useRef, useState } from 'react'
 import { Category } from '../../../shared'
+import { SidebarToggleButton } from '../components/sidebar-toggle'
 import { Alert, AlertDescription, AlertTitle } from '../components/ui/alert'
 import {
   AlertDialog,
@@ -108,8 +109,9 @@ export function ManageCategoriesPage(): React.JSX.Element {
 
   return (
     <section className="flex min-h-full flex-col gap-5">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <SidebarToggleButton className="-ml-1" />
           <p className="text-sm text-muted-foreground">
             Deleting a category removes assignments only. Images remain in the vault.
           </p>

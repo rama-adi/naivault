@@ -54,6 +54,7 @@ export function appMenuTemplate(platform: NodeJS.Platform): MenuItemConstructorO
         { type: 'separator' },
         command('Show Next Tab', 'next-tab', 'Ctrl+Tab'),
         command('Show Previous Tab', 'previous-tab', 'Ctrl+Shift+Tab'),
+        command('Split View', 'toggle-split', 'CmdOrCtrl+\\'),
         ...(mac
           ? [
               alternate('Show Next Tab', 'next-tab', 'Cmd+Alt+Right'),

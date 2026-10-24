@@ -84,7 +84,7 @@ describe('shell navigation', () => {
     }
   })
 
-  it('goes back and forward through visited pages from the top bar', async () => {
+  it('goes back and forward through visited pages from the tab bar', async () => {
     const { user } = renderApp('/items', { seed: { images: dummyImages(2), categories } })
     await screen.findByRole('navigation', { name: 'Sections' })
     const back = screen.getByRole('button', { name: 'Back' })
@@ -210,13 +210,14 @@ describe('shell navigation', () => {
       expect(screen.queryByRole('complementary', { name: 'Page navigation' })).toBeNull()
     )
     expect(pageTitle()).toBe('')
-    expect(screen.getByRole('button', { name: 'Hide sidebar' })).toBeDisabled()
+    // The page has no sidebar to toggle, so it offers no toggle.
+    expect(screen.queryByRole('button', { name: 'Hide sidebar' })).toBeNull()
     expect(window.localStorage.getItem('naivault.shell.detail-sidebar-open')).not.toBe('false')
 
     await user.click(within(rail()).getByRole('link', { name: 'Library' }))
     expect(await findDetailSidebar()).toBeInTheDocument()
     expect(pageTitle()).toBe('All Items')
-    expect(screen.getByRole('button', { name: 'Hide sidebar' })).toBeEnabled()
+    expect(await screen.findByRole('button', { name: 'Hide sidebar' })).toBeEnabled()
   })
 
   it('keeps a collapsed sidebar collapsed after visiting Bulk Ingest', async () => {

@@ -37,6 +37,7 @@ import {
 import { vaultLabel } from '../lib/vault-identity'
 import { refreshGalleryCache } from '../stores/gallery-cache'
 import { UiSlot } from '../components/ui-slots'
+import { SidebarToggleButton } from '../components/sidebar-toggle'
 import {
   SidebarGroup,
   SidebarGroupContent,
@@ -126,7 +127,12 @@ export function SettingsPage(): React.JSX.Element {
       <UiSlot name="detailSidebar" id="settings-sections">
         {sectionNav}
       </UiSlot>
-      <p className="text-sm text-muted-foreground">Session and lock state for the active vault.</p>
+      <div className="flex items-center gap-2">
+        <SidebarToggleButton className="-ml-1" />
+        <p className="text-sm text-muted-foreground">
+          Session and lock state for the active vault.
+        </p>
+      </div>
       <div id="settings-vault" className="grid scroll-mt-4 gap-4 lg:grid-cols-[1fr_18rem]">
         <Card>
           <CardHeader>

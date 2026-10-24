@@ -115,13 +115,16 @@ export function GalleryView({
   const setSearch = useCallback((next: string) => setGallerySearch(next, viewId), [viewId])
   const visibleImageIds = useVisibleGalleryImageIds(viewId)
   const thumbnailById = useGalleryThumbnailById()
+  // Beside another pane, load the whole vault: two scoped subsets would keep replacing each
+  // other in the shared cache. The route still filters to its own images.
+  const split = tab?.split ?? false
   const thumbnailRequest = useMemo(
     () => ({
       sessionId,
       limit: THUMBNAIL_HYDRATE_PAGE_SIZE,
-      imageIds
+      imageIds: split ? undefined : imageIds
     }),
-    [imageIds, sessionId]
+    [imageIds, sessionId, split]
   )
   const thumbnailCache = useGalleryCache(sessionId)
   // One scroll memory per gallery view of a vault, so switching back lands where it was.

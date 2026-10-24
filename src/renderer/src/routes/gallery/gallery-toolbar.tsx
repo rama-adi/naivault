@@ -16,6 +16,7 @@ import {
 import { memo, useEffect, useState, type ReactNode } from 'react'
 import type { Category, GalleryFilters } from '../../../../shared'
 import { PrivacyText } from '../../components/privacy-text'
+import { SidebarToggleButton } from '../../components/sidebar-toggle'
 import { defaultGalleryFilters } from '../../stores/gallery-cache'
 import type { GalleryMode } from './types'
 import { categoryModeLabel, createdWithinLabel, sortLabel } from './utils'
@@ -142,36 +143,40 @@ export function GalleryToolbar({
   return (
     <div className="@container/toolbar flex flex-col gap-2" data-app-shortcuts="ignore">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="min-w-0 shrink-0">
-          {/* The shell sidebar carries the page title; embedded galleries (a tag's images)
+        <div className="flex min-w-0 shrink-0 items-center gap-2">
+          {/* An embedded gallery (a tag's images) sits under its page's own toggle. */}
+          {!showTitle && <SidebarToggleButton className="-ml-1" />}
+          <div className="min-w-0">
+            {/* The shell sidebar carries the page title; embedded galleries (a tag's images)
               name their own subject here. */}
-          {showTitle && (
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="truncate text-xl font-semibold">
-                <PrivacyText hidden={privacyMode && privacyTitle}>{title}</PrivacyText>
-              </h2>
-              {titleBadge}
-            </div>
-          )}
-          <div className="flex h-7 flex-wrap items-center gap-2 text-sm text-muted-foreground">
-            <span className="tabular-nums">
-              {loadedCount < totalCount
-                ? `${loadedCount} of ${totalCount} loaded`
-                : `${totalCount} ${totalCount === 1 ? 'item' : 'items'}`}
-            </span>
-            {selectedCount > 0 && (
-              <Badge
-                variant="secondary"
-                className="h-[26px] px-2.5 text-sm tabular-nums animate-in fade-in-0 zoom-in-90 duration-200"
-              >
-                {selectedCount} selected
-              </Badge>
+            {showTitle && (
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="truncate text-xl font-semibold">
+                  <PrivacyText hidden={privacyMode && privacyTitle}>{title}</PrivacyText>
+                </h2>
+                {titleBadge}
+              </div>
             )}
+            <div className="flex h-7 flex-wrap items-center gap-2 text-sm text-muted-foreground">
+              <span className="tabular-nums">
+                {loadedCount < totalCount
+                  ? `${loadedCount} of ${totalCount} loaded`
+                  : `${totalCount} ${totalCount === 1 ? 'item' : 'items'}`}
+              </span>
+              {selectedCount > 0 && (
+                <Badge
+                  variant="secondary"
+                  className="h-[26px] px-2.5 text-sm tabular-nums animate-in fade-in-0 zoom-in-90 duration-200"
+                >
+                  {selectedCount} selected
+                </Badge>
+              )}
+            </div>
           </div>
         </div>
         <div className="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2 [&_[data-slot=button]]:h-[30px] [&_[data-slot=button]]:rounded-item">
           {/* Gives way first when the inspector narrows the page. */}
-          <div className="relative min-w-40 max-w-76 flex-1">
+          <div className="relative min-w-32 max-w-76 flex-1">
             <SearchIcon className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input
               value={searchDraft}
@@ -189,11 +194,11 @@ export function GalleryToolbar({
                     variant="outline"
                     size="xs"
                     aria-label="Filter images"
-                    className="min-w-26 justify-start"
+                    className="justify-start @2xl/toolbar:min-w-26"
                     data-active={activeFilterCount > 0 ? 'true' : undefined}
                   >
                     <FilterIcon data-icon="inline-start" />
-                    Filters
+                    <span className="hidden @2xl/toolbar:inline">Filters</span>
                     {activeFilterCount > 0 && (
                       <Badge variant="secondary" className="ml-1 h-5 px-1.5 text-[10px]">
                         {activeFilterCount}

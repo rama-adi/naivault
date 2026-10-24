@@ -77,8 +77,9 @@ describe('shell tabs', () => {
   it('gives every tab its own back and forward history', async () => {
     const { user } = renderApp('/items', { seed: { images: dummyImages(1) } })
     await findGrid()
-    const back = within(rail()).getByRole('button', { name: 'Back' })
-    const forward = within(rail()).getByRole('button', { name: 'Forward' })
+    const history = screen.getByRole('group', { name: 'History' })
+    const back = within(history).getByRole('button', { name: 'Back' })
+    const forward = within(history).getByRole('button', { name: 'Forward' })
 
     await user.click(within(rail()).getByRole('link', { name: 'All Tags' }))
     await waitFor(() => expect(back).toBeEnabled())
@@ -224,5 +225,40 @@ describe('shell tabs', () => {
     await user.keyboard('{Control>}2{/Control}')
     await waitFor(() => expect(vault.state.activeSessionId).toBe(IDEAS))
     expect(tabLabels()).toEqual(['All Tags', 'All Items'])
+  })
+
+  it('snaps two tabs side by side and keeps the pair for when either shows again', async () => {
+    const { user } = renderApp('/items', { seed: { images: dummyImages(2) } })
+    await findGrid()
+    command('new-tab')
+    await user.click(within(rail()).getByRole('link', { name: 'All Tags' }))
+    command('new-tab')
+    await user.click(within(rail()).getByRole('link', { name: 'Vault Settings' }))
+    await waitFor(() => expect(tabLabels()).toEqual(['All Items', 'All Tags', 'Vault Settings']))
+
+    // From the active tab: All Tags (used before it) opens on the left.
+    await user.pointer({ keys: '[MouseRight]', target: selectedTab() })
+    await user.click(await screen.findByRole('menuitem', { name: 'Split Left' }))
+    expect(tabLabels()).toEqual(['All Items', 'All Tags', 'Vault Settings'])
+    expect(screen.getAllByRole('tabpanel').map((panel) => panel.dataset.placement)).toEqual([
+      'left',
+      'right'
+    ])
+    expect(selectedTab()).toHaveTextContent('Vault Settings')
+
+    // Working in the other pane focuses it.
+    const [left] = screen.getAllByRole('tabpanel')
+    await user.click(left)
+    expect(selectedTab()).toHaveTextContent('All Tags')
+    await waitFor(() => expect(window.location.hash).toBe('#/tags'))
+
+    await user.click(within(tabStrip()).getByRole('tab', { name: /All Items/ }))
+    expect(screen.getAllByRole('tabpanel')).toHaveLength(1)
+    await user.click(within(tabStrip()).getByRole('tab', { name: /Vault Settings/ }))
+    expect(screen.getAllByRole('tabpanel')).toHaveLength(2)
+
+    command('toggle-split')
+    expect(screen.getAllByRole('tabpanel')).toHaveLength(1)
+    expect(selectedTab()).toHaveTextContent('Vault Settings')
   })
 })

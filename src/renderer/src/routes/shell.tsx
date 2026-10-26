@@ -1,12 +1,8 @@
 import {
   ArrowUpCircleIcon,
   BoxesIcon,
-  FolderIcon,
-  FolderOpenIcon,
-  ImageIcon,
   LibraryIcon,
   LockIcon,
-  RefreshCwIcon,
   ScanSearchIcon,
   SettingsIcon,
   TagsIcon,
@@ -14,57 +10,23 @@ import {
   WandSparklesIcon,
   type LucideIcon
 } from 'lucide-react'
-import {
-  forwardRef,
-  useCallback,
-  useEffect,
-  useMemo,
-  useState,
-  type ComponentProps,
-  type MouseEvent
-} from 'react'
-import {
-  Link,
-  Navigate,
-  NavLink,
-  Outlet,
-  useLocation,
-  useMatch,
-  useNavigate
-} from 'react-router-dom'
+import { forwardRef, type ComponentProps } from 'react'
+import { Link, Navigate, Outlet, useLocation, useMatch, useNavigate } from 'react-router-dom'
 import { LockConfirmDialog } from '../components/lock-confirm-dialog'
-import { useDetailSidebarHiddenByPage } from '../components/shell-layout'
-import { UiSlotOutlet, UiSlotsProvider } from '../components/ui-slots'
-import {
-  SidebarGroup,
-  SidebarGroupContent,
-  SidebarGroupLabel,
-  SidebarMenu,
-  SidebarMenuBadge,
-  SidebarMenuButton,
-  SidebarMenuItem,
-  SidebarMenuSkeleton,
-  SidebarProvider
-} from '../components/ui/sidebar'
-import { PrivacyText } from '../components/privacy-text'
-import { VaultSwitcher } from '../components/vault-switcher'
+import { UiSlotsProvider } from '../components/ui-slots'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/tooltip'
 import { useVaultSwitchShortcuts } from '../hooks/use-vault-switch-shortcuts'
 import { cn } from '../lib/utils'
-import { useGalleryItems } from '../stores/gallery-cache'
-import { usePrivacyMode } from '../stores/privacy-mode'
-import { openTab, useActiveTab, useActiveTabId } from '../stores/tabs'
+import { useActiveTab } from '../stores/tabs'
 import { BootScreen } from './locked'
 import { NovelAiHost } from './novelai/novelai-host'
 import { useVaultSession } from './session'
 import { useShellCommands } from './tabs/shell-commands'
 import { TabBar } from './tabs/tab-bar'
-import { describePage } from './tabs/tab-pages'
 import { TabPanels } from './tabs/tab-panels'
 import { TabRouter } from './tabs/tab-router'
 import { useActiveTabHashSync } from './tabs/use-active-tab-hash-sync'
-
-const DETAIL_SIDEBAR_STORAGE_KEY = 'naivault.shell.detail-sidebar-open'
+import { useOpenInNewTab } from './tabs/use-open-in-new-tab'
 
 export function UnlockedRoute(): React.JSX.Element {
   const { status } = useVaultSession()
@@ -82,20 +44,12 @@ export function UnlockedRoute(): React.JSX.Element {
 }
 
 /**
- * The window is a tab bar over two-level navigation: an icon rail for the app's sections and
- * a collapsible detail sidebar that carries the page title and the vault library, both driving
- * the active tab. The detail sidebar and the tabs' pages share one rounded panel inset from
- * the window frame.
+ * The window is a tab bar over two-level navigation: an icon rail for the app's sections,
+ * driving the active tab, and in each tab a collapsible detail sidebar that carries the page
+ * title and the vault library. The tabs' pages share one rounded panel inset from the window
+ * frame.
  */
 export function VaultShell(): React.JSX.Element {
-  const [detailOpen, setDetailOpen] = useState(readDetailSidebarOpen)
-  const handleDetailOpenChange = useCallback((open: boolean) => {
-    setDetailOpen(open)
-    writeDetailSidebarOpen(open)
-  }, [])
-  const activeTabId = useActiveTabId()
-  const hiddenByPage = useDetailSidebarHiddenByPage(activeTabId)
-  const showDetail = detailOpen && !hiddenByPage
   const navigateWindow = useNavigate()
   useVaultSwitchShortcuts()
   useActiveTabHashSync()
@@ -103,73 +57,32 @@ export function VaultShell(): React.JSX.Element {
 
   return (
     <UiSlotsProvider>
-      <SidebarProvider
-        open={detailOpen}
-        onOpenChange={handleDetailOpenChange}
-        className="h-svh min-h-0 min-w-0 flex-col overflow-hidden bg-sidebar text-sidebar-foreground"
-      >
+      <div className="flex h-svh min-h-0 w-full min-w-0 flex-col overflow-hidden bg-sidebar text-sidebar-foreground">
         <TabBar />
         <div className="flex min-h-0 min-w-0 flex-1">
           <ActiveTabRouter>
             <IconRail onUpgrade={() => void navigateWindow('/migration')} />
           </ActiveTabRouter>
-          <div className="mr-2 mb-2 flex min-h-0 min-w-0 flex-1 overflow-hidden rounded-panel border border-sidebar-border/80 shadow-[0_1px_0_color-mix(in_srgb,#ffffff_4%,transparent)_inset,0_12px_32px_-16px_rgb(0_0_0/0.6)]">
-            {/* Stays mounted so collapsing animates its width instead of popping. */}
-            <div
-              className={cn(
-                'flex shrink-0 overflow-hidden transition-[width,opacity] duration-300 ease-soft',
-                showDetail ? 'w-60 opacity-100' : 'w-0 opacity-0'
-              )}
-              aria-hidden={!showDetail}
-              inert={!showDetail}
-            >
-              <ActiveTabRouter>
-                <DetailSidebar activeTabId={activeTabId} />
-              </ActiveTabRouter>
-            </div>
-            {/* isolate: hidden tabs and the warm NovelAI webviews stack behind the showing page. */}
-            <div
-              data-tab-content-area
-              className="relative isolate flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background text-foreground"
-            >
-              <TabPanels />
-              <NovelAiHost />
-            </div>
+          {/* isolate: hidden tabs and the warm NovelAI webviews stack behind the showing page. */}
+          <div
+            data-tab-content-area
+            className="relative isolate mr-2 mb-2 flex min-h-0 min-w-0 flex-1 overflow-hidden rounded-panel border border-sidebar-border/80 bg-background text-foreground shadow-[0_1px_0_color-mix(in_srgb,#ffffff_4%,transparent)_inset,0_12px_32px_-16px_rgb(0_0_0/0.6)]"
+          >
+            <TabPanels />
+            <NovelAiHost />
           </div>
         </div>
-      </SidebarProvider>
+      </div>
     </UiSlotsProvider>
   )
 }
 
-/** Gives the rail and the detail sidebar the active tab's router, so their links move it. */
+/** Gives the rail the active tab's router, so its links move that tab. */
 function ActiveTabRouter({ children }: { children: React.ReactNode }): React.JSX.Element {
   const tab = useActiveTab()
   // Before the first tab opens (one layout pass) they follow the window's router.
   if (!tab) return <>{children}</>
   return <TabRouter tab={tab}>{children}</TabRouter>
-}
-
-/**
- * ⌘/Ctrl-click and middle-click open a link in a new background tab, ⇧⌘-click in a new tab
- * that shows, as in a browser.
- */
-function useOpenInNewTab(to: string): {
-  onClick: (event: MouseEvent<HTMLElement>) => void
-  onAuxClick: (event: MouseEvent<HTMLElement>) => void
-} {
-  return {
-    onClick: (event) => {
-      if (!(event.metaKey || event.ctrlKey) || event.button !== 0) return
-      event.preventDefault()
-      openTab(to, { activate: event.shiftKey })
-    },
-    onAuxClick: (event) => {
-      if (event.button !== 1) return
-      event.preventDefault()
-      openTab(to, { activate: false })
-    }
-  }
 }
 
 function IconRail({ onUpgrade }: { onUpgrade: () => void }): React.JSX.Element {
@@ -277,193 +190,10 @@ const RailButton = forwardRef<
   )
 })
 
-function DetailSidebar({ activeTabId }: { activeTabId: string | null }): React.JSX.Element {
-  return (
-    <aside
-      aria-label="Page navigation"
-      data-slot="detail-sidebar"
-      className="flex w-60 shrink-0 select-none flex-col border-r border-sidebar-border/70 bg-[color-mix(in_srgb,var(--sidebar)_55%,var(--background))] [&_[data-slot=sidebar-menu-button]]:rounded-item [&_[data-slot=sidebar-menu-button]]:transition-[background-color,color] [&_[data-slot=sidebar-menu-button]]:duration-150"
-    >
-      <div className="flex h-14 shrink-0 items-center px-4">
-        <PageTitle className="text-lg" />
-      </div>
-      {/* Pages register their own navigation here (tag list, settings sections); gallery
-          routes and pages without one show the vault library. */}
-      <UiSlotOutlet
-        name="detailSidebar"
-        scope={activeTabId}
-        empty={<LibraryNav />}
-        className="flex min-h-0 flex-1 flex-col"
-      />
-      <div className="shrink-0 p-2">
-        <VaultSwitcher />
-      </div>
-    </aside>
-  )
-}
-
-function LibraryNav(): React.JSX.Element {
-  const { session, categories, categoriesError, categoriesStatus, reloadCategories } =
-    useVaultSession()
-  const [privacyMode] = usePrivacyMode()
-  const { pathname } = useLocation()
-
-  // A transient load failure should not stick for the whole session: retry whenever the
-  // user navigates, and offer an explicit retry in the list.
-  useEffect(() => {
-    if (categoriesStatus === 'error') void reloadCategories()
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- retry on navigation only
-  }, [pathname])
-  const galleryItems = useGalleryItems(session?.id ?? '')
-  const needsLocalCategoryCounts = categories.some((category) => category.imageCount === undefined)
-  const { uncategorizedCount, categoryCounts } = useMemo(() => {
-    let uncategorized = 0
-    const counts = new Map<string, number>()
-    for (const item of galleryItems) {
-      if (item.categories.length === 0) uncategorized += 1
-      if (!needsLocalCategoryCounts) continue
-      for (const category of item.categories) {
-        counts.set(category.id, (counts.get(category.id) ?? 0) + 1)
-      }
-    }
-    return { uncategorizedCount: uncategorized, categoryCounts: counts }
-  }, [galleryItems, needsLocalCategoryCounts])
-
-  return (
-    <div className="no-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto">
-      <SidebarGroup className="pt-0">
-        <SidebarGroupContent>
-          <SidebarMenu>
-            <DetailNavItem to="/items" label="All Items" icon={ImageIcon} />
-            <DetailNavItem
-              to="/uncategorized"
-              label="Uncategorized"
-              icon={FolderOpenIcon}
-              badge={uncategorizedCount}
-            />
-          </SidebarMenu>
-        </SidebarGroupContent>
-      </SidebarGroup>
-      <SidebarGroup className="flex min-h-0 flex-1 flex-col">
-        <SidebarGroupLabel>Categories</SidebarGroupLabel>
-        <SidebarGroupContent>
-          <SidebarMenu>
-            {categoriesStatus === 'loading' && categories.length === 0 && (
-              <div role="status" aria-label="Loading categories">
-                <SidebarMenuSkeleton showIcon />
-                <SidebarMenuSkeleton showIcon />
-              </div>
-            )}
-            {categoriesStatus === 'error' && categories.length === 0 && (
-              <SidebarMenuItem>
-                <SidebarMenuButton
-                  onClick={() => void reloadCategories()}
-                  title={categoriesError ?? undefined}
-                  className="text-sidebar-foreground/70"
-                >
-                  <RefreshCwIcon />
-                  <span>Couldn&apos;t load categories. Retry</span>
-                </SidebarMenuButton>
-              </SidebarMenuItem>
-            )}
-            {categoriesStatus === 'ready' && categories.length === 0 && (
-              <SidebarMenuItem>
-                <SidebarMenuButton asChild className="text-sidebar-foreground/60">
-                  <NavLink to="/categories">
-                    <FolderIcon />
-                    <span>Create a category</span>
-                  </NavLink>
-                </SidebarMenuButton>
-              </SidebarMenuItem>
-            )}
-            {categories.map((category) => (
-              <DetailNavItem
-                key={category.id}
-                to={`/categories/${category.id}`}
-                label={category.title}
-                privacyMode={privacyMode}
-                icon={FolderIcon}
-                badge={category.imageCount ?? categoryCounts.get(category.id) ?? 0}
-              />
-            ))}
-          </SidebarMenu>
-        </SidebarGroupContent>
-      </SidebarGroup>
-    </div>
-  )
-}
-
-function DetailNavItem({
-  to,
-  label,
-  icon: Icon,
-  badge,
-  privacyMode = false
-}: {
-  to: string
-  label: string
-  icon: LucideIcon
-  badge?: number
-  privacyMode?: boolean
-}): React.JSX.Element {
-  const isActive = Boolean(useMatch(to))
-  const openInNewTab = useOpenInNewTab(to)
-
-  return (
-    <SidebarMenuItem>
-      <SidebarMenuButton asChild isActive={isActive}>
-        <NavLink to={to} end {...openInNewTab}>
-          <Icon />
-          <PrivacyText hidden={privacyMode}>{label}</PrivacyText>
-        </NavLink>
-      </SidebarMenuButton>
-      {badge !== undefined && <SidebarMenuBadge>{badge}</SidebarMenuBadge>}
-    </SidebarMenuItem>
-  )
-}
-
-function PageTitle({ className }: { className?: string }): React.JSX.Element {
-  const { pathname } = useLocation()
-  const { categories } = useVaultSession()
-  const [privacyMode] = usePrivacyMode()
-  const title = describePage(pathname, categories)
-
-  return (
-    <h1
-      data-testid="page-title"
-      className={cn('min-w-0 truncate font-serif font-bold text-sidebar-foreground', className)}
-    >
-      {/* Keyed so a new title eases in rather than swapping abruptly. */}
-      <span
-        key={title.label}
-        className="block animate-in fade-in-0 slide-in-from-left-1 duration-300 ease-soft"
-      >
-        <PrivacyText hidden={privacyMode && Boolean(title.private)}>{title.label}</PrivacyText>
-      </span>
-    </h1>
-  )
-}
-
 /** The Library rail item covers every gallery view listed in the detail sidebar. */
 function useLibraryRouteMatch(): boolean {
   const items = useMatch('/items')
   const uncategorized = useMatch('/uncategorized')
   const category = useMatch('/categories/:categoryId')
   return Boolean(items || uncategorized || category)
-}
-
-function readDetailSidebarOpen(): boolean {
-  try {
-    return window.localStorage.getItem(DETAIL_SIDEBAR_STORAGE_KEY) !== 'false'
-  } catch {
-    return true
-  }
-}
-
-function writeDetailSidebarOpen(open: boolean): void {
-  try {
-    window.localStorage.setItem(DETAIL_SIDEBAR_STORAGE_KEY, String(open))
-  } catch {
-    // Persistence is a convenience; the toggle still works for this session.
-  }
 }

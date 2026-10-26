@@ -13,7 +13,7 @@ import {
 import { flushSync } from 'react-dom'
 import type { Thumbnail } from '../../../../shared'
 import { cn } from '../../lib/utils'
-import { recallGalleryScroll, rememberGalleryScroll } from '../../lib/vault-view-memory'
+import { useTabMemory } from '../../stores/tab-state'
 import type { FullImageSource, FullImageStatus } from './types'
 import {
   estimateGridColumnCount,
@@ -108,14 +108,13 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
   activeIndex: number
   privacyMode: boolean
   contextMenu: React.JSX.Element
-  /** Remembers the scroll position under this key (per vault) and restores it on mount. */
+  /** Remembers the scroll position under this tab memory key, restored whenever it shows. */
   scrollMemoryKey?: string
 }): React.JSX.Element {
   const parentRef = useRef<HTMLDivElement | null>(null)
-  // Read once: the grid mounts where the user left this view, e.g. after switching vaults.
-  const [initialScrollOffset] = useState(() =>
-    scrollMemoryKey === undefined ? 0 : recallGalleryScroll(sessionId, scrollMemoryKey)
-  )
+  const scrollMemory = useTabMemory<number>(scrollMemoryKey)
+  // The grid mounts where the user left this view, e.g. after switching vaults.
+  const [initialScrollOffset] = useState(() => scrollMemory.recall() ?? 0)
   const lastColumnCountRef = useRef(4)
   const activeReflowAnimationsRef = useRef<Animation[]>([])
   const lastTileSnapshotRef = useRef<TileSnapshot | null>(null)
@@ -142,10 +141,9 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
   const handleGridScroll = useCallback((): void => {
     requestMoreIfNearEnd()
     const element = parentRef.current
-    if (element && scrollMemoryKey !== undefined) {
-      rememberGalleryScroll(sessionId, scrollMemoryKey, element.scrollTop)
-    }
-  }, [requestMoreIfNearEnd, scrollMemoryKey, sessionId])
+    // A hidden tab's grid has no box; its scroll offset there is not where the user left it.
+    if (element && element.clientHeight > 0) scrollMemory.remember(element.scrollTop)
+  }, [requestMoreIfNearEnd, scrollMemory])
 
   const handleGridPointerDown = useCallback(
     (event: PointerEvent<HTMLDivElement>): void => {
@@ -314,10 +312,12 @@ export const VirtualThumbnailGrid = memo(function VirtualThumbnailGrid({
     initialOffset: initialScrollOffset
   })
 
+  // On mount, and each time the tab shows again: a frozen tab's grid loses its offset.
   useLayoutEffect(() => {
     const element = parentRef.current
-    if (element && initialScrollOffset > 0) element.scrollTop = initialScrollOffset
-  }, [initialScrollOffset])
+    const offset = scrollMemory.recall() ?? 0
+    if (element && offset > 0 && element.scrollTop !== offset) element.scrollTop = offset
+  }, [scrollMemory])
 
   useLayoutEffect(() => {
     rowVirtualizer.measure()

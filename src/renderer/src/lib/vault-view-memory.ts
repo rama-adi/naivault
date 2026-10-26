@@ -1,7 +1,10 @@
+import { clearTabState, forgetVaultTabState } from '../stores/tab-state'
+
 /**
  * Where the user was in each open vault, so switching back lands every tab on the same page
- * (with its back and forward history) and scroll position. Everything here is renderer-memory
- * only and dropped when the vault closes.
+ * with its back and forward history. What each page showed there (scroll, selection) is tab
+ * state, keyed by vault (see stores/tab-state). Everything here is renderer-memory only and
+ * dropped when the vault closes.
  */
 
 /** Routes that live in the shell; `/` (splash) and anything unknown are never remembered. */
@@ -27,8 +30,6 @@ export interface TabHistory {
 
 /** Per vault, per tab. */
 const tabHistories = new Map<string, Map<string, TabHistory>>()
-const scrollOffsets = new Map<string, number>()
-const SCROLL_MEMORY_LIMIT = 64
 
 /**
  * Records a tab's history as the vault's, for when the vault is shown again. Entries outside
@@ -52,10 +53,6 @@ export function recallVaultTab(sessionId: string, tabId: string): TabHistory | u
 /** Drops a closed tab from every vault's memory. */
 export function forgetTabViews(tabId: string): void {
   for (const tabs of tabHistories.values()) tabs.delete(tabId)
-  const prefix = `${tabId}\x01`
-  for (const key of Array.from(scrollOffsets.keys())) {
-    if (scrollViewKey(key).startsWith(prefix)) scrollOffsets.delete(key)
-  }
 }
 
 /** The embedded NovelAI pages, which every vault shares. */
@@ -83,32 +80,15 @@ export function sectionRoot(location: string): string {
   return SECTION_ROOTS.has(pathname) ? pathname : '/items'
 }
 
-export function rememberGalleryScroll(sessionId: string, viewKey: string, offset: number): void {
-  const key = scrollKey(sessionId, viewKey)
-  scrollOffsets.delete(key)
-  scrollOffsets.set(key, offset)
-  if (scrollOffsets.size > SCROLL_MEMORY_LIMIT) {
-    const oldest = scrollOffsets.keys().next().value
-    if (oldest !== undefined) scrollOffsets.delete(oldest)
-  }
-}
-
-export function recallGalleryScroll(sessionId: string, viewKey: string): number {
-  return scrollOffsets.get(scrollKey(sessionId, viewKey)) ?? 0
-}
-
 /** Drops everything remembered for a vault that closed. */
 export function forgetVaultViews(sessionId: string): void {
   tabHistories.delete(sessionId)
-  const prefix = scrollKey(sessionId, '')
-  for (const key of Array.from(scrollOffsets.keys())) {
-    if (key.startsWith(prefix)) scrollOffsets.delete(key)
-  }
+  forgetVaultTabState(sessionId)
 }
 
 export function clearVaultViews(): void {
   tabHistories.clear()
-  scrollOffsets.clear()
+  clearTabState()
 }
 
 function rememberableLocation(location: string): string | null {
@@ -120,12 +100,4 @@ function rememberableLocation(location: string): string | null {
 function pathnameOf(location: string): string {
   const index = location.indexOf('?')
   return (index < 0 ? location : location.slice(0, index)) || '/'
-}
-
-function scrollKey(sessionId: string, viewKey: string): string {
-  return `${sessionId}\x00${viewKey}`
-}
-
-function scrollViewKey(key: string): string {
-  return key.slice(key.indexOf('\x00') + 1)
 }

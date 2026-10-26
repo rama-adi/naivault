@@ -1,11 +1,4 @@
-import {
-  ChevronLeftIcon,
-  ChevronRightIcon,
-  Columns2Icon,
-  PlusIcon,
-  XIcon,
-  type LucideIcon
-} from 'lucide-react'
+import { ChevronLeftIcon, ChevronRightIcon, PlusIcon, XIcon, type LucideIcon } from 'lucide-react'
 import {
   useEffect,
   useLayoutEffect,
@@ -54,7 +47,6 @@ import {
   useSplits,
   useTabs,
   type ShellTab,
-  type SplitPair,
   type SplitSide
 } from '../../stores/tabs'
 import { useVaultSession } from '../session'
@@ -234,6 +226,11 @@ export function TabBar(): React.JSX.Element {
   }
 
   const visible = new Set(activeSplit ? [activeSplit.left, activeSplit.right] : [activeTabId])
+  const shiftOf = (index: number, tabId: string): number => {
+    if (!drag) return 0
+    if (drag.tabId === tabId) return drag.dx
+    return drag.snap ? 0 : reorderShift(index, drag.from, drag.target, drag.width)
+  }
   return (
     <header className="app-drag-region flex h-[38px] shrink-0 select-none items-end">
       {/* After the traffic lights on macOS, else over the rail below. */}
@@ -253,40 +250,61 @@ export function TabBar(): React.JSX.Element {
       >
         {tabs.map((tab, index) => {
           const pair = splitOf(splits, tab.id)
-          const next = tabs[index + 1]
-          const dragging = drag?.tabId === tab.id
-          const shift = !drag
-            ? 0
-            : dragging
-              ? drag.dx
-              : drag.snap
-                ? 0
-                : reorderShift(index, drag.from, drag.target, drag.width)
+          // A pair is one tab with two halves, [ left | right ], drawn at its left tab.
+          if (pair?.right === tab.id && tabs[index - 1]?.id === pair.left) return null
+          const grouped = pair?.left === tab.id && tabs[index + 1]?.id === pair.right
+          const members = grouped ? [tab, tabs[index + 1]] : [tab]
+          const last = members[members.length - 1]
+          const next = tabs[index + members.length]
+          const showing = members.some((member) => visible.has(member.id))
+          const items = members.map((member, offset) => {
+            const dragging = drag?.tabId === member.id
+            return (
+              <TabItem
+                key={member.id}
+                tab={member}
+                active={member.id === activeTabId}
+                // The other half of the showing split.
+                partner={member.id !== activeTabId && visible.has(member.id)}
+                half={grouped ? (offset === 0 ? 'left' : 'right') : null}
+                paired={Boolean(splitOf(splits, member.id))}
+                closable={tabs.length > 1}
+                hasTabsToTheRight={tabs.indexOf(member) < tabs.length - 1}
+                // A dragged half lifts out of its pair; the pair moves with it on drop.
+                shift={grouped && !dragging ? 0 : shiftOf(index + offset, member.id)}
+                dragging={dragging}
+                lifted={dragging && Boolean(drag?.snap)}
+                animate={!settling && !dragging && Boolean(drag)}
+                onPointerDown={onTabPointerDown}
+                onClick={onTabClick}
+                platform={platform}
+              />
+            )
+          })
+          // Hidden neighbours are divided; showing tabs and pairs have their own edges.
+          const divider = Boolean(next) && !showing && !visible.has(next.id)
+          if (!grouped) {
+            return (
+              <TabSlot key={tab.id} divider={divider}>
+                {items}
+              </TabSlot>
+            )
+          }
+          const groupDragging = members.some((member) => drag?.tabId === member.id)
+          const groupShift = groupDragging ? 0 : shiftOf(index, tab.id)
           return (
-            <TabItem
-              key={tab.id}
-              tab={tab}
-              active={tab.id === activeTabId}
-              // The other half of the showing split.
-              partner={tab.id !== activeTabId && visible.has(tab.id)}
-              pair={pair ?? null}
-              closable={tabs.length > 1}
-              // Hidden neighbours are divided; showing tabs and pairs have their own edges.
-              divider={
-                Boolean(next) &&
-                !visible.has(tab.id) &&
-                !visible.has(next.id) &&
-                !(pair && next && splitOf(splits, next.id) === pair)
-              }
-              hasTabsToTheRight={index < tabs.length - 1}
-              shift={shift}
-              dragging={dragging}
-              lifted={dragging && Boolean(drag?.snap)}
-              animate={!settling && !dragging && Boolean(drag)}
-              onPointerDown={onTabPointerDown}
-              onClick={onTabClick}
-              platform={platform}
-            />
+            <TabSlot
+              key={`${tab.id}+${last.id}`}
+              divider={divider}
+              group
+              showing={showing}
+              shift={groupShift}
+              animate={!settling && !groupDragging && Boolean(drag)}
+            >
+              {items[0]}
+              <span aria-hidden className="h-4 w-px shrink-0 self-center bg-sidebar-border/90" />
+              {items[1]}
+            </TabSlot>
           )
         })}
       </div>
@@ -319,13 +337,59 @@ function snapZoneAt(x: number, y: number, stripBottom: number): SplitSide | null
   return x < rect.left + rect.width / 2 ? 'left' : 'right'
 }
 
+/**
+ * Where a tab sits in the strip: on its own, or a split pair's two halves in one frame. Draws
+ * the divider to the next tab.
+ */
+function TabSlot({
+  group = false,
+  showing = false,
+  divider,
+  shift = 0,
+  animate = false,
+  children
+}: {
+  group?: boolean
+  /** The pair is the page on screen. */
+  showing?: boolean
+  divider: boolean
+  shift?: number
+  animate?: boolean
+  children: React.ReactNode
+}): React.JSX.Element {
+  return (
+    <div
+      data-split-pair={group ? 'true' : undefined}
+      style={shift ? { transform: `translateX(${shift}px)` } : undefined}
+      className={cn(
+        'group/slot relative flex h-full shrink-0',
+        group &&
+          'rounded-t-[10px] border border-b-0 transition-[background-color,border-color] duration-150 ease-soft',
+        group &&
+          (showing
+            ? 'border-sidebar-border/80 bg-background'
+            : 'border-sidebar-border/45 hover:bg-sidebar-accent/40'),
+        animate && 'transition-[transform,background-color,border-color] duration-200'
+      )}
+    >
+      {children}
+      {divider && (
+        <span
+          aria-hidden
+          className="pointer-events-none absolute top-1/2 -right-px h-4 w-px -translate-y-1/2 bg-sidebar-border transition-opacity group-hover/slot:opacity-0"
+        />
+      )}
+    </div>
+  )
+}
+
 function TabItem({
   tab,
   active,
   partner,
-  pair,
+  half,
+  paired,
   closable,
-  divider,
   hasTabsToTheRight,
   shift,
   dragging,
@@ -338,9 +402,11 @@ function TabItem({
   tab: ShellTab
   active: boolean
   partner: boolean
-  pair: SplitPair | null
+  /** One half of a split pair's tab; the pair's frame draws the edges. */
+  half: SplitSide | null
+  /** In a split pair, for the menu. */
+  paired: boolean
   closable: boolean
-  divider: boolean
   hasTabsToTheRight: boolean
   shift: number
   dragging: boolean
@@ -355,7 +421,6 @@ function TabItem({
   const page = describePage(currentEntry(tab).pathname, categories)
   const hideLabel = privacyMode && Boolean(page.private)
   const Icon = page.icon
-  const side: SplitSide | null = pair ? (pair.left === tab.id ? 'left' : 'right') : null
 
   // Middle-click closes, as in a browser; swallow its autoscroll.
   const onMouseDown = (event: MouseEvent): void => {
@@ -375,17 +440,24 @@ function TabItem({
           onMouseDown={onMouseDown}
           onAuxClick={onAuxClick}
           data-active={active ? 'true' : undefined}
-          data-split={side ?? undefined}
+          data-split={half ?? undefined}
           style={shift ? { transform: `translateX(${shift}px)` } : undefined}
           className={cn(
             'group/tab relative flex h-full min-w-24 max-w-60 shrink-0 items-center rounded-t-[10px] border border-b-0 transition-[background-color,color,opacity] duration-150 ease-soft',
-            // A pair's tabs meet in the middle.
-            side === 'left' && 'rounded-tr-[4px]',
-            side === 'right' && 'rounded-tl-[4px]',
-            active
-              ? 'border-sidebar-border/80 bg-background text-foreground'
-              : partner
-                ? 'border-sidebar-border/50 bg-background/45 text-sidebar-foreground/85 hover:text-sidebar-foreground'
+            half
+              ? // Inside the pair's frame: no edges of its own, only the text says which half
+                // is focused.
+                cn(
+                  'border-transparent',
+                  half === 'left' ? 'rounded-tr-none' : 'rounded-tl-none',
+                  active
+                    ? 'text-foreground'
+                    : partner
+                      ? 'text-sidebar-foreground/70 hover:text-sidebar-foreground'
+                      : 'text-sidebar-foreground/60 hover:text-sidebar-foreground'
+                )
+              : active
+                ? 'border-sidebar-border/80 bg-background text-foreground'
                 : 'border-transparent text-sidebar-foreground/60 hover:bg-sidebar-accent/50 hover:text-sidebar-foreground',
             animate && 'transition-[transform,background-color,color] duration-200',
             // Lifted over its neighbours, so it needs a solid face.
@@ -416,12 +488,6 @@ function TabItem({
             >
               <PrivacyText hidden={hideLabel}>{page.label}</PrivacyText>
             </span>
-            {side && (
-              <Columns2Icon
-                aria-label={`Split ${side}`}
-                className="size-3 shrink-0 text-muted-foreground"
-              />
-            )}
           </button>
           {closable && (
             <button
@@ -438,12 +504,6 @@ function TabItem({
               <XIcon aria-hidden className="size-3.5" />
             </button>
           )}
-          {divider && (
-            <span
-              aria-hidden
-              className="pointer-events-none absolute top-1/2 right-0 h-4 w-px -translate-y-1/2 bg-sidebar-border transition-opacity group-hover/tab:opacity-0"
-            />
-          )}
         </div>
       </ContextMenuTrigger>
       <ContextMenuContent className="w-56">
@@ -453,7 +513,7 @@ function TabItem({
         </ContextMenuItem>
         <ContextMenuItem onSelect={() => duplicateTab(tab.id)}>Duplicate Tab</ContextMenuItem>
         <ContextMenuSeparator />
-        {pair ? (
+        {paired ? (
           <>
             <ContextMenuItem onSelect={() => swapSplit(tab.id)}>Swap Sides</ContextMenuItem>
             <ContextMenuItem onSelect={() => unsplitTab(tab.id)}>

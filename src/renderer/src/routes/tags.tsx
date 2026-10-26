@@ -1,6 +1,6 @@
 import { ArrowDown01Icon, ArrowDownAZIcon, RefreshCwIcon, SearchIcon, TagsIcon } from 'lucide-react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
+import { useDeferredValue, useEffect, useMemo, useRef } from 'react'
 import type { TagSummary } from '../../../shared'
 import { GalleryView } from './gallery/gallery-view'
 import { Alert, AlertDescription, AlertTitle } from '../components/ui/alert'
@@ -27,6 +27,7 @@ import { UiSlot } from '../components/ui-slots'
 import { SidebarToggleButton } from '../components/sidebar-toggle'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/tooltip'
 import { usePrivacyMode } from '../stores/privacy-mode'
+import { useTabState, vaultStateKey } from '../stores/tab-state'
 import {
   useTagsCache,
   ensureTagsCache,
@@ -54,7 +55,12 @@ const TAG_ROW_FALLBACK_LIMIT = 30
 export function TagsPage(): React.JSX.Element {
   const { session, categories, reloadCategories } = useVaultSession()
   const { tags, status, error } = useTagsCache(session?.id ?? '')
-  const [selectedTagKey, setSelectedTagKey] = useState<string | null>(null)
+  // Kept by the tab per vault, like the list's search and sort below.
+  const stateKey = vaultStateKey(session?.id ?? '', 'tags')
+  const [selectedTagKey, setSelectedTagKey] = useTabState<string | null>(
+    `${stateKey}\x00selected`,
+    null
+  )
   const [privacyMode] = usePrivacyMode()
   const capped = false
 
@@ -82,9 +88,10 @@ export function TagsPage(): React.JSX.Element {
         selectedTagKey={activeTagKey}
         onSelect={setSelectedTagKey}
         privacyMode={privacyMode}
+        stateKey={stateKey}
       />
     ),
-    [activeTagKey, error, privacyMode, status, tags]
+    [activeTagKey, error, privacyMode, setSelectedTagKey, stateKey, status, tags]
   )
 
   if (!session) {
@@ -187,7 +194,8 @@ function TagListSidebar({
   error,
   selectedTagKey,
   onSelect,
-  privacyMode
+  privacyMode,
+  stateKey
 }: {
   tags: TagSummary[]
   status: string
@@ -195,9 +203,10 @@ function TagListSidebar({
   selectedTagKey: string | null
   onSelect: (key: string) => void
   privacyMode: boolean
+  stateKey: string
 }): React.JSX.Element {
-  const [search, setSearch] = useState('')
-  const [sortMode, setSortMode] = useState<TagSortMode>('alpha')
+  const [search, setSearch] = useTabState(`${stateKey}\x00search`, '')
+  const [sortMode, setSortMode] = useTabState<TagSortMode>(`${stateKey}\x00sort`, 'alpha')
   const deferredSearch = useDeferredValue(search)
   const tagListRef = useRef<HTMLDivElement>(null)
 

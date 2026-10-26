@@ -1,7 +1,9 @@
 import { Columns2Icon } from 'lucide-react'
 import {
+  Activity,
   Fragment,
   memo,
+  useLayoutEffect,
   useMemo,
   useRef,
   type CSSProperties,
@@ -10,6 +12,7 @@ import {
 import { TabScopeContext } from '../../components/tab-scope'
 import { UiSlotOutlet } from '../../components/ui-slots'
 import { cn } from '../../lib/utils'
+import { useTabMemory, vaultStateKey } from '../../stores/tab-state'
 import {
   activateTab,
   currentEntry,
@@ -20,6 +23,7 @@ import {
   type ShellTab,
   type SplitPair
 } from '../../stores/tabs'
+import { TabSidebarFrame } from '../detail-sidebar'
 import { useActiveSessionId } from '../session'
 import { useTabDrag } from './tab-drag'
 import { tabButtonId, tabPanelId } from './tab-ids'
@@ -27,10 +31,7 @@ import { paneStyle, placementOf, SPLIT_GUTTER_PX, type PanePlacement } from './t
 import { TabRouter } from './tab-router'
 import { TabRoutes } from './tab-routes'
 
-/**
- * A hidden tab keeps its layout and state (scroll offsets included) but is skipped when
- * painting; `visibility` also keeps it out of the accessibility tree.
- */
+/** The panel of a hidden tab: out of the way, its page frozen inside. */
 const HIDDEN_PANEL_STYLE: CSSProperties = {
   inset: 0,
   visibility: 'hidden',
@@ -97,25 +98,67 @@ const TabPanel = memo(function TabPanel({
         style={active ? paneStyle(placement, ratio) : HIDDEN_PANEL_STYLE}
       >
         {split && <PaneFocusMarker focused={focused} />}
-        <TabRouter tab={tab}>
-          {/* Vault-scoped pages remount when the active vault changes, so no page carries one
-              vault's local state into another. */}
-          <Fragment key={activeSessionId ?? 'none'}>
-            <main
-              data-slot="shell-content"
-              className="min-h-0 min-w-0 flex-1 overflow-auto bg-background p-4 sm:p-5 xl:p-6"
-            >
-              <RouteTransition pathname={currentEntry(tab).pathname}>
-                <TabRoutes />
-              </RouteTransition>
-            </main>
-            <UiSlotOutlet name="inspector" scope={tab.id} className="flex shrink-0" />
-          </Fragment>
-        </TabRouter>
+        {/* A hidden tab is frozen: React keeps its state but runs none of its effects, and its
+            page is not laid out. What the page needs back when it shows (sidebar, gallery
+            mode, selection, scroll) is tab state; see stores/tab-state. */}
+        <Activity mode={active ? 'visible' : 'hidden'}>
+          <TabRouter tab={tab}>
+            {/* Vault-scoped pages remount when the active vault changes, so no page carries one
+                vault's local state into another; their tab state is keyed by vault. */}
+            <Fragment key={activeSessionId ?? 'none'}>
+              <TabSidebarFrame tabId={tab.id} focused={focused}>
+                <PageContent
+                  sessionId={activeSessionId}
+                  location={`${currentEntry(tab).pathname}${currentEntry(tab).search}`}
+                >
+                  <RouteTransition pathname={currentEntry(tab).pathname}>
+                    <TabRoutes />
+                  </RouteTransition>
+                </PageContent>
+                <UiSlotOutlet name="inspector" scope={tab.id} className="flex shrink-0" />
+              </TabSidebarFrame>
+            </Fragment>
+          </TabRouter>
+        </Activity>
       </div>
     </TabScopeContext.Provider>
   )
 })
+
+/**
+ * The page's scroll area. Its offset is remembered per page of the tab, and restored when the
+ * page mounts or the tab shows again.
+ */
+function PageContent({
+  sessionId,
+  location,
+  children
+}: {
+  sessionId: string | null
+  location: string
+  children: React.ReactNode
+}): React.JSX.Element {
+  const mainRef = useRef<HTMLElement | null>(null)
+  const scrollMemory = useTabMemory<number>(vaultStateKey(sessionId ?? '', 'page-scroll', location))
+  useLayoutEffect(() => {
+    const element = mainRef.current
+    if (element) element.scrollTop = scrollMemory.recall() ?? 0
+  }, [scrollMemory])
+  return (
+    <main
+      ref={mainRef}
+      data-slot="shell-content"
+      onScroll={(event) => {
+        // A frozen tab has no box; its offset then is not where the user left it.
+        if (event.currentTarget.clientHeight > 0)
+          scrollMemory.remember(event.currentTarget.scrollTop)
+      }}
+      className="min-h-0 min-w-0 flex-1 overflow-auto bg-background p-4 sm:p-5 xl:p-6"
+    >
+      {children}
+    </main>
+  )
+}
 
 /** A thin accent along the top of the focused pane, so it is clear which one the sidebar drives. */
 function PaneFocusMarker({ focused }: { focused: boolean }): React.JSX.Element {

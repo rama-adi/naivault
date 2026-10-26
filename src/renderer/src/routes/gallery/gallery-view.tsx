@@ -14,6 +14,7 @@ import {
 import { toast } from 'sonner'
 import type { GalleryFilters, NovelAIMetadata, Thumbnail } from '../../../../shared'
 import { useTabScope } from '../../components/tab-scope'
+import { useTabState, vaultStateKey } from '../../stores/tab-state'
 import { shouldIgnoreAppShortcutTarget } from '../../lib/keyboard-shortcuts'
 import { errorMessage, type CaughtError } from '../../lib/session-utils'
 import { cn } from '../../lib/utils'
@@ -127,24 +128,32 @@ export function GalleryView({
     [imageIds, sessionId, split]
   )
   const thumbnailCache = useGalleryCache(sessionId)
-  // One scroll memory per gallery view of a vault, so switching back lands where it was.
-  const scrollMemoryKey = [
-    viewId,
-    title,
+  // What the tab keeps for this gallery of this vault (mode, selection, inspector, scroll), so
+  // showing the tab again, switching vaults back or going back to the page lands where it was.
+  const stateKey = vaultStateKey(
+    sessionId,
+    'gallery',
     categoryId ?? '',
     tagFilter?.type ?? '',
     tagFilter?.text ?? '',
     initialFilters?.categoryMode ?? ''
-  ].join('\x01')
+  )
+  const scrollMemoryKey = `${stateKey}\x00scroll`
   const [privacyMode, setPrivacyMode] = usePrivacyMode()
-  const [mode, setMode] = useState<GalleryMode>('grid')
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
-  const [anchorId, setAnchorId] = useState<string | null>(null)
+  const [mode, setMode] = useTabState<GalleryMode>(`${stateKey}\x00mode`, 'grid')
+  const [selectedIds, setSelectedIds] = useTabState<Set<string>>(
+    `${stateKey}\x00selection`,
+    () => new Set()
+  )
+  const [anchorId, setAnchorId] = useTabState<string | null>(`${stateKey}\x00anchor`, null)
   const [fullImageSource, setFullImageSource] = useState<FullImageSource | null>(null)
   const [fullImageStatus, setFullImageStatus] = useState<FullImageStatus>('idle')
   const [fullImageError, setFullImageError] = useState<string | null>(null)
-  const [inspectorOpen, setInspectorOpen] = useState(false)
-  const [inspectorWidth, setInspectorWidth] = useState(INSPECTOR_DEFAULT_WIDTH)
+  const [inspectorOpen, setInspectorOpen] = useTabState(`${stateKey}\x00inspector`, false)
+  const [inspectorWidth, setInspectorWidth] = useTabState(
+    `${stateKey}\x00inspectorWidth`,
+    INSPECTOR_DEFAULT_WIDTH
+  )
   const [inspectorResizing, setInspectorResizing] = useState(false)
   // The confirm dialog owns the exact ids it names; the live selection may change underneath.
   const [deleteConfirm, setDeleteConfirm] = useState<{ ids: string[] } | null>(null)
@@ -276,22 +285,24 @@ export function GalleryView({
     visibleItems.length
   ])
 
+  // Another vault or route is another gallery: its selection lives under its own state key,
+  // and nothing loaded for this one applies.
   useEffect(() => {
-    setSelectedIds(new Set())
-    setAnchorId(null)
-    primarySelectionIndexRef.current = -1
     setFullImageSource(null)
     setFullImageStatus('idle')
     fullImageCache.clear()
     metadataCache.clear()
   }, [fullImageCache, metadataCache, sessionId, categoryId, tagFilter?.text, tagFilter?.type])
 
+  // Drop deleted images from the selection. Only once every item is in: a restored selection
+  // may name images a hydrating cache has not loaded yet.
   useEffect(() => {
+    if (!thumbnailCache.complete) return
     setSelectedIds((current) => {
       const next = new Set([...current].filter((id) => thumbnailById.has(id)))
       return next.size === current.size ? current : next
     })
-  }, [thumbnailById])
+  }, [setSelectedIds, thumbnailById, thumbnailCache.complete])
 
   useEffect(() => {
     if (mode !== 'gallery') return
@@ -300,11 +311,16 @@ export function GalleryView({
     primarySelectionIndexRef.current = 0
     setSelectedIds(new Set([nextItem.imageId]))
     setAnchorId(nextItem.imageId)
-  }, [mode, primarySelection, visibleItems])
+  }, [mode, primarySelection, setAnchorId, setSelectedIds, visibleItems])
 
   // Keep keyboard focus on the gallery after switching modes, including from the header
-  // toggle, so arrows and shortcuts keep working without clicking a tile first.
+  // toggle, so arrows and shortcuts keep working without clicking a tile first. Only on a
+  // real change: effects also rerun each time the tab shows again, and showing a tab (or the
+  // other pane of a split) must not pull focus out of the tab strip.
+  const focusedModeRef = useRef<GalleryMode | null>(null)
   useEffect(() => {
+    if (focusedModeRef.current === mode) return
+    focusedModeRef.current = mode
     const section = sectionRef.current
     if (!section || section.contains(document.activeElement)) return
     section.focus({ preventScroll: true })
@@ -402,11 +418,15 @@ export function GalleryView({
     }
   }, [fullImageCache, mode, primarySelectionId, sessionId])
 
-  const selectOnly = useCallback((item: Thumbnail, index?: number): void => {
-    primarySelectionIndexRef.current = index ?? visibleIndexByIdRef.current.get(item.imageId) ?? -1
-    setSelectedIds(new Set([item.imageId]))
-    setAnchorId(item.imageId)
-  }, [])
+  const selectOnly = useCallback(
+    (item: Thumbnail, index?: number): void => {
+      primarySelectionIndexRef.current =
+        index ?? visibleIndexByIdRef.current.get(item.imageId) ?? -1
+      setSelectedIds(new Set([item.imageId]))
+      setAnchorId(item.imageId)
+    },
+    [setAnchorId, setSelectedIds]
+  )
 
   const clearSelection = useCallback((): void => {
     setSelectedIds((current) => {
@@ -415,7 +435,7 @@ export function GalleryView({
     })
     setAnchorId(null)
     primarySelectionIndexRef.current = -1
-  }, [])
+  }, [setAnchorId, setSelectedIds])
 
   const handleItemClick = useCallback(
     (event: MouseEvent<HTMLButtonElement>, item: Thumbnail): void => {
@@ -446,7 +466,7 @@ export function GalleryView({
 
       selectOnly(item)
     },
-    [selectOnly]
+    [selectOnly, setAnchorId, setSelectedIds]
   )
 
   const handleItemOpen = useCallback(
@@ -454,7 +474,7 @@ export function GalleryView({
       selectOnly(item)
       setMode('gallery')
     },
-    [selectOnly]
+    [selectOnly, setMode]
   )
 
   const handleItemContextMenu = useCallback(
@@ -522,7 +542,7 @@ export function GalleryView({
         )
       }
     },
-    [onCategoriesChanged, selectOnly, sessionId]
+    [onCategoriesChanged, selectOnly, sessionId, setAnchorId, setSelectedIds]
   )
 
   const requestDelete = useCallback((): void => {
@@ -686,6 +706,10 @@ export function GalleryView({
       moveSelectionByRow,
       requestDelete,
       selectedIds.size,
+      setAnchorId,
+      setInspectorOpen,
+      setMode,
+      setSelectedIds,
       visibleItems
     ]
   )
@@ -755,7 +779,7 @@ export function GalleryView({
       window.addEventListener('pointermove', handlePointerMove)
       window.addEventListener('pointerup', handlePointerUp, { once: true })
     },
-    [inspectorWidth]
+    [inspectorWidth, setInspectorWidth]
   )
 
   const handleLoadMore = useCallback((): void => {
@@ -802,8 +826,11 @@ export function GalleryView({
     handleAssignSelection
   ])
 
-  const closeInspector = useCallback((): void => setInspectorOpen(false), [])
-  const toggleInspector = useCallback((): void => setInspectorOpen((open) => !open), [])
+  const closeInspector = useCallback((): void => setInspectorOpen(false), [setInspectorOpen])
+  const toggleInspector = useCallback(
+    (): void => setInspectorOpen((open) => !open),
+    [setInspectorOpen]
+  )
   const handleInspectorAssign = useCallback(
     (nextCategoryId: string): Promise<void> => assignSelection(nextCategoryId),
     [assignSelection]

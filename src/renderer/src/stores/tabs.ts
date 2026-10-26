@@ -9,6 +9,12 @@ import {
   forgetTabViews,
   type TabHistory
 } from '../lib/vault-view-memory'
+import {
+  forgetTabState,
+  restoreTabState,
+  snapshotTabState,
+  type TabStateSnapshot
+} from './tab-state'
 
 /** One entry in a tab's own back/forward history; shaped like a router location. */
 export interface TabEntry {
@@ -64,7 +70,7 @@ const emptyTabsState = (): TabsState => ({ tabs: [], activeTabId: null, splits: 
 const useTabsStore = create<TabsState>(() => emptyTabsState())
 
 /** Recently closed tabs, newest last, for Reopen Closed Tab. */
-let closedTabs: Array<{ history: TabHistory; position: number }> = []
+let closedTabs: Array<{ history: TabHistory; position: number; state: TabStateSnapshot }> = []
 const closedListeners = new Set<(tabId: string) => void>()
 let nextTabNumber = 0
 
@@ -142,6 +148,8 @@ export function duplicateTab(tabId: string): string | null {
   const source = findTab(tabId)
   if (!source) return null
   const tab = createTab(historyOf(source))
+  // The copy starts where the original is: same sidebar, gallery mode, selection, scroll.
+  restoreTabState(tab.id, snapshotTabState(tabId))
   useTabsStore.setState((state) => {
     const tabs = [...state.tabs]
     tabs.splice(tabs.findIndex((candidate) => candidate.id === tabId) + 1, 0, tab)
@@ -211,7 +219,7 @@ function closeTabs(tabIds: string[], keepActive?: string): void {
 
   state.tabs.forEach((tab, position) => {
     if (!closing.has(tab.id)) return
-    closedTabs.push({ history: historyOf(tab), position })
+    closedTabs.push({ history: historyOf(tab), position, state: snapshotTabState(tab.id) })
   })
   closedTabs = closedTabs.slice(-CLOSED_TABS_LIMIT)
 
@@ -223,6 +231,7 @@ function closeTabs(tabIds: string[], keepActive?: string): void {
   })
   for (const tabId of closing) {
     forgetTabViews(tabId)
+    forgetTabState(tabId)
     for (const listener of closedListeners) listener(tabId)
   }
 }
@@ -235,6 +244,7 @@ export function reopenClosedTab(): void {
   const closed = closedTabs.pop()
   if (!closed) return
   const tab = createTab(closed.history)
+  restoreTabState(tab.id, closed.state)
   useTabsStore.setState((state) => {
     const tabs = [...state.tabs]
     tabs.splice(Math.min(closed.position, tabs.length), 0, tab)
@@ -473,6 +483,7 @@ export function resetTabs(): void {
   const { tabs } = useTabsStore.getState()
   useTabsStore.setState(emptyTabsState())
   for (const tab of tabs) {
+    forgetTabState(tab.id)
     for (const listener of closedListeners) listener(tab.id)
   }
 }

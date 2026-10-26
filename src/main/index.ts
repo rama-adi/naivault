@@ -124,7 +124,8 @@ app.whenReady().then(async () => {
   })
   const dependencies = await createMainDependencies({
     isPackaged: app.isPackaged,
-    env: process.env
+    env: process.env,
+    serverPortFile: join(app.getPath('userData'), 'server-port.json')
   })
   const broadcast = <T>(channel: string, payload: T): void => {
     for (const window of BrowserWindow.getAllWindows()) {

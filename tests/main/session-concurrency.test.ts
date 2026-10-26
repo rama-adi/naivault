@@ -1,12 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { PlaceholderVaultBackend, type VaultBackend } from '../../src/main/naivault/backend'
 import { NaiVaultSessionService } from '../../src/main/naivault/session'
-import type {
-  OpenVaultRequest,
-  StartVaultServerRequest,
-  VaultServerInfo,
-  VaultSession
-} from '../../src/shared'
+import type { OpenVaultRequest, VaultServerInfo, VaultSession } from '../../src/shared'
 
 // A failed engine shutdown is logged; keep test output quiet and observable.
 let warn = vi.spyOn(console, 'warn')
@@ -50,7 +45,8 @@ class FakeVaultBackend extends PlaceholderVaultBackend {
   readonly calls: string[] = []
   maintenance: Promise<void> | null = null
   /** Held open by tests to simulate a slow status probe (e.g. of another vault's port). */
-  statusGate: Promise<void> | null = null
+  /** Holds `startVaultServer` until it settles. */
+  startGate: Promise<void> | null = null
   closeError: Error | null = null
   lanEnabled = true
   password = 'pw'
@@ -94,13 +90,13 @@ class FakeVaultBackend extends PlaceholderVaultBackend {
   }
 
   async getVaultServer(): Promise<VaultServerInfo> {
-    await this.statusGate
     if (this.maintenance) return { ...runningServer, state: 'stopped', lanEnabled: false }
     return { ...runningServer, lanEnabled: this.lanEnabled }
   }
 
-  async startVaultServer(request: StartVaultServerRequest): Promise<VaultServerInfo> {
-    this.calls.push(`startVaultServer:${request.preferredPort ?? 'any'}`)
+  async startVaultServer(): Promise<VaultServerInfo> {
+    await this.startGate
+    this.calls.push('startVaultServer')
     this.lanEnabled = true
     return runningServer
   }
@@ -197,20 +193,20 @@ describe('session service concurrency', () => {
     const service = createService()
     const a = await service.openVault({ vaultPath: '/tmp/host-a.naivl', password: 'pw' })
     await service.openVault({ vaultPath: '/tmp/host-b.naivl', password: 'pw', activate: false })
-    // The start's port check probes the other vault's server; hold it there.
-    const probe = deferred()
-    backendAt(1).statusGate = probe.promise
+    // Hold the start while it shares the vault.
+    const sharing = deferred()
+    backendAt(0).startGate = sharing.promise
 
-    const start = service.startVaultServer({ sessionId: a.id, preferredPort: 47_474 })
+    const start = service.startVaultServer({ sessionId: a.id })
     const lock = service.lockVaultServer({ sessionId: a.id })
     await flush()
     expect(backendAt(0).calls).not.toContain('stopVaultServer')
 
-    probe.resolve()
+    sharing.resolve()
     await start
     await lock
     expect(backendAt(0).calls.filter((call) => call !== 'openVault')).toEqual([
-      'startVaultServer:47474',
+      'startVaultServer',
       'stopVaultServer'
     ])
     expect(service.listOpenVaults().sessions[0]).toMatchObject({ id: a.id, locked: true })
@@ -232,7 +228,7 @@ describe('session service concurrency', () => {
     await lock
     await expect(start).rejects.toMatchObject({ code: 'closed_session' })
     await expect(access).rejects.toMatchObject({ code: 'closed_session' })
-    expect(backendAt(0).calls).not.toContain('startVaultServer:any')
+    expect(backendAt(0).calls).not.toContain('startVaultServer')
   })
 
   it("a lock during the vault's maintenance waits for it without blocking other vaults", async () => {
@@ -283,6 +279,6 @@ describe('session service concurrency', () => {
       activeSessionId: other.id
     })
     // The LAN server that was on before the lock comes back.
-    expect(backendAt(0).calls.at(-1)).toBe(`startVaultServer:${runningServer.port}`)
+    expect(backendAt(0).calls.at(-1)).toBe('startVaultServer')
   })
 })

@@ -333,7 +333,7 @@ function RecentRemoteClientsList({
       </div>
       <ul className="flex flex-col gap-1">
         {recent.map((entry) => {
-          const label = entry.displayName ?? entry.computerName
+          const label = entry.computerName ?? entry.displayName
           return (
             <li key={entry.host}>
               <button

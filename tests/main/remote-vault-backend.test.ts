@@ -110,16 +110,25 @@ const onePixelPng = new Uint8Array(
   )
 )
 
-const passwordInfo = {
-  protocolVersion: 3,
-  authRequired: true,
-  authMode: 'password',
-  instanceId: 'instance',
-  vaultId: 'vault',
-  mode: 'read',
-  computerName: 'host'
+/** A host's `/v1/info` listing one vault, mounted as `instance`. */
+function hostInfo(authMode: 'password' | 'open'): Record<string, unknown> {
+  return {
+    protocolVersion: 4,
+    instanceId: 'host-instance',
+    computerName: 'host',
+    vaults: [
+      {
+        id: 'instance',
+        vaultId: 'vault',
+        authRequired: authMode === 'password',
+        authMode,
+        mode: 'read'
+      }
+    ]
+  }
 }
-const openInfo = { ...passwordInfo, authRequired: false, authMode: 'open' }
+const passwordInfo = hostInfo('password')
+const openInfo = hostInfo('open')
 
 // ---------------------------------------------------------------------------
 // The real server: a vault opened by the addon in this process.
@@ -132,7 +141,7 @@ interface HostedVault {
   vaultId: string
   /** The host's own client, on the owner session the first start returned. */
   owner: RemoteVaultBackend
-  /** Stops the server and starts it again on the same port: a new instance, no sessions. */
+  /** Unmounts the vault and mounts it again on the same port: a new mount id, no sessions. */
   restart: () => NativeAddon.NativeServerInfo
 }
 
@@ -173,17 +182,18 @@ async function hostVault(
     vaultFileName: 'remote.naivl'
   }
   const info = store.startServer(config)
-  if (!info.localAddress || !info.port || !info.ownerSessionId || !info.ownerKey) {
+  if (!info.localAddress || !info.port || !info.mountId || !info.ownerSessionId || !info.ownerKey) {
     throw new Error('Expected a running server with owner credentials')
   }
   const port = info.port
   const owner = new RemoteVaultBackend(info.localAddress)
-  owner.connectWithOwnerSession(info.ownerSessionId, info.ownerKey)
+  owner.connectWithOwnerSession(info.mountId, info.ownerSessionId, info.ownerKey)
   const plainInfo = await fetch(`${info.localAddress}/v1/info`)
   // SAFETY: /v1/info always answers the CBOR info map.
-  const { vaultId } = cbor.decode(new Uint8Array(await plainInfo.arrayBuffer())) as {
-    vaultId: string
+  const listed = cbor.decode(new Uint8Array(await plainInfo.arrayBuffer())) as {
+    vaults: Array<{ id: string; vaultId: string }>
   }
+  const vaultId = listed.vaults.find((vault) => vault.id === info.mountId)?.vaultId ?? ''
   const vault: HostedVault = {
     store,
     address: info.localAddress,
@@ -343,6 +353,7 @@ describe('RemoteVaultBackend against the real server', () => {
 
     await expect(client.verify({ password: 'pw' })).resolves.toEqual({
       endpoint: vault.address,
+      vaultId: vault.vaultId,
       authRequired: true,
       authMode: 'password',
       mode: 'read',
@@ -559,7 +570,7 @@ describe('NativeVaultBackend host on the owner session', () => {
       expect(status.code).toMatch(/^\d{6}$/)
       expect(status.expiresInMs).toBeGreaterThan(0)
       const server = await backend.getVaultServer()
-      expect(server).toMatchObject({ authMode: 'pairing', protocolVersion: 3 })
+      expect(server).toMatchObject({ authMode: 'pairing', protocolVersion: 4 })
 
       const credentials = createMemoryDeviceCredentialStore()
       const remote = new RemoteVaultBackend(String(server.localAddress), {
@@ -693,7 +704,7 @@ function ownerStub(
     }
   })
   const backend = fakeBackend(httpMock, options)
-  backend.connectWithOwnerSession(OWNER_SESSION, ownerKey)
+  backend.connectWithOwnerSession('instance', OWNER_SESSION, ownerKey)
   return { backend, httpMock, requests }
 }
 
@@ -756,9 +767,10 @@ describe('RemoteVaultBackend transport failures', () => {
     const server = await rawServer((socket) => socket.resetAndDestroy())
     try {
       const backend = new RemoteVaultBackend(server.address, { readAttempts: 2, retryDelayMs: 0 })
+      // Whether the write or the read notices the reset first is a race.
       await expect(backend.connect()).rejects.toMatchObject({
         code: 'unreachable_host',
-        cause: `${server.address}: ECONNRESET`
+        cause: expect.stringMatching(new RegExp(`^${server.address}: (ECONNRESET|EPIPE)$`))
       })
       expect(server.connections()).toBe(2)
     } finally {

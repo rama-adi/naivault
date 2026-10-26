@@ -22,6 +22,7 @@ use ratatui::{
 
 use naivault_core as core;
 
+use crate::Served;
 use crate::args::Options;
 
 const FEED_CAPACITY: usize = 200;
@@ -53,29 +54,18 @@ impl FeedState {
 
     fn observe(&mut self, event: &core::server::ServerEvent) {
         match event {
-            core::server::ServerEvent::Authenticated { client } => {
-                self.auths += 1;
-                self.push(format!("auth   client={client}"));
-            }
-            core::server::ServerEvent::Request {
-                method,
-                path,
-                status,
-                bytes,
-                client,
-            } => {
+            core::server::ServerEvent::Authenticated { .. } => self.auths += 1,
+            core::server::ServerEvent::Request { bytes, .. } => {
                 self.requests += 1;
                 self.bytes += bytes;
-                self.push(format!(
-                    "http   {method:>4} {path} -> {status} ({bytes} B) client={client}"
-                ));
             }
         }
+        self.push(crate::logging::event_line(event));
     }
 }
 
 pub fn serve(
-    server: &core::server::ServerHandle,
+    served: &[Served],
     options: &Options,
     events: core::server::ServerEventReceiver,
     shutdown: &AtomicBool,
@@ -84,12 +74,11 @@ pub fn serve(
         Ok(terminal) => terminal,
         // A terminal that cannot enter raw mode (redirected output races,
         // restricted TTYs) still deserves a working server.
-        Err(_) => return crate::logging::serve(server, options, events, shutdown),
+        Err(_) => return crate::logging::serve(served, options, events, shutdown),
     };
 
-    let info = core::server::ServerInfo::from(server);
     let mut feed = FeedState::new();
-    let mut pairing = None;
+    let mut pairing = Vec::new();
     let mut header = Vec::new();
 
     // Raw mode turns Ctrl+C into a key event; SIGTERM still arrives as a signal.
@@ -102,11 +91,14 @@ pub fn serve(
         }
         // Polling also rotates an expired code; the countdown text changes
         // once a second, which is when the header needs a redraw.
-        let status = server.pairing_status();
-        let code = crate::logging::pairing_code(&status);
-        if header.is_empty() || code != pairing {
-            pairing = code;
-            header = header_lines(&info, &status, pairing.as_deref(), options);
+        let statuses: Vec<_> = served
+            .iter()
+            .map(|vault| vault.mount.pairing_status())
+            .collect();
+        let codes: Vec<_> = statuses.iter().map(crate::logging::pairing_code).collect();
+        if header.is_empty() || codes != pairing {
+            header = header_lines(served, &statuses, &codes, options);
+            pairing = codes;
             received = true;
         }
         if crossterm::event::poll(Duration::from_millis(TICK_MS)).unwrap_or(false)
@@ -146,44 +138,47 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> std::i
 }
 
 fn header_lines(
-    info: &core::server::ServerInfo,
-    status: &core::server::PairingStatus,
-    pairing: Option<&str>,
+    served: &[Served],
+    statuses: &[core::server::PairingStatus],
+    codes: &[Option<String>],
     options: &Options,
 ) -> Vec<Line<'static>> {
-    let mut lines = vec![
-        detail("vault", &options.vault_path),
-        detail("access", options.acl.as_str()),
-    ];
-    if let Some(port) = info.port {
-        lines.push(detail("port", &port.to_string()));
+    let mut lines = vec![detail("access", options.acl.as_str())];
+    // One port for every vault.
+    if let Some(info) = served.first().map(|vault| vault.mount.info()) {
+        if let Some(port) = info.port {
+            lines.push(detail("port", &port.to_string()));
+        }
+        if let Some(local) = &info.local_address {
+            lines.push(detail("local", local));
+        }
+        for address in &info.network_addresses {
+            lines.push(detail("network", address));
+        }
+        if let Some(discoverable) = &info.discoverable_as {
+            lines.push(detail("discover", discoverable));
+        }
     }
-    if let Some(local) = &info.local_address {
-        lines.push(detail("local", local));
-    }
-    for address in &info.network_addresses {
-        lines.push(detail("network", address));
-    }
-    if let Some(discoverable) = &info.discoverable_as {
-        lines.push(detail("discover", discoverable));
-    }
-    lines.push(detail(
-        "auth",
-        &crate::logging::auth_summary(info.auth_mode),
-    ));
-    if let Some(pairing) = pairing {
-        lines.push(Line::from(vec![
-            Span::styled(format!("{:<8} ", "code"), label_style()),
-            Span::styled(
-                pairing.to_string(),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
-    }
-    if let Some(note) = crate::logging::pairing_note(options, status) {
-        lines.push(detail("note", note));
+    for ((vault, status), code) in served.iter().zip(statuses).zip(codes) {
+        lines.push(detail("vault", &vault.path));
+        lines.push(detail(
+            "  auth",
+            &crate::logging::auth_summary(vault.mount.info().auth_mode),
+        ));
+        if let Some(code) = code {
+            lines.push(Line::from(vec![
+                Span::styled(format!("{:<8} ", "  code"), label_style()),
+                Span::styled(
+                    code.clone(),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        }
+        if let Some(note) = crate::logging::pairing_note(options, status) {
+            lines.push(detail("  note", note));
+        }
     }
     lines
 }

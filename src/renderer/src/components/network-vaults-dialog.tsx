@@ -11,11 +11,7 @@ import {
 } from 'lucide-react'
 import { FormEvent, useEffect, useId, useRef, useState, type RefObject } from 'react'
 import { flushSync } from 'react-dom'
-import type {
-  ConnectRemoteVaultRequest,
-  DiscoveredRemoteVault,
-  VaultSession
-} from '../../../shared'
+import type { ConnectRemoteVaultRequest, RemoteHost, VaultSession } from '../../../shared'
 import {
   displayAddress,
   openSessionForAddresses,
@@ -25,7 +21,6 @@ import {
 } from '../lib/remote-vaults'
 import { errorMessage, naivaultErrorCode, type CaughtError } from '../lib/session-utils'
 import { cn } from '../lib/utils'
-import { normalizeEndpoint } from '../lib/vault-identity'
 import { useOpenVaults } from '../routes/session'
 import { closeNetworkVaultsDialog, useNetworkVaultsDialog } from '../stores/network-vaults-dialog'
 import { Badge } from './ui/badge'
@@ -66,11 +61,15 @@ type ConnectOutcome = ConnectProgress | { kind: 'needs-code' }
 
 const PAIRING_CODE_LENGTH = 6
 
-/** One vault in the list: found by the LAN scan, or entered by address. */
+/** One vault in the list: shared by a host found by the LAN scan, or by one entered by address. */
 interface NetworkVaultRow {
-  /** The scan's instance id, or `manual:<endpoint>` for an entered address. */
+  /** `<host>/<vault id>`. */
   key: string
-  /** Best first, as main ranked them. */
+  /** The host's scan instance id, or `manual:<endpoint>` for an entered address. */
+  hostKey: string
+  /** Which of the host's vaults. */
+  vaultId: string
+  /** The host's, best first, as main ranked them. */
   addresses: string[]
   computerName: string
   fileName?: string
@@ -204,7 +203,9 @@ function NetworkVaultsPanel({
     if (row.pairing) return pairAndOpen(row)
     updateRow(row.key, (current) => ({ ...current, check: { kind: 'checking' } }))
     try {
-      const verified = await verifyRemoteVault(row.addresses, { password: row.password })
+      const verified = await verifyRemoteVault(row.addresses, row.vaultId, {
+        password: row.password
+      })
       const next = advanceFocus ? nextUnverifiedRow(ordered, row.key, isOpen) : undefined
       flushSync(() =>
         updateRow(row.key, (current) => ({
@@ -248,6 +249,7 @@ function NetworkVaultsPanel({
       session = await tryEachAddress(row.addresses, (host) =>
         connectRemote({
           host,
+          vaultId: row.vaultId,
           activate: false,
           pairingCode: row.code,
           displayName: row.fileName,
@@ -302,12 +304,17 @@ function NetworkVaultsPanel({
     }
   }
 
-  function addManualRow(added: NetworkVaultRow): void {
-    const next = withManualRow(rows, added)
+  function addManualHost(host: RemoteHost): void {
+    const next = withManualHost(rows, host)
     flushSync(() => setRows(next.rows))
-    // A vault that wants pairing goes straight to its code field.
-    const target = added.pairing ? loginInputs.current.get(next.key) : undefined
-    ;(target ?? checkboxes.current.get(next.key))?.focus()
+    // Straight to the first of its vaults that wants a password, else to its checkbox.
+    const first = next.keys
+      .map((key) => next.rows.find((row) => row.key === key))
+      .find((row) => row && needsLogin(row) && row.check.kind !== 'verified')
+    ;(first
+      ? loginInputs.current.get(first.key)
+      : checkboxes.current.get(next.keys[0] ?? '')
+    )?.focus()
   }
 
   async function openSelected(): Promise<void> {
@@ -371,7 +378,7 @@ function NetworkVaultsPanel({
         ) : (
           <div className="flex flex-col gap-3">
             {groups.map((group) => (
-              <NetworkVaultGroup key={group.name} name={group.name}>
+              <NetworkVaultGroup key={group.key} name={group.name}>
                 {group.rows.map((row) => (
                   <NetworkVaultRowItem
                     key={row.key}
@@ -400,7 +407,7 @@ function NetworkVaultsPanel({
       <ManualAddressSection
         initialHost={initialManualHost}
         disabled={opening}
-        onAdd={addManualRow}
+        onAdd={addManualHost}
       />
       <DialogFooter className="items-center">
         <Button
@@ -445,8 +452,8 @@ function EmptyNetworkList({ scanning }: { scanning: boolean }): React.JSX.Elemen
       </span>
       <p className="text-sm font-medium">No vaults found</p>
       <p className="max-w-xs text-xs text-muted-foreground">
-        Make sure both devices are on the same Wi-Fi and the other app&apos;s vault server is
-        started with LAN access on. You can also enter its address below.
+        Make sure both devices are on the same Wi-Fi and the other app shares a vault with LAN
+        access on. You can also enter its address below.
       </p>
     </div>
   )
@@ -810,7 +817,7 @@ function LoginHelper({
   }
 }
 
-/** "Enter address": checks a vault by address, then adds it to the list above. */
+/** "Enter address": asks a host which vaults it shares, then lists them above. */
 function ManualAddressSection({
   initialHost,
   disabled,
@@ -818,16 +825,13 @@ function ManualAddressSection({
 }: {
   initialHost: string
   disabled: boolean
-  onAdd: (row: NetworkVaultRow) => void
+  onAdd: (host: RemoteHost) => void
 }): React.JSX.Element {
   const regionId = useId()
   const [expanded, setExpanded] = useState(initialHost.length > 0)
   const [host, setHost] = useState(initialHost)
-  const [password, setPassword] = useState('')
   const [checking, setChecking] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [passwordInvalid, setPasswordInvalid] = useState(false)
-  const passwordInput = useRef<HTMLInputElement>(null)
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault()
@@ -835,59 +839,17 @@ function ManualAddressSection({
     if (!trimmed || checking) return
     setChecking(true)
     setError(null)
-    setPasswordInvalid(false)
     try {
-      const verified = await verifyRemoteVault([trimmed], { password })
-      onAdd({
-        key: `manual:${verified.endpoint}`,
-        addresses: [verified.endpoint],
-        computerName: verified.computerName ?? '',
-        fileName: verified.fileName,
-        authRequired: verified.authRequired,
-        pairing: false,
-        manual: true,
-        selected: true,
-        password: verified.authRequired ? password : '',
-        code: '',
-        check: verified.authRequired
-          ? { kind: 'verified', endpoint: verified.endpoint }
-          : { kind: 'idle' },
-        connect: { kind: 'idle' }
-      })
+      const found = await window.naivault.listRemoteVaults({ host: trimmed })
+      if (found.vaults.length === 0) {
+        setError('This computer shares no vaults with this device.')
+        return
+      }
+      onAdd(found)
       setHost('')
-      setPassword('')
     } catch (caught) {
       // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
-      const failure = caught as CaughtError
-      const code = naivaultErrorCode(failure)
-      if (code === 'pairing_required') {
-        // It answered: list it with a code field, where the user pairs like any listed vault.
-        const endpoint = normalizeEndpoint(trimmed)
-        onAdd({
-          key: `manual:${endpoint}`,
-          addresses: [endpoint],
-          computerName: '',
-          authRequired: false,
-          pairing: true,
-          manual: true,
-          selected: true,
-          password: '',
-          code: '',
-          check: { kind: 'idle' },
-          connect: { kind: 'idle' }
-        })
-        setHost('')
-        setPassword('')
-      } else if (code === 'missing_password' || code === 'wrong_password') {
-        flushSync(() => {
-          setPasswordInvalid(true)
-          setError(code === 'missing_password' ? 'This vault needs a password.' : 'Wrong password')
-        })
-        passwordInput.current?.focus()
-        passwordInput.current?.select()
-      } else {
-        setError(errorMessage(failure))
-      }
+      setError(errorMessage(caught as CaughtError))
     } finally {
       setChecking(false)
     }
@@ -918,7 +880,7 @@ function ManualAddressSection({
           aria-busy={checking}
         >
           <FieldGroup className="gap-3 sm:flex-row sm:items-end">
-            <Field className="min-w-0 flex-[3]">
+            <Field className="min-w-0 flex-1">
               <FieldLabel htmlFor={`${regionId}-host`}>Server address</FieldLabel>
               <Input
                 id={`${regionId}-host`}
@@ -927,20 +889,7 @@ function ManualAddressSection({
                 placeholder="192.168.1.10:45823"
                 autoComplete="url"
                 autoFocus={initialHost.length > 0}
-                readOnly={checking}
-                disabled={disabled}
-              />
-            </Field>
-            <Field className="min-w-0 flex-[2]">
-              <FieldLabel htmlFor={`${regionId}-password`}>Password (optional)</FieldLabel>
-              <Input
-                ref={passwordInput}
-                id={`${regionId}-password`}
-                type="password"
-                value={password}
-                onChange={(event) => setPassword(event.target.value)}
-                autoComplete="off"
-                aria-invalid={passwordInvalid ? true : undefined}
+                aria-invalid={error ? true : undefined}
                 aria-describedby={error ? `${regionId}-error` : undefined}
                 readOnly={checking}
                 disabled={disabled}
@@ -962,71 +911,91 @@ function ManualAddressSection({
   )
 }
 
-/** Adds newly found vaults and refreshes known ones, keeping what the user typed or picked. */
-function mergeScan(rows: NetworkVaultRow[], found: DiscoveredRemoteVault[]): NetworkVaultRow[] {
+/** A fresh row for one vault a host shares. */
+function vaultRow(
+  host: RemoteHost,
+  vault: RemoteHost['vaults'][number],
+  hostKey: string,
+  manual: boolean
+): NetworkVaultRow {
+  return {
+    key: `${hostKey}/${vault.vaultId}`,
+    hostKey,
+    vaultId: vault.vaultId,
+    addresses: host.addresses,
+    computerName: host.computerName,
+    fileName: vault.fileName,
+    authRequired: vault.authRequired,
+    // A device with a stored key needs no code; opening the vault finds out.
+    pairing: false,
+    manual,
+    // A vault without a password is ready as found; pick it by default.
+    selected: !vault.authRequired,
+    password: '',
+    code: '',
+    check: { kind: 'idle' },
+    connect: { kind: 'idle' }
+  }
+}
+
+/** Adds the vaults of newly found hosts and refreshes known ones, keeping what the user typed or picked. */
+function mergeScan(rows: NetworkVaultRow[], found: RemoteHost[]): NetworkVaultRow[] {
   const next = [...rows]
-  for (const vault of found) {
-    const index = next.findIndex((row) => row.key === vault.instanceId)
-    if (index >= 0) {
+  for (const host of found) {
+    // An address entered by hand already covers this host.
+    const endpoints = normalizedEndpoints(host.addresses)
+    const manual = next.some(
+      (row) => row.manual && rowEndpoints(row).some((value) => endpoints.has(value))
+    )
+    if (manual) continue
+    for (const vault of host.vaults) {
+      const fresh = vaultRow(host, vault, host.instanceId, false)
+      const index = next.findIndex((row) => row.key === fresh.key)
+      if (index < 0) {
+        next.push(fresh)
+        continue
+      }
       next[index] = {
         ...next[index],
-        addresses: vault.addresses,
-        computerName: vault.computerName,
+        addresses: host.addresses,
+        computerName: host.computerName,
         fileName: vault.fileName,
         authRequired: vault.authRequired,
         pairing: next[index].pairing && !vault.authRequired
       }
-      continue
     }
-    // An address entered by hand already covers this vault.
-    const endpoints = normalizedEndpoints(vault.addresses)
-    if (next.some((row) => row.manual && rowEndpoints(row).some((value) => endpoints.has(value))))
-      continue
-    next.push({
-      key: vault.instanceId,
-      addresses: vault.addresses,
-      computerName: vault.computerName,
-      fileName: vault.fileName,
-      authRequired: vault.authRequired,
-      // Scans do not say whether pairing is on; opening the vault finds out.
-      pairing: false,
-      manual: false,
-      // A vault without a password is ready as found; pick it by default.
-      selected: !vault.authRequired,
-      password: '',
-      code: '',
-      check: { kind: 'idle' },
-      connect: { kind: 'idle' }
-    })
   }
   return next
 }
 
 interface NetworkVaultGroupModel {
+  key: string
   name: string
   rows: NetworkVaultRow[]
 }
 
-/** Rows grouped by computer, both sorted by name so rescans do not reshuffle the list. */
+/**
+ * Rows grouped by the host sharing them, hosts and vaults both sorted by name so rescans do
+ * not reshuffle the list.
+ */
 function groupRows(rows: NetworkVaultRow[]): NetworkVaultGroupModel[] {
-  const byName = new Map<string, NetworkVaultRow[]>()
-  for (const row of rows) {
-    const name = row.computerName || 'Entered by address'
-    byName.set(name, [...(byName.get(name) ?? []), row])
-  }
+  const byHost = new Map<string, NetworkVaultRow[]>()
+  for (const row of rows) byHost.set(row.hostKey, [...(byHost.get(row.hostKey) ?? []), row])
   const compare = (left: string, right: string): number =>
     left.localeCompare(right, undefined, { sensitivity: 'base', numeric: true })
-  return [...byName.entries()]
-    .sort(([left], [right]) => compare(left, right))
-    .map(([name, groupRows]) => ({
-      name,
-      rows: [...groupRows].sort((left, right) =>
-        compare(
-          left.fileName ?? left.addresses[0] ?? '',
-          right.fileName ?? right.addresses[0] ?? ''
+  return [...byHost.entries()]
+    .map(([key, hostRows]) => {
+      const first = hostRows[0]
+      const address = displayAddress(first?.addresses[0] ?? '')
+      return {
+        key,
+        name: first?.computerName || address || 'Entered by address',
+        rows: [...hostRows].sort((left, right) =>
+          compare(left.fileName ?? left.vaultId, right.fileName ?? right.vaultId)
         )
-      )
-    }))
+      }
+    })
+    .sort((left, right) => compare(left.name, right.name) || compare(left.key, right.key))
 }
 
 function rowEndpoints(row: NetworkVaultRow): string[] {
@@ -1079,7 +1048,7 @@ function keepElement<Target>(
 /** Open in this app already, other than by this dialog opening it just now. */
 function isOpenElsewhere(row: NetworkVaultRow, sessions: readonly VaultSession[]): boolean {
   if (row.connect.kind === 'opened') return false
-  return openSessionForAddresses(sessions, rowEndpoints(row)) !== undefined
+  return openSessionForAddresses(sessions, rowEndpoints(row), row.vaultId) !== undefined
 }
 
 /** Can be opened now: not open yet, and its password checked or this device paired. */
@@ -1125,33 +1094,41 @@ function loginCheckFailure(failure: CaughtError): LoginCheck {
   return { kind: 'failed', message: errorMessage(failure) }
 }
 
-interface ManualRowUpdate {
+interface ManualHostUpdate {
   rows: NetworkVaultRow[]
-  /** The row the address went to, new or existing. */
-  key: string
+  /** The rows of the host's vaults, new or existing. */
+  keys: string[]
 }
 
 /**
- * The list with an entered address added. An address that belongs to a listed vault updates
- * that row (with the checked password) instead of adding a duplicate.
+ * The list with the vaults of a host entered by address. A vault already listed (the scan
+ * found its host) is picked instead of added twice.
  */
-function withManualRow(rows: NetworkVaultRow[], added: NetworkVaultRow): ManualRowUpdate {
-  const endpoints = normalizedEndpoints(added.addresses)
-  const existing = rows.find((row) => rowEndpoints(row).some((value) => endpoints.has(value)))
-  if (!existing) return { rows: [...rows, added], key: added.key }
-  const updated: NetworkVaultRow = {
-    ...existing,
-    selected: true,
-    pairing: added.pairing || existing.pairing,
-    password: added.password || existing.password,
-    // A vault that now wants pairing has to pair again, whatever was checked before.
-    check: added.check.kind === 'verified' || added.pairing ? added.check : existing.check,
-    connect: existing.connect.kind === 'failed' ? { kind: 'idle' } : existing.connect
+function withManualHost(rows: NetworkVaultRow[], host: RemoteHost): ManualHostUpdate {
+  const endpoints = normalizedEndpoints(host.addresses)
+  const next = [...rows]
+  const keys: string[] = []
+  const hostKey = `manual:${displayAddress(host.addresses[0] ?? '')}`
+  for (const vault of host.vaults) {
+    const index = next.findIndex(
+      (row) =>
+        row.vaultId === vault.vaultId && rowEndpoints(row).some((value) => endpoints.has(value))
+    )
+    if (index < 0) {
+      const added = vaultRow(host, vault, hostKey, true)
+      next.push(added)
+      keys.push(added.key)
+      continue
+    }
+    const existing = next[index]
+    next[index] = {
+      ...existing,
+      selected: true,
+      connect: existing.connect.kind === 'failed' ? { kind: 'idle' } : existing.connect
+    }
+    keys.push(existing.key)
   }
-  return {
-    rows: rows.map((row) => (row.key === existing.key ? updated : row)),
-    key: existing.key
-  }
+  return { rows: next, keys }
 }
 
 /**
@@ -1167,6 +1144,7 @@ async function connectRow(
     const session = await tryEachAddress(addresses, (host) =>
       connectRemote({
         host,
+        vaultId: row.vaultId,
         activate: false,
         password: row.password || undefined,
         displayName: row.fileName,

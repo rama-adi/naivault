@@ -214,7 +214,7 @@ describe('splash: remote and hosted vaults', () => {
 
   it('keeps the network dialog open with the error when an entered server is unreachable', async () => {
     const vault = lockedVault()
-    vault.faults.failTimes('verifyRemoteVault', 1, { code: 'unreachable_host' })
+    vault.faults.failTimes('listRemoteVaults', 1, { code: 'unreachable_host' })
     const { user, api } = renderApp('/', { vault })
     const dialog = await openDialog(user, /Connect to Server/)
 
@@ -225,7 +225,7 @@ describe('splash: remote and hosted vaults', () => {
     expect(
       await within(dialog).findByText(naivaultErrorMessages.unreachable_host)
     ).toBeInTheDocument()
-    expect(api.verifyRemoteVault).toHaveBeenCalledWith({ host: 'http://10.0.0.9:1' })
+    expect(api.listRemoteVaults).toHaveBeenCalledWith({ host: 'http://10.0.0.9:1' })
     expect(api.connectRemoteVault).not.toHaveBeenCalled()
 
     await user.click(within(dialog).getByRole('button', { name: 'Add' }))
@@ -233,7 +233,10 @@ describe('splash: remote and hosted vaults', () => {
     await waitFor(() => expect(shellMounted()).toBe(true))
     expect(api.connectRemoteVault).toHaveBeenCalledWith({
       host: 'http://10.0.0.9:1',
-      activate: false
+      vaultId: 'vault-manual',
+      activate: false,
+      displayName: 'remote.naivl',
+      computerName: 'Server'
     })
   })
 

@@ -1,5 +1,6 @@
 //! Pure-Rust NaiVault engine: encrypted SQLite vault store, thumbnail
-//! generation, and the embedded HTTP + LAN discovery server. No Node, no
+//! generation, and the embedded HTTP + LAN discovery server (one hub per
+//! process, serving every mounted vault on one port). No Node, no
 //! Electron — the napi wrapper (`naivault-node`) and the headless CLI
 //! (`naivault-cli`) are both thin layers over this crate.
 
@@ -17,7 +18,8 @@ pub use connection::{configure_connection, remove_vault_files};
 pub use error::StoreError;
 pub use metadata::ImageInput;
 pub use server::{
-    PROTOCOL_VERSION, ServerConfig, ServerEventReceiver, ServerEventSender, ServerInfo,
+    Hub, HubConfig, MountConfig, PROTOCOL_VERSION, ServerEventReceiver, ServerEventSender,
+    ServerInfo, VaultMount, WeakHub,
 };
 pub use store::{
     CaptionRecord, CategoryRecord, CompressionBatch, CompressionConfig, LockMode, MigrationBatch,

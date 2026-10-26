@@ -779,10 +779,13 @@ describe('NativeVaultBackend as a client of its own server', () => {
       lockMode: 'password',
       password: 'pw'
     })
-    // A LAN-style client of the same server: it authenticates with the vault
-    // password and is held to the access policy (read-only by default).
-    const { localAddress } = await backend.getVaultServer()
-    const lan = new RemoteVaultBackend(String(localAddress))
+    // A LAN-style client of the same vault: it authenticates with the vault
+    // password and is held to the access policy (read-only by default). The
+    // process serves every test's vaults on one port, so it names the vault.
+    const { localAddress, mountId } = await backend.getVaultServer()
+    const host = await new RemoteVaultBackend(String(localAddress)).describeHost()
+    const vaultId = host.vaults.find((vault) => vault.mountId === mountId)?.vaultId
+    const lan = new RemoteVaultBackend(String(localAddress), { vaultId })
     await lan.connect({ password: 'pw' })
     return { backend, sessionId: session.id, lan }
   }
@@ -844,19 +847,30 @@ describe('NativeVaultBackend as a client of its own server', () => {
     await backend.closeVault({ sessionId })
   })
 
-  it('reconnects with the new owner session when the server restarts', async () => {
+  it('keeps its own session while the vault goes on and off the LAN', async () => {
     const { backend, sessionId, lan } = await hostedVault()
-    await lan.closeVault()
+    const before = await backend.getVaultServer()
 
-    // Calls made during the restart wait for the new client instead of
-    // hitting the closing port.
-    const restart = backend.stopVaultServer()
-    const write = backend.insertImage({ sessionId, ...image('during-restart') })
-    await restart
-    await expect(write).resolves.toEqual({ imageId: 'during-restart' })
+    // Sharing is switched in place: same port, same mount, and the app's own
+    // calls never wait for a restart.
+    const shared = backend.startVaultServer({ sessionId })
+    const write = backend.insertImage({ sessionId, ...image('while-sharing') })
+    await expect(shared).resolves.toMatchObject({
+      lanEnabled: true,
+      port: before.port,
+      mountId: before.mountId
+    })
+    await expect(write).resolves.toEqual({ imageId: 'while-sharing' })
+
+    // Off the LAN, LAN sessions end; the app keeps going.
+    await expect(backend.stopVaultServer()).resolves.toMatchObject({
+      lanEnabled: false,
+      mountId: before.mountId
+    })
     await expect(backend.loadThumbnailPage({ sessionId, limit: 10 })).resolves.toMatchObject({
       total: 1
     })
+    await lan.closeVault()
     await backend.closeVault({ sessionId })
   })
 })

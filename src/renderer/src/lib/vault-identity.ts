@@ -3,7 +3,13 @@ import type { VaultSession } from '../../../shared'
 /** Identity fields of an open vault; pure helpers here never read anything else. */
 type VaultIdentity = Pick<
   VaultSession,
-  'vaultPath' | 'source' | 'remoteHost' | 'remoteAccess' | 'displayName' | 'remoteComputerName'
+  | 'vaultPath'
+  | 'source'
+  | 'remoteHost'
+  | 'remoteVaultId'
+  | 'remoteAccess'
+  | 'displayName'
+  | 'remoteComputerName'
 >
 
 /** How many `--vault-accent-N` tokens `assets/main.css` defines. */
@@ -31,12 +37,19 @@ export function vaultSubtitle(session: VaultIdentity): string {
 
 /**
  * Stable identity across reopen (session ids change every open): the normalized vault path
- * for a local vault, the normalized endpoint for a remote one.
+ * for a local vault; for a remote one its host's normalized endpoint and which of the host's
+ * vaults it is.
  */
 export function vaultKey(session: VaultIdentity): string {
-  if (isRemote(session))
-    return `remote:${normalizeEndpoint(session.remoteHost ?? session.vaultPath)}`
+  if (isRemote(session)) {
+    return remoteVaultKey(session.remoteHost ?? session.vaultPath, session.remoteVaultId ?? '')
+  }
   return `local:${normalizePath(session.vaultPath)}`
+}
+
+/** The {@link vaultKey} of vault `vaultId` on the host at `address`. */
+export function remoteVaultKey(address: string, vaultId: string): string {
+  return `remote:${normalizeEndpoint(address)}#${vaultId}`
 }
 
 /** 1-based index of the vault's accent token; the same vault always gets the same one. */

@@ -7,6 +7,8 @@ export interface VaultSession {
   openedAt: string
   source?: 'local' | 'remote'
   remoteHost?: string
+  /** Which of the remote host's vaults this is; together with `remoteHost` it names the vault. */
+  remoteVaultId?: string
   remoteAccess?: 'read' | 'write'
   schemaVersion?: number
   backcompatTarget?: number | null

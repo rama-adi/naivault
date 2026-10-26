@@ -1,4 +1,13 @@
-//! Small, dependency-light HTTP server for the unlocked vault store.
+//! Small, dependency-light HTTP server for unlocked vault stores.
+//!
+//! One [`Hub`] per process listens on one port and serves every vault mounted
+//! on it ([`Hub::mount`]). Each mount keeps what belongs to its vault: the
+//! login (password or pairing), sessions, access policy and change feed. A
+//! client picks the vault by its mount id: `/v1/info` lists the mounts the
+//! caller may see, the handshake names one, and every envelope carries it in
+//! `x-vault`. Loopback callers see every mount; LAN callers only the ones
+//! shared on the LAN, and the hub listens beyond loopback only while at least
+//! one is.
 //!
 //! It deliberately owns no SQLite connection: every request borrows the same
 //! `VaultStore` mutex as the embedder. This keeps the vault key and SQLite
@@ -19,7 +28,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock, RwLockReadGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -30,9 +39,18 @@ use auth::Auth;
 pub use auth::{AuthMode, PairingStatus};
 
 #[derive(Debug, Clone, Default)]
-pub struct ServerConfig {
-    /// `None` (or `Some(0)`) asks the OS for an available port.
+pub struct HubConfig {
+    /// The port to listen on. `None` (or `Some(0)`) asks the OS for one, and
+    /// so does a preferred port another program holds: a remembered port
+    /// never keeps the hub from starting.
     pub port: Option<u16>,
+    /// When set, auths and served requests are reported here for dashboards.
+    pub events: Option<ServerEventSender>,
+}
+
+/// One vault on a hub.
+#[derive(Debug, Clone, Default)]
+pub struct MountConfig {
     /// The vault password of a password-protected vault: the SPAKE2 secret
     /// clients log in with. It never crosses the wire.
     pub password: Option<String>,
@@ -44,14 +62,12 @@ pub struct ServerConfig {
     /// `write`. Defaults to read.
     pub default_access: Option<String>,
     pub item_rules: Vec<ServerAccessRule>,
-    /// Bind only to loopback unless the host explicitly opens the vault to
-    /// the LAN; also controls discovery responders.
+    /// Reachable from the LAN, not only from loopback. The hub listens on
+    /// the LAN and announces itself while any mount is.
     pub lan_enabled: bool,
-    /// Vault file name (e.g. `archive.naivl`) advertised via discovery so
-    /// remote scanners can label the entry. Purely cosmetic metadata.
+    /// Vault file name (e.g. `archive.naivl`) reported by `/v1/info` so
+    /// clients can label the vault. Purely cosmetic metadata.
     pub vault_file_name: Option<String>,
-    /// When set, auths and served requests are reported here for dashboards.
-    pub events: Option<ServerEventSender>,
 }
 
 /// Host-side handle for observing live server activity. The TUI clones this;
@@ -98,7 +114,11 @@ impl ServerEventReceiver {
 }
 
 fn emit(state: &ServerState, event: ServerEvent) {
-    if let Some(events) = &state.events {
+    emit_to(&state.events, event);
+}
+
+fn emit_to(events: &Option<ServerEventSender>, event: ServerEvent) {
+    if let Some(events) = events {
         events.send(event);
     }
 }
@@ -114,6 +134,8 @@ fn emit(state: &ServerState, event: ServerEvent) {
 struct ChangeFeed {
     cursor: Mutex<u64>,
     signal: Condvar,
+    /// The vault was unmounted: nothing waits any more.
+    closed: AtomicBool,
 }
 
 impl ChangeFeed {
@@ -135,6 +157,16 @@ impl ChangeFeed {
         *cursor
     }
 
+    /// Wakes every watcher for good.
+    fn close(&self) {
+        let _cursor = self
+            .cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.closed.store(true, Ordering::Release);
+        self.signal.notify_all();
+    }
+
     /// Waits until the cursor moves past `since` or the timeout elapses, and
     /// returns the cursor either way; an unchanged cursor tells the client
     /// to simply poll again.
@@ -145,7 +177,9 @@ impl ChangeFeed {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (cursor, _) = self
             .signal
-            .wait_timeout_while(cursor, timeout, |cursor| *cursor <= since)
+            .wait_timeout_while(cursor, timeout, |cursor| {
+                *cursor <= since && !self.closed.load(Ordering::Acquire)
+            })
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *cursor
     }
@@ -157,9 +191,12 @@ pub struct ServerAccessRule {
     pub access: String,
 }
 
+/// One mount as its host sees it.
 #[derive(Debug, Clone)]
 pub struct ServerInfo {
     pub running: bool,
+    /// The id clients address this vault by on the hub, new for every mount.
+    pub mount_id: Option<String>,
     pub port: Option<u16>,
     pub local_address: Option<String>,
     pub network_addresses: Vec<String>,
@@ -169,12 +206,12 @@ pub struct ServerInfo {
     /// How clients log in right now; pairing can be switched while running.
     pub auth_mode: AuthMode,
     /// The exact mDNS instance name LAN devices see when scanning, set only
-    /// while the server is running with LAN discovery enabled.
+    /// while this vault is shared on the LAN.
     pub discoverable_as: Option<String>,
 }
 
 /// Wire protocol version shared with the discovery announcement.
-pub const PROTOCOL_VERSION: u8 = 3;
+pub const PROTOCOL_VERSION: u8 = 4;
 
 const MAX_REQUEST_BYTES: usize = 128 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -217,7 +254,7 @@ impl Default for AccessPolicy {
 }
 
 impl AccessPolicy {
-    fn from_config(config: &ServerConfig) -> std::result::Result<Self, StoreError> {
+    fn from_config(config: &MountConfig) -> std::result::Result<Self, StoreError> {
         let default_permission =
             parse_permission(config.default_access.as_deref().unwrap_or("read"))?;
         let mut item_permissions = HashMap::new();
@@ -301,26 +338,367 @@ fn parse_permission(value: &str) -> std::result::Result<RemotePermission, StoreE
     }
 }
 
-pub struct ServerHandle {
-    shutdown: Arc<AtomicBool>,
-    /// Shared server state; `update_access` writes the policy through it
-    /// while request threads read it per request.
-    state: Arc<ServerState>,
-    /// The HTTP accept loop, plus the discovery responder when the server is
-    /// LAN-visible. All threads observe the same shutdown flag.
-    joins: Vec<JoinHandle<()>>,
-    /// Open client sockets, closed on drop so kept-alive connections do not
-    /// keep answering after the server is gone.
-    connections: Arc<Connections>,
-    pub(crate) info: ServerInfo,
+/// The server: one listener on one port for every mounted vault. Cheap to
+/// clone; it stops (listener, discovery, open connections) once the last
+/// clone and the last [`VaultMount`] are gone.
+#[derive(Clone)]
+pub struct Hub(Arc<HubInner>);
+
+/// A [`Hub`] that does not keep it running, for an embedder that shares one
+/// hub between every vault it opens and wants it gone when they are.
+#[derive(Clone, Default)]
+pub struct WeakHub(Weak<HubInner>);
+
+impl WeakHub {
+    pub fn upgrade(&self) -> Option<Hub> {
+        self.0.upgrade().map(Hub)
+    }
 }
 
-impl ServerHandle {
-    /// Stops the server and waits for its threads to finish. The actual
-    /// release lives in [`Drop`], so this consuming method exists purely as
-    /// an explicit call-site marker: passing the handle here always frees
-    /// the ports before returning.
+struct HubInner {
+    /// What request threads need; they hold it, never the hub itself, so
+    /// dropping the last handle really stops the hub.
+    shared: Arc<Shared>,
+    port: u16,
+    control: Mutex<Control>,
+}
+
+/// The routing state every request thread reads.
+struct Shared {
+    /// Identifies this hub run in `/v1/info` and the discovery announcement.
+    instance_id: String,
+    computer_name: String,
+    /// By mount id.
+    mounts: RwLock<HashMap<String, Arc<ServerState>>>,
+    connections: Arc<Connections>,
+    events: Option<ServerEventSender>,
+}
+
+impl Shared {
+    /// The mount `id`, if `ip` may reach it: loopback reaches every mount,
+    /// the LAN only shared ones. A vault that is not shared answers a LAN
+    /// peer exactly like one that does not exist.
+    fn mount_for(&self, id: &str, ip: IpAddr) -> Option<Arc<ServerState>> {
+        let mount = read_lock(&self.mounts).get(id).cloned()?;
+        mount.visible_to(ip).then_some(mount)
+    }
+
+    fn lan_wanted(&self) -> bool {
+        read_lock(&self.mounts)
+            .values()
+            .any(|mount| mount.lan_enabled())
+    }
+}
+
+/// The accept loop and the mDNS responder, swapped as LAN sharing changes.
+#[derive(Default)]
+struct Control {
+    listener: Option<Listening>,
+    discovery: Option<Discovery>,
+}
+
+struct Listening {
+    lan: bool,
+    shutdown: Arc<AtomicBool>,
+    join: JoinHandle<()>,
+}
+
+impl Listening {
+    fn spawn(
+        listener: TcpListener,
+        lan: bool,
+        shared: Arc<Shared>,
+    ) -> std::result::Result<Self, StoreError> {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let loop_shutdown = shutdown.clone();
+        let join = thread::Builder::new()
+            .name("naivault-http-server".to_string())
+            .spawn(move || serve(listener, shared, loop_shutdown))
+            .map_err(StoreError::server)?;
+        Ok(Self {
+            lan,
+            shutdown,
+            join,
+        })
+    }
+
+    /// Stops accepting and waits for the loop, so the port is free to bind
+    /// again on return. Connections already accepted keep their threads.
+    fn stop(self, port: u16) {
+        self.shutdown.store(true, Ordering::Release);
+        // Wake the blocking accept call so shutdown does not need a polling
+        // timer on every request. LAN listeners also accept loopback traffic.
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let _ = TcpStream::connect_timeout(&address, Duration::from_millis(100));
+        let _ = self.join.join();
+    }
+}
+
+struct Discovery {
+    shutdown: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+    advertised_as: String,
+}
+
+impl Discovery {
+    fn stop(self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(join) = self.join {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Hub {
+    /// Binds loopback on the configured port (or another one, see
+    /// [`HubConfig::port`]) and starts serving. Mount vaults to serve them.
+    pub fn start(config: HubConfig) -> std::result::Result<Self, StoreError> {
+        let listener = match config.port.filter(|port| *port != 0) {
+            Some(port) => TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+                .or_else(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0))),
+            None => TcpListener::bind((Ipv4Addr::LOCALHOST, 0)),
+        }
+        .map_err(StoreError::server)?;
+        let port = listener.local_addr().map_err(StoreError::server)?.port();
+        let shared = Arc::new(Shared {
+            instance_id: auth::random_id(),
+            computer_name: computer_name(),
+            mounts: RwLock::new(HashMap::new()),
+            connections: Arc::new(Connections::default()),
+            events: config.events,
+        });
+        let listening = Listening::spawn(listener, false, shared.clone())?;
+        Ok(Self(Arc::new(HubInner {
+            shared,
+            port,
+            control: Mutex::new(Control {
+                listener: Some(listening),
+                discovery: None,
+            }),
+        })))
+    }
+
+    pub fn port(&self) -> u16 {
+        self.0.port
+    }
+
+    pub fn downgrade(&self) -> WeakHub {
+        WeakHub(Arc::downgrade(&self.0))
+    }
+
+    /// Serves `store` on this hub until the returned mount is dropped.
+    pub fn mount(
+        &self,
+        store: Arc<Mutex<Option<VaultStore>>>,
+        config: MountConfig,
+    ) -> std::result::Result<VaultMount, StoreError> {
+        let policy = AccessPolicy::from_config(&config)?;
+        let (vault_id, pairing_required) = {
+            let guard = store
+                .lock()
+                .map_err(|_| StoreError::Internal("vault mutex poisoned"))?;
+            let vault = guard.as_ref().ok_or(StoreError::Internal("vault closed"))?;
+            let pairing_required = match config.pairing_required {
+                // Best effort: a read-only vault still serves with the override.
+                Some(required) => {
+                    let _ = vault.set_pairing_required(required);
+                    required
+                }
+                None => vault.pairing_required()?,
+            };
+            (vault.vault_id(), pairing_required)
+        };
+        let mount_id = auth::random_id();
+        let state = Arc::new(ServerState {
+            store,
+            auth: Auth::new(mount_id.clone(), config.password, pairing_required),
+            vault_id,
+            policy: RwLock::new(policy),
+            changes: ChangeFeed::default(),
+            events: self.0.shared.events.clone(),
+            vault_file_name: config.vault_file_name,
+            lan_enabled: AtomicBool::new(config.lan_enabled),
+        });
+        write_lock(&self.0.shared.mounts).insert(mount_id, state.clone());
+        // Dropped on failure, which unmounts it again.
+        let mount = VaultMount {
+            hub: self.0.clone(),
+            state,
+        };
+        if config.lan_enabled {
+            self.0.reconcile()?;
+        }
+        Ok(mount)
+    }
+}
+
+impl HubInner {
+    /// Listens on the LAN and announces the hub exactly while some mount is
+    /// shared, on the same port either way. The listener is swapped, not the
+    /// connections: an open connection keeps working, and requests on it are
+    /// checked against each vault's sharing like any other.
+    fn reconcile(&self) -> std::result::Result<(), StoreError> {
+        let mut control = lock(&self.control);
+        let lan = self.shared.lan_wanted();
+        let current = control.listener.as_ref().map(|listening| listening.lan);
+        if current != Some(lan) {
+            if let Some(listening) = control.listener.take() {
+                listening.stop(self.port);
+            }
+            let (listener, bound_lan, failure) = match bind_port(lan, self.port) {
+                Ok(listener) => (listener, lan, None),
+                Err(error) => {
+                    // Keep serving the way it did rather than going dark.
+                    let previous = current.unwrap_or(false);
+                    let listener = bind_port(previous, self.port).map_err(StoreError::server)?;
+                    (listener, previous, Some(error))
+                }
+            };
+            control.listener = Some(Listening::spawn(listener, bound_lan, self.shared.clone())?);
+            if !bound_lan {
+                // LAN peers lose the hub with their last shared vault.
+                self.shared.connections.close_remote();
+            }
+            if let Some(error) = failure {
+                return Err(StoreError::server(error));
+            }
+        }
+        match (lan, control.discovery.is_some()) {
+            (true, false) => {
+                // Best effort: if the mDNS daemon or the network refuse us,
+                // the hub keeps serving but stays undiscoverable.
+                let shutdown = Arc::new(AtomicBool::new(false));
+                let announcement = announce(self.port, &self.shared.instance_id, shutdown.clone());
+                control.discovery = Some(Discovery {
+                    shutdown,
+                    join: announcement.join,
+                    advertised_as: announcement.advertised_as,
+                });
+            }
+            (false, true) => {
+                if let Some(discovery) = control.discovery.take() {
+                    discovery.stop();
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn discoverable_as(&self) -> Option<String> {
+        lock(&self.control)
+            .discovery
+            .as_ref()
+            .map(|discovery| discovery.advertised_as.clone())
+    }
+}
+
+/// Binds the hub's port on the LAN or on loopback only. The port was just
+/// released by the hub itself, so a short retry covers the OS catching up.
+fn bind_port(lan: bool, port: u16) -> std::io::Result<TcpListener> {
+    let address = if lan {
+        Ipv4Addr::UNSPECIFIED
+    } else {
+        Ipv4Addr::LOCALHOST
+    };
+    let mut attempt = 0;
+    loop {
+        match TcpListener::bind((address, port)) {
+            Ok(listener) => return Ok(listener),
+            Err(error) if attempt >= 20 => return Err(error),
+            Err(_) => {
+                attempt += 1;
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+impl Drop for HubInner {
+    fn drop(&mut self) {
+        let control = self
+            .control
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Joining is what makes the guarantee real: only once these return
+        // are the HTTP listener and every discovery responder socket closed,
+        // so the port is rebindable the moment the hub is gone.
+        if let Some(listening) = control.listener.take() {
+            listening.stop(self.port);
+        }
+        if let Some(discovery) = control.discovery.take() {
+            discovery.stop();
+        }
+        // No socket can register after this. Idle connections parked in a
+        // read wake up immediately; pooled clients see the close instead of
+        // reusing a dead server's socket.
+        self.shared.connections.close_all();
+    }
+}
+
+/// One vault served on a [`Hub`]. Dropping it unmounts the vault: clients get
+/// `vault_not_found`, and the hub stops listening on the LAN if this was the
+/// last shared vault.
+pub struct VaultMount {
+    hub: Arc<HubInner>,
+    state: Arc<ServerState>,
+}
+
+impl VaultMount {
+    /// Unmounts the vault. The actual release lives in [`Drop`]; this
+    /// consuming method exists purely as an explicit call-site marker.
     pub fn stop(self) {}
+
+    /// The id clients address this vault by.
+    pub fn id(&self) -> &str {
+        &self.state.auth.instance_id
+    }
+
+    pub fn info(&self) -> ServerInfo {
+        let lan_enabled = self.state.lan_enabled();
+        let port = self.hub.port;
+        ServerInfo {
+            running: true,
+            mount_id: Some(self.id().to_string()),
+            port: Some(port),
+            local_address: Some(format!("http://127.0.0.1:{port}")),
+            network_addresses: if lan_enabled {
+                local_ipv4_addresses()
+                    .into_iter()
+                    .map(|address| format!("http://{address}:{port}"))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            lan_enabled,
+            auth_required: self.state.auth.password_protected(),
+            auth_mode: self.state.auth.mode(),
+            discoverable_as: if lan_enabled {
+                self.hub.discoverable_as()
+            } else {
+                None
+            },
+        }
+    }
+
+    /// Shares the vault on the LAN or takes it back to loopback only, in
+    /// place: same mount id, same owner session. Taking it back ends every
+    /// client session, so a LAN device cannot keep one it opened before.
+    pub fn set_lan_enabled(&self, enabled: bool) -> std::result::Result<(), StoreError> {
+        let previous = self.state.lan_enabled.swap(enabled, Ordering::AcqRel);
+        if previous == enabled {
+            return Ok(());
+        }
+        if !enabled {
+            self.state.auth.revoke_clients(None);
+        }
+        let result = self.hub.reconcile();
+        if result.is_err() && enabled {
+            self.state.lan_enabled.store(false, Ordering::Release);
+            let _ = self.hub.reconcile();
+        }
+        result
+    }
 
     /// The owner session's id and key, which the embedding host uses to act
     /// on its own vault without a handshake. Handed out once: a second holder
@@ -361,59 +739,30 @@ impl ServerHandle {
         Ok(removed)
     }
 
-    /// Replaces the access policy without restarting: the port, discovery
-    /// announcement, and sessions stay exactly as clients know them.
+    /// Replaces the access policy in place: the mount id and sessions stay
+    /// exactly as clients know them.
     pub fn update_access(
         &self,
         default_access: &str,
         item_rules: &[ServerAccessRule],
     ) -> std::result::Result<(), StoreError> {
-        let policy = AccessPolicy::from_config(&ServerConfig {
+        let policy = AccessPolicy::from_config(&MountConfig {
             default_access: Some(default_access.to_string()),
             item_rules: item_rules.to_vec(),
-            ..ServerConfig::default()
+            ..MountConfig::default()
         })?;
         self.state.set_policy(policy);
         Ok(())
     }
 }
 
-impl Drop for ServerHandle {
+impl Drop for VaultMount {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        // Wake the blocking accept call so shutdown does not need a polling
-        // timer on every request. LAN listeners also accept loopback traffic.
-        if let Some(port) = self.info.port {
-            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-            let _ = TcpStream::connect_timeout(&address, Duration::from_millis(100));
-        }
-        // Joining is what makes the guarantee real: only once these return
-        // are the HTTP listener and every discovery responder socket closed,
-        // so the ports are rebindable the moment the handle is gone — no
-        // matter whether the handle was stopped explicitly or merely
-        // dropped (session replaced, object collected, app quitting).
-        for join in self.joins.drain(..) {
-            let _ = join.join();
-        }
-        // The accept loop is gone, so no socket can register after this.
-        // Idle connections parked in a read wake up immediately; pooled
-        // clients see the close instead of reusing a dead server's socket.
-        self.connections.close_all();
-    }
-}
-
-impl From<&ServerHandle> for ServerInfo {
-    fn from(handle: &ServerHandle) -> Self {
-        Self {
-            running: true,
-            port: handle.info.port,
-            local_address: handle.info.local_address.clone(),
-            network_addresses: handle.info.network_addresses.clone(),
-            lan_enabled: handle.info.lan_enabled,
-            auth_required: handle.info.auth_required,
-            auth_mode: handle.state.auth.mode(),
-            discoverable_as: handle.info.discoverable_as.clone(),
-        }
+        write_lock(&self.hub.shared.mounts).remove(self.id());
+        // Long polls parked on this vault answer now instead of at their
+        // timeout; their next request finds the vault gone.
+        self.state.changes.close();
+        let _ = self.hub.reconcile();
     }
 }
 
@@ -423,36 +772,43 @@ impl From<&ServerHandle> for ServerInfo {
 #[derive(Debug, Clone)]
 pub enum ServerEvent {
     /// A client completed a handshake and holds a session. `client` labels
-    /// the socket, e.g. `127.0.0.1:50123`.
-    Authenticated { client: String },
-    /// One served request: method, path, HTTP status, response bytes.
+    /// the socket, e.g. `127.0.0.1:50123`; `vault` is the vault's file name.
+    Authenticated {
+        client: String,
+        vault: Option<String>,
+    },
+    /// One served request: method, path, HTTP status, response bytes, and
+    /// the vault it reached, if any.
     Request {
         method: String,
         path: String,
         status: u16,
         bytes: u64,
         client: String,
+        vault: Option<String>,
     },
 }
 
+/// One mounted vault: everything a request to it needs.
 pub(crate) struct ServerState {
     store: Arc<Mutex<Option<VaultStore>>>,
     /// Handshakes, sessions (the owner's included), rate limits and pairing.
+    /// Its instance id is the mount id.
     auth: Auth,
     /// Reported by `/v1/info` so clients can key stored device credentials
     /// by vault rather than by address.
     vault_id: String,
     /// Guarded by a lock so hosts can tighten or relax access while the
-    /// server keeps serving on the same port with the same sessions.
+    /// vault stays mounted with the same sessions.
     policy: RwLock<AccessPolicy>,
     /// Mutation cursor long-polled by `/v1/changes`.
     changes: ChangeFeed,
-    /// `None` when the host did not ask for events; sending then is a no-op.
+    /// The hub's; `None` when the host did not ask for events.
     events: Option<ServerEventSender>,
-    /// Labels reported by `/v1/info` so clients can name the vault without a
-    /// LAN scan. Cosmetic, like the discovery announcement they mirror.
+    /// Labels reported by `/v1/info` so clients can name the vault.
     vault_file_name: Option<String>,
-    computer_name: String,
+    /// Shared on the LAN; loopback peers reach the vault either way.
+    lan_enabled: AtomicBool,
 }
 
 impl ServerState {
@@ -474,131 +830,69 @@ impl ServerState {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = policy;
     }
-}
 
-pub fn start(
-    store: Arc<Mutex<Option<VaultStore>>>,
-    config: ServerConfig,
-) -> std::result::Result<ServerHandle, StoreError> {
-    let port = config.port.unwrap_or(0);
-    let lan_enabled = config.lan_enabled;
-    let bind_address = if lan_enabled {
-        Ipv4Addr::UNSPECIFIED
-    } else {
-        Ipv4Addr::LOCALHOST
-    };
-    let listener = TcpListener::bind((bind_address, port)).map_err(StoreError::server)?;
-    let bound_port = listener.local_addr().map_err(StoreError::server)?.port();
-
-    let policy = AccessPolicy::from_config(&config)?;
-    let (vault_id, pairing_required) = {
-        let guard = store
-            .lock()
-            .map_err(|_| StoreError::Internal("vault mutex poisoned"))?;
-        let vault = guard.as_ref().ok_or(StoreError::Internal("vault closed"))?;
-        let pairing_required = match config.pairing_required {
-            // Best effort: a read-only vault still serves with the override.
-            Some(required) => {
-                let _ = vault.set_pairing_required(required);
-                required
-            }
-            None => vault.pairing_required()?,
-        };
-        (vault.vault_id(), pairing_required)
-    };
-    let instance_id = auth::random_id();
-    let auth = Auth::new(instance_id.clone(), config.password, pairing_required);
-    let auth_required = auth.password_protected();
-    let state = Arc::new(ServerState {
-        store,
-        auth,
-        vault_id,
-        policy: RwLock::new(policy),
-        changes: ChangeFeed::default(),
-        events: config.events,
-        vault_file_name: config.vault_file_name.clone(),
-        computer_name: computer_name(),
-    });
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let connections = Arc::new(Connections::default());
-    let loop_shutdown = shutdown.clone();
-    let serve_state = state.clone();
-    let serve_connections = connections.clone();
-    let join = thread::Builder::new()
-        .name("naivault-http-server".to_string())
-        .spawn(move || serve(listener, serve_state, serve_connections, loop_shutdown))
-        .map_err(StoreError::server)?;
-    let mut joins = vec![join];
-
-    // LAN discovery is best effort: if the mDNS daemon or the network refuse
-    // us, the server keeps running but stays undiscoverable. Loopback servers
-    // never announce themselves, so they spawn no responder.
-    let mut discoverable_as = None;
-    if lan_enabled {
-        let announcement = announce(
-            bound_port,
-            auth_required,
-            config.vault_file_name.as_deref(),
-            &instance_id,
-            shutdown.clone(),
-        );
-        joins.extend(announcement.join);
-        discoverable_as = Some(announcement.advertised_as);
+    fn lan_enabled(&self) -> bool {
+        self.lan_enabled.load(Ordering::Acquire)
     }
 
-    let local_address = format!("http://127.0.0.1:{bound_port}");
-    let network_addresses = if lan_enabled {
-        local_ipv4_addresses()
-            .into_iter()
-            .map(|address| format!("http://{address}:{bound_port}"))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let auth_mode = state.auth.mode();
-    Ok(ServerHandle {
-        shutdown,
-        state,
-        joins,
-        connections,
-        info: ServerInfo {
-            running: true,
-            port: Some(bound_port),
-            local_address: Some(local_address),
-            network_addresses,
-            lan_enabled,
-            auth_required,
-            auth_mode,
-            discoverable_as,
-        },
-    })
+    fn visible_to(&self, ip: IpAddr) -> bool {
+        ip.is_loopback() || self.lan_enabled()
+    }
+
+    /// The vault label events carry.
+    fn label(&self) -> Option<String> {
+        self.vault_file_name.clone()
+    }
 }
 
-fn serve(
-    listener: TcpListener,
-    state: Arc<ServerState>,
-    connections: Arc<Connections>,
-    shutdown: Arc<AtomicBool>,
-) {
+fn serve(listener: TcpListener, shared: Arc<Shared>, shutdown: Arc<AtomicBool>) {
     while !shutdown.load(Ordering::Acquire) {
         match listener.accept() {
-            Ok((stream, _)) => {
-                if shutdown.load(Ordering::Acquire) {
-                    break;
-                }
-                let Some(connection) = connections.try_register(&stream) else {
-                    reject_overloaded(stream);
-                    continue;
-                };
-                let state = state.clone();
-                let _ = thread::Builder::new().spawn(move || {
-                    let _connection = connection;
-                    handle_connection(stream, state);
-                });
-            }
+            // Served even when it arrives with the shutdown: it may be a real
+            // client's (the wake-up connection simply closes unread).
+            Ok((stream, _)) => dispatch(stream, &shared),
             Err(_) => break,
         }
     }
+    // Clients already queued for this listener sent their request; closing
+    // the listener would reset them. Serve them on their own threads, so
+    // swapping the listener (LAN on or off) costs no request.
+    if listener.set_nonblocking(true).is_ok() {
+        while let Ok((stream, _)) = listener.accept() {
+            dispatch(stream, &shared);
+        }
+    }
+}
+
+/// Hands one accepted connection to its own thread, or turns it away when
+/// the hub already serves as many as it may.
+fn dispatch(stream: TcpStream, shared: &Arc<Shared>) {
+    // Some platforms hand out sockets as non-blocking as the listener.
+    let _ = stream.set_nonblocking(false);
+    let Some(connection) = shared.connections.try_register(&stream) else {
+        reject_overloaded(stream);
+        return;
+    };
+    let shared = shared.clone();
+    let _ = thread::Builder::new().spawn(move || {
+        let _connection = connection;
+        handle_connection(stream, shared);
+    });
+}
+
+fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    lock.write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Registry of open client sockets. It caps concurrent connections so slow
@@ -635,6 +929,18 @@ impl Connections {
             let _ = stream.shutdown(Shutdown::Both);
         }
     }
+
+    /// Closes every connection from beyond loopback.
+    fn close_remote(&self) {
+        for stream in self.open().values() {
+            if stream
+                .peer_addr()
+                .is_ok_and(|peer| !peer.ip().is_loopback())
+            {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+    }
 }
 
 /// Releases its connection slot even when request handling returns early
@@ -656,7 +962,7 @@ fn reject_overloaded(mut stream: TcpStream) {
     let _ = write_response(&mut stream, status, content_type, &body, None, false);
 }
 
-fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
+fn handle_connection(mut stream: TcpStream, shared: Arc<Shared>) {
     // Without TCP_NODELAY, Nagle plus the peer's delayed ACK stalls every
     // small response on a reused connection by tens of milliseconds.
     let _ = stream.set_nodelay(true);
@@ -675,14 +981,15 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
             // The peer closed or idled out between requests: nothing to answer.
             Ok(None) => return,
             Err(_) => {
-                emit(
-                    &state,
+                emit_to(
+                    &shared.events,
                     ServerEvent::Request {
                         method: String::new(),
                         path: String::new(),
                         status: 400,
                         bytes: 0,
                         client,
+                        vault: None,
                     },
                 );
                 let (status, content_type, body) = error_response(400, "bad_request");
@@ -691,40 +998,111 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
             }
         };
         let keep_alive = request.keep_alive;
+        // Each request is checked against its vault's sharing on its own, so
+        // a vault taken off the LAN is gone even on a connection opened before.
         let written = match (request.method.as_str(), request.path.as_str()) {
-            ("POST", "/v1/x") => serve_envelope(&mut stream, request, &state, &client),
-            (method, path) => {
-                let (method, path) = (method.to_string(), path.to_string());
-                let (status, body, retry_after) = match (method.as_str(), path.as_str()) {
-                    ("GET", "/v1/info") => {
-                        let (status, _, body) = info_route(&state)
-                            .unwrap_or_else(|_| error_response(500, "server_error"));
-                        (status, body, None)
-                    }
-                    ("POST", "/v1/handshake") => auth::handshake_route(&state, &request.body, ip),
-                    ("POST", "/v1/handshake/confirm") => {
-                        auth::confirm_route(&state, &request.body, ip, &client)
-                    }
-                    // Every data route answers only inside an envelope.
-                    _ => (404, error_response_body("not_found"), None),
-                };
-                emit(
-                    &state,
-                    ServerEvent::Request {
-                        method,
-                        path,
-                        status,
-                        bytes: body.len() as u64,
-                        client: client.clone(),
-                    },
-                );
-                write_response(&mut stream, status, CBOR, &body, retry_after, keep_alive)
+            ("POST", "/v1/x") => match request
+                .headers
+                .get("x-vault")
+                .and_then(|vault| shared.mount_for(vault, ip))
+            {
+                Some(state) => serve_envelope(&mut stream, request, &state, &client),
+                None => answer_plain(
+                    &mut stream,
+                    &shared.events,
+                    None,
+                    &request,
+                    (404, error_response_body("vault_not_found"), None),
+                    &client,
+                ),
+            },
+            ("GET", "/v1/info") => {
+                let (status, _, body) =
+                    info_route(&shared, ip).unwrap_or_else(|_| error_response(500, "server_error"));
+                answer_plain(
+                    &mut stream,
+                    &shared.events,
+                    None,
+                    &request,
+                    (status, body, None),
+                    &client,
+                )
             }
+            ("POST", "/v1/handshake" | "/v1/handshake/confirm") => {
+                let (state, reply) = login_route(&shared, &request, ip, &client);
+                answer_plain(
+                    &mut stream,
+                    &shared.events,
+                    state.as_deref(),
+                    &request,
+                    reply,
+                    &client,
+                )
+            }
+            // Every data route answers only inside an envelope.
+            _ => answer_plain(
+                &mut stream,
+                &shared.events,
+                None,
+                &request,
+                (404, error_response_body("not_found"), None),
+                &client,
+            ),
         };
         if written.is_err() || !keep_alive {
             return;
         }
     }
+}
+
+/// The vault a login request is for; the rest of the body is the login's.
+#[derive(Deserialize)]
+struct VaultSelector {
+    vault: String,
+}
+
+/// `/v1/handshake` and `/v1/handshake/confirm`, for the vault the body names
+/// if `ip` may reach it.
+fn login_route(
+    shared: &Shared,
+    request: &Request,
+    ip: IpAddr,
+    client: &str,
+) -> (Option<Arc<ServerState>>, auth::PlainResponse) {
+    let state = serde_cbor::from_slice::<VaultSelector>(&request.body)
+        .ok()
+        .and_then(|selector| shared.mount_for(&selector.vault, ip));
+    let reply = match &state {
+        Some(state) if request.path == "/v1/handshake" => {
+            auth::handshake_route(state, &request.body, ip)
+        }
+        Some(state) => auth::confirm_route(state, &request.body, ip, client),
+        None => (404, error_response_body("vault_not_found"), None),
+    };
+    (state, reply)
+}
+
+/// Writes a plaintext CBOR reply and reports it.
+fn answer_plain(
+    stream: &mut impl Write,
+    events: &Option<ServerEventSender>,
+    vault: Option<&ServerState>,
+    request: &Request,
+    (status, body, retry_after): auth::PlainResponse,
+    client: &str,
+) -> std::io::Result<()> {
+    emit_to(
+        events,
+        ServerEvent::Request {
+            method: request.method.clone(),
+            path: request.path.clone(),
+            status,
+            bytes: body.len() as u64,
+            client: client.to_string(),
+            vault: vault.and_then(ServerState::label),
+        },
+    );
+    write_response(stream, status, CBOR, &body, retry_after, request.keep_alive)
 }
 
 /// The inner request of a `/v1/x` envelope.
@@ -766,6 +1144,7 @@ fn serve_envelope(
                 status: 401,
                 bytes: 0,
                 client: client.to_string(),
+                vault: state.label(),
             },
         );
         let body = error_response_body("session");
@@ -791,6 +1170,7 @@ fn serve_envelope(
             status,
             bytes: body.len() as u64,
             client: client.to_string(),
+            vault: state.label(),
         },
     );
 
@@ -1249,33 +1629,52 @@ struct Deleted {
     deleted: bool,
 }
 
-fn info_route(state: &ServerState) -> std::result::Result<Response, StoreError> {
+/// `GET /v1/info`: the hub and the vaults `ip` may reach, unauthenticated.
+fn info_route(shared: &Shared, ip: IpAddr) -> std::result::Result<Response, StoreError> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Info<'a> {
         protocol_version: u8,
+        instance_id: &'a str,
+        computer_name: &'a str,
+        vaults: Vec<VaultInfo>,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct VaultInfo {
+        /// The mount id: what the handshake and `x-vault` name.
+        id: String,
+        vault_id: String,
         auth_required: bool,
         auth_mode: &'static str,
-        instance_id: &'a str,
-        vault_id: &'a str,
         mode: &'static str,
-        computer_name: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
-        file_name: Option<&'a str>,
+        file_name: Option<String>,
     }
-    // `mode` describes what LAN clients may do; the owner always writes.
-    let writable = state
-        .policy(Caller::Client)
-        .permits_item("__vault_write__", RemotePermission::Write);
+    let mut vaults: Vec<VaultInfo> = read_lock(&shared.mounts)
+        .values()
+        .filter(|state| state.visible_to(ip))
+        .map(|state| {
+            // `mode` describes what LAN clients may do; the owner always writes.
+            let writable = state
+                .policy(Caller::Client)
+                .permits_item("__vault_write__", RemotePermission::Write);
+            VaultInfo {
+                id: state.auth.instance_id.clone(),
+                vault_id: state.vault_id.clone(),
+                auth_required: state.auth.password_protected(),
+                auth_mode: state.auth.mode().as_str(),
+                mode: if writable { "write" } else { "read" },
+                file_name: state.vault_file_name.clone(),
+            }
+        })
+        .collect();
+    vaults.sort_by(|left, right| (&left.file_name, &left.id).cmp(&(&right.file_name, &right.id)));
     cbor_response(&Info {
         protocol_version: PROTOCOL_VERSION,
-        auth_required: state.auth.password_protected(),
-        auth_mode: state.auth.mode().as_str(),
-        instance_id: &state.auth.instance_id,
-        vault_id: &state.vault_id,
-        mode: if writable { "write" } else { "read" },
-        computer_name: &state.computer_name,
-        file_name: state.vault_file_name.as_deref(),
+        instance_id: &shared.instance_id,
+        computer_name: &shared.computer_name,
+        vaults,
     })
 }
 
@@ -1628,7 +2027,8 @@ mod tests {
 
     #[test]
     fn request_parser_rejects_conflicting_message_framing() {
-        let wire = b"POST /v1/handshake HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}";
+        let wire =
+            b"POST /v1/handshake HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}";
 
         let error = read_request(&mut Cursor::new(wire), &mut Vec::new())
             .err()
@@ -1690,9 +2090,9 @@ mod tests {
 
     #[test]
     fn write_default_is_unrestricted_for_read_metadata() {
-        let policy = AccessPolicy::from_config(&ServerConfig {
+        let policy = AccessPolicy::from_config(&MountConfig {
             default_access: Some("write".to_string()),
-            ..ServerConfig::default()
+            ..MountConfig::default()
         })
         .unwrap();
         assert!(policy.is_unrestricted());
@@ -1701,101 +2101,352 @@ mod tests {
     #[test]
     fn starts_on_an_ephemeral_port_and_stops() {
         let dir = tempdir().unwrap();
-        let connection = Connection::open(dir.path().join("server.naivl")).unwrap();
-        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
-        let shared = Arc::new(Mutex::new(Some(store)));
-        let server = start(
-            shared,
-            ServerConfig {
+        let (server, _) = serve_vault(
+            &dir,
+            "server.naivl",
+            &[],
+            MountConfig {
                 password: Some("gate".to_string()),
-                ..ServerConfig::default()
+                ..MountConfig::default()
             },
-        )
-        .unwrap();
-        assert!(server.info.running);
-        assert!(server.info.port.unwrap() > 0);
-        assert!(server.info.auth_required);
-        assert!(!server.info.lan_enabled);
-        assert!(server.info.network_addresses.is_empty());
+        );
+        let info = server.info();
+        assert!(info.running);
+        assert!(info.port.unwrap() > 0);
+        assert_eq!(info.mount_id.as_deref(), Some(server.id()));
+        assert!(info.auth_required);
+        assert!(!info.lan_enabled);
+        assert!(info.network_addresses.is_empty());
         server.stop();
     }
 
     #[test]
-    fn dropping_the_server_releases_every_port_immediately() {
-        let dir = tempdir().unwrap();
-        let connection = Connection::open(dir.path().join("server-ports.naivl")).unwrap();
-        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
-        let server = start(
-            Arc::new(Mutex::new(Some(store))),
-            ServerConfig {
-                // LAN on so the discovery responder thread holds real sockets too.
-                lan_enabled: true,
-                ..ServerConfig::default()
-            },
-        )
+    fn a_preferred_port_is_used_when_free_and_replaced_when_taken() {
+        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let hub = Hub::start(HubConfig {
+            port: Some(port),
+            ..HubConfig::default()
+        })
         .unwrap();
-        let http_port = server.info.port.unwrap();
+        assert_eq!(hub.port(), port);
 
-        // While the server lives, its ports cannot be rebound. Probe with
-        // the same wildcard address the server used: macOS lets a specific
-        // IP coexist with a wildcard listener under SO_REUSEADDR, but never
-        // two wildcards.
+        // Another hub cannot have it, so it gets one of its own.
+        let other = Hub::start(HubConfig {
+            port: Some(port),
+            ..HubConfig::default()
+        })
+        .unwrap();
+        assert_ne!(other.port(), port);
+        assert_ne!(other.port(), 0);
+    }
+
+    #[test]
+    fn dropping_the_hub_releases_its_port_immediately() {
+        let dir = tempdir().unwrap();
+        let (server, port) = serve_vault(
+            &dir,
+            "server-ports.naivl",
+            &[],
+            MountConfig {
+                // LAN on so the listener holds the wildcard address and the
+                // discovery responder thread holds real sockets too.
+                lan_enabled: true,
+                ..MountConfig::default()
+            },
+        );
+
+        // While the hub lives, its port cannot be rebound. Probe with the
+        // same wildcard address the hub used: macOS lets a specific IP
+        // coexist with a wildcard listener under SO_REUSEADDR, but never two
+        // wildcards.
         assert!(
-            TcpListener::bind((Ipv4Addr::UNSPECIFIED, http_port)).is_err(),
-            "the running server must own its HTTP port"
+            TcpListener::bind((Ipv4Addr::UNSPECIFIED, port.port)).is_err(),
+            "the running hub must own its port"
         );
 
         // Drop WITHOUT calling stop(): exactly the leak path this test pins.
         drop(server);
 
-        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, http_port))
-            .expect("HTTP port must be rebindable right after drop");
+        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port.port))
+            .expect("the port must be rebindable right after drop");
         drop(listener);
     }
 
     #[test]
-    fn info_reports_vault_labels_without_authentication() {
+    fn the_hub_runs_while_any_mount_or_handle_is_alive() {
         let dir = tempdir().unwrap();
-        let (server, port) = serve_vault(
-            &dir,
-            "server-info.naivl",
-            &[],
-            ServerConfig {
-                password: Some("gate".to_string()),
-                vault_file_name: Some("archive.naivl".to_string()),
-                ..ServerConfig::default()
-            },
-        );
-        let reply = request(port, &http("GET", "/v1/info", None, b""));
+        let hub = Hub::start(HubConfig::default()).unwrap();
+        let weak = hub.downgrade();
+        let port = hub.port();
+        let mount = hub
+            .mount(
+                open_vault(&dir, "server-weak.naivl", &[]),
+                MountConfig::default(),
+            )
+            .unwrap();
+        drop(hub);
+        // The mount keeps it serving.
+        let target = Target {
+            port,
+            vault: Box::leak(mount.id().to_string().into_boxed_str()),
+        };
+        assert_eq!(Client::auth(target).get("/v1/categories").status, 200);
+        assert!(weak.upgrade().is_some());
+
+        drop(mount);
+        assert!(weak.upgrade().is_none(), "the last mount stops the hub");
+        TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("and frees its port");
+    }
+
+    #[test]
+    fn info_lists_each_vault_with_its_labels_without_authentication() {
+        let dir = tempdir().unwrap();
+        let hub = Hub::start(HubConfig::default()).unwrap();
+        let archive = hub
+            .mount(
+                open_vault(&dir, "server-info.naivl", &[]),
+                MountConfig {
+                    password: Some("gate".to_string()),
+                    vault_file_name: Some("archive.naivl".to_string()),
+                    ..MountConfig::default()
+                },
+            )
+            .unwrap();
+        // Without a file name the field is omitted, not null.
+        let unnamed = hub
+            .mount(
+                open_vault(&dir, "server-info-2.naivl", &[]),
+                MountConfig::default(),
+            )
+            .unwrap();
+        let target = target_of(&hub, &archive);
+
+        let reply = request(target, &http("GET", "/v1/info", None, b""));
         assert_eq!(reply.status, 200);
         assert_eq!(reply.headers["content-type"], CBOR);
         let info = reply.value();
-        assert_eq!(info["protocolVersion"], 3);
-        assert_eq!(info["fileName"], "archive.naivl");
+        assert_eq!(info["protocolVersion"], 4);
         assert_eq!(info["computerName"], computer_name());
-        assert_eq!(info["authRequired"], true);
-        assert_eq!(info["authMode"], "password");
-        assert_eq!(info["mode"], "read");
-        assert_eq!(
-            info["vaultId"],
-            with_store_result(&server, VaultStore::vault_id)
-        );
         assert_eq!(info["instanceId"].as_str().unwrap().len(), 22);
-        assert!(info.get("filteredSummaries").is_none());
-        server.stop();
+        let vaults = info["vaults"].as_array().unwrap();
+        assert_eq!(vaults.len(), 2);
+        let named = vaults
+            .iter()
+            .find(|vault| vault["id"] == archive.id())
+            .unwrap();
+        assert_eq!(named["fileName"], "archive.naivl");
+        assert_eq!(named["authRequired"], true);
+        assert_eq!(named["authMode"], "password");
+        assert_eq!(named["mode"], "read");
+        assert_eq!(
+            named["vaultId"],
+            with_store_result(&archive, VaultStore::vault_id)
+        );
+        let other = vaults
+            .iter()
+            .find(|vault| vault["id"] == unnamed.id())
+            .unwrap();
+        assert!(other.get("fileName").is_none());
+        assert_eq!(other["authMode"], "open");
+        assert_ne!(archive.id(), unnamed.id());
+    }
 
-        // Without a configured file name the field is omitted, not null.
-        let (server, port) = serve_vault(&dir, "server-info-2.naivl", &[], ServerConfig::default());
-        let info = request(port, &http("GET", "/v1/info", None, b"")).value();
-        assert!(info.get("fileName").is_none());
-        assert_eq!(info["authMode"], "open");
-        server.stop();
+    #[test]
+    fn vaults_share_one_port_with_their_own_logins_and_sessions() {
+        let dir = tempdir().unwrap();
+        let hub = Hub::start(HubConfig::default()).unwrap();
+        let locked = hub
+            .mount(
+                open_vault(&dir, "server-a.naivl", &[("a-pic", "{}", 1)]),
+                MountConfig {
+                    password: Some("gate".to_string()),
+                    ..MountConfig::default()
+                },
+            )
+            .unwrap();
+        let open = hub
+            .mount(
+                open_vault(&dir, "server-b.naivl", &[("b-pic", "{}", 1)]),
+                MountConfig::default(),
+            )
+            .unwrap();
+        let (a, b) = (target_of(&hub, &locked), target_of(&hub, &open));
+        assert_eq!(a.port, b.port);
+
+        let on_a = login(a, "password", b"gate", None).client();
+        let on_b = Client::auth(b);
+        assert_eq!(on_a.get("/v1/items").value()["items"][0][0], "a-pic");
+        assert_eq!(on_b.get("/v1/items").value()["items"][0][0], "b-pic");
+        // Each vault keeps its own login: B is open, A still wants the password.
+        assert!(matches!(
+            login(a, "open", b"", None),
+            Login::Refused(reply) if reply.status == 409
+        ));
+        // A session belongs to its vault; aimed at the other one it is unknown.
+        let crossed = Client {
+            target: b,
+            ..on_a.clone()
+        };
+        assert_eq!(crossed.get("/v1/items").status, 401);
+
+        // A vault the hub does not serve is not found, at login or in an envelope.
+        let nowhere = Target {
+            port: a.port,
+            vault: "no-such-vault",
+        };
+        assert!(matches!(
+            login(nowhere, "open", b"", None),
+            Login::Refused(reply) if reply.status == 404 && reply.value()["error"] == "vault_not_found"
+        ));
+        let lost = Client {
+            target: nowhere,
+            ..on_b.clone()
+        };
+        let reply = lost.get("/v1/items");
+        assert_eq!(reply.status, 404);
+        assert_eq!(reply.value()["error"], "vault_not_found");
+    }
+
+    #[test]
+    fn unmounting_a_vault_leaves_the_others_and_wakes_its_watchers() {
+        let dir = tempdir().unwrap();
+        let hub = Hub::start(HubConfig::default()).unwrap();
+        let first = hub
+            .mount(
+                open_vault(&dir, "server-gone.naivl", &[]),
+                MountConfig::default(),
+            )
+            .unwrap();
+        let second = hub
+            .mount(
+                open_vault(&dir, "server-stays.naivl", &[]),
+                MountConfig::default(),
+            )
+            .unwrap();
+        let leaving = Client::auth(target_of(&hub, &first));
+        let staying = Client::auth(target_of(&hub, &second));
+        let baseline = leaving.get("/v1/changes").value()["cursor"]
+            .as_u64()
+            .unwrap();
+        let watcher = {
+            let leaving = leaving.clone();
+            thread::spawn(move || {
+                let started = Instant::now();
+                leaving.get(&format!("/v1/changes?since={baseline}&timeoutMs=20000"));
+                started.elapsed()
+            })
+        };
+        thread::sleep(Duration::from_millis(150));
+        drop(first);
+        assert!(
+            watcher.join().unwrap() < Duration::from_secs(5),
+            "an unmount must answer parked long polls"
+        );
+        let reply = leaving.get("/v1/categories");
+        assert_eq!(reply.status, 404);
+        assert_eq!(reply.value()["error"], "vault_not_found");
+        assert_eq!(staying.get("/v1/categories").status, 200);
+        let info = request(
+            target_of(&hub, &second),
+            &http("GET", "/v1/info", None, b""),
+        )
+        .value();
+        assert_eq!(info["vaults"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn only_vaults_shared_on_the_lan_are_visible_beyond_loopback() {
+        let dir = tempdir().unwrap();
+        let hub = Hub::start(HubConfig::default()).unwrap();
+        let shared = hub
+            .mount(
+                open_vault(&dir, "server-lan.naivl", &[]),
+                MountConfig::default(),
+            )
+            .unwrap();
+        let private = hub
+            .mount(
+                open_vault(&dir, "server-private.naivl", &[]),
+                MountConfig::default(),
+            )
+            .unwrap();
+        let listening_on_lan = || lock(&hub.0.control).listener.as_ref().unwrap().lan;
+        let lan_peer = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 77));
+        let visible_from_lan = || -> Vec<String> {
+            let info: serde_json::Value =
+                serde_cbor::from_slice(&info_route(&hub.0.shared, lan_peer).unwrap().2).unwrap();
+            info["vaults"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|vault| vault["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        // Nothing shared: loopback only, nothing announced, nothing visible.
+        assert!(!listening_on_lan());
+        assert!(lock(&hub.0.control).discovery.is_none());
+        assert!(visible_from_lan().is_empty());
+        assert!(hub.0.shared.mount_for(shared.id(), lan_peer).is_none());
+        assert!(
+            hub.0
+                .shared
+                .mount_for(shared.id(), IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .is_some()
+        );
+
+        shared.set_lan_enabled(true).unwrap();
+        assert!(listening_on_lan());
+        assert!(shared.info().discoverable_as.is_some());
+        assert!(private.info().discoverable_as.is_none());
+        assert!(private.info().network_addresses.is_empty());
+        assert_eq!(visible_from_lan(), vec![shared.id().to_string()]);
+        assert!(hub.0.shared.mount_for(private.id(), lan_peer).is_none());
+
+        // A login from the LAN for the private vault finds nothing; for the
+        // shared one it gets as far as the handshake.
+        let handshake = |vault: &str| {
+            let body = cbor(&json!({ "vault": vault, "mode": "open", "msg": [] }));
+            let request = read_request(
+                &mut Cursor::new(http("POST", "/v1/handshake", None, &body)),
+                &mut Vec::new(),
+            )
+            .unwrap()
+            .unwrap();
+            login_route(&hub.0.shared, &request, lan_peer, "192.168.1.77:5000").1
+        };
+        let refused = handshake(private.id());
+        assert_eq!(refused.0, 404);
+        assert_eq!(
+            serde_cbor::from_slice::<serde_json::Value>(&refused.1).unwrap()["error"],
+            "vault_not_found"
+        );
+        // An empty SPAKE2 message is malformed, which proves it reached the vault.
+        assert_eq!(handshake(shared.id()).0, 400);
+
+        // Taking it back ends its client sessions and the LAN listener.
+        let client = Client::auth(target_of(&hub, &shared));
+        let owner = Client::owner(&shared, target_of(&hub, &shared));
+        shared.set_lan_enabled(false).unwrap();
+        assert_eq!(client.get("/v1/categories").status, 401);
+        assert_eq!(owner.get("/v1/categories").status, 200, "the owner stays");
+        assert!(!listening_on_lan());
+        assert!(lock(&hub.0.control).discovery.is_none());
+        assert!(visible_from_lan().is_empty());
+
+        // A shared vault going away takes the LAN listener with it.
+        shared.set_lan_enabled(true).unwrap();
+        drop(shared);
+        assert!(!listening_on_lan());
+        drop(private);
     }
 
     #[test]
     fn data_routes_answer_only_inside_an_envelope() {
         let dir = tempdir().unwrap();
-        let (server, port) = serve_vault(&dir, "server-plain.naivl", &[], ServerConfig::default());
+        let (server, port) = serve_vault(&dir, "server-plain.naivl", &[], MountConfig::default());
         for (method, path) in [
             ("GET", "/v1/categories"),
             ("GET", "/v1/items"),
@@ -1824,9 +2475,9 @@ mod tests {
             &dir,
             "server-password.naivl",
             &[],
-            ServerConfig {
+            MountConfig {
                 password: Some("gate".to_string()),
-                ..ServerConfig::default()
+                ..MountConfig::default()
             },
         );
         assert!(matches!(
@@ -1851,9 +2502,9 @@ mod tests {
             &dir,
             "server-backoff.naivl",
             &[],
-            ServerConfig {
+            MountConfig {
                 password: Some("gate".to_string()),
-                ..ServerConfig::default()
+                ..MountConfig::default()
             },
         );
         // A good login resets the counter, so it never starts the backoff.
@@ -1884,14 +2535,14 @@ mod tests {
             &dir,
             "server-pairing.naivl",
             &[],
-            ServerConfig {
+            MountConfig {
                 pairing_required: Some(true),
-                ..ServerConfig::default()
+                ..MountConfig::default()
             },
         );
-        assert_eq!(ServerInfo::from(&server).auth_mode, AuthMode::Pairing);
+        assert_eq!(server.info().auth_mode, AuthMode::Pairing);
         let info = request(port, &http("GET", "/v1/info", None, b"")).value();
-        assert_eq!(info["authMode"], "pairing");
+        assert_eq!(info["vaults"][0]["authMode"], "pairing");
         assert!(matches!(
             login(port, "open", b"", None),
             Login::Refused(reply) if reply.status == 409
@@ -1946,12 +2597,8 @@ mod tests {
     #[test]
     fn turning_pairing_on_ends_open_sessions_and_persists_in_the_vault() {
         let dir = tempdir().unwrap();
-        let (server, port) = serve_vault(
-            &dir,
-            "server-pairing-on.naivl",
-            &[],
-            ServerConfig::default(),
-        );
+        let (server, port) =
+            serve_vault(&dir, "server-pairing-on.naivl", &[], MountConfig::default());
         let open = Client::auth(port);
         let owner = Client::owner(&server, port);
         assert!(server.pairing_status().code.is_none());
@@ -1973,9 +2620,9 @@ mod tests {
             &dir,
             "server-pairing-password.naivl",
             &[],
-            ServerConfig {
+            MountConfig {
                 password: Some("gate".to_string()),
-                ..ServerConfig::default()
+                ..MountConfig::default()
             },
         );
         assert!(!server.pairing_status().available);
@@ -1987,7 +2634,7 @@ mod tests {
     fn envelopes_reject_tampering_replays_and_unknown_sessions() {
         let dir = tempdir().unwrap();
         let (server, port) =
-            serve_vault(&dir, "server-envelope.naivl", &[], ServerConfig::default());
+            serve_vault(&dir, "server-envelope.naivl", &[], MountConfig::default());
         let client = Client::auth(port);
 
         let (counter, wire) = client.envelope("GET", "/v1/categories", None);
@@ -2031,8 +2678,7 @@ mod tests {
     #[test]
     fn confirm_from_another_address_does_not_cancel_the_handshake() {
         let dir = tempdir().unwrap();
-        let (server, port) =
-            serve_vault(&dir, "server-confirm.naivl", &[], ServerConfig::default());
+        let (server, port) = serve_vault(&dir, "server-confirm.naivl", &[], MountConfig::default());
         let start = start_login(port, "open", b"", None, false);
         let confirm = start.confirm_body(None);
         let elsewhere = auth::confirm_route(
@@ -2042,7 +2688,7 @@ mod tests {
             "10.0.0.9:1",
         );
         assert_eq!(elsewhere.0, 401);
-        let client = start.finish(port);
+        let client = start.finish();
         assert_eq!(client.get("/v1/categories").status, 200);
         server.stop();
     }
@@ -2054,9 +2700,9 @@ mod tests {
             &dir,
             "server-acl.naivl",
             &[("hidden", r#"{"prompt":"hidden"}"#, 1)],
-            ServerConfig {
+            MountConfig {
                 default_access: Some("none".to_string()),
-                ..ServerConfig::default()
+                ..MountConfig::default()
             },
         );
         let client = Client::auth(port);
@@ -2089,9 +2735,9 @@ mod tests {
             &dir,
             "server-write.naivl",
             &[],
-            ServerConfig {
+            MountConfig {
                 default_access: Some("write".to_string()),
-                ..ServerConfig::default()
+                ..MountConfig::default()
             },
         );
         let client = Client::auth(port);
@@ -2155,7 +2801,7 @@ mod tests {
             &dir,
             "server-filter.naivl",
             &[("old", "{}", 1), ("categorized", "{}", 2), ("new", "{}", 3)],
-            ServerConfig::default(),
+            MountConfig::default(),
         );
         with_server_store(&server, |store| {
             let category = store.add_category("selected").unwrap();
@@ -2184,12 +2830,12 @@ mod tests {
                 ("hidden", r#"{"prompt":"alpha"}"#, 2),
                 ("other", r#"{"prompt":"beta"}"#, 3),
             ],
-            ServerConfig {
+            MountConfig {
                 item_rules: vec![ServerAccessRule {
                     image_id: "hidden".to_string(),
                     access: "none".to_string(),
                 }],
-                ..ServerConfig::default()
+                ..MountConfig::default()
             },
         );
         let client = Client::auth(port);
@@ -2229,12 +2875,12 @@ mod tests {
                 ("b", r#"{"prompt":"cat"}"#, 2),
                 ("hidden", r#"{"prompt":"secret"}"#, 3),
             ],
-            ServerConfig {
+            MountConfig {
                 item_rules: vec![ServerAccessRule {
                     image_id: "hidden".to_string(),
                     access: "none".to_string(),
                 }],
-                ..ServerConfig::default()
+                ..MountConfig::default()
             },
         );
         let (shared, private) = with_store_result(&server, |store| {
@@ -2296,12 +2942,8 @@ mod tests {
             ("cat", r#"{"prompt":"black cat"}"#, 2),
             ("bare", "{}", 1),
         ];
-        let (server, port) = serve_vault(
-            &dir,
-            "server-search.naivl",
-            &images,
-            ServerConfig::default(),
-        );
+        let (server, port) =
+            serve_vault(&dir, "server-search.naivl", &images, MountConfig::default());
         with_server_store(&server, |store| {
             let category = store.add_category("Ünïcode Cat").unwrap();
             store.assign_image_to_category("bare", &category).unwrap();
@@ -2371,7 +3013,7 @@ mod tests {
             ("none", "{}", 1),
         ];
         let (server, port) =
-            serve_vault(&dir, "server-sort.naivl", &images, ServerConfig::default());
+            serve_vault(&dir, "server-sort.naivl", &images, MountConfig::default());
         let client = Client::auth(port);
         let ids = |path: &str| -> (Vec<String>, serde_json::Value) {
             let page = client.get(path).value();
@@ -2420,12 +3062,12 @@ mod tests {
                 ("hidden", r#"{"prompt":"cat"}"#, 2),
                 ("new", r#"{"prompt":"cat"}"#, 3),
             ],
-            ServerConfig {
+            MountConfig {
                 item_rules: vec![ServerAccessRule {
                     image_id: "hidden".to_string(),
                     access: "none".to_string(),
                 }],
-                ..ServerConfig::default()
+                ..MountConfig::default()
             },
         );
         let owner = Client::owner(&server, port);
@@ -2469,7 +3111,7 @@ mod tests {
             &dir,
             "server-readonly.naivl",
             &[],
-            ServerConfig::default(), // defaults to read
+            MountConfig::default(), // defaults to read
         );
         let client = Client::auth(port);
         let response = client.send("POST", "/v1/images", &insert_body(None, "{}", b"i"));
@@ -2487,7 +3129,7 @@ mod tests {
             &dir,
             "server-hot-acl.naivl",
             &[("pic", r#"{"prompt":"x"}"#, 1)],
-            ServerConfig::default(), // default read access
+            MountConfig::default(), // default read access
         );
         let client = Client::auth(port);
         assert_eq!(client.get("/v1/images/pic/full").status, 200);
@@ -2510,9 +3152,9 @@ mod tests {
             &dir,
             "server-changes.naivl",
             &[],
-            ServerConfig {
+            MountConfig {
                 default_access: Some("write".into()),
-                ..ServerConfig::default()
+                ..MountConfig::default()
             },
         );
         let client = Client::auth(port);
@@ -2579,10 +3221,10 @@ mod tests {
             &dir,
             "server-owner.naivl",
             &[("hidden", r#"{"prompt":"hidden"}"#, 1)],
-            ServerConfig {
+            MountConfig {
                 password: Some("gate".to_string()),
                 default_access: Some("none".to_string()),
-                ..ServerConfig::default()
+                ..MountConfig::default()
             },
         );
         // The host never runs the password handshake: it already unlocked
@@ -2618,12 +3260,12 @@ mod tests {
             &dir,
             "server-owner-lan.naivl",
             &[("visible", "{}", 1), ("hidden", "{}", 2)],
-            ServerConfig {
+            MountConfig {
                 item_rules: vec![ServerAccessRule {
                     image_id: "hidden".to_string(),
                     access: "none".to_string(),
                 }],
-                ..ServerConfig::default() // read-only for everything else
+                ..MountConfig::default() // read-only for everything else
             },
         );
         let lan = Client::auth(port);
@@ -2643,7 +3285,7 @@ mod tests {
         );
         // `/v1/info` keeps describing the LAN client's mode.
         let info = request(port, &http("GET", "/v1/info", None, b"")).value();
-        assert_eq!(info["mode"], "read");
+        assert_eq!(info["vaults"][0]["mode"], "read");
 
         assert_eq!(owner.get("/v1/items").value()["total"], 2);
         let deleted = owner.send("DELETE", "/v1/images/hidden", &json!(null));
@@ -2658,7 +3300,7 @@ mod tests {
             &dir,
             "server-owner-changes.naivl",
             &[],
-            ServerConfig::default(),
+            MountConfig::default(),
         );
         let lan = Client::auth(port);
         let owner = Client::owner(&server, port);
@@ -2686,9 +3328,9 @@ mod tests {
     fn one_connection_serves_requests_until_the_client_asks_to_close() {
         let dir = tempdir().unwrap();
         let (server, port) =
-            serve_vault(&dir, "server-keepalive.naivl", &[], ServerConfig::default());
+            serve_vault(&dir, "server-keepalive.naivl", &[], MountConfig::default());
         let client = Client::auth(port);
-        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port.port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -2716,8 +3358,8 @@ mod tests {
     #[test]
     fn dropping_the_server_closes_idle_kept_alive_connections() {
         let dir = tempdir().unwrap();
-        let (server, port) = serve_vault(&dir, "server-idle.naivl", &[], ServerConfig::default());
-        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let (server, port) = serve_vault(&dir, "server-idle.naivl", &[], MountConfig::default());
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port.port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -2746,13 +3388,13 @@ mod tests {
             .map(|(id, created_at)| (id.as_str(), prompt.as_str(), *created_at))
             .collect();
         let (server, port) =
-            serve_vault(&dir, "server-zstd.naivl", &images, ServerConfig::default());
+            serve_vault(&dir, "server-zstd.naivl", &images, MountConfig::default());
 
         let plain = Client::auth(port).get("/v1/items");
         assert!(plain.body.len() >= ZSTD_MIN_BYTES);
         assert!(!plain.headers.contains_key("x-zstd"));
 
-        let client = start_login(port, "open", b"", None, true).finish(port);
+        let client = start_login(port, "open", b"", None, true).finish();
         let compressed = client.get("/v1/items");
         assert_eq!(compressed.headers["x-zstd"], "1");
         assert_eq!(compressed.headers["content-type"], CBOR);
@@ -2811,14 +3453,44 @@ mod tests {
         assert_eq!(long, [0x5B, 0, 0, 0, 1, 0x2A, 0x05, 0xF2, 0]);
     }
 
+    /// A hub serving one vault, as the tests drive it: the mount keeps its
+    /// hub running. Derefs to the mount.
+    struct TestServer(VaultMount);
+
+    impl TestServer {
+        fn stop(self) {}
+    }
+
+    impl Deref for TestServer {
+        type Target = VaultMount;
+
+        fn deref(&self) -> &VaultMount {
+            &self.0
+        }
+    }
+
+    /// Where a test client sends requests: the hub's port and the mount id.
+    #[derive(Clone, Copy)]
+    struct Target {
+        port: u16,
+        vault: &'static str,
+    }
+
+    fn target_of(hub: &Hub, mount: &VaultMount) -> Target {
+        Target {
+            port: hub.port(),
+            // Tests are short-lived; leaking a 22-byte id keeps Target Copy.
+            vault: Box::leak(mount.id().to_string().into_boxed_str()),
+        }
+    }
+
     /// Creates an open vault with the given `(id, metadata, created_at)`
-    /// images and serves it.
-    fn serve_vault(
+    /// images.
+    fn open_vault(
         dir: &tempfile::TempDir,
         file: &str,
         images: &[(&str, &str, i64)],
-        config: ServerConfig,
-    ) -> (ServerHandle, u16) {
+    ) -> Arc<Mutex<Option<VaultStore>>> {
         let connection = Connection::open(dir.path().join(file)).unwrap();
         let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
         for (id, metadata, created_at) in images {
@@ -2833,16 +3505,27 @@ mod tests {
                 })
                 .unwrap();
         }
-        let server = start(Arc::new(Mutex::new(Some(store))), config).unwrap();
-        let port = server.info.port.unwrap();
-        (server, port)
+        Arc::new(Mutex::new(Some(store)))
     }
 
-    fn with_server_store(server: &ServerHandle, action: impl FnOnce(&VaultStore)) {
+    /// Creates an open vault and serves it alone on a new hub.
+    fn serve_vault(
+        dir: &tempfile::TempDir,
+        file: &str,
+        images: &[(&str, &str, i64)],
+        config: MountConfig,
+    ) -> (TestServer, Target) {
+        let hub = Hub::start(HubConfig::default()).unwrap();
+        let mount = hub.mount(open_vault(dir, file, images), config).unwrap();
+        let target = target_of(&hub, &mount);
+        (TestServer(mount), target)
+    }
+
+    fn with_server_store(server: &VaultMount, action: impl FnOnce(&VaultStore)) {
         with_store_result(server, action);
     }
 
-    fn with_store_result<T>(server: &ServerHandle, action: impl FnOnce(&VaultStore) -> T) -> T {
+    fn with_store_result<T>(server: &VaultMount, action: impl FnOnce(&VaultStore) -> T) -> T {
         action(server.state.store.lock().unwrap().as_ref().unwrap())
     }
 
@@ -2876,11 +3559,17 @@ mod tests {
     }
 
     fn http(method: &str, path: &str, session: Option<&str>, body: &[u8]) -> Vec<u8> {
-        let session = session
-            .map(|session| format!("X-Session: {session}\r\n"))
-            .unwrap_or_default();
+        let headers: Vec<(&str, &str)> = session.map(|id| ("X-Session", id)).into_iter().collect();
+        http_with(method, path, &headers, body)
+    }
+
+    fn http_with(method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+        let headers: String = headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}\r\n"))
+            .collect();
         let mut wire = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{session}Content-Length: {}\r\n\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n",
             body.len()
         )
         .into_bytes();
@@ -2907,7 +3596,7 @@ mod tests {
     /// (and `x-zstd`) and body.
     #[derive(Clone)]
     struct Client {
-        port: u16,
+        target: Target,
         session_id: String,
         keys: Arc<(EnvelopeKey, EnvelopeKey)>,
         counter: Arc<AtomicU64>,
@@ -2940,6 +3629,7 @@ mod tests {
 
     /// A handshake answered by the server but not yet confirmed.
     struct StartedLogin {
+        target: Target,
         session_id: String,
         keys: SessionKeys,
         mode: String,
@@ -2949,6 +3639,10 @@ mod tests {
         fn confirm_body(&self, name: Option<&str>) -> Vec<u8> {
             use serde_cbor::Value;
             let mut fields = std::collections::BTreeMap::from([
+                (
+                    Value::Text("vault".into()),
+                    Value::Text(self.target.vault.into()),
+                ),
                 (
                     Value::Text("sessionId".into()),
                     Value::Text(self.session_id.clone()),
@@ -2969,10 +3663,13 @@ mod tests {
             cbor(&Value::Map(fields))
         }
 
-        fn finish(self, port: u16) -> Client {
+        fn finish(self) -> Client {
             let pairing = self.mode == "pairing";
             let body = self.confirm_body(pairing.then_some("Test laptop"));
-            let reply = request(port, &http("POST", "/v1/handshake/confirm", None, &body));
+            let reply = request(
+                self.target,
+                &http("POST", "/v1/handshake/confirm", None, &body),
+            );
             assert_eq!(reply.status, 200, "confirm: {}", reply.value());
             let value: serde_cbor::Value = serde_cbor::from_slice(&reply.body).unwrap();
             let sealed_device = match value {
@@ -3001,26 +3698,30 @@ mod tests {
             });
             Client {
                 device,
-                ..Client::from_keys(port, self.session_id, &self.keys)
+                ..Client::from_keys(self.target, self.session_id, &self.keys)
             }
         }
     }
 
-    /// `GET /v1/info`, then `POST /v1/handshake`; checks the server's
-    /// confirmation like the real client does.
+    /// `POST /v1/handshake` for the target's vault; checks the server's
+    /// confirmation like the real client does. The mount id is the SPAKE2
+    /// server identity.
     fn try_start_login(
-        port: u16,
+        target: Target,
         mode: &str,
         secret: &[u8],
         device_id: Option<&str>,
         zstd: bool,
     ) -> Result<StartedLogin, Login> {
-        let info = request(port, &http("GET", "/v1/info", None, b"")).value();
-        let instance_id = info["instanceId"].as_str().unwrap().to_string();
+        let instance_id = target.vault.to_string();
         let spake = Spake2Client::start(secret, &instance_id);
         let client_message = spake.message().to_vec();
         use serde_cbor::Value;
         let mut fields = std::collections::BTreeMap::from([
+            (
+                Value::Text("vault".into()),
+                Value::Text(target.vault.into()),
+            ),
             (Value::Text("mode".into()), Value::Text(mode.into())),
             (
                 Value::Text("msg".into()),
@@ -3035,7 +3736,7 @@ mod tests {
             );
         }
         let reply = request(
-            port,
+            target,
             &http("POST", "/v1/handshake", None, &cbor(&Value::Map(fields))),
         );
         if reply.status != 200 {
@@ -3064,6 +3765,7 @@ mod tests {
             .finish(&transcript, &answer.confirm)
             .map_err(|_| Login::WrongSecret)?;
         Ok(StartedLogin {
+            target,
             session_id: answer.session_id,
             keys,
             mode: mode.to_string(),
@@ -3071,13 +3773,13 @@ mod tests {
     }
 
     fn start_login(
-        port: u16,
+        target: Target,
         mode: &str,
         secret: &[u8],
         device_id: Option<&str>,
         zstd: bool,
     ) -> StartedLogin {
-        match try_start_login(port, mode, secret, device_id, zstd) {
+        match try_start_login(target, mode, secret, device_id, zstd) {
             Ok(started) => started,
             Err(login) => {
                 login.client();
@@ -3086,29 +3788,29 @@ mod tests {
         }
     }
 
-    fn login(port: u16, mode: &str, secret: &[u8], device_id: Option<&str>) -> Login {
-        match try_start_login(port, mode, secret, device_id, false) {
-            Ok(started) => Login::Ok(started.finish(port)),
+    fn login(target: Target, mode: &str, secret: &[u8], device_id: Option<&str>) -> Login {
+        match try_start_login(target, mode, secret, device_id, false) {
+            Ok(started) => Login::Ok(started.finish()),
             Err(login) => login,
         }
     }
 
     impl Client {
         /// Logs in to an open vault (SPAKE2 with an empty secret).
-        fn auth(port: u16) -> Self {
-            login(port, "open", b"", None).client()
+        fn auth(target: Target) -> Self {
+            login(target, "open", b"", None).client()
         }
 
         /// The host's session: no handshake, keys from the owner credentials.
-        fn owner(server: &ServerHandle, port: u16) -> Self {
+        fn owner(server: &VaultMount, target: Target) -> Self {
             let (session_id, key) = server.take_owner_credentials().unwrap();
             let keys = SessionKeys::owner(&key, &session_id);
-            Self::from_keys(port, session_id, &keys)
+            Self::from_keys(target, session_id, &keys)
         }
 
-        fn from_keys(port: u16, session_id: String, keys: &SessionKeys) -> Self {
+        fn from_keys(target: Target, session_id: String, keys: &SessionKeys) -> Self {
             Self {
-                port,
+                target,
                 session_id,
                 keys: Arc::new((
                     EnvelopeKey::new(&keys.c2s, C2S_NONCE_PREFIX),
@@ -3140,7 +3842,15 @@ mod tests {
             assert_eq!(&sealed[..COUNTER_LEN], counter.to_be_bytes());
             (
                 counter,
-                http("POST", "/v1/x", Some(&self.session_id), &sealed),
+                http_with(
+                    "POST",
+                    "/v1/x",
+                    &[
+                        ("X-Session", &self.session_id),
+                        ("X-Vault", self.target.vault),
+                    ],
+                    &sealed,
+                ),
             )
         }
 
@@ -3177,18 +3887,18 @@ mod tests {
 
         fn get(&self, path: &str) -> Reply {
             let (counter, wire) = self.envelope("GET", path, None);
-            self.open(counter, request(self.port, &wire))
+            self.open(counter, request(self.target, &wire))
         }
 
         fn send(&self, method: &str, path: &str, body: &impl Serialize) -> Reply {
             let (counter, wire) = self.envelope(method, path, Some(cbor(body)));
-            self.open(counter, request(self.port, &wire))
+            self.open(counter, request(self.target, &wire))
         }
     }
 
     /// Sends one request on a fresh connection.
-    fn request(port: u16, wire: &[u8]) -> Reply {
-        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    fn request(target: Target, wire: &[u8]) -> Reply {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, target.port)).unwrap();
         stream.write_all(wire).unwrap();
         read_reply(&mut stream)
     }

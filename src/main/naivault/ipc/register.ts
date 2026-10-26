@@ -64,7 +64,8 @@ import type {
   VaultServerInfo,
   ConnectRemoteVaultRequest,
   ScanRemoteVaultsRequest,
-  DiscoveredRemoteVault,
+  ListRemoteVaultsRequest,
+  RemoteHost,
   GetVaultServerRequest,
   GetPairingStatusRequest,
   ListPairedDevicesRequest,
@@ -211,10 +212,15 @@ export function registerNaiVaultIpcHandlers(
   ipcMain.handle(
     naivaultIpcChannels.scanRemoteVaults,
     (_event, request?: ScanRemoteVaultsRequest) =>
-      asResult<[ScanRemoteVaultsRequest | undefined], DiscoveredRemoteVault[]>(
+      asResult<[ScanRemoteVaultsRequest | undefined], RemoteHost[]>(
         service.scanRemoteVaults.bind(service),
         [request]
       )
+  )
+  ipcMain.handle(naivaultIpcChannels.listRemoteVaults, (_event, request: ListRemoteVaultsRequest) =>
+    asResult<[ListRemoteVaultsRequest], RemoteHost>(service.listRemoteVaults.bind(service), [
+      request
+    ])
   )
   ipcMain.handle(naivaultIpcChannels.getVaultServer, (_event, request?: GetVaultServerRequest) =>
     asResult<[GetVaultServerRequest | undefined], VaultServerInfo>(

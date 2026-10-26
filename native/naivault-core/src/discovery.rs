@@ -1,17 +1,17 @@
-//! mDNS (Bonjour/Avahi) advertisement for LAN vault servers.
+//! mDNS (Bonjour/Avahi) advertisement for LAN hubs.
 //!
-//! A vault server started with `lan_enabled: true` registers a
+//! A hub serving at least one vault on the LAN registers one
 //! `_naivault._tcp.local.` service whose SRV record carries the HTTP port and
-//! whose TXT record carries the instance id, protocol version, computer name,
-//! vault file name, and whether the vault is password protected. Clients
-//! browse the service type instead of typing an address by hand, so no port
-//! has to be agreed on in advance: whatever port the OS handed the server
-//! travels inside the announcement.
+//! whose TXT record carries the hub's instance id, protocol version and
+//! computer name. Clients browse the service type instead of typing an
+//! address by hand, so no port has to be agreed on in advance, then ask the
+//! hub's `/v1/info` which vaults it shares.
 //!
 //! The announcement reveals only what a connection to the already-open HTTP
-//! listener would reveal: that an authenticated naivault server listens at
-//! `ip:port`, plus labels (computer name, file name) a caller could read off
-//! the host anyway. No vault data ever flows through this channel. Known
+//! listener would reveal: that a naivault hub listens at `ip:port`, plus the
+//! computer name a caller could read off the host anyway. Which vaults it
+//! shares stays out of multicast. No vault data ever flows through this
+//! channel. Known
 //! limitation inherited from v1: networks with client isolation ("AP
 //! isolation") drop multicast packets, so manual entry stays available as a
 //! fallback.
@@ -46,11 +46,8 @@ impl Drop for DiscoveryDaemon {
     }
 }
 
-fn instance_name(computer_name: &str, file_name: Option<&str>, suffix: &str) -> String {
-    let mut label = match file_name {
-        Some(file) => format!("{computer_name} - {file}"),
-        None => computer_name.to_string(),
-    };
+fn instance_name(computer_name: &str, suffix: &str) -> String {
+    let mut label = computer_name.to_string();
     let suffix = format!(" [{suffix}]");
     // DNS labels are limited to 63 bytes, including the unique suffix. Keep
     // full human-readable names in TXT records even when the label is shortened.
@@ -68,31 +65,27 @@ fn instance_name(computer_name: &str, file_name: Option<&str>, suffix: &str) -> 
 mod txt {
     pub const PROTOCOL_VERSION: &str = "v";
     pub const INSTANCE_ID: &str = "id";
-    pub const AUTH_REQUIRED: &str = "auth";
     pub const COMPUTER_NAME: &str = "computer";
-    pub const FILE_NAME: &str = "file";
 }
 
+/// A hub found on the LAN. Its `/v1/info` lists the vaults it shares.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiscoveredVault {
+pub struct DiscoveredHost {
     pub instance_id: String,
     pub http_port: u16,
-    pub auth_required: bool,
     /// Advertised host label, e.g. `Ramas-MacBook`.
     pub computer_name: String,
-    /// Vault file name as served, e.g. `archive.naivl`.
-    pub file_name: Option<String>,
     /// Base URLs (`http://ip:port`), one per interface address that resolved.
     pub addresses: Vec<String>,
 }
 
-/// What [`announce`] leaves running for one LAN-visible server.
+/// What [`announce`] leaves running for one LAN-visible hub.
 pub(crate) struct Announcement {
     /// Threads to join on shutdown (the responder loop).
     pub join: Option<JoinHandle<()>>,
     /// The exact mDNS instance name other devices see, e.g.
-    /// `Ramas-MacBook - archive.naivl [a1b2c3]`. Hosts show it as the
-    /// "discoverable as" label so users can match dashboard against scanner.
+    /// `Ramas-MacBook [a1b2c3]`. Hosts show it as the "discoverable as"
+    /// label so users can match dashboard against scanner.
     pub advertised_as: String,
 }
 
@@ -102,24 +95,21 @@ pub(crate) struct Announcement {
 /// us, the announcement stays empty-ish but the server keeps running — it is
 /// simply undiscoverable while manual entry still works. One registration
 /// covers every interface because the stack answers per-address.
-/// `instance_id` is the server run's id, the same one `/v1/info` reports
-/// and the SPAKE2 server identity is built from.
+/// `instance_id` is the hub run's id, the same one `/v1/info` reports.
 pub(crate) fn announce(
     http_port: u16,
-    auth_required: bool,
-    file_name: Option<&str>,
     instance_id: &str,
     shutdown: Arc<AtomicBool>,
 ) -> Announcement {
     let instance_id = instance_id.to_string();
     let computer_name = computer_name();
-    let file_name = file_name.map(str::to_string);
 
-    // Instance names must be unique network-wide. Two vaults on one machine
-    // would otherwise fight over one record, so a short id suffix disambiguates
-    // while the human-readable part stays in front for other DNS-SD browsers.
+    // Instance names must be unique network-wide. Two hubs with the same
+    // computer name (two app instances, a CLI beside the app) would otherwise
+    // fight over one record, so a short id suffix disambiguates while the
+    // human-readable part stays in front for other DNS-SD browsers.
     let suffix: String = instance_id.chars().take(6).collect();
-    let advertised_as = instance_name(&computer_name, file_name.as_deref(), &suffix);
+    let advertised_as = instance_name(&computer_name, &suffix);
 
     let join = thread::Builder::new()
         .name("naivault-discovery".to_string())
@@ -128,8 +118,6 @@ pub(crate) fn announce(
             move || {
                 respond_loop(
                     http_port,
-                    auth_required,
-                    file_name.as_deref(),
                     &instance_id,
                     &computer_name,
                     &advertised_as,
@@ -146,8 +134,6 @@ pub(crate) fn announce(
 
 fn respond_loop(
     http_port: u16,
-    auth_required: bool,
-    file_name: Option<&str>,
     instance_id: &str,
     computer_name: &str,
     fullname: &str,
@@ -169,15 +155,7 @@ fn respond_loop(
             u32::from(PROTOCOL_VERSION).to_string(),
         ),
         (txt::INSTANCE_ID.to_string(), instance_id.to_string()),
-        (
-            txt::AUTH_REQUIRED.to_string(),
-            u8::from(auth_required).to_string(),
-        ),
         (txt::COMPUTER_NAME.to_string(), computer_name.to_string()),
-        (
-            txt::FILE_NAME.to_string(),
-            file_name.unwrap_or_default().to_string(),
-        ),
     ]);
 
     // An empty IP plus addr_auto lets the stack announce every local interface,
@@ -227,7 +205,7 @@ pub(crate) fn computer_name() -> String {
 }
 
 /// Browses `_naivault._tcp` for up to `timeout` and collects announcements.
-pub(crate) fn scan(timeout: Duration) -> Result<Vec<DiscoveredVault>, StoreError> {
+pub(crate) fn scan(timeout: Duration) -> Result<Vec<DiscoveredHost>, StoreError> {
     let daemon = DiscoveryDaemon(
         ServiceDaemon::new().map_err(|error| StoreError::Server(error.to_string()))?,
     );
@@ -237,7 +215,7 @@ pub(crate) fn scan(timeout: Duration) -> Result<Vec<DiscoveredVault>, StoreError
         .map_err(|error| StoreError::Server(error.to_string()))?;
 
     let deadline = Instant::now() + timeout;
-    let mut found: HashMap<String, DiscoveredVault> = HashMap::new();
+    let mut found: HashMap<String, DiscoveredHost> = HashMap::new();
     while Instant::now() < deadline {
         match receiver.recv_timeout(RECV_TICK) {
             Ok(ServiceEvent::ServiceResolved(info)) => record_response(&mut found, &info),
@@ -247,12 +225,12 @@ pub(crate) fn scan(timeout: Duration) -> Result<Vec<DiscoveredVault>, StoreError
         }
     }
 
-    let mut results: Vec<DiscoveredVault> = found.into_values().collect();
+    let mut results: Vec<DiscoveredHost> = found.into_values().collect();
     results.sort_by(|left, right| left.instance_id.cmp(&right.instance_id));
     Ok(results)
 }
 
-fn record_response(found: &mut HashMap<String, DiscoveredVault>, info: &ResolvedService) {
+fn record_response(found: &mut HashMap<String, DiscoveredHost>, info: &ResolvedService) {
     let instance_id = match info.txt_properties.get_property_val_str(txt::INSTANCE_ID) {
         Some(instance_id) if !instance_id.is_empty() && instance_id.len() <= 128 => instance_id,
         _ => return,
@@ -272,22 +250,15 @@ fn record_response(found: &mut HashMap<String, DiscoveredVault>, info: &Resolved
 
     let entry = found
         .entry(instance_id.to_string())
-        .or_insert_with(|| DiscoveredVault {
+        .or_insert_with(|| DiscoveredHost {
             instance_id: instance_id.to_string(),
             http_port: info.port,
-            auth_required: info.txt_properties.get_property_val_str(txt::AUTH_REQUIRED)
-                == Some("1"),
             computer_name: info
                 .txt_properties
                 .get_property_val_str(txt::COMPUTER_NAME)
                 .filter(|name| !name.is_empty())
                 .unwrap_or("Unknown computer")
                 .to_string(),
-            file_name: info
-                .txt_properties
-                .get_property_val_str(txt::FILE_NAME)
-                .filter(|file| !file.is_empty())
-                .map(str::to_string),
             addresses: Vec::new(),
         });
     for scoped in &info.addresses {
@@ -309,27 +280,23 @@ pub fn scan_timeout(timeout: Duration) -> Duration {
     )
 }
 
-pub fn scan_lan_vaults(timeout: Duration) -> Result<Vec<DiscoveredVault>, StoreError> {
+pub fn scan_lan_hosts(timeout: Duration) -> Result<Vec<DiscoveredHost>, StoreError> {
     scan(scan_timeout(timeout))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
     use std::net::Ipv4Addr;
 
     #[test]
     fn instance_labels_fit_dns_limits_without_splitting_unicode_or_losing_suffix() {
         for name in ["long-name".repeat(20), "写真".repeat(30)] {
-            let label = instance_name(&name, Some("archive.naivl"), "abc123");
+            let label = instance_name(&name, "abc123");
             assert!(label.len() <= 63);
             assert!(label.ends_with(" [abc123]"));
         }
-        assert_eq!(
-            instance_name("host", Some("vault.naivl"), "abc123"),
-            "host - vault.naivl [abc123]"
-        );
+        assert_eq!(instance_name("host", "abc123"), "host [abc123]");
     }
 
     #[test]
@@ -349,7 +316,7 @@ mod tests {
 
     #[test]
     fn ipv6_only_responses_do_not_create_unusable_results() {
-        let mut info = resolved_service(Some("abc"), None, 8000, "0", "", Ipv4Addr::LOCALHOST);
+        let mut info = resolved_service(Some("abc"), None, 8000, Ipv4Addr::LOCALHOST);
         info.addresses = ServiceInfo::new(SERVICE_TYPE, "ipv6", "host.local.", "::1", 8000, None)
             .unwrap()
             .as_resolved_service()
@@ -363,8 +330,6 @@ mod tests {
         instance_id: Option<&str>,
         protocol_version: Option<u32>,
         port: u16,
-        auth: &str,
-        file: &str,
         ip: Ipv4Addr,
     ) -> ResolvedService {
         let properties = HashMap::from([
@@ -378,9 +343,7 @@ mod tests {
                 txt::INSTANCE_ID.to_string(),
                 instance_id.unwrap_or("").to_string(),
             ),
-            (txt::AUTH_REQUIRED.to_string(), auth.to_string()),
             (txt::COMPUTER_NAME.to_string(), "test-host".to_string()),
-            (txt::FILE_NAME.to_string(), file.to_string()),
         ]);
         // ResolvedService is non-exhaustive, so build it through the public
         // constructor the same way the daemon resolves real announcements.
@@ -402,170 +365,93 @@ mod tests {
 
         record_response(
             &mut found,
-            &resolved_service(
-                Some("abc"),
-                None,
-                8000,
-                "1",
-                "archive.naivl",
-                Ipv4Addr::new(192, 168, 1, 50),
-            ),
+            &resolved_service(Some("abc"), None, 8000, Ipv4Addr::new(192, 168, 1, 50)),
         );
-        // A second interface answering for the same instance must merge into
-        // one entry instead of duplicating it.
+        // A second interface answering for the same hub must merge into one
+        // entry instead of duplicating it.
         record_response(
             &mut found,
-            &resolved_service(
-                Some("abc"),
-                None,
-                8000,
-                "1",
-                "archive.naivl",
-                Ipv4Addr::new(192, 168, 1, 51),
-            ),
+            &resolved_service(Some("abc"), None, 8000, Ipv4Addr::new(192, 168, 1, 51)),
         );
         assert_eq!(found.len(), 1);
-        let vault = found.get("abc").unwrap();
-        assert_eq!(vault.http_port, 8000);
-        assert!(vault.auth_required);
-        assert_eq!(vault.computer_name, "test-host");
-        assert_eq!(vault.file_name.as_deref(), Some("archive.naivl"));
-        assert_eq!(vault.addresses.len(), 2);
+        let host = found.get("abc").unwrap();
+        assert_eq!(host.http_port, 8000);
+        assert_eq!(host.computer_name, "test-host");
+        assert_eq!(host.addresses.len(), 2);
 
         // Duplicate replies for the same interface must not add entries.
         record_response(
             &mut found,
-            &resolved_service(
-                Some("abc"),
-                None,
-                8000,
-                "1",
-                "archive.naivl",
-                Ipv4Addr::new(192, 168, 1, 50),
-            ),
+            &resolved_service(Some("abc"), None, 8000, Ipv4Addr::new(192, 168, 1, 50)),
         );
         assert_eq!(found.get("abc").unwrap().addresses.len(), 2);
 
         // Missing instance id or wrong protocol version must be ignored.
         record_response(
             &mut found,
-            &resolved_service(None, None, 8000, "0", "", Ipv4Addr::new(192, 168, 1, 52)),
+            &resolved_service(None, None, 8000, Ipv4Addr::new(192, 168, 1, 52)),
         );
         record_response(
             &mut found,
-            &resolved_service(
-                Some("def"),
-                Some(99),
-                8000,
-                "0",
-                "",
-                Ipv4Addr::new(192, 168, 1, 53),
-            ),
+            &resolved_service(Some("def"), Some(99), 8000, Ipv4Addr::new(192, 168, 1, 53)),
         );
         assert_eq!(found.len(), 1, "invalid announcements must be ignored");
+    }
+
+    /// Scans until every id in `ids` answered, or gives up after a while.
+    fn scan_for(ids: &[&str]) -> Vec<DiscoveredHost> {
+        let mut found = Vec::new();
+        for _ in 0..30 {
+            found = scan(Duration::from_millis(400)).expect("scan must not fail");
+            if ids
+                .iter()
+                .all(|id| found.iter().any(|host| host.instance_id == *id))
+            {
+                break;
+            }
+        }
+        found
     }
 
     #[test]
     fn scan_discovers_a_running_responder_over_loopback() {
         let shutdown = Arc::new(AtomicBool::new(false));
-        let announcement = announce(
-            48_311,
-            true,
-            Some("loopback.naivl"),
-            "instance-loopback",
-            shutdown.clone(),
-        );
+        let announcement = announce(48_311, "instance-loopback", shutdown.clone());
         assert!(announcement.join.is_some(), "responder thread must spawn");
         assert!(
-            announcement.advertised_as.contains("loopback.naivl"),
-            "the label must carry the vault file name"
+            announcement.advertised_as.ends_with(" [instan]"),
+            "the label must carry the id suffix: {}",
+            announcement.advertised_as
         );
 
-        let mut discovered = Vec::new();
-        for _ in 0..30 {
-            discovered = scan(Duration::from_millis(400)).expect("scan must not fail");
-            if discovered
-                .iter()
-                .any(|vault| vault.file_name.as_deref() == Some("loopback.naivl"))
-            {
-                break;
-            }
-        }
+        let discovered = scan_for(&["instance-loopback"]);
         shutdown.store(true, Ordering::Release);
         announcement.join.unwrap().join().unwrap();
-        assert!(!discovered.is_empty(), "responder must answer probes");
 
-        let vault = discovered
+        let host = discovered
             .iter()
-            .find(|vault| vault.file_name.as_deref() == Some("loopback.naivl"))
+            .find(|host| host.instance_id == "instance-loopback")
             .expect("our responder must be among the results");
-        assert_eq!(vault.http_port, 48_311);
-        assert!(vault.auth_required);
-        assert!(!vault.computer_name.is_empty());
-        assert!(!vault.addresses.is_empty());
-    }
-
-    #[test]
-    fn long_vault_name_is_discovered_on_repeated_scans() {
-        let file = format!("{}.naivl", "写真".repeat(20));
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let announcement = announce(
-            48_313,
-            false,
-            Some(&file),
-            "instance-long-name",
-            shutdown.clone(),
-        );
-        let scans: Vec<_> = (0..3).map(|_| scan(Duration::from_secs(2))).collect();
-        shutdown.store(true, Ordering::Release);
-        announcement.join.unwrap().join().unwrap();
-        for results in scans {
-            assert!(
-                results
-                    .unwrap()
-                    .iter()
-                    .any(|vault| vault.file_name.as_deref() == Some(&file))
-            );
-        }
+        assert_eq!(host.http_port, 48_311);
+        assert_eq!(host.computer_name, computer_name());
+        assert!(!host.addresses.is_empty());
     }
 
     #[test]
     fn two_responders_are_both_discoverable_and_distinct() {
         let shutdown = Arc::new(AtomicBool::new(false));
-        // Two registrations with distinct instance ids (the real multi-vault
-        // case); a single scan must see both exactly once each.
-        let first = announce(
-            48_311,
-            false,
-            Some("a.naivl"),
-            "instance-a",
-            shutdown.clone(),
-        );
-        let second = announce(
-            48_312,
-            true,
-            Some("b.naivl"),
-            "instance-b",
-            shutdown.clone(),
-        );
+        // Two hubs on one machine (the app and a headless CLI); a single
+        // scan must see both exactly once each.
+        let first = announce(48_312, "instance-a", shutdown.clone());
+        let second = announce(48_313, "instance-b", shutdown.clone());
 
-        let mut found = Vec::new();
-        for _ in 0..30 {
-            found = scan(Duration::from_millis(400)).expect("scan must not fail");
-            let files: HashSet<&str> = found
-                .iter()
-                .filter_map(|v| v.file_name.as_deref())
-                .collect();
-            if files.contains("a.naivl") && files.contains("b.naivl") {
-                break;
-            }
-        }
-        let by_file: HashMap<&str, u16> = found
+        let found = scan_for(&["instance-a", "instance-b"]);
+        let ports: HashMap<&str, u16> = found
             .iter()
-            .filter_map(|v| v.file_name.as_deref().map(|f| (f, v.http_port)))
+            .map(|host| (host.instance_id.as_str(), host.http_port))
             .collect();
-        assert_eq!(by_file.get("a.naivl"), Some(&48_311));
-        assert_eq!(by_file.get("b.naivl"), Some(&48_312));
+        assert_eq!(ports.get("instance-a"), Some(&48_312));
+        assert_eq!(ports.get("instance-b"), Some(&48_313));
 
         shutdown.store(true, Ordering::Release);
         for join in first.join.into_iter().chain(second.join) {

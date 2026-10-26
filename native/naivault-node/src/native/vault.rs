@@ -1,8 +1,9 @@
 //! N-API object wrapping a core [`VaultStore`] behind the same JS contract as
-//! before: one open session, explicit close, and an optional embedded server.
+//! before: one open session, explicit close, and an optional mount on the
+//! process's server.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use napi::Result;
 use napi_derive::napi;
@@ -13,14 +14,32 @@ use naivault_core as core;
 use super::{
     NativeCompressionBatch, NativeCompressionConfig, NativeMigrationBatch, NativePairedDevice,
     NativePairingStatus, NativeServerAccessRule, NativeServerConfig, NativeServerInfo,
-    NativeTagRebuildBatch, NativeTagSummary, code_error, js_server_config, map_db_create_error,
-    map_db_open_error, map_replace_error, map_store_error, parse_lock_mode,
+    NativeTagRebuildBatch, NativeTagSummary, code_error, js_mount_config, js_port,
+    map_db_create_error, map_db_open_error, map_replace_error, map_store_error, parse_lock_mode,
 };
+
+/// The process's one hub. Every vault store mounts on it, whichever worker
+/// thread opened the store, so the app serves all its vaults on one port. It
+/// stops once the last vault unmounts and starts again with the next one.
+static HUB: LazyLock<Mutex<core::WeakHub>> = LazyLock::new(Mutex::default);
+
+fn process_hub(port: Option<u16>) -> Result<core::Hub> {
+    let mut hub = HUB
+        .lock()
+        .map_err(|_| code_error("native_failure", "hub mutex poisoned"))?;
+    if let Some(running) = hub.upgrade() {
+        return Ok(running);
+    }
+    let started =
+        core::Hub::start(core::HubConfig { port, events: None }).map_err(map_store_error)?;
+    *hub = started.downgrade();
+    Ok(started)
+}
 
 #[napi]
 pub struct NativeVaultStore {
     inner: Arc<Mutex<Option<core::VaultStore>>>,
-    server: Mutex<Option<core::server::ServerHandle>>,
+    server: Mutex<Option<core::VaultMount>>,
 }
 
 #[napi]
@@ -66,6 +85,8 @@ impl NativeVaultStore {
         Ok(())
     }
 
+    /// Mounts the vault on the process's hub, starting the hub on
+    /// `config.port` when no vault of the process is mounted yet.
     #[napi(js_name = "startServer")]
     pub fn start_server(&self, config: NativeServerConfig) -> Result<NativeServerInfo> {
         let mut server = self
@@ -84,7 +105,9 @@ impl NativeVaultStore {
         {
             return Err(code_error("closed_session", "vault session is closed"));
         }
-        let handle = core::server::start(self.inner.clone(), js_server_config(config)?)
+        let hub = process_hub(js_port(config.port)?)?;
+        let handle = hub
+            .mount(self.inner.clone(), js_mount_config(config))
             .map_err(map_store_error)?;
         let mut info = NativeServerInfo::from(&handle);
         if let Some((session_id, key)) = handle.take_owner_credentials() {
@@ -160,8 +183,21 @@ impl NativeVaultStore {
         Ok(false)
     }
 
-    /// Applies a new access policy to the running server in place: same port,
-    /// same discovery announcement, same sessions — no restart.
+    /// Shares the mounted vault on the LAN or takes it back to loopback only,
+    /// in place: same mount id and owner session. Taking it back ends every
+    /// client session.
+    #[napi(js_name = "setServerLan")]
+    pub fn set_server_lan(&self, enabled: bool) -> Result<NativeServerInfo> {
+        let server = self.server()?;
+        let Some(handle) = server.as_ref() else {
+            return Err(code_error("closed_session", "vault server is not running"));
+        };
+        handle.set_lan_enabled(enabled).map_err(map_store_error)?;
+        Ok(handle.into())
+    }
+
+    /// Applies a new access policy to the mounted vault in place: same mount
+    /// id, same sessions — no restart.
     #[napi(js_name = "updateServerAccess")]
     pub fn update_server_access(
         &self,
@@ -199,6 +235,7 @@ impl NativeVaultStore {
             Some(handle) => handle.into(),
             None => core::server::ServerInfo {
                 running: false,
+                mount_id: None,
                 port: None,
                 local_address: None,
                 network_addresses: Vec::new(),
@@ -301,7 +338,7 @@ impl NativeVaultStore {
         }
     }
 
-    fn server(&self) -> Result<std::sync::MutexGuard<'_, Option<core::server::ServerHandle>>> {
+    fn server(&self) -> Result<std::sync::MutexGuard<'_, Option<core::VaultMount>>> {
         self.server
             .lock()
             .map_err(|_| code_error("native_failure", "server mutex poisoned"))

@@ -1,4 +1,4 @@
-//! Protocol v3 login: SPAKE2 handshakes, encrypted sessions, per-client
+//! Protocol v4 login, per mounted vault: SPAKE2 handshakes, encrypted sessions, per-client
 //! backoff, and rotating pairing codes. Every table here is bounded, so a
 //! flood of handshakes cannot grow memory without limit.
 //!
@@ -416,7 +416,7 @@ impl Auth {
     /// Ends every client session (the owner's stays) and every pending
     /// handshake, e.g. when the host starts requiring pairing codes; or,
     /// given a device, only that device's sessions and handshakes.
-    fn revoke_clients(&self, device_id: Option<&str>) {
+    pub(crate) fn revoke_clients(&self, device_id: Option<&str>) {
         let kept = |owner: Option<&str>| device_id.is_some_and(|device| owner != Some(device));
         write(&self.sessions).retain(|_, session| {
             session.caller == Caller::Owner || kept(session.device_id.as_deref())
@@ -745,6 +745,7 @@ fn confirm_at(
         state,
         ServerEvent::Authenticated {
             client: client.to_string(),
+            vault: state.label(),
         },
     );
     let body = serde_cbor::to_vec(&ConfirmReply { ok: true, device }).unwrap_or_default();

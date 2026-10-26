@@ -1,6 +1,6 @@
-//! Command-line surface: `naivault-headless [PATH] [OPTIONS]`. Anything the
-//! caller omits is asked for interactively, in this order: vault path, client
-//! ACL, port, pairing.
+//! Command-line surface: `naivault-headless [PATH]... [OPTIONS]`. Every vault
+//! given is served on one port. Anything the caller omits is asked for
+//! interactively, in this order: vault path, client ACL, port, pairing.
 
 use clap::Parser;
 
@@ -27,14 +27,15 @@ impl Acl {
 #[derive(Debug, clap::Parser)]
 #[command(
     name = "naivault-headless",
-    about = "Serve a NaiVault .naivl vault over LAN without the desktop app.",
-    after_help = "Clients connect with the desktop app's \"Connect to remote vault\", or any protocol v3 client. \
+    about = "Serve NaiVault .naivl vaults over LAN without the desktop app.",
+    after_help = "Every vault given is served on one port. Clients connect with the desktop app's \
+\"Connect to remote vault\", or any protocol v4 client, and pick a vault there. \
 Password vaults log clients in with the vault password; open vaults can require a pairing code \
 (--pairing), shown on the dashboard and in the logs."
 )]
 pub struct Cli {
-    /// Path to the .naivl vault file.
-    pub vault_path: Option<String>,
+    /// Paths to the .naivl vault files to serve.
+    pub vault_paths: Vec<String>,
 
     /// Default access for connected clients: none, read, or write.
     #[arg(long, value_enum)]
@@ -44,9 +45,10 @@ pub struct Cli {
     #[arg(long)]
     pub port: Option<String>,
 
-    /// Master password of a password-protected vault (open vaults refuse one).
-    #[arg(long)]
-    pub password: Option<String>,
+    /// Master password of a password-protected vault. Repeat it for several
+    /// vaults: each one unlocks with whichever given password opens it.
+    #[arg(long = "password")]
+    pub passwords: Vec<String>,
 
     /// Open vaults: require a pairing code from new devices (stored in the vault).
     #[arg(long, conflicts_with = "no_pairing")]
@@ -56,7 +58,7 @@ pub struct Cli {
     #[arg(long)]
     pub no_pairing: bool,
 
-    /// Bind to 127.0.0.1 only; disables LAN discovery responders.
+    /// Serve on 127.0.0.1 only; disables LAN discovery.
     #[arg(long)]
     pub loopback: bool,
 
@@ -67,11 +69,11 @@ pub struct Cli {
 
 #[derive(Debug)]
 pub struct Options {
-    pub vault_path: String,
+    pub vault_paths: Vec<String>,
     pub acl: Acl,
     pub port: Option<u16>,
-    pub password: Option<String>,
-    /// `None` keeps the pairing setting stored in the vault.
+    pub passwords: Vec<String>,
+    /// For open vaults; `None` keeps the setting stored in each vault.
     pub pairing: Option<bool>,
     pub loopback: bool,
     pub no_tui: bool,
@@ -85,11 +87,11 @@ pub fn parse() -> Result<Options, String> {
 fn resolve(cli: Cli) -> Result<Options, String> {
     let can_prompt = !cli.no_tui;
 
-    let vault_path = match cli.vault_path {
-        Some(path) => path,
-        None if can_prompt => crate::prompt::ask_vault_path()?,
-        None => {
-            return Err("missing VAULT_PATH (pass it as an argument or run in a terminal)".into());
+    let vault_paths = match cli.vault_paths {
+        paths if !paths.is_empty() => paths,
+        _ if can_prompt => vec![crate::prompt::ask_vault_path()?],
+        _ => {
+            return Err("missing VAULT_PATHS (pass them as arguments or run in a terminal)".into());
         }
     };
 
@@ -105,18 +107,21 @@ fn resolve(cli: Cli) -> Result<Options, String> {
         None => None,
     };
 
-    // Password vaults never use pairing codes, so only ask without one.
+    // Password vaults never use pairing codes; with only passwords given,
+    // there is no open vault to ask about.
     let pairing = match pairing_override(cli.pairing, cli.no_pairing) {
         Some(required) => Some(required),
-        None if can_prompt && cli.password.is_none() => crate::prompt::ask_pairing()?,
+        None if can_prompt && cli.passwords.len() < vault_paths.len() => {
+            crate::prompt::ask_pairing()?
+        }
         None => None,
     };
 
     Ok(Options {
-        vault_path,
+        vault_paths,
         acl,
         port,
-        password: cli.password,
+        passwords: cli.passwords,
         pairing,
         loopback: cli.loopback,
         no_tui: cli.no_tui,
@@ -164,5 +169,12 @@ mod tests {
     #[test]
     fn pairing_flags_are_mutually_exclusive() {
         assert!(options(&["--pairing", "--no-pairing"]).is_err());
+    }
+
+    #[test]
+    fn several_vaults_and_passwords_are_accepted() {
+        let options = options(&["second.naivl", "--password", "a", "--password", "b"]).unwrap();
+        assert_eq!(options.vault_paths, ["vault.naivl", "second.naivl"]);
+        assert_eq!(options.passwords, ["a", "b"]);
     }
 }

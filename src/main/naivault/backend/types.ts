@@ -42,7 +42,6 @@ import type {
   StartVaultServerRequest,
   UpdateVaultServerAccessRequest,
   ScanRemoteVaultsRequest,
-  DiscoveredRemoteVault,
   VaultServerInfo,
   PairingStatus,
   PairedDevice
@@ -80,10 +79,13 @@ export interface VaultBackend {
   assignCategory(request: AssignCategoryRequest): Promise<AssignCategoryResponse>
   previewImport(request: ImportPreviewRequest): Promise<ImportPreview>
   getVaultServer?(): Promise<VaultServerInfo>
+  /** Shares the hosted vault on the LAN, in place on the app's one server port. */
   startVaultServer?(request: StartVaultServerRequest): Promise<VaultServerInfo>
+  /** Takes the hosted vault back to loopback only; the app keeps using it. */
   stopVaultServer?(): Promise<VaultServerInfo>
   updateVaultServerAccess?(request: UpdateVaultServerAccessRequest): Promise<VaultServerInfo>
-  scanRemoteVaults?(request: ScanRemoteVaultsRequest): Promise<DiscoveredRemoteVault[]>
+  /** Hosts announcing themselves on the LAN; their vaults come from each one's `/v1/info`. */
+  scanRemoteHosts?(request: ScanRemoteVaultsRequest): Promise<NativeHostScanResult[]>
   validateHostedVaultPassword?(password?: string): Promise<boolean>
   /** The hosted vault's "Require pairing code" switch and its current code. */
   getPairingStatus?(): Promise<PairingStatus>
@@ -204,12 +206,16 @@ export interface NativeServerAccessRule {
 }
 
 export interface NativeServerConfig {
+  /**
+   * The port of the process's server, used only when this vault is the first
+   * to be served; every vault shares it. Taken or omitted lets the OS pick.
+   */
   port?: number
   password?: string
   defaultAccess?: 'none' | 'read' | 'write'
   itemRules?: NativeServerAccessRule[]
   lanEnabled?: boolean
-  /** Vault file name (e.g. `archive.naivl`) shown to LAN scanners. */
+  /** Vault file name (e.g. `archive.naivl`) the server's `/v1/info` labels the vault with. */
   vaultFileName?: string
   /**
    * Open vaults: require a pairing code for new devices. Omitted keeps the
@@ -220,6 +226,9 @@ export interface NativeServerConfig {
 
 export interface NativeServerInfo {
   running: boolean
+  /** What clients address this vault by on the shared port; new for every mount. */
+  mountId?: string
+  /** The process's server port, shared by every vault. */
   port?: number
   localAddress?: string
   networkAddresses: string[]
@@ -227,11 +236,11 @@ export interface NativeServerInfo {
   authRequired: boolean
   /** `password`, `pairing` or `open`. */
   authMode: string
-  /** The exact name LAN devices see when scanning, set while LAN discovery is on. */
+  /** The exact name LAN devices see when scanning, set while this vault is shared. */
   discoverableAs?: string
   /**
-   * The host's own session on this server: full access, exempt from the LAN
-   * policy, no handshake. Only the `startServer` call that started the server
+   * The host's own session on this vault: full access, exempt from the LAN
+   * policy, no handshake. Only the `startServer` call that mounted the vault
    * returns it. The server never hands it out over HTTP; it must not leave
    * the main process.
    */
@@ -287,12 +296,11 @@ export interface NativeTransportModule {
   ownerSessionKeys(ownerKey: Buffer, sessionId: string): NativeSessionKeys
 }
 
-export interface NativeVaultScanResult {
+/** A LAN host found by `scanLanHosts`; its vaults are listed by its `/v1/info`. */
+export interface NativeHostScanResult {
   addresses: string[]
   port: number
   instanceId: string
-  authRequired: boolean
   computerName: string
-  fileName?: string
   protocolVersion: number
 }

@@ -168,7 +168,7 @@ const stoppedServer: VaultServerInfo = {
   authMode: 'open',
   defaultAccess: 'read',
   itemRules: [],
-  protocolVersion: 3
+  protocolVersion: 4
 }
 
 async function invoke<T>(
@@ -306,7 +306,7 @@ describe('NaiVault main IPC contract', () => {
       authMode: 'password' as const,
       defaultAccess: 'read' as const,
       itemRules: [],
-      protocolVersion: 3 as const
+      protocolVersion: 4 as const
     }
     backend.getVaultServer = vi.fn(async () =>
       lanOn ? runningServer : { ...runningServer, state: 'stopped' as const, lanEnabled: false }
@@ -359,11 +359,9 @@ describe('NaiVault main IPC contract', () => {
     await expect(
       invoke(handlers, naivaultIpcChannels.unlockVaultServer, { password: 'correct' })
     ).resolves.toEqual({ ok: true, value: { ...session, displayName: 'host.naivl' } })
-    // Unlocking restores the LAN server that was serving before the lock, on
-    // the same port and with the same access policy.
+    // Unlocking shares the vault on the LAN again, with the same access policy.
     expect(backend.startVaultServer).toHaveBeenLastCalledWith({
       sessionId: session.id,
-      preferredPort: 43123,
       defaultAccess: 'read',
       itemRules: []
     })
@@ -391,7 +389,7 @@ describe('NaiVault main IPC contract', () => {
     })
   })
 
-  it('hosts two vaults at once, moving the second off a port the first already holds', async () => {
+  it('hosts two vaults at once, sharing each on the LAN on its own', async () => {
     const servers = new Map<string, VaultServerInfo>()
     const factory = (): VaultBackend => {
       let opened: VaultSession | null = null
@@ -412,8 +410,14 @@ describe('NaiVault main IPC contract', () => {
       })
       backend.getVaultServer = vi.fn(async () => servers.get(opened?.id ?? '') ?? stoppedServer)
       backend.startVaultServer = vi.fn(async (request) => {
-        const port = request.preferredPort ?? 50_000 + servers.size
-        const info = { ...stoppedServer, state: 'running' as const, port, lanEnabled: true }
+        // Every vault the app hosts is served on the one port.
+        const info = {
+          ...stoppedServer,
+          state: 'running' as const,
+          port: 47474,
+          mountId: `mount-${request.sessionId}`,
+          lanEnabled: true
+        }
         servers.set(request.sessionId, info)
         return info
       })
@@ -432,24 +436,19 @@ describe('NaiVault main IPC contract', () => {
     )
 
     await expect(
-      invoke(handlers, naivaultIpcChannels.startVaultServer, {
-        sessionId: first.value.id,
-        preferredPort: 47474
-      })
-    ).resolves.toMatchObject({ ok: true, value: { port: 47474 } })
-    const clash = await invoke<{ ok: true; value: VaultServerInfo }>(
-      handlers,
-      naivaultIpcChannels.startVaultServer,
-      { sessionId: second.value.id, preferredPort: 47474 }
-    )
-    expect(clash.value.port).not.toBe(47474)
+      invoke(handlers, naivaultIpcChannels.startVaultServer, { sessionId: first.value.id })
+    ).resolves.toMatchObject({ ok: true, value: { port: 47474, lanEnabled: true } })
+    // Sharing one vault leaves the other as it was.
     await expect(
-      invoke(handlers, naivaultIpcChannels.getVaultServer, { sessionId: first.value.id })
-    ).resolves.toMatchObject({ ok: true, value: { port: 47474 } })
+      invoke(handlers, naivaultIpcChannels.getVaultServer, { sessionId: second.value.id })
+    ).resolves.toMatchObject({ ok: true, value: { lanEnabled: false } })
+    await expect(
+      invoke(handlers, naivaultIpcChannels.startVaultServer, { sessionId: second.value.id })
+    ).resolves.toMatchObject({ ok: true, value: { port: 47474, lanEnabled: true } })
     // Without an id, server status is the active vault's.
     await expect(invoke(handlers, naivaultIpcChannels.getVaultServer)).resolves.toMatchObject({
       ok: true,
-      value: { port: clash.value.port }
+      value: { mountId: `mount-${second.value.id}` }
     })
   })
 
@@ -484,10 +483,15 @@ describe('NaiVault main IPC contract', () => {
     await expect(
       invoke(handlers, naivaultIpcChannels.connectRemoteVault, {
         host: '192.168.1.20:47474',
+        vaultId: 'vault-1',
         password: 'nope'
       })
     ).resolves.toMatchObject({ ok: false, error: { code: 'wrong_password' } })
-    expect(createRemoteBackend).toHaveBeenCalledWith('http://192.168.1.20:47474')
+    expect(createRemoteBackend).toHaveBeenCalledWith(
+      'http://192.168.1.20:47474',
+      undefined,
+      'vault-1'
+    )
     expect(failingRemote.closeVault).not.toHaveBeenCalled()
     expect(backend.closeVault).not.toHaveBeenCalled()
     expect(broadcast).not.toHaveBeenCalled()
@@ -496,7 +500,10 @@ describe('NaiVault main IPC contract', () => {
       value: { id: session.id }
     })
     await expect(
-      invoke(handlers, naivaultIpcChannels.verifyRemoteVault, { host: '192.168.1.20:47474' })
+      invoke(handlers, naivaultIpcChannels.verifyRemoteVault, {
+        host: '192.168.1.20:47474',
+        vaultId: 'vault-1'
+      })
     ).resolves.toMatchObject({ ok: false, error: { code: 'wrong_password' } })
 
     await expect(invoke(handlers, naivaultIpcChannels.closeAllVaults)).resolves.toEqual({
@@ -509,7 +516,7 @@ describe('NaiVault main IPC contract', () => {
     })
   })
 
-  it('scans the local network for vault servers without an active session', async () => {
+  it('scans the local network for hosts and lists their vaults without an active session', async () => {
     const session: VaultSession = {
       id: 'scan-session',
       vaultPath: '/tmp/scan.naivl',
@@ -517,19 +524,47 @@ describe('NaiVault main IPC contract', () => {
       openedAt: '2026-08-22T00:00:00.000Z'
     }
     const backend = createBackend(session)
-    const discovered = [
+    backend.scanRemoteHosts = vi.fn(async () => [
       {
         addresses: ['http://192.168.1.4:43123'],
         port: 43123,
-        instanceId: 'instance-1',
-        authRequired: true,
+        instanceId: 'host-1',
         computerName: 'Ramas-MacBook',
-        fileName: 'scan.naivl',
-        protocolVersion: 3
+        protocolVersion: 4
+      },
+      // Answers the scan but shares nothing this device can reach.
+      {
+        addresses: ['http://192.168.1.5:43123'],
+        port: 43123,
+        instanceId: 'host-2',
+        computerName: 'Studio',
+        protocolVersion: 4
       }
-    ]
-    backend.scanRemoteVaults = vi.fn(async () => discovered)
-    const handlers = createIpcHarness(backend)
+    ])
+    const describeHost = vi.fn(async function (this: { endpoint: string }) {
+      return this.endpoint === 'http://192.168.1.4:43123'
+        ? {
+            instanceId: 'host-1',
+            computerName: 'Ramas-MacBook',
+            vaults: [
+              {
+                mountId: 'mount-1',
+                vaultId: 'vault-1',
+                authMode: 'password' as const,
+                mode: 'read' as const,
+                fileName: 'scan.naivl'
+              }
+            ]
+          }
+        : { instanceId: 'host-2', computerName: 'Studio', vaults: [] }
+    })
+    const createRemoteBackend = vi.fn((endpoint: string) => ({
+      ...createBackend(session),
+      connect: vi.fn(),
+      verify: vi.fn(),
+      describeHost: describeHost.bind({ endpoint })
+    }))
+    const handlers = createIpcHarness(backend, { createRemoteBackend })
     // Scans run on their own backend, so an open remote (or locked) vault
     // cannot turn them into not_implemented.
 
@@ -537,8 +572,34 @@ describe('NaiVault main IPC contract', () => {
     // locked splash screen before any vault is unlocked.
     await expect(
       invoke(handlers, naivaultIpcChannels.scanRemoteVaults, { timeoutMs: 500 })
-    ).resolves.toEqual({ ok: true, value: discovered })
-    expect(backend.scanRemoteVaults).toHaveBeenCalledWith({ timeoutMs: 500 })
+    ).resolves.toEqual({
+      ok: true,
+      value: [
+        {
+          addresses: ['http://192.168.1.4:43123'],
+          instanceId: 'host-1',
+          computerName: 'Ramas-MacBook',
+          vaults: [
+            {
+              vaultId: 'vault-1',
+              fileName: 'scan.naivl',
+              authMode: 'password',
+              authRequired: true,
+              mode: 'read'
+            }
+          ]
+        }
+      ]
+    })
+    expect(backend.scanRemoteHosts).toHaveBeenCalledWith({ timeoutMs: 500 })
+
+    // An address typed by hand lists the same way.
+    await expect(
+      invoke(handlers, naivaultIpcChannels.listRemoteVaults, { host: '192.168.1.4:43123' })
+    ).resolves.toMatchObject({
+      ok: true,
+      value: { addresses: ['http://192.168.1.4:43123'], vaults: [{ vaultId: 'vault-1' }] }
+    })
   })
 
   it('forwards vault compression progress to the invoking renderer', async () => {
@@ -779,6 +840,7 @@ describe('pairing and remote logins (protocol v3)', () => {
     await expect(
       invoke(handlers, naivaultIpcChannels.verifyRemoteVault, {
         host: '192.168.1.20:47474',
+        vaultId: 'vault-1',
         pairingCode: '482 915'
       })
     ).resolves.toEqual({ ok: true, value: verified })
@@ -786,13 +848,17 @@ describe('pairing and remote logins (protocol v3)', () => {
 
     // Paired: main holds the device key, so the connect carries no code at all.
     await expect(
-      invoke(handlers, naivaultIpcChannels.connectRemoteVault, { host: '192.168.1.20:47474' })
+      invoke(handlers, naivaultIpcChannels.connectRemoteVault, {
+        host: '192.168.1.20:47474',
+        vaultId: 'vault-1'
+      })
     ).resolves.toMatchObject({ ok: true, value: { id: remoteSession.id } })
     expect(remote.connect).toHaveBeenCalledWith({})
     await invoke(handlers, naivaultIpcChannels.closeVault, { sessionId: remoteSession.id })
 
     await invoke(handlers, naivaultIpcChannels.connectRemoteVault, {
       host: '192.168.1.20:47474',
+      vaultId: 'vault-1',
       password: 'pw',
       pairingCode: '123456'
     })
@@ -807,12 +873,14 @@ describe('pairing and remote logins (protocol v3)', () => {
       await expect(
         invoke(handlers, naivaultIpcChannels.connectRemoteVault, {
           host: '192.168.1.20:47474',
+          vaultId: 'vault-1',
           pairingCode
         })
       ).resolves.toMatchObject({ ok: false, error: { code: 'wrong_code' } })
       await expect(
         invoke(handlers, naivaultIpcChannels.verifyRemoteVault, {
           host: '192.168.1.20:47474',
+          vaultId: 'vault-1',
           pairingCode
         })
       ).resolves.toMatchObject({ ok: false, error: { code: 'wrong_code' } })
@@ -825,6 +893,7 @@ describe('pairing and remote logins (protocol v3)', () => {
 
     await invoke(handlers, naivaultIpcChannels.verifyRemoteVault, {
       host: '192.168.1.20:47474',
+      vaultId: 'vault-1',
       password: 42,
       pairingCode: { digits: '123456' }
     })
@@ -904,7 +973,10 @@ describe('pairing and remote logins (protocol v3)', () => {
 
   it('answers not_implemented for remote sessions and backends without pairing', async () => {
     const { handlers } = pairingHarness()
-    await invoke(handlers, naivaultIpcChannels.connectRemoteVault, { host: '192.168.1.20:47474' })
+    await invoke(handlers, naivaultIpcChannels.connectRemoteVault, {
+      host: '192.168.1.20:47474',
+      vaultId: 'vault-1'
+    })
 
     for (const [channel, request] of [
       [naivaultIpcChannels.getPairingStatus, { sessionId: remoteSession.id }],

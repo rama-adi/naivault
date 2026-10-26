@@ -303,6 +303,7 @@ async function connectRemoteRequest(request: ConnectRemoteVaultRequest): Promise
   const epoch = broadcastEpoch
   const payload: ConnectRemoteVaultRequest = {
     host: request.host.trim(),
+    vaultId: request.vaultId,
     password: request.password || undefined
   }
   if (request.pairingCode) payload.pairingCode = request.pairingCode
@@ -311,8 +312,8 @@ async function connectRemoteRequest(request: ConnectRemoteVaultRequest): Promise
   if (request.computerName) payload.computerName = request.computerName
   const connected = await window.naivault.connectRemoteVault(payload)
   applyOpened(connected, request.activate, epoch)
+  // Recents are hosts; reopening one lists every vault it shares.
   rememberRecentRemoteClient(connected.remoteHost ?? request.host, {
-    displayName: connected.displayName ?? request.displayName,
     computerName: connected.remoteComputerName ?? request.computerName
   })
   return connected

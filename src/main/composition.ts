@@ -1,5 +1,6 @@
 import { NativeVaultBackend, type VaultBackend } from './naivault/backend'
 import { defaultNativeApis, type NaiVaultNativeApis } from './naivault/ipc/register'
+import { createFileServerPortStore } from './naivault/server-port'
 import type { VaultSession } from '../shared/types'
 
 /**
@@ -11,7 +12,8 @@ export interface MainDependencies {
   /**
    * Builds the backend for one local vault. Called once per vault opened
    * (plus once for LAN scanning), so every open vault gets its own engine
-   * worker and loopback server and a crash only loses that vault.
+   * worker and a crash only loses that vault. All of them are served on the
+   * app's one server port.
    */
   createLocalBackend: () => VaultBackend
   nativeApis: NaiVaultNativeApis
@@ -27,10 +29,16 @@ export interface SessionView {
 export interface MainRuntime {
   isPackaged: boolean
   env: NodeJS.ProcessEnv
+  /** Where the app keeps its server port between launches. */
+  serverPortFile?: string
 }
 
-export function createLiveDependencies(): MainDependencies {
-  return { createLocalBackend: () => new NativeVaultBackend(), nativeApis: defaultNativeApis }
+export function createLiveDependencies(serverPortFile?: string): MainDependencies {
+  const serverPort = serverPortFile ? createFileServerPortStore(serverPortFile) : undefined
+  return {
+    createLocalBackend: () => new NativeVaultBackend({ serverPort }),
+    nativeApis: defaultNativeApis
+  }
 }
 
 /**
@@ -47,7 +55,7 @@ export function isE2eHarnessEnabled(runtime: MainRuntime): boolean {
 }
 
 export async function createMainDependencies(runtime: MainRuntime): Promise<MainDependencies> {
-  if (!isE2eHarnessEnabled(runtime)) return createLiveDependencies()
+  if (!isE2eHarnessEnabled(runtime)) return createLiveDependencies(runtime.serverPortFile)
   const sandboxRoot = runtime.env['NAIVAULT_E2E_SANDBOX']
   if (!sandboxRoot) {
     throw new Error('NAIVAULT_E2E_HARNESS=1 requires NAIVAULT_E2E_SANDBOX to name a temp directory')

@@ -7,80 +7,104 @@ use std::time::{Duration, Instant};
 
 use naivault_core as core;
 
+use crate::Served;
 use crate::args::Options;
 
 /// How often the pairing code is checked for rotation.
 const PAIRING_POLL: Duration = Duration::from_secs(1);
 
 pub fn serve(
-    server: &core::server::ServerHandle,
+    served: &[Served],
     options: &Options,
     events: core::server::ServerEventReceiver,
     shutdown: &AtomicBool,
 ) {
-    let status = server.pairing_status();
-    print_summary(&core::server::ServerInfo::from(server), &status, options);
-    let mut code = status.code;
+    let statuses: Vec<_> = served
+        .iter()
+        .map(|vault| vault.mount.pairing_status())
+        .collect();
+    print_summary(served, &statuses, options);
+    let mut codes: Vec<_> = statuses.into_iter().map(|status| status.code).collect();
     let mut next_poll = Instant::now() + PAIRING_POLL;
     while !shutdown.load(Ordering::Relaxed) {
-        match events.recv_timeout(Duration::from_millis(200)) {
-            Some(core::server::ServerEvent::Authenticated { client }) => {
-                println!("auth  client={client}");
-            }
-            Some(core::server::ServerEvent::Request {
-                method,
-                path,
-                status,
-                bytes,
-                client,
-            }) => {
-                println!("http  {method} {path} -> {status} ({bytes} B) client={client}");
-            }
-            // A quiet interval: check for a shutdown signal and keep waiting.
-            // The server (and so the channel) outlives this loop.
-            None => {}
+        // A quiet interval returns nothing: check for a shutdown signal and
+        // keep waiting. The server (and so the channel) outlives this loop.
+        if let Some(event) = events.recv_timeout(Duration::from_millis(200)) {
+            println!("{}", event_line(&event));
         }
         // Polling is also what rotates an expired code, so log only changes.
         if Instant::now() >= next_poll {
             next_poll = Instant::now() + PAIRING_POLL;
-            let status = server.pairing_status();
-            if status.code != code {
-                if let Some(line) = pairing_code(&status) {
-                    println!("pair  code={line}");
+            for (vault, code) in served.iter().zip(codes.iter_mut()) {
+                let status = vault.mount.pairing_status();
+                if status.code != *code {
+                    if let Some(line) = pairing_code(&status) {
+                        println!("pair  code={line} vault={}", vault.name);
+                    }
+                    *code = status.code;
                 }
-                code = status.code;
             }
         }
     }
-    println!("Stopping: closing the vault and releasing ports...");
+    println!("Stopping: closing the vaults and releasing the port...");
 }
 
-fn print_summary(
-    info: &core::server::ServerInfo,
-    status: &core::server::PairingStatus,
-    options: &Options,
-) {
+/// One log line per event, naming the vault it reached, if any.
+pub(crate) fn event_line(event: &core::server::ServerEvent) -> String {
+    let vault = |vault: &Option<String>| {
+        vault
+            .as_deref()
+            .map(|name| format!(" vault={name}"))
+            .unwrap_or_default()
+    };
+    match event {
+        core::server::ServerEvent::Authenticated {
+            client,
+            vault: name,
+        } => {
+            format!("auth  client={client}{}", vault(name))
+        }
+        core::server::ServerEvent::Request {
+            method,
+            path,
+            status,
+            bytes,
+            client,
+            vault: name,
+        } => format!(
+            "http  {method} {path} -> {status} ({bytes} B) client={client}{}",
+            vault(name)
+        ),
+    }
+}
+
+fn print_summary(served: &[Served], statuses: &[core::server::PairingStatus], options: &Options) {
     println!("naivault-headless serving");
-    println!("  vault:   {}", options.vault_path);
     println!("  access:  {}", options.acl.as_str());
-    if let Some(port) = info.port {
-        println!("  port:    {port}");
+    // One port for every vault.
+    if let Some(info) = served.first().map(|vault| vault.mount.info()) {
+        if let Some(port) = info.port {
+            println!("  port:    {port}");
+        }
+        if let Some(local) = &info.local_address {
+            println!("  local:   {local}");
+        }
+        for address in &info.network_addresses {
+            println!("  network: {address}");
+        }
+        if let Some(discoverable) = &info.discoverable_as {
+            println!("  discover: {discoverable}");
+        }
     }
-    if let Some(local) = &info.local_address {
-        println!("  local:   {local}");
-    }
-    for address in &info.network_addresses {
-        println!("  network: {address}");
-    }
-    if let Some(discoverable) = &info.discoverable_as {
-        println!("  discover: {discoverable}");
-    }
-    println!("  auth:    {}", auth_summary(info.auth_mode));
-    if let Some(line) = pairing_code(status) {
-        println!("  code:    {line}");
-    }
-    if let Some(note) = pairing_note(options, status) {
-        println!("  note:    {note}");
+    for (vault, status) in served.iter().zip(statuses) {
+        println!("  vault:   {}", vault.path);
+        println!("    auth:  {}", auth_summary(vault.mount.info().auth_mode));
+        if let Some(line) = pairing_code(status) {
+            println!("    code:  {line}");
+        }
+        if let Some(note) = pairing_note(options, status) {
+            println!("    note:  {note}");
+        }
     }
     println!("Press Ctrl+C to stop.");
 }
@@ -140,6 +164,27 @@ mod tests {
         assert_eq!(countdown_secs(Duration::from_millis(41_200)), 42);
         assert_eq!(countdown_secs(Duration::from_millis(1)), 1);
         assert_eq!(countdown_secs(Duration::ZERO), 0);
+    }
+
+    #[test]
+    fn event_lines_name_the_vault_when_there_is_one() {
+        let request = core::server::ServerEvent::Request {
+            method: "POST".into(),
+            path: "/v1/x".into(),
+            status: 200,
+            bytes: 12,
+            client: "10.0.0.2:5000".into(),
+            vault: Some("archive.naivl".into()),
+        };
+        assert_eq!(
+            event_line(&request),
+            "http  POST /v1/x -> 200 (12 B) client=10.0.0.2:5000 vault=archive.naivl"
+        );
+        let auth = core::server::ServerEvent::Authenticated {
+            client: "10.0.0.2:5000".into(),
+            vault: None,
+        };
+        assert_eq!(event_line(&auth), "auth  client=10.0.0.2:5000");
     }
 
     #[test]

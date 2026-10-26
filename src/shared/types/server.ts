@@ -3,9 +3,10 @@ import type { VaultSession } from './vault'
 export type RemoteAccess = 'none' | 'read' | 'write'
 
 /**
- * How clients log in to a hosted vault (protocol v3): with the vault
+ * How clients log in to a hosted vault (protocol v4): with the vault
  * password, with a pairing code (then a remembered device key), or openly.
  * Every mode encrypts the traffic; only `open` lets anyone on the network in.
+ * Each vault of a host has its own.
  */
 export type ServerAuthMode = 'password' | 'pairing' | 'open'
 
@@ -14,20 +15,27 @@ export interface ItemAccessRule {
   access: RemoteAccess
 }
 
+/**
+ * One hosted vault. Every vault the app hosts is served on the same port; clients
+ * pick one by its mount id.
+ */
 export interface VaultServerInfo {
   state: 'stopped' | 'running'
+  /** What clients address this vault by on the shared port; new each time it is served. */
+  mountId?: string
+  /** The app's server port, shared by every vault it hosts. */
   port?: number
   localAddress?: string
   networkAddresses: string[]
-  /** Whether the embedded server is reachable from other devices on the LAN. */
+  /** Whether this vault is reachable from other devices on the LAN. */
   lanEnabled: boolean
   requiresPassword: boolean
   authMode: ServerAuthMode
-  /** The exact name other devices see when they scan the local network. */
+  /** The exact name other devices see when they scan the local network (this computer). */
   discoverableAs?: string
   defaultAccess: RemoteAccess
   itemRules: ItemAccessRule[]
-  protocolVersion: 3
+  protocolVersion: 4
 }
 
 /** The host's "Require pairing code" switch and, while it is on, the current code. */
@@ -74,9 +82,9 @@ export interface RemovePairedDeviceResponse {
   removed: boolean
 }
 
+/** Shares a hosted vault on the LAN, on the app's one server port. */
 export interface StartVaultServerRequest {
   sessionId: string
-  preferredPort?: number
   defaultAccess?: RemoteAccess
   itemRules?: ItemAccessRule[]
 }
@@ -93,6 +101,8 @@ export interface UpdateVaultServerAccessRequest {
 
 export interface ConnectRemoteVaultRequest {
   host: string
+  /** Which of the host's vaults (see {@link RemoteHostVault}). */
+  vaultId: string
   password?: string
   /** The 6-digit code the host shows, for a first connection to a pairing vault. */
   pairingCode?: string
@@ -106,6 +116,7 @@ export interface ConnectRemoteVaultRequest {
 /** Checks a remote vault's password without opening a session. */
 export interface VerifyRemoteVaultRequest {
   host: string
+  vaultId: string
   password?: string
   /** Pairs this device when given; the code is single use. */
   pairingCode?: string
@@ -117,6 +128,7 @@ export interface VerifyRemoteVaultRequest {
  */
 export interface VerifyRemoteVaultResponse {
   endpoint: string
+  vaultId: string
   authRequired: boolean
   authMode: ServerAuthMode
   mode: 'read' | 'write'
@@ -138,22 +150,36 @@ export interface ScanRemoteVaultsRequest {
   timeoutMs?: number
 }
 
-/**
- * One LAN vault found by scanning (mDNS `_naivault._tcp` announcements).
- * A server resolves once per network interface, so several addresses can
- * belong to the same vault; try them in order until one connects.
- */
-export interface DiscoveredRemoteVault {
-  addresses: string[]
-  port: number
-  /** Stable for one server run; use it to dedupe repeated scans. */
-  instanceId: string
-  authRequired: boolean
-  /** Advertised computer name, e.g. `Ramas-MacBook`. */
-  computerName: string
-  /** Advertised vault file name, e.g. `archive.naivl`. */
+/** Lists the vaults a host shares, by its address. */
+export interface ListRemoteVaultsRequest {
+  host: string
+}
+
+/** One vault a host shares, as its server describes it before anyone logs in. */
+export interface RemoteHostVault {
+  /** Stable for the vault; connects and device keys are keyed by it. */
+  vaultId: string
   fileName?: string
-  protocolVersion: number
+  authMode: ServerAuthMode
+  /** Logs in with the vault password. */
+  authRequired: boolean
+  /** What a connected device may do. */
+  mode: 'read' | 'write'
+}
+
+/**
+ * A NaiVault host on the LAN and the vaults it shares. Found by scanning
+ * (mDNS `_naivault._tcp` announcements, one per host) or by address. A host
+ * answers on every network interface, so several addresses can belong to it;
+ * try them in order until one connects.
+ */
+export interface RemoteHost {
+  addresses: string[]
+  /** Stable for one run of the host's server; use it to dedupe repeated scans. */
+  instanceId: string
+  /** The host's computer name, e.g. `Ramas-MacBook`. */
+  computerName: string
+  vaults: RemoteHostVault[]
 }
 
 export interface LockVaultServerRequest {

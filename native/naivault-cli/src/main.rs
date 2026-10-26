@@ -1,11 +1,11 @@
-//! `naivault-headless` — serve a `.naivl` vault over the embedded HTTP
+//! `naivault-headless` — serve `.naivl` vaults over the embedded HTTP
 //! protocol without the desktop app.
 //!
-//! The binary opens the vault with the same Rust store the Electron app uses,
-//! starts the LAN/loopback server, and then renders a live dashboard (or plain
-//! logs with `--no-tui`) until interrupted. Clients log in over protocol v3:
-//! with the vault password for password-protected vaults, or with a pairing
-//! code (shown here) when an open vault requires one.
+//! The binary opens each vault with the same Rust store the Electron app uses,
+//! mounts them all on one server (one port), and then renders a live dashboard
+//! (or plain logs with `--no-tui`) until interrupted. Clients pick a vault and
+//! log in over protocol v4: with the vault password for password-protected
+//! vaults, or with a pairing code (shown here) when an open vault requires one.
 
 mod args;
 mod logging;
@@ -17,6 +17,16 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use naivault_core as core;
+
+/// One vault being served.
+pub(crate) struct Served {
+    /// As given on the command line.
+    pub path: String,
+    /// The file name clients see, e.g. `archive.naivl`.
+    pub name: String,
+    pub mount: core::VaultMount,
+    store: Arc<Mutex<Option<core::VaultStore>>>,
+}
 
 fn main() {
     let options = match args::parse() {
@@ -34,48 +44,72 @@ fn main() {
 
 fn run(options: args::Options) -> Result<(), String> {
     let shutdown = install_shutdown_signals();
-    let vault_path = expand_home(&options.vault_path);
-    if !vault_path.exists() {
-        return Err(format!("no vault file at {}", vault_path.display()));
+    // Unlock everything before serving anything, so a bad path or password
+    // fails the start instead of leaving some vaults up.
+    let mut opened = Vec::new();
+    for raw in &options.vault_paths {
+        let path = expand_home(raw);
+        if !path.exists() {
+            return Err(format!("no vault file at {}", path.display()));
+        }
+        let (store, password) = open_vault(&path, &options.passwords)?;
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| raw.clone());
+        opened.push((raw.clone(), name, store, password));
     }
-
-    let store = open_vault(&vault_path, options.password.as_deref())?;
-    let shared = Arc::new(Mutex::new(Some(store)));
 
     let (event_sender, event_receiver) = core::server::ServerEventSender::new();
-    let config = core::server::ServerConfig {
+    let hub = core::Hub::start(core::HubConfig {
         port: options.port,
-        // Client authentication mirrors vault authentication in headless mode.
-        password: options.password.clone(),
-        default_access: Some(options.acl.as_str().to_string()),
-        item_rules: Vec::new(),
-        lan_enabled: !options.loopback,
-        vault_file_name: vault_path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned()),
-        // Password vaults use the password; never store a pairing flag there.
-        pairing_required: options.pairing.filter(|_| options.password.is_none()),
         events: Some(event_sender),
-    };
-    let server = core::server::start(shared.clone(), config)
-        .map_err(|error| format!("cannot start server: {error}"))?;
+    })
+    .map_err(|error| format!("cannot start server: {error}"))?;
+    let mut served = Vec::new();
+    for (path, name, store, password) in opened {
+        let store = Arc::new(Mutex::new(Some(store)));
+        let config = core::MountConfig {
+            // Password vaults never use pairing codes; never store a flag there.
+            pairing_required: options.pairing.filter(|_| password.is_none()),
+            // Client authentication mirrors vault authentication in headless mode.
+            password,
+            default_access: Some(options.acl.as_str().to_string()),
+            item_rules: Vec::new(),
+            lan_enabled: !options.loopback,
+            vault_file_name: Some(name.clone()),
+        };
+        let mount = hub
+            .mount(store.clone(), config)
+            .map_err(|error| format!("cannot serve {name}: {error}"))?;
+        served.push(Served {
+            path,
+            name,
+            mount,
+            store,
+        });
+    }
+    // The mounts keep the hub running; the last one to go stops it.
+    drop(hub);
 
     if options.no_tui || !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        logging::serve(&server, &options, event_receiver, &shutdown)
+        logging::serve(&served, &options, event_receiver, &shutdown)
     } else {
-        tui::serve(&server, &options, event_receiver, &shutdown)
+        tui::serve(&served, &options, event_receiver, &shutdown)
     }
 
-    // Dropping the handle joins every server thread and frees the ports.
-    drop(server);
-    // Close the store here, not whenever the last request thread lets go of
-    // it: the clean close checkpoints the WAL and leaves one vault file.
-    let store = match shared.lock() {
-        Ok(mut guard) => guard.take(),
-        Err(poisoned) => poisoned.into_inner().take(),
-    };
-    drop(store);
-    println!("Vault closed; ports released.");
+    for vault in served {
+        // Unmounting the last vault joins every server thread and frees the port.
+        drop(vault.mount);
+        // Close the store here, not whenever the last request thread lets go
+        // of it: the clean close checkpoints the WAL and leaves one vault file.
+        let store = match vault.store.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        drop(store);
+    }
+    println!("Vaults closed; port released.");
     Ok(())
 }
 
@@ -93,26 +127,43 @@ fn install_shutdown_signals() -> Arc<AtomicBool> {
     requested
 }
 
-/// Open the vault without a password first so open-mode vaults need nothing;
-/// only when the file itself demands one does the caller see an error.
-fn open_vault(vault_path: &Path, password: Option<&str>) -> Result<core::VaultStore, String> {
+/// Opens the vault without a password first so open-mode vaults need
+/// nothing; a password vault then tries each given password. Returns the
+/// store and the password that opened it.
+fn open_vault(
+    vault_path: &Path,
+    passwords: &[String],
+) -> Result<(core::VaultStore, Option<String>), String> {
     let connect = |password: Option<&str>| -> Result<core::VaultStore, core::StoreError> {
         let conn = rusqlite::Connection::open(vault_path)?;
         core::configure_connection(&conn)?;
         core::VaultStore::unlock(conn, password)
     };
+    let name = vault_path.display();
 
-    match connect(password) {
-        Ok(store) => Ok(store),
-        Err(core::StoreError::MissingPassword) => Err(
-            "this vault is password protected; pass --password (or run interactively) to unlock it on this machine"
-                .to_string(),
-        ),
-        Err(core::StoreError::UnexpectedPassword | core::StoreError::PasswordNotExpected) => Err(
-            "this vault has no password; drop --password and retry".to_string(),
-        ),
-        Err(error) => Err(error.to_string()),
+    match connect(None) {
+        Ok(store) => return Ok((store, None)),
+        Err(core::StoreError::MissingPassword) => {}
+        Err(error) => return Err(format!("{name}: {error}")),
     }
+    if passwords.is_empty() {
+        return Err(format!(
+            "{name} is password protected; pass --password to unlock it on this machine"
+        ));
+    }
+    let mut last_error = None;
+    for password in passwords {
+        match connect(Some(password)) {
+            Ok(store) => return Ok((store, Some(password.clone()))),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(format!(
+        "none of the given passwords unlocks {name} ({})",
+        last_error
+            .map(|error| error.to_string())
+            .unwrap_or_default()
+    ))
 }
 
 fn expand_home(path: &str) -> PathBuf {

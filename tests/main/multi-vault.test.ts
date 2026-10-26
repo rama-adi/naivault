@@ -6,7 +6,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { NativeVaultBackend } from '../../src/main/naivault/backend'
 import { NativeStoreWorkerClient } from '../../src/main/naivault/backend/native-store-worker-client'
 import { NaiVaultSessionService, type SessionBroadcast } from '../../src/main/naivault/session'
-import { naivaultIpcChannels, type OpenVaultsState, type SessionLostEvent } from '../../src/shared'
+import {
+  naivaultIpcChannels,
+  type OpenVaultsState,
+  type RemoteHost,
+  type SessionLostEvent
+} from '../../src/shared'
 
 const tempDirs: string[] = []
 const services: NaiVaultSessionService[] = []
@@ -64,6 +69,18 @@ function createHarness(): Harness {
         : []
     )
   return { service, backends, workers, broadcasts, openStates }
+}
+
+/** The vault id a hosted vault is listed under on its host, as the connect dialog finds it. */
+async function hostedVaultId(
+  service: { listRemoteVaults(request: { host: string }): Promise<RemoteHost> },
+  host: string,
+  fileName: string
+): Promise<string> {
+  const listed = await service.listRemoteVaults({ host })
+  const vault = listed.vaults.find((candidate) => candidate.fileName === fileName)
+  if (!vault) throw new Error(`${fileName} is not listed at ${host}`)
+  return vault.vaultId
 }
 
 async function closedPort(): Promise<number> {
@@ -246,7 +263,7 @@ describe('several vaults open at once', () => {
     const before = service.listOpenVaults()
 
     await expect(
-      service.connectRemoteVault({ host: `127.0.0.1:${await closedPort()}` })
+      service.connectRemoteVault({ host: `127.0.0.1:${await closedPort()}`, vaultId: 'gone' })
     ).rejects.toMatchObject({ code: 'unreachable_host' })
 
     expect(service.listOpenVaults()).toEqual(before)
@@ -265,8 +282,10 @@ describe('several vaults open at once', () => {
     const server = await service.getVaultServer({ sessionId: host.id })
     if (!server.localAddress) throw new Error('Expected a loopback server')
 
+    const vaultId = await hostedVaultId(service, server.localAddress, 'hosted.naivl')
     const remote = await service.connectRemoteVault({
       host: server.localAddress,
+      vaultId,
       password: 'pw',
       displayName: 'scan label',
       activate: false
@@ -281,6 +300,7 @@ describe('several vaults open at once', () => {
     // The same endpoint, spelled differently, is the same session.
     const again = await service.connectRemoteVault({
       host: `${server.localAddress}/`,
+      vaultId,
       password: 'pw'
     })
     expect(again.id).toBe(remote.id)
@@ -298,11 +318,13 @@ describe('several vaults open at once', () => {
     const { localAddress } = await service.getVaultServer({ sessionId: host.id })
     if (!localAddress) throw new Error('Expected a loopback server')
     const before = service.listOpenVaults()
+    const vaultId = await hostedVaultId(service, localAddress, 'verify.naivl')
 
     await expect(
-      service.verifyRemoteVault({ host: localAddress, password: 'secret' })
+      service.verifyRemoteVault({ host: localAddress, vaultId, password: 'secret' })
     ).resolves.toMatchObject({
       endpoint: localAddress,
+      vaultId,
       authRequired: true,
       authMode: 'password',
       mode: 'read',
@@ -310,10 +332,10 @@ describe('several vaults open at once', () => {
       computerName: expect.any(String)
     })
     await expect(
-      service.verifyRemoteVault({ host: localAddress, password: 'wrong' })
+      service.verifyRemoteVault({ host: localAddress, vaultId, password: 'wrong' })
     ).rejects.toMatchObject({ code: 'wrong_password' })
     await expect(
-      service.verifyRemoteVault({ host: `127.0.0.1:${await closedPort()}` })
+      service.verifyRemoteVault({ host: `127.0.0.1:${await closedPort()}`, vaultId })
     ).rejects.toMatchObject({ code: 'unreachable_host' })
     expect(service.listOpenVaults()).toEqual(before)
   })
@@ -337,19 +359,21 @@ describe('several vaults open at once', () => {
     const code = status.code ?? (await service.getPairingStatus()).code
     if (!code) throw new Error('Expected a pairing code while the server runs')
     expect(code).toMatch(/^\d{6}$/)
+    const vaultId = await hostedVaultId(service, localAddress, 'paired.naivl')
 
-    await expect(service.verifyRemoteVault({ host: localAddress })).rejects.toMatchObject({
+    await expect(service.verifyRemoteVault({ host: localAddress, vaultId })).rejects.toMatchObject({
       code: 'pairing_required'
     })
     await expect(
       service.verifyRemoteVault({
         host: localAddress,
+        vaultId,
         pairingCode: code === '000000' ? '111111' : '000000'
       })
     ).rejects.toMatchObject({ code: 'wrong_code' })
     // Five wrong tries rotate the code; one does not.
     await expect(
-      service.verifyRemoteVault({ host: localAddress, pairingCode: code })
+      service.verifyRemoteVault({ host: localAddress, vaultId, pairingCode: code })
     ).resolves.toMatchObject({ authMode: 'pairing', authRequired: false })
     // Codes are single use: the host shows a new one now.
     expect((await service.getPairingStatus({ sessionId: host.id })).code).not.toBe(code)
@@ -359,7 +383,11 @@ describe('several vaults open at once', () => {
     ])
 
     // The device key from pairing stands in for the code from now on.
-    const remote = await service.connectRemoteVault({ host: localAddress, activate: false })
+    const remote = await service.connectRemoteVault({
+      host: localAddress,
+      vaultId,
+      activate: false
+    })
     expect(remote.source).toBe('remote')
     await expect(service.loadCategories(remote.id)).resolves.toEqual([])
     // Pairing is the host's business: a remote session cannot manage it.
@@ -373,7 +401,7 @@ describe('several vaults open at once', () => {
     await expect(service.listPairedDevices({ sessionId: host.id })).resolves.toEqual([])
     await service.closeVault({ sessionId: remote.id })
     await expect(
-      service.connectRemoteVault({ host: localAddress, activate: false })
+      service.connectRemoteVault({ host: localAddress, vaultId, activate: false })
     ).rejects.toMatchObject({ code: 'pairing_required' })
     await expect(
       service.setPairingRequired({ sessionId: host.id, required: false })

@@ -231,6 +231,41 @@ fn only_the_first_start_hands_out_the_owner_session() {
 }
 
 #[test]
+fn every_vault_of_the_process_shares_one_hub_port() {
+    let dir = tempdir().unwrap();
+    let first = NativeVaultStore::open_vault(seeded_vault_path(&dir), None).unwrap();
+    let other_dir = tempdir().unwrap();
+    let second = NativeVaultStore::open_vault(seeded_vault_path(&other_dir), None).unwrap();
+
+    let a = first.start_server(server_config()).unwrap();
+    let b = second
+        .start_server(NativeServerConfig {
+            // Ignored: the hub is already running.
+            port: Some(1),
+            ..server_config()
+        })
+        .unwrap();
+    assert_eq!(a.port, b.port);
+    assert_ne!(a.mount_id, b.mount_id);
+    assert!(a.mount_id.is_some() && !a.lan_enabled);
+
+    // Sharing is per vault and in place: same mount, same port.
+    let shared = second.set_server_lan(true).unwrap();
+    assert!(shared.lan_enabled);
+    assert_eq!(shared.mount_id, b.mount_id);
+    assert_eq!(shared.port, b.port);
+    assert!(!first.server_status().unwrap().lan_enabled);
+    assert!(!second.set_server_lan(false).unwrap().lan_enabled);
+
+    // The hub outlives one vault. (Other tests share this process's hub,
+    // so whether it stops with the last vault is covered in the core crate.)
+    first.close().unwrap();
+    assert_eq!(second.server_status().unwrap().port, b.port);
+    second.close().unwrap();
+    assert!(second.set_server_lan(true).is_err());
+}
+
+#[test]
 fn pairing_switch_works_with_and_without_a_running_server() {
     let dir = tempdir().unwrap();
     let vault = NativeVaultStore::open_vault(seeded_vault_path(&dir), None).unwrap();

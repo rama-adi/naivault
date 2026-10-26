@@ -4,7 +4,7 @@ import type {
   VerifyRemoteVaultResponse
 } from '../../../shared'
 import { naivaultErrorCode, type CaughtError } from './session-utils'
-import { normalizeEndpoint, vaultKey } from './vault-identity'
+import { normalizeEndpoint, remoteVaultKey, vaultKey } from './vault-identity'
 
 /**
  * Runs `attempt` against each address in order and returns the first answer. A LAN server
@@ -36,15 +36,17 @@ export interface RemoteVaultLogin {
 }
 
 /**
- * Checks a remote vault's password on the first of its addresses that answers. With a pairing
- * code it also pairs this device; main keeps the device key, so later connects need no code.
+ * Checks the password of a host's vault on the first of the host's addresses that answers.
+ * With a pairing code it also pairs this device; main keeps the device key, so later
+ * connects need no code.
  */
 export function verifyRemoteVault(
   addresses: readonly string[],
+  vaultId: string,
   login: RemoteVaultLogin = {}
 ): Promise<VerifyRemoteVaultResponse> {
   return tryEachAddress(addresses, (host) => {
-    const request: VerifyRemoteVaultRequest = { host }
+    const request: VerifyRemoteVaultRequest = { host, vaultId }
     if (login.password) request.password = login.password
     if (login.pairingCode) request.pairingCode = login.pairingCode
     return window.naivault.verifyRemoteVault(request)
@@ -56,12 +58,13 @@ export function pairingCodeDigits(value: string): string {
   return value.replace(/\D/g, '').slice(0, 6)
 }
 
-/** The open remote session serving any of these addresses, if one is open. */
+/** The open remote session of vault `vaultId` on a host at any of these addresses, if one is open. */
 export function openSessionForAddresses(
   sessions: readonly VaultSession[],
-  addresses: readonly string[]
+  addresses: readonly string[],
+  vaultId: string
 ): VaultSession | undefined {
-  const keys = new Set(addresses.map((address) => `remote:${normalizeEndpoint(address)}`))
+  const keys = new Set(addresses.map((address) => remoteVaultKey(address, vaultId)))
   return sessions.find((session) => session.source === 'remote' && keys.has(vaultKey(session)))
 }
 

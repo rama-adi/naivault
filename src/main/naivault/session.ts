@@ -69,7 +69,8 @@ import type {
   VaultServerInfo,
   ConnectRemoteVaultRequest,
   ScanRemoteVaultsRequest,
-  DiscoveredRemoteVault,
+  ListRemoteVaultsRequest,
+  RemoteHost,
   GetPairingStatusRequest,
   ListPairedDevicesRequest,
   PairedDevice,
@@ -84,6 +85,7 @@ import type { VaultBackend } from './backend'
 import {
   RemoteVaultBackend,
   normalizeRemoteEndpoint,
+  type RemoteHostInfo,
   type RemoteLogin,
   type RemoteVaultTransportOptions
 } from './backend/remote-vault-backend'
@@ -95,11 +97,15 @@ import { isString, parseLabel } from './untrusted'
 export interface RemoteSessionBackend extends VaultBackend {
   connect(login?: RemoteLogin): Promise<VaultSession>
   verify(login?: RemoteLogin): Promise<VerifyRemoteVaultResponse>
+  /** The vaults the host shares, without logging in to any. */
+  describeHost(): Promise<RemoteHostInfo>
 }
 
+/** A client of the vault `vaultId` at `endpoint`; without an id, for listing the host's vaults. */
 export type RemoteBackendFactory = (
   endpoint: string,
-  transport?: RemoteVaultTransportOptions
+  transport?: RemoteVaultTransportOptions,
+  vaultId?: string
 ) => RemoteSessionBackend
 
 export type SessionBroadcast = (
@@ -142,7 +148,8 @@ const PERMANENT_FEED_ERRORS = new Set<NaiVaultErrorCode>([
 const PAIRING_CODE = /^\d{6}$/
 
 function liveRemoteBackendFactory(credentials: DeviceCredentialStore): RemoteBackendFactory {
-  return (endpoint, transport) => new RemoteVaultBackend(endpoint, { ...transport, credentials })
+  return (endpoint, transport, vaultId) =>
+    new RemoteVaultBackend(endpoint, { ...transport, vaultId, credentials })
 }
 
 interface ChangePump {
@@ -170,7 +177,7 @@ interface SessionEntry {
   /** "Lock this app" on a hosted vault: still open and serving, but unusable from this UI. */
   locked: boolean
   /** LAN server settings to restore when a locked hosted vault is unlocked again. */
-  lanBeforeLock: Pick<VaultServerInfo, 'port' | 'defaultAccess' | 'itemRules'> | null
+  lanBeforeLock: Pick<VaultServerInfo, 'defaultAccess' | 'itemRules'> | null
   pump: ChangePump | null
   /** Activation order; the most recently active unlocked vault takes over when the active one goes. */
   lastActiveAt: number
@@ -386,7 +393,7 @@ export class NaiVaultSessionService {
 
   connectRemoteVault(request: ConnectRemoteVaultRequest): Promise<VaultSession> {
     return this.runForIdentity(
-      async () => `remote:${normalizeRemoteEndpoint(request?.host)}`,
+      async () => remoteIdentity(normalizeRemoteEndpoint(request?.host), requireVaultId(request)),
       (identity) => this.performConnectRemoteVault(request, identity)
     )
   }
@@ -400,7 +407,7 @@ export class NaiVaultSessionService {
     if (existing) return this.reuse(existing, request.activate !== false)
     const login = remoteLogin(request)
     // A failed connect leaves every open vault exactly as it was.
-    const remote = this.createRemoteBackend(endpoint)
+    const remote = this.createRemoteBackend(endpoint, undefined, requireVaultId(request))
     const session = await this.openWith(remote, () => remote.connect(login))
     return this.register(
       {
@@ -423,7 +430,16 @@ export class NaiVaultSessionService {
   async verifyRemoteVault(request: VerifyRemoteVaultRequest): Promise<VerifyRemoteVaultResponse> {
     const endpoint = normalizeRemoteEndpoint(request?.host)
     const login = remoteLogin(request)
-    return this.createRemoteBackend(endpoint, VERIFY_TRANSPORT).verify(login)
+    return this.createRemoteBackend(endpoint, VERIFY_TRANSPORT, requireVaultId(request)).verify(
+      login
+    )
+  }
+
+  /** The vaults the host at an address shares, without logging in to any. */
+  async listRemoteVaults(request: ListRemoteVaultsRequest): Promise<RemoteHost> {
+    const endpoint = normalizeRemoteEndpoint(request?.host)
+    const host = await this.createRemoteBackend(endpoint, VERIFY_TRANSPORT).describeHost()
+    return remoteHost([endpoint], host)
   }
 
   /**
@@ -618,29 +634,11 @@ export class NaiVaultSessionService {
       this.assertUsable(entry)
       const backend = entry.backend
       if (!backend.startVaultServer) throw createNaiVaultError('not_implemented')
-      // Each hosted vault needs its own port. When the preferred one already
-      // belongs to another open vault, let the OS pick instead of failing.
-      const preferredPort =
-        request.preferredPort !== undefined &&
-        (await this.portUsedByOtherVault(entry, request.preferredPort))
-          ? undefined
-          : request.preferredPort
-      this.assertUsable(entry)
-      const info = await backend.startVaultServer({ ...request, preferredPort })
-      // Restarting the server drops the pump's long poll; it reconnects itself.
+      // Every hosted vault shares the app's one port; sharing is per vault.
+      const info = await backend.startVaultServer(request)
       this.ensureChangePump(entry)
       return info
     })
-  }
-
-  private async portUsedByOtherVault(entry: SessionEntry, port: number): Promise<boolean> {
-    const others = [...this.entries.values()].filter(
-      (other) => other !== entry && other.backend.getVaultServer
-    )
-    const infos = await Promise.all(
-      others.map((other) => other.backend.getVaultServer?.().catch(() => null))
-    )
-    return infos.some((info) => info?.state === 'running' && info.port === port)
   }
 
   async stopVaultServer(request: StopVaultServerRequest): Promise<VaultServerInfo> {
@@ -732,11 +730,11 @@ export class NaiVaultSessionService {
         ? await entry.backend.getVaultServer()
         : stoppedServerInfo()
       if (server.state !== 'running') throw createNaiVaultError('closed_session')
-      // Locking must cut other devices off: drop the LAN listener (and with it
-      // the discovery announcement) while keeping the loopback server this app
-      // itself uses. Unlocking restores the previous LAN mode.
+      // Locking must cut other devices off: take the vault off the LAN while
+      // this app keeps its own loopback access. Unlocking restores the
+      // previous LAN mode.
       entry.lanBeforeLock = server.lanEnabled
-        ? { port: server.port, defaultAccess: server.defaultAccess, itemRules: server.itemRules }
+        ? { defaultAccess: server.defaultAccess, itemRules: server.itemRules }
         : null
       if (entry.backend.stopVaultServer) await entry.backend.stopVaultServer()
       if (this.entries.get(entry.session.id) !== entry) return
@@ -803,7 +801,6 @@ export class NaiVaultSessionService {
       try {
         await entry.backend.startVaultServer({
           sessionId: entry.session.id,
-          preferredPort: restoreLan.port,
           defaultAccess: restoreLan.defaultAccess,
           itemRules: restoreLan.itemRules
         })
@@ -822,18 +819,32 @@ export class NaiVaultSessionService {
    * It runs on a dedicated backend so it works whatever kind of vault (local,
    * remote, locked or none) is open.
    */
-  async scanRemoteVaults(request?: ScanRemoteVaultsRequest): Promise<DiscoveredRemoteVault[]> {
+  async scanRemoteVaults(request?: ScanRemoteVaultsRequest): Promise<RemoteHost[]> {
     this.scanner ??= this.createLocalBackend()
-    if (!this.scanner.scanRemoteVaults) throw createNaiVaultError('not_implemented')
-    const vaults = await this.scanner.scanRemoteVaults(request ?? {})
-    // Hosts announce VM-bridge and VPN addresses too; put the one this device can
-    // actually reach first, since clients connect to addresses[0].
-    return Promise.all(
-      vaults.map(async (vault) => ({
-        ...vault,
-        addresses: await orderByReachability(rankLanAddresses(vault.addresses))
-      }))
+    if (!this.scanner.scanRemoteHosts) throw createNaiVaultError('not_implemented')
+    const found = await this.scanner.scanRemoteHosts(request ?? {})
+    const hosts = await Promise.all(
+      found.map(async (host) => {
+        // Hosts announce VM-bridge and VPN addresses too; put the one this device can
+        // actually reach first, since clients connect to addresses[0].
+        const addresses = await orderByReachability(rankLanAddresses(host.addresses))
+        // A host that answered the scan but not its `/v1/info` shares nothing reachable.
+        const described = await this.describeFirstReachable(addresses)
+        return described ? remoteHost(addresses, described) : null
+      })
     )
+    return hosts.filter((host): host is RemoteHost => host !== null && host.vaults.length > 0)
+  }
+
+  private async describeFirstReachable(addresses: string[]): Promise<RemoteHostInfo | null> {
+    for (const address of addresses) {
+      try {
+        return await this.createRemoteBackend(address, VERIFY_TRANSPORT).describeHost()
+      } catch {
+        // The next address may answer.
+      }
+    }
+    return null
   }
 
   async loadThumbnailPage(request: ThumbnailPageRequest): Promise<ThumbnailPage> {
@@ -1049,6 +1060,35 @@ async function localIdentity(vaultPath: string): Promise<string> {
  * The credentials a connect or verify request carries. IPC payloads are
  * untrusted: only strings pass, and a pairing code must be six digits.
  */
+/** A remote vault is the host's endpoint and which of its vaults. */
+function remoteIdentity(endpoint: string, vaultId: string): string {
+  return `remote:${endpoint}#${vaultId}`
+}
+
+/** IPC payloads are untrusted: a connect names a vault id, or there is nothing to connect to. */
+function requireVaultId(request: ConnectRemoteVaultRequest | VerifyRemoteVaultRequest): string {
+  const vaultId = request?.vaultId
+  if (!isString(vaultId) || !vaultId || vaultId.length > 128) {
+    throw createNaiVaultError('invalid_vault', 'Pick a vault to connect to')
+  }
+  return vaultId
+}
+
+function remoteHost(addresses: string[], host: RemoteHostInfo): RemoteHost {
+  return {
+    addresses,
+    instanceId: host.instanceId,
+    computerName: host.computerName ?? '',
+    vaults: host.vaults.map((vault) => ({
+      vaultId: vault.vaultId,
+      fileName: vault.fileName,
+      authMode: vault.authMode,
+      authRequired: vault.authMode === 'password',
+      mode: vault.mode
+    }))
+  }
+}
+
 function remoteLogin(request: ConnectRemoteVaultRequest | VerifyRemoteVaultRequest): RemoteLogin {
   const login: RemoteLogin = {}
   if (isString(request?.password) && request.password) login.password = request.password
@@ -1074,6 +1114,6 @@ function stoppedServerInfo(): VaultServerInfo {
     authMode: 'open',
     defaultAccess: 'read',
     itemRules: [],
-    protocolVersion: 3
+    protocolVersion: 4
   }
 }

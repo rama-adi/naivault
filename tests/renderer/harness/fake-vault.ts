@@ -17,6 +17,7 @@ import {
   type OpenVaultsState,
   type PairedDevice,
   type PairingStatus,
+  type RemoteHost,
   type ServerAuthMode,
   type SessionLostEvent,
   type TagRebuildProgressEvent,
@@ -70,8 +71,10 @@ export interface FakeVaultFile {
   /** The session id main hands out when this vault opens. */
   sessionId: string
   displayName?: string
-  /** `remote` models a LAN server; `vaultPath` is then its endpoint. */
+  /** `remote` models a LAN host's vault; `vaultPath` is then the host's endpoint. */
   source?: 'local' | 'remote'
+  /** For `remote`: which of the host's vaults. */
+  remoteVaultId?: string
   images?: DummyImage[]
   categories?: Array<{ id: string; title: string }>
   /** Already open, in the background, when the app starts. */
@@ -113,9 +116,15 @@ export interface FakePairingSeed {
   devices?: PairedDevice[]
 }
 
-/** A vault server on the fake LAN. */
+/**
+ * A vault shared on the fake LAN. Entries with the same `instanceId` are one host sharing
+ * several vaults (give them the same addresses and computer name).
+ */
 export interface FakeLanVault {
+  /** The host's. */
   instanceId: string
+  /** Which of the host's vaults; defaults to `instanceId`. */
+  vaultId?: string
   addresses: string[]
   computerName: string
   fileName?: string
@@ -192,7 +201,7 @@ export interface FakePairingControls {
   /** A LAN device paired with the code. */
   addDevice(device: PairedDevice): void
   devices(): PairedDevice[]
-  /** LAN vaults this device has paired with, by instance id (device keys stay in main). */
+  /** LAN vaults this device has paired with, by vault id (device keys stay in main). */
   readonly pairedLanVaults: string[]
 }
 
@@ -283,6 +292,7 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     if (file.source === 'remote') {
       template.source = 'remote'
       template.remoteHost = file.vaultPath
+      template.remoteVaultId = file.remoteVaultId
       template.remoteAccess = 'write'
     }
     vaults.push(vaultData(template, file.images, file.categories))
@@ -371,7 +381,7 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     authMode: passwordMode ? 'password' : seed.pairing?.required ? 'pairing' : 'open',
     defaultAccess: 'read',
     itemRules: [],
-    protocolVersion: 3,
+    protocolVersion: 4,
     ...seed.server
   }
   const pairing = {
@@ -389,9 +399,9 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     }
     return status
   }
-  /** LAN vaults this device holds a device key for, by instance id. */
+  /** LAN vaults this device holds a device key for, by vault id. */
   const pairedLanVaults = new Set(
-    (seed.lan ?? []).filter((lanVault) => lanVault.paired).map((lanVault) => lanVault.instanceId)
+    (seed.lan ?? []).filter((lanVault) => lanVault.paired).map(lanVaultId)
   )
   let nextImportId = 1
   let nextFolderId = 1
@@ -574,26 +584,39 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
    * The LAN vault at `host`, after checking it answers and accepts the login. A correct
    * pairing code pairs this device, so later logins need no code.
    */
+  /** The LAN vaults shared at `host`, if it is a LAN host; throws for an address that never answers. */
+  const lanVaultsAt = (host: string): FakeLanVault[] => {
+    const endpoint = fakeEndpoint(host)
+    const shared = (seed.lan ?? []).filter((candidate) =>
+      candidate.addresses.some((address) => fakeEndpoint(address) === endpoint)
+    )
+    if (
+      shared.some((lanVault) =>
+        lanVault.unreachable?.some((address) => fakeEndpoint(address) === endpoint)
+      )
+    ) {
+      throw vaultError('unreachable_host')
+    }
+    return shared
+  }
+
   const checkLanVault = (
     host: string,
+    vaultId: string,
     login: { password?: string; pairingCode?: string }
   ): FakeLanVault | undefined => {
     const { password, pairingCode } = login
-    const endpoint = fakeEndpoint(host)
-    const lanVault = (seed.lan ?? []).find((candidate) =>
-      candidate.addresses.some((address) => fakeEndpoint(address) === endpoint)
-    )
-    if (!lanVault) return undefined
-    if (lanVault.unreachable?.some((address) => fakeEndpoint(address) === endpoint)) {
-      throw vaultError('unreachable_host')
-    }
+    const shared = lanVaultsAt(host)
+    if (shared.length === 0) return undefined
+    const lanVault = shared.find((candidate) => lanVaultId(candidate) === vaultId)
+    if (!lanVault) throw vaultError('invalid_vault')
     if (lanVault.password !== undefined && password !== lanVault.password) {
       throw vaultError(password ? 'wrong_password' : 'missing_password')
     }
-    if (lanVault.pairingCode !== undefined && !pairedLanVaults.has(lanVault.instanceId)) {
+    if (lanVault.pairingCode !== undefined && !pairedLanVaults.has(lanVaultId(lanVault))) {
       if (!pairingCode) throw vaultError('pairing_required')
       if (pairingCode !== lanVault.pairingCode) throw vaultError('wrong_code')
-      pairedLanVaults.add(lanVault.instanceId)
+      pairedLanVaults.add(lanVaultId(lanVault))
     }
     return lanVault
   }
@@ -659,8 +682,8 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
       return listState()
     },
     async connectRemoteVault(request) {
-      checkLanVault(request.host, request)
-      const vaultPath = `remote://${request.host}`
+      checkLanVault(request.host, request.vaultId, request)
+      const vaultPath = `remote://${request.host}#${request.vaultId}`
       const data = vaultForPath(vaultPath, true)
       const session: VaultSession = {
         ...(data.primary ? activeSession : data.template),
@@ -668,6 +691,7 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
         vaultPath,
         source: 'remote',
         remoteHost: request.host,
+        remoteVaultId: request.vaultId,
         remoteAccess: 'read'
       }
       if (request.displayName) session.displayName = request.displayName
@@ -676,10 +700,11 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     },
     async verifyRemoteVault(request) {
       const endpoint = fakeEndpoint(request.host)
-      const lanVault = checkLanVault(request.host, request)
+      const lanVault = checkLanVault(request.host, request.vaultId, request)
       if (lanVault) {
         return {
           endpoint,
+          vaultId: request.vaultId,
           authRequired: lanVault.password !== undefined,
           authMode: lanAuthMode(lanVault),
           mode: 'read',
@@ -692,21 +717,37 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
       }
       return {
         endpoint,
+        vaultId: request.vaultId,
         authRequired: seed.vaultPassword !== undefined,
         authMode: seed.vaultPassword !== undefined ? 'password' : 'open',
         mode: 'read'
       }
     },
     async scanRemoteVaults() {
-      return (seed.lan ?? []).map((lanVault) => ({
-        addresses: [...lanVault.addresses],
-        port: 45823,
-        instanceId: lanVault.instanceId,
-        authRequired: lanVault.password !== undefined,
-        computerName: lanVault.computerName,
-        fileName: lanVault.fileName,
-        protocolVersion: 3
-      }))
+      const hosts = new Map<string, FakeLanVault[]>()
+      for (const lanVault of seed.lan ?? []) {
+        hosts.set(lanVault.instanceId, [...(hosts.get(lanVault.instanceId) ?? []), lanVault])
+      }
+      return [...hosts.values()].map((shared) => lanHost(shared))
+    },
+    async listRemoteVaults(request) {
+      const shared = lanVaultsAt(request.host)
+      if (shared.length > 0) return lanHost(shared, [fakeEndpoint(request.host)])
+      // Any other address answers as a host sharing one vault, guarded by the seed's password.
+      return {
+        addresses: [fakeEndpoint(request.host)],
+        instanceId: `manual-${fakeEndpoint(request.host)}`,
+        computerName: 'Server',
+        vaults: [
+          {
+            vaultId: 'vault-manual',
+            fileName: 'remote.naivl',
+            authMode: seed.vaultPassword !== undefined ? 'password' : 'open',
+            authRequired: seed.vaultPassword !== undefined,
+            mode: 'read'
+          }
+        ]
+      }
     },
     async getVaultServer() {
       return server
@@ -1030,6 +1071,7 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     connectRemoteVault: wrap('connectRemoteVault'),
     verifyRemoteVault: wrap('verifyRemoteVault'),
     scanRemoteVaults: wrap('scanRemoteVaults'),
+    listRemoteVaults: wrap('listRemoteVaults'),
     getVaultServer: wrap('getVaultServer'),
     startVaultServer: wrap('startVaultServer'),
     stopVaultServer: wrap('stopVaultServer'),
@@ -1167,6 +1209,27 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
       },
       openVaultsChanged: broadcast
     }
+  }
+}
+
+function lanVaultId(lanVault: FakeLanVault): string {
+  return lanVault.vaultId ?? lanVault.instanceId
+}
+
+/** What a scan or an address lists for one host: its addresses and the vaults it shares. */
+function lanHost(shared: FakeLanVault[], addresses?: string[]): RemoteHost {
+  const [first] = shared
+  return {
+    addresses: addresses ?? [...first.addresses],
+    instanceId: first.instanceId,
+    computerName: first.computerName,
+    vaults: shared.map((lanVault) => ({
+      vaultId: lanVaultId(lanVault),
+      fileName: lanVault.fileName,
+      authMode: lanAuthMode(lanVault),
+      authRequired: lanVault.password !== undefined,
+      mode: 'read'
+    }))
   }
 }
 

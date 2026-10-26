@@ -122,22 +122,40 @@ interface SealedReply {
 /** `GET /v1/info`. It is unauthenticated, so no field is trusted until parsed. */
 interface RemoteInfoPayload {
   protocolVersion: number
-  authMode: string
   instanceId: string
-  vaultId: string
-  mode: string
   computerName: string
+  vaults: unknown
+}
+
+/** One entry of `/v1/info`'s `vaults`. */
+interface RemoteVaultPayload {
+  id: string
+  vaultId: string
+  authMode: string
+  mode: string
   fileName?: string
 }
 
-interface RemoteVaultInfo {
-  authMode: ServerAuthMode
-  /** Random per server run; the SPAKE2 server identity is bound to it. */
+/** A host and the vaults it lets this client reach. */
+export interface RemoteHostInfo {
+  /** Random per run of the host's server. */
   instanceId: string
-  /** Stable for the vault; device credentials are stored under it. */
+  computerName?: string
+  vaults: RemoteVaultInfo[]
+}
+
+export interface RemoteVaultInfo {
+  /**
+   * Where the vault is mounted on the host, random per mount: the handshake
+   * and every envelope name it, and the SPAKE2 server identity is bound to it.
+   */
+  mountId: string
+  /** Stable for the vault; connects pick it and device credentials are stored under it. */
   vaultId: string
+  authMode: ServerAuthMode
   mode: 'read' | 'write'
   fileName?: string
+  /** The host's, repeated here for labels. */
   computerName?: string
 }
 
@@ -169,8 +187,10 @@ interface HandshakeAttempt {
   deviceId?: string
 }
 
-/** An established session: its id and the two envelope keys. */
+/** An established session: its vault's mount, its id and the two envelope keys. */
 interface EnvelopeSession {
+  /** Sessions belong to one mounted vault; every envelope names it in `x-vault`. */
+  mountId: string
   id: string
   /** The session id as UTF-8: the AAD of every envelope in both directions. */
   aad: Buffer
@@ -209,6 +229,11 @@ export interface RemoteVaultTransportOptions {
 }
 
 export type RemoteVaultBackendOptions = RemoteVaultTransportOptions & {
+  /**
+   * The vault to connect to among those the host shares. Without it, a host
+   * sharing exactly one vault connects to that one.
+   */
+  vaultId?: string
   /** Where device keys from pairing are kept, by vault id. Without it they last for this connection. */
   credentials?: DeviceCredentialStore
   /** Sent once when pairing, so the host can list this device. Defaults to the computer name. */
@@ -227,7 +252,7 @@ export interface RemoteLogin {
   pairingCode?: string
 }
 
-const PROTOCOL_VERSION = 3
+const PROTOCOL_VERSION = 4
 /**
  * Default cap on requests in flight per backend. Each one holds a socket and
  * a server thread, and a scrolling gallery asks for dozens of tiles at once.
@@ -243,6 +268,12 @@ const MAX_CONCURRENT_LOOPBACK_REQUESTS = 4
  */
 const IDS_PER_REQUEST = 400
 const RETRYABLE_STATUSES = new Set([408, 425, 429, 502, 503, 504])
+/**
+ * Extra tries for a request whose connection was refused: it never reached
+ * the server, so even a write is safe to send again. A host briefly refuses
+ * connections while its server starts listening on the LAN or stops.
+ */
+const REFUSED_RETRIES = 3
 /** Compressing loopback replies only costs CPU, so these never ask for zstd. */
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
 const SERVER_AUTH_MODES = new Set<string>(['password', 'pairing', 'open'])
@@ -290,10 +321,12 @@ interface RemoteInsertImagePayload {
 }
 
 /**
- * A client of one vault server, protocol v3: a SPAKE2 login through the
- * addon, then every request sealed in an AES-256-GCM envelope (`/v1/x`).
- * The host app uses the same client with its owner session, so local and
- * network access share one code path.
+ * A client of one vault on a NaiVault host, protocol v4: the host serves all
+ * its vaults on one port, `/v1/info` lists them, and this client picks one by
+ * its vault id. A SPAKE2 login through the addon, then every request sealed
+ * in an AES-256-GCM envelope (`/v1/x`) naming the vault's mount. The host app
+ * uses the same client with its owner session, so local and network access
+ * share one code path.
  */
 export class RemoteVaultBackend implements VaultBackend {
   private session: EnvelopeSession | null = null
@@ -321,12 +354,14 @@ export class RemoteVaultBackend implements VaultBackend {
   private readonly transport: RemoteVaultTransportOptions
   private readonly credentials: DeviceCredentialStore | undefined
   private readonly deviceName: string
+  private readonly vaultId: string | undefined
 
   constructor(
     private readonly endpoint: string,
     options: RemoteVaultBackendOptions = {}
   ) {
-    const { credentials, deviceName, http, ...transport } = options
+    const { credentials, deviceName, http, vaultId, ...transport } = options
+    this.vaultId = vaultId
     this.transport = transport
     this.credentials = credentials
     this.deviceName = deviceName ?? hostname()
@@ -357,11 +392,12 @@ export class RemoteVaultBackend implements VaultBackend {
     const info = await this.login(login)
     return {
       id: randomUUID(),
-      vaultPath: this.endpoint,
+      vaultPath: remoteVaultPath(this.endpoint, info.vaultId),
       lockMode: info.authMode === 'password' ? 'password' : 'open',
       openedAt: new Date().toISOString(),
       source: 'remote',
       remoteHost: this.endpoint,
+      remoteVaultId: info.vaultId,
       remoteAccess: info.mode,
       displayName: info.fileName,
       remoteComputerName: info.computerName
@@ -379,6 +415,7 @@ export class RemoteVaultBackend implements VaultBackend {
       const info = await this.login(login)
       return {
         endpoint: this.endpoint,
+        vaultId: info.vaultId,
         authRequired: info.authMode === 'password',
         authMode: info.authMode,
         mode: info.mode,
@@ -391,14 +428,26 @@ export class RemoteVaultBackend implements VaultBackend {
   }
 
   /**
-   * Adopts the owner session of the host's own server instead of logging in:
-   * the host has already unlocked the vault, so no secret is involved. The
-   * credentials come from the `startServer` call that started the server.
+   * Lists the vaults the host lets this client reach, without logging in to
+   * any. Callers use a throwaway instance per check.
    */
-  connectWithOwnerSession(sessionId: string, ownerKey: Uint8Array): void {
+  async describeHost(): Promise<RemoteHostInfo> {
+    try {
+      return await this.readInfo(this.reset())
+    } finally {
+      await this.closeVault()
+    }
+  }
+
+  /**
+   * Adopts the owner session of the host's own vault instead of logging in:
+   * the host has already unlocked the vault, so no secret is involved. The
+   * credentials come from the `startServer` call that mounted the vault.
+   */
+  connectWithOwnerSession(mountId: string, sessionId: string, ownerKey: Uint8Array): void {
     this.reset()
     const keys = transportModule().ownerSessionKeys(asBuffer(ownerKey), sessionId)
-    this.session = envelopeSession(sessionId, keys, true)
+    this.session = envelopeSession(mountId, sessionId, keys, true)
   }
 
   /** Forgets the session, the remembered login and everything in flight. */
@@ -416,9 +465,11 @@ export class RemoteVaultBackend implements VaultBackend {
   }
 
   /**
-   * Reads `/v1/info` and logs in the way it asks. When the mode changes in
-   * between (the host switched pairing on or off), the handshake answers 409
-   * `auth_mode` and the info is read once more.
+   * Reads `/v1/info`, finds the vault, and logs in the way it asks. When the
+   * mode changes in between (the host switched pairing on or off), the
+   * handshake answers 409 `auth_mode` and the info is read once more.
+   * `vaultId` is the vault a lost session belonged to: a connection never
+   * moves to another vault silently.
    */
   private async authenticate(
     generation: number,
@@ -426,12 +477,9 @@ export class RemoteVaultBackend implements VaultBackend {
     vaultId?: string
   ): Promise<RemoteVaultInfo> {
     for (let attempt = 1; ; attempt += 1) {
-      const info = await this.readInfo(generation)
-      // After a restart another vault may answer at this address; a
-      // connection never moves to it silently.
-      if (vaultId !== undefined && info.vaultId !== vaultId) {
-        throw createNaiVaultError('closed_session', 'Another vault now answers at this address')
-      }
+      const info = pickVault(await this.readInfo(generation), vaultId ?? this.vaultId, {
+        renewing: vaultId !== undefined
+      })
       let session: EnvelopeSession
       try {
         session = await this.logIn(generation, info, login)
@@ -447,7 +495,7 @@ export class RemoteVaultBackend implements VaultBackend {
     }
   }
 
-  private async readInfo(generation: number): Promise<RemoteVaultInfo> {
+  private async readInfo(generation: number): Promise<RemoteHostInfo> {
     const { response } = await this.send(
       generation,
       new URL('/v1/info', `${this.endpoint}/`),
@@ -542,9 +590,10 @@ export class RemoteVaultBackend implements VaultBackend {
     attempt: HandshakeAttempt,
     wrongSecret?: 'wrong_password' | 'wrong_code' | 'native_failure'
   ): Promise<{ session: EnvelopeSession; device?: DeviceCredential }> {
-    const spake = transportModule().Spake2Client.start(asBuffer(attempt.secret), info.instanceId)
+    const spake = transportModule().Spake2Client.start(asBuffer(attempt.secret), info.mountId)
     const zstd = this.compress
     const answer = await this.plainCall<Partial<HandshakeAnswer>>(generation, '/v1/handshake', {
+      vault: info.mountId,
       mode: attempt.mode,
       deviceId: attempt.deviceId,
       msg: spake.message(),
@@ -564,7 +613,7 @@ export class RemoteVaultBackend implements VaultBackend {
           mode: attempt.mode,
           deviceId: attempt.deviceId,
           zstd,
-          instanceId: info.instanceId,
+          instanceId: info.mountId,
           sessionId: answer.sessionId,
           serverMessage: asBuffer(answer.msg)
         },
@@ -579,12 +628,13 @@ export class RemoteVaultBackend implements VaultBackend {
     try {
       const confirm = keys.confirm
       if (!confirm) throw createNaiVaultError('native_failure', 'No key confirmation')
-      const session = envelopeSession(answer.sessionId, keys, false)
+      const session = envelopeSession(info.mountId, answer.sessionId, keys, false)
       const pairing = attempt.mode === 'pairing'
       const confirmed = await this.plainCall<Partial<ConfirmAnswer>>(
         generation,
         '/v1/handshake/confirm',
         {
+          vault: info.mountId,
           sessionId: answer.sessionId,
           confirm,
           name: pairing
@@ -863,8 +913,10 @@ export class RemoteVaultBackend implements VaultBackend {
    * One request in a `POST /v1/x` envelope. It is sealed only once it holds a
    * request slot, and every retry is a new envelope with a new counter. A
    * plaintext 401 means the server lost the session (restart, idle expiry,
-   * revoked device): the client logs in again once, shared with every other
-   * request that hit it, and resends.
+   * revoked device), a 404 `vault_not_found` that the vault's mount is gone
+   * (the host closed it, or stopped sharing it): either way the client logs
+   * in again once, shared with every other request that hit it, finding the
+   * vault anew, and resends.
    */
   private async exchange(method: string, path: string, body?: Uint8Array): Promise<SealedReply> {
     const generation = this.connectionGeneration
@@ -890,6 +942,7 @@ export class RemoteVaultBackend implements VaultBackend {
               body: wire,
               headers: {
                 'x-session': session.id,
+                'x-vault': session.mountId,
                 'content-type': ENVELOPE_CONTENT_TYPE,
                 'content-length': String(wire.byteLength)
               }
@@ -899,7 +952,10 @@ export class RemoteVaultBackend implements VaultBackend {
         },
         { attempts, timeoutMs, slots }
       )
-      if (response.status === 401) {
+      const lost =
+        response.status === 401 ||
+        (response.status === 404 && errorCode(response.body) === 'vault_not_found')
+      if (lost) {
         if (renewed || context.session.owner) {
           throw createNaiVaultError('closed_session', 'The server ended this session')
         }
@@ -943,7 +999,8 @@ export class RemoteVaultBackend implements VaultBackend {
    * and its `context` comes back with the final response. A rejected request
    * means the address never answered (refused, unreachable, timeout), a
    * different problem from the server saying no; only `attempts > 1` (safe
-   * reads) are retried, because they cannot duplicate mutations.
+   * reads) are retried, because they cannot duplicate mutations. A refused
+   * connection is the exception: nothing was sent, so any request retries it.
    */
   private async send<Context>(
     generation: number,
@@ -955,6 +1012,7 @@ export class RemoteVaultBackend implements VaultBackend {
     const timeoutMs = options.timeoutMs ?? this.transport.requestTimeoutMs ?? 15_000
     const slots = options.slots
     let lastRejection: Error | undefined
+    let refusals = 0
 
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
       if (generation !== this.connectionGeneration) throw createNaiVaultError('closed_session')
@@ -974,6 +1032,13 @@ export class RemoteVaultBackend implements VaultBackend {
         lastRejection = error instanceof Error ? error : new Error(String(error))
         if (lastRejection instanceof RequestCancelledError) {
           throw createNaiVaultError('closed_session')
+        }
+        if (isRefused(lastRejection) && refusals < REFUSED_RETRIES) {
+          refusals += 1
+          // Not an attempt: the request never left this machine.
+          attempt -= 1
+          await retryDelay(25, refusals)
+          continue
         }
         if (attempt < attempts) {
           await retryDelay(this.transport.retryDelayMs ?? 150, attempt)
@@ -1093,22 +1158,67 @@ async function retryDelay(
   if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs))
 }
 
-function parseRemoteInfo(payload: unknown): RemoteVaultInfo | null {
+function parseRemoteInfo(payload: unknown): RemoteHostInfo | null {
   if (!(payload instanceof Object)) return null
   // SAFETY: only an object reaches here; every field is checked before use.
   const info = payload as Partial<Record<keyof RemoteInfoPayload, unknown>>
   if (info.protocolVersion !== PROTOCOL_VERSION) return null
-  if (typeof info.authMode !== 'string' || !SERVER_AUTH_MODES.has(info.authMode)) return null
-  if (!isIdentifier(info.instanceId) || !isIdentifier(info.vaultId)) return null
+  if (!isIdentifier(info.instanceId) || !Array.isArray(info.vaults)) return null
+  const computerName = parseLabel(
+    typeof info.computerName === 'string' ? info.computerName : undefined
+  )
+  const vaults = info.vaults.flatMap((entry: unknown) => {
+    const vault = parseRemoteVault(entry, computerName)
+    return vault ? [vault] : []
+  })
+  return { instanceId: info.instanceId, computerName, vaults }
+}
+
+function parseRemoteVault(entry: unknown, computerName?: string): RemoteVaultInfo | null {
+  if (!(entry instanceof Object)) return null
+  // SAFETY: only an object reaches here; every field is checked before use.
+  const vault = entry as Partial<Record<keyof RemoteVaultPayload, unknown>>
+  if (typeof vault.authMode !== 'string' || !SERVER_AUTH_MODES.has(vault.authMode)) return null
+  if (!isIdentifier(vault.id) || !isIdentifier(vault.vaultId)) return null
   return {
+    mountId: vault.id,
+    vaultId: vault.vaultId,
     // SAFETY: checked against SERVER_AUTH_MODES above.
-    authMode: info.authMode as ServerAuthMode,
-    instanceId: info.instanceId,
-    vaultId: info.vaultId,
-    mode: info.mode === 'write' ? 'write' : 'read',
-    fileName: parseLabel(typeof info.fileName === 'string' ? info.fileName : undefined),
-    computerName: parseLabel(typeof info.computerName === 'string' ? info.computerName : undefined)
+    authMode: vault.authMode as ServerAuthMode,
+    mode: vault.mode === 'write' ? 'write' : 'read',
+    fileName: parseLabel(typeof vault.fileName === 'string' ? vault.fileName : undefined),
+    computerName
   }
+}
+
+/**
+ * The vault a connection is for: the one with `vaultId`, or a host's only
+ * vault when no id is given.
+ */
+function pickVault(
+  host: RemoteHostInfo,
+  vaultId: string | undefined,
+  { renewing }: { renewing: boolean }
+): RemoteVaultInfo {
+  if (vaultId !== undefined) {
+    const vault = host.vaults.find((candidate) => candidate.vaultId === vaultId)
+    if (vault) return vault
+    if (renewing) {
+      throw createNaiVaultError('closed_session', 'The host no longer shares this vault')
+    }
+    throw createNaiVaultError('invalid_vault', 'The host does not share this vault')
+  }
+  const [only, ...others] = host.vaults
+  if (!only) throw createNaiVaultError('invalid_vault', 'The host shares no vaults')
+  if (others.length > 0) {
+    throw createNaiVaultError('invalid_vault', 'The host shares several vaults; pick one')
+  }
+  return only
+}
+
+/** A remote session's `vaultPath`: the host's endpoint and which of its vaults. */
+export function remoteVaultPath(endpoint: string, vaultId: string): string {
+  return `${endpoint}#${vaultId}`
 }
 
 function isIdentifier(value: unknown): value is string {
@@ -1138,8 +1248,14 @@ function asBuffer(bytes: Uint8Array): Buffer {
  * Imports both envelope keys once per session (they are reused for every
  * request); the AAD is kept encoded for the same reason.
  */
-function envelopeSession(id: string, keys: NativeSessionKeys, owner: boolean): EnvelopeSession {
+function envelopeSession(
+  mountId: string,
+  id: string,
+  keys: NativeSessionKeys,
+  owner: boolean
+): EnvelopeSession {
   return {
+    mountId,
     id,
     aad: Buffer.from(id),
     c2s: createSecretKey(keys.c2s),
@@ -1410,6 +1526,11 @@ function unreachableCause(endpoint: string, error: Error): string {
   const errno = errnoOf(error) ?? errnoOf(error.cause)
   const detail = errno ?? (error instanceof RequestTimeoutError ? error.message : undefined)
   return [endpoint, detail].filter(Boolean).join(': ')
+}
+
+/** The connection was refused: the request was never sent. */
+function isRefused(error: Error): boolean {
+  return (errnoOf(error) ?? errnoOf(error.cause)) === 'ECONNREFUSED'
 }
 
 function errnoOf(error: unknown): string | undefined {

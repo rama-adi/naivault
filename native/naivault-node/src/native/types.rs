@@ -97,17 +97,19 @@ impl From<core::CompressionBatch> for NativeCompressionBatch {
 
 #[napi(object)]
 pub struct NativeServerConfig {
-    /// `0` (or omitted) asks the OS for an available port.
+    /// The port the process's hub listens on, used only when this call starts
+    /// the hub; every vault of the process shares it. `0` (or omitted), or a
+    /// port another program holds, lets the OS pick one.
     pub port: Option<u32>,
     pub password: Option<String>,
     /// `read` (default) or `none`. Write is reserved for a later protocol
     /// version and never enables mutation in this read-only server.
     pub default_access: Option<String>,
     pub item_rules: Option<Vec<NativeServerAccessRule>>,
-    /// Bind only to loopback unless the host explicitly opens the vault to LAN.
+    /// Reachable from the LAN, not only from loopback.
     pub lan_enabled: Option<bool>,
-    /// Vault file name (e.g. `archive.naivl`) shown to LAN scanners that
-    /// discover this server. Cosmetic only.
+    /// Vault file name (e.g. `archive.naivl`) the hub's `/v1/info` labels the
+    /// vault with. Cosmetic only.
     pub vault_file_name: Option<String>,
     /// Open vaults: require a pairing code for new devices. Omitted keeps
     /// the setting stored in the vault.
@@ -123,6 +125,10 @@ pub struct NativeServerAccessRule {
 #[napi(object)]
 pub struct NativeServerInfo {
     pub running: bool,
+    /// What clients address this vault by on the hub: the handshake's
+    /// `vault` and every envelope's `x-vault`. New for every mount.
+    pub mount_id: Option<String>,
+    /// The hub's port, shared by every vault of the process.
     pub port: Option<u32>,
     pub local_address: Option<String>,
     pub network_addresses: Vec<String>,
@@ -131,12 +137,12 @@ pub struct NativeServerInfo {
     pub auth_required: bool,
     /// How clients log in: `password`, `pairing` or `open`.
     pub auth_mode: String,
-    /// The exact name LAN devices see when scanning, set while the server is
-    /// running with LAN discovery enabled.
+    /// The exact name LAN devices see when scanning, set while this vault is
+    /// shared on the LAN.
     pub discoverable_as: Option<String>,
-    /// The owner session the host app itself uses against this server: full
+    /// The owner session the host app itself uses against this vault: full
     /// read and write, exempt from the LAN access policy, no handshake.
-    /// Returned only by the `startServer` call that started the server; never
+    /// Returned only by the `startServer` call that mounted the vault; never
     /// served over HTTP, so it must not leave the host process either.
     pub owner_session_id: Option<String>,
     /// The owner session's 32-byte key; see `ownerSessionKeys`.
@@ -147,6 +153,7 @@ impl From<core::server::ServerInfo> for NativeServerInfo {
     fn from(info: core::server::ServerInfo) -> Self {
         Self {
             running: info.running,
+            mount_id: info.mount_id,
             port: info.port.map(u32::from),
             local_address: info.local_address,
             network_addresses: info.network_addresses,
@@ -160,9 +167,9 @@ impl From<core::server::ServerInfo> for NativeServerInfo {
     }
 }
 
-impl From<&core::server::ServerHandle> for NativeServerInfo {
-    fn from(handle: &core::server::ServerHandle) -> Self {
-        core::server::ServerInfo::from(handle).into()
+impl From<&core::VaultMount> for NativeServerInfo {
+    fn from(mount: &core::VaultMount) -> Self {
+        mount.info().into()
     }
 }
 
@@ -213,34 +220,28 @@ impl From<core::PairedDeviceRecord> for NativePairedDevice {
     }
 }
 
-/// One LAN vault found by `scanLanVaults`. Replies from several interfaces of
-/// the same server collapse into one entry keyed by `instanceId`.
+/// One LAN hub found by `scanLanHosts`. Replies from several interfaces of
+/// the same hub collapse into one entry keyed by `instanceId`.
 #[napi(object)]
-pub struct NativeVaultScanResult {
+pub struct NativeHostScanResult {
     /// Base URLs like `http://192.168.1.20:49523`; try each until one connects.
     pub addresses: Vec<String>,
-    /// HTTP port of the vault server (also embedded in each address).
+    /// The hub's HTTP port (also embedded in each address).
     pub port: u32,
-    /// Stable for one server run; dedupe scan results with it.
+    /// Stable for one hub run; dedupe scan results with it.
     pub instance_id: String,
-    /// Whether the server's vault is password protected.
-    pub auth_required: bool,
     /// Advertised computer name, e.g. `Ramas-MacBook`.
     pub computer_name: String,
-    /// Advertised vault file name, e.g. `archive.naivl`.
-    pub file_name: Option<String>,
     pub protocol_version: u32,
 }
 
-impl From<core::discovery::DiscoveredVault> for NativeVaultScanResult {
-    fn from(vault: core::discovery::DiscoveredVault) -> Self {
+impl From<core::discovery::DiscoveredHost> for NativeHostScanResult {
+    fn from(host: core::discovery::DiscoveredHost) -> Self {
         Self {
-            addresses: vault.addresses,
-            port: u32::from(vault.http_port),
-            instance_id: vault.instance_id,
-            auth_required: vault.auth_required,
-            computer_name: vault.computer_name,
-            file_name: vault.file_name,
+            addresses: host.addresses,
+            port: u32::from(host.http_port),
+            instance_id: host.instance_id,
+            computer_name: host.computer_name,
             protocol_version: u32::from(core::PROTOCOL_VERSION),
         }
     }

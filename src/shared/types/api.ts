@@ -87,13 +87,14 @@ import type {
 } from './tag-rebuild'
 import type {
   ConnectRemoteVaultRequest,
-  DiscoveredRemoteVault,
   GetPairingStatusRequest,
   GetVaultServerRequest,
   ListPairedDevicesRequest,
+  ListRemoteVaultsRequest,
   LockVaultServerRequest,
   PairedDevice,
   PairingStatus,
+  RemoteHost,
   RemovePairedDeviceRequest,
   RemovePairedDeviceResponse,
   ScanRemoteVaultsRequest,
@@ -120,7 +121,10 @@ export interface NaiVaultApi {
   onOpenVaultsChanged(listener: (event: OpenVaultsChangedEvent) => void): () => void
   connectRemoteVault(request: ConnectRemoteVaultRequest): Promise<VaultSession>
   verifyRemoteVault(request: VerifyRemoteVaultRequest): Promise<VerifyRemoteVaultResponse>
-  scanRemoteVaults(request?: ScanRemoteVaultsRequest): Promise<DiscoveredRemoteVault[]>
+  /** The hosts sharing vaults on the LAN, each with its vaults. */
+  scanRemoteVaults(request?: ScanRemoteVaultsRequest): Promise<RemoteHost[]>
+  /** The vaults the host at an address shares. */
+  listRemoteVaults(request: ListRemoteVaultsRequest): Promise<RemoteHost>
   getVaultServer(request?: GetVaultServerRequest): Promise<VaultServerInfo>
   startVaultServer(request: StartVaultServerRequest): Promise<VaultServerInfo>
   stopVaultServer(request: StopVaultServerRequest): Promise<VaultServerInfo>

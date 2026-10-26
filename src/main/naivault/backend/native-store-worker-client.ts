@@ -4,7 +4,7 @@ import type {
   NativeCompressionConfig,
   NativePairedDevice,
   NativePairingStatus,
-  NativeVaultScanResult,
+  NativeHostScanResult,
   NativeServerConfig,
   NativeServerInfo,
   NativeServerAccessRule
@@ -23,13 +23,14 @@ export interface NativeStoreWorkerOperations {
   compressionConfig: [NativeCompressionConfig]
   startServer: [NativeServerConfig, NativeServerInfo]
   stopServer: [boolean]
+  setServerLan: [boolean, NativeServerInfo]
   serverStatus: [NativeServerInfo]
   updateServerAccess: [string, NativeServerAccessRule[] | undefined, NativeServerInfo]
   pairingStatus: [NativePairingStatus]
   setPairingRequired: [boolean, NativePairingStatus]
   listPairedDevices: [NativePairedDevice[]]
   removePairedDevice: [string, boolean]
-  scanLanVaults: [number | undefined, NativeVaultScanResult[]]
+  scanLanHosts: [number | undefined, NativeHostScanResult[]]
 }
 
 export type NativeStoreWorkerOperation = keyof NativeStoreWorkerOperations
@@ -203,6 +204,7 @@ function nativeStoreWorkerSource(): string {
       compressionConfig() { return requireStore().compressionConfig() },
       startServer(config) { return requireStore().startServer(config) },
       stopServer() { return requireStore().stopServer() },
+      setServerLan(enabled) { return requireStore().setServerLan(enabled) },
       serverStatus() { return requireStore().serverStatus() },
       updateServerAccess(defaultAccess, itemRules) {
         return requireStore().updateServerAccess(defaultAccess, itemRules)
@@ -211,7 +213,7 @@ function nativeStoreWorkerSource(): string {
       setPairingRequired(required) { return requireStore().setPairingRequired(required) },
       listPairedDevices() { return requireStore().listPairedDevices() },
       removePairedDevice(deviceId) { return requireStore().removePairedDevice(deviceId) },
-      scanLanVaults(timeoutMs) { return native.scanLanVaults(timeoutMs) }
+      scanLanHosts(timeoutMs) { return native.scanLanHosts(timeoutMs) }
     }
 
     parentPort.on('message', ({ id, operation, args }) => {

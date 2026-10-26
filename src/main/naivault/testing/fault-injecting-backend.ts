@@ -16,7 +16,6 @@ import type {
   DeleteCategoryResponse,
   DeleteImageRequest,
   DeleteImageResponse,
-  DiscoveredRemoteVault,
   FullImage,
   FullImageRequest,
   GetVaultCompressionRequest,
@@ -48,6 +47,7 @@ import type {
   VaultSession
 } from '../../../shared/types'
 import type { VaultBackend } from '../backend'
+import type { NativeHostScanResult } from '../backend/types'
 import { FaultEngine, type FaultCallSubject, type FaultErrorFactory } from './fault-engine'
 
 type BackendRequest =
@@ -92,7 +92,7 @@ export class FaultInjectingVaultBackend implements VaultBackend {
   startVaultServer?: (request: StartVaultServerRequest) => Promise<VaultServerInfo>
   stopVaultServer?: () => Promise<VaultServerInfo>
   updateVaultServerAccess?: (request: UpdateVaultServerAccessRequest) => Promise<VaultServerInfo>
-  scanRemoteVaults?: (request: ScanRemoteVaultsRequest) => Promise<DiscoveredRemoteVault[]>
+  scanRemoteHosts?: (request: ScanRemoteVaultsRequest) => Promise<NativeHostScanResult[]>
   validateHostedVaultPassword?: (password?: string) => Promise<boolean>
   getPairingStatus?: () => Promise<PairingStatus>
   setPairingRequired?: (required: boolean) => Promise<PairingStatus>
@@ -133,10 +133,10 @@ export class FaultInjectingVaultBackend implements VaultBackend {
       this.updateVaultServerAccess = (request) =>
         this.run('updateVaultServerAccess', request, () => updateVaultServerAccess(request))
     }
-    const scanRemoteVaults = inner.scanRemoteVaults?.bind(inner)
-    if (scanRemoteVaults) {
-      this.scanRemoteVaults = (request) =>
-        this.run('scanRemoteVaults', request, () => scanRemoteVaults(request))
+    const scanRemoteHosts = inner.scanRemoteHosts?.bind(inner)
+    if (scanRemoteHosts) {
+      this.scanRemoteHosts = (request) =>
+        this.run('scanRemoteHosts', request, () => scanRemoteHosts(request))
     }
     const validateHostedVaultPassword = inner.validateHostedVaultPassword?.bind(inner)
     if (validateHostedVaultPassword) {

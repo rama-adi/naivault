@@ -87,7 +87,7 @@ committed.
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| magic | `[u8; 8]` | `"NVLHD\r\n\x1a"` |
+| magic | `[u8; 8]` | `4E 56 4C 48 44 0D 0A 1A` = `"NVLHD\r\n\x1a"`. The ASCII name lets tools like `file` and the OS (UTI, MIME sniffing) identify the format. The `\r\n` pair is damaged by line-ending conversion and `\x1a` stops a text dump, both as in PNG's signature. The name is not a known signature. |
 | format_version | u32 | `1` |
 | superblock_len | u32 | |
 | required_features | u64 | Unknown bit → refuse. Bit 0 = `INCOMPLETE` (conversion still in progress). |
@@ -196,112 +196,129 @@ A mapped extent that SQLite has not used yet is harmless after a crash.
 
 ### 5.3 Schema (plaintext inside encrypted pages)
 
+The index holds two kinds of tables:
+
+- **`nvlhd_*` tables belong to the `nvlhd` crate** (§10). Only the crate writes them. A SQLite
+  authorizer callback rejects writes to them through `raw_sql()`. Their layout is internal and can
+  change between versions.
+- **Every other table belongs to the application.** `naivault-vault` keeps `paired_devices` there.
+
 ```sql
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = DELETE;
 PRAGMA synchronous = FULL;
 PRAGMA temp_store = MEMORY;
 
-CREATE TABLE settings (key TEXT PRIMARY KEY, value BLOB NOT NULL);
--- compression, pairing_required, converted_from_vault_id, …
+CREATE TABLE nvlhd_settings (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+CREATE TABLE nvlhd_app_settings (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+-- app: compression, pairing_required, converted_from_vault_id, app_schema_version, …
 
-CREATE TABLE inodes (
-    id            TEXT PRIMARY KEY,          -- image uuid, preserved from .naivl
-    type          TEXT NOT NULL,
-    created_at    INTEGER NOT NULL,
-    metadata_json BLOB NULL                  -- zstd(NovelAI JSON), ~1–2 KB
+CREATE TABLE nvlhd_objects (
+    id         TEXT PRIMARY KEY,             -- NaiVault: image uuid, preserved from .naivl
+    kind       TEXT NOT NULL,                -- e.g. image/png
+    created_at INTEGER NOT NULL
 );
-CREATE INDEX idx_inodes_created ON inodes(created_at DESC, id DESC);
+CREATE INDEX nvlhd_idx_objects_created ON nvlhd_objects(created_at DESC, id DESC);
 
-CREATE TABLE streams (
-    inode_id    TEXT NOT NULL REFERENCES inodes(id) ON DELETE CASCADE,
-    stream      INTEGER NOT NULL,            -- 0 image, 1 thumbnail
+CREATE TABLE nvlhd_meta (                    -- small named blobs stored in the index itself
+    object_id TEXT NOT NULL REFERENCES nvlhd_objects(id) ON DELETE CASCADE,
+    name      TEXT NOT NULL,                 -- NaiVault: 'novelai' = zstd(NovelAI JSON)
+    codec     INTEGER NOT NULL,
+    value     BLOB NOT NULL,
+    PRIMARY KEY (object_id, name)
+);
+
+CREATE TABLE nvlhd_streams (
+    object_id   TEXT NOT NULL REFERENCES nvlhd_objects(id) ON DELETE CASCADE,
+    name        TEXT NOT NULL,               -- NaiVault: 'image', 'thumb'
+    placement   INTEGER NOT NULL,            -- 0 extents, 1 small-object segment
     codec       INTEGER NOT NULL,            -- 0 none, 1 zstd, 2 zstd-max (today's codes)
     plain_size  INTEGER NOT NULL,
     stored_size INTEGER NOT NULL,
     digest      BLOB NOT NULL,               -- SHA-256 of stored bytes; checked on full reads
-    PRIMARY KEY (inode_id, stream)
+    PRIMARY KEY (object_id, name)
 );
 
-CREATE TABLE extents (                       -- units: physical pages
-    inode_id     TEXT NOT NULL,
-    stream       INTEGER NOT NULL,
+CREATE TABLE nvlhd_extents (                 -- units: physical pages
+    object_id    TEXT NOT NULL,
+    stream       TEXT NOT NULL,
     logical_page INTEGER NOT NULL,
     start_page   INTEGER NOT NULL,
     page_count   INTEGER NOT NULL CHECK (page_count > 0),
-    PRIMARY KEY (inode_id, stream, logical_page),
-    FOREIGN KEY (inode_id, stream) REFERENCES streams(inode_id, stream) ON DELETE CASCADE
+    PRIMARY KEY (object_id, stream, logical_page),
+    FOREIGN KEY (object_id, stream) REFERENCES nvlhd_streams(object_id, name) ON DELETE CASCADE
 );
 
-CREATE TABLE free_extents (start_page INTEGER PRIMARY KEY, page_count INTEGER NOT NULL);
-CREATE INDEX idx_free_len ON free_extents(page_count, start_page);
+CREATE TABLE nvlhd_free (start_page INTEGER PRIMARY KEY, page_count INTEGER NOT NULL);
+CREATE INDEX nvlhd_idx_free_len ON nvlhd_free(page_count, start_page);
 
-CREATE TABLE thumb_segments (start_page INTEGER PRIMARY KEY, page_count INTEGER NOT NULL);
-CREATE TABLE thumb_free (start_page INTEGER PRIMARY KEY, page_count INTEGER NOT NULL);
--- Holes left inside segments by delete or update_thumbnail; reused before a new segment.
+CREATE TABLE nvlhd_small_segments (start_page INTEGER PRIMARY KEY, page_count INTEGER NOT NULL);
+CREATE TABLE nvlhd_small_free (start_page INTEGER PRIMARY KEY, page_count INTEGER NOT NULL);
+-- Holes left inside segments by deletes or rewrites; reused before a new segment.
 
-CREATE TABLE categories (
-    id         TEXT PRIMARY KEY,             -- category uuid, preserved from .naivl
+CREATE TABLE nvlhd_collections (
+    id         TEXT PRIMARY KEY,             -- NaiVault: category uuid, preserved from .naivl
     title      TEXT NOT NULL,
     title_norm TEXT NOT NULL UNIQUE,
     created_at INTEGER NOT NULL
 );
-
-CREATE TABLE category_images (
-    category_id TEXT NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
-    inode_id    TEXT NOT NULL REFERENCES inodes(id) ON DELETE CASCADE,
-    PRIMARY KEY (category_id, inode_id)
+CREATE TABLE nvlhd_collection_objects (
+    collection_id TEXT NOT NULL REFERENCES nvlhd_collections(id) ON DELETE CASCADE,
+    object_id     TEXT NOT NULL REFERENCES nvlhd_objects(id) ON DELETE CASCADE,
+    PRIMARY KEY (collection_id, object_id)
 );
-CREATE INDEX idx_category_images_inode ON category_images(inode_id, category_id);
--- Uncategorized: inodes with no row here (NOT EXISTS on idx_category_images_inode).
+CREATE INDEX nvlhd_idx_collection_objects_obj ON nvlhd_collection_objects(object_id, collection_id);
+-- "In no collection" (NaiVault: uncategorized) is a NOT EXISTS query.
 
-CREATE TABLE tags (
+CREATE TABLE nvlhd_tags (
     rowid      INTEGER PRIMARY KEY,          -- stable across VACUUM, for FTS content_rowid
     id         TEXT NOT NULL UNIQUE,
+    namespace  TEXT NOT NULL,                -- NaiVault: generic | chara | …
     text       TEXT NOT NULL,
     text_norm  TEXT NOT NULL,
-    type       TEXT NOT NULL,                -- generic | chara | …
-    parent_id  TEXT NULL REFERENCES tags(id) ON DELETE SET NULL,
+    parent_id  TEXT NULL REFERENCES nvlhd_tags(id) ON DELETE SET NULL,
     created_at INTEGER NOT NULL,
-    UNIQUE (type, text_norm)
+    UNIQUE (namespace, text_norm)
 );
-CREATE TABLE inode_tags (
-    inode_id  TEXT NOT NULL REFERENCES inodes(id) ON DELETE CASCADE,
-    tag_id    TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
-    chara_idx INTEGER NULL,
-    PRIMARY KEY (inode_id, tag_id, chara_idx)
+CREATE TABLE nvlhd_object_tags (
+    object_id TEXT NOT NULL REFERENCES nvlhd_objects(id) ON DELETE CASCADE,
+    tag_id    TEXT NOT NULL REFERENCES nvlhd_tags(id) ON DELETE CASCADE,
+    qualifier INTEGER NULL,                  -- NaiVault: chara_idx
+    PRIMARY KEY (object_id, tag_id, qualifier)
 );
-CREATE INDEX idx_inode_tags_tag ON inode_tags(tag_id, inode_id);
+CREATE INDEX nvlhd_idx_object_tags_tag ON nvlhd_object_tags(tag_id, object_id);
 
--- Optional: SQL substring search instead of the in-memory link index (phase 2 benchmark).
-CREATE VIRTUAL TABLE tag_fts USING fts5(text, content='tags', content_rowid='rowid',
-                                        tokenize='trigram');
+-- Optional: SQL substring search instead of the in-memory index (phase 2 benchmark).
+CREATE VIRTUAL TABLE nvlhd_tag_fts USING fts5(text, content='nvlhd_tags', content_rowid='rowid',
+                                              tokenize='trigram');
 
+-- Application table (naivault-vault):
 CREATE TABLE paired_devices ( … as today, key material in plaintext columns … );
 ```
 
-`PRAGMA user_version` is the TOC schema version. It is separate from the container's
-`format_version`.
+`PRAGMA user_version` is the `nvlhd_*` schema version. Applications version their own tables with
+`app_schema_version` (§10.1). Both are separate from the container's `format_version`.
 
 ## 6. Object model
 
 ```text
-images/
-├── 7f3c…e1   ─ stream 0 image     → extents
-│             ─ stream 1 thumbnail → thumbnail segment slot
-│             ─ metadata_json      → TOC
+objects (flat, keyed by id)
+├── 7f3c…e1   ─ stream 'image'  → extents
+│             ─ stream 'thumb'  → small-object segment slot
+│             ─ meta 'novelai'  → index row
 └── a81f…07   ─ …
 
-TOC: categories ──< category_images >── inodes
+index: collections ──< collection_objects >── objects ──< object_tags >── tags
 ```
 
-- **Flat namespace:** an image is an inode keyed by its uuid. The container has no folders.
-- **Categories live only in the TOC.** Assigning, unassigning, renaming or deleting a category is a
-  row change. Payload bytes never move, and nothing has to be kept in sync with a folder tree.
-- **Uncategorized is a query**, not a location.
-- **Thumbnails** (about 16 KB, 4–5 pages) are packed into 1 MiB segments in insertion order, so a
-  gallery page reads a few contiguous runs of pages.
-- **A folder view is generated, never stored.** `nvlhd export` writes `Favorites/…`,
+- **Flat namespace:** an object is keyed by its id. The container has no folders.
+- **Collections live only in the index.** Assigning, unassigning, renaming or deleting one is a row
+  change. Payload bytes never move.
+- **"In no collection"** (NaiVault's uncategorized) is a query, not a location.
+- **Small objects** (streams under 64 KiB, such as NaiVault's 16 KB thumbnails, which take 4–5 pages)
+  are packed into 1 MiB segments in insertion order, so a gallery page reads a few contiguous runs of
+  pages.
+- **A folder view is generated, never stored.** `naivault-cli export` writes `Favorites/…` and
   `Uncategorized/…`, copying an image into every category it belongs to. A future mount would build
   the same view from SQL.
 
@@ -313,8 +330,8 @@ There is a single writer.
 
 1. Compress the image and thumbnail **outside** the store mutex. This is new: `insert_image` compresses
    under the mutex today (`images.rs`), and import throughput gains from moving it out.
-2. Allocate pages: best fit from `free_extents`, otherwise the in-memory arena end; then a thumbnail
-   slot.
+2. Allocate pages: best fit from `nvlhd_free`, otherwise the in-memory arena end; then a small-object
+   slot for the thumbnail.
 3. Encrypt and `pwrite`. Call `fdatasync` once per batch.
 4. Run one TOC transaction per **batch** of images. Commit.
 
@@ -322,7 +339,7 @@ There is a single writer.
 copy-on-write rewrite of a stream), the allocator must not hand those pages out in the **same**
 transaction, or while a reader has them pinned. A rewrite therefore always writes to different pages
 than the ones it frees. If the transaction then rolls back, the old extents still hold their old
-bytes. The freed rows go into `free_extents` in the same transaction, and an in-memory set excludes
+bytes. The freed rows go into `nvlhd_free` in the same transaction, and an in-memory set excludes
 them until the commit is durable.
 
 **Reader pins.** The phase 2 API returns `Vec<u8>` under the store mutex, so nothing outlives the lock.
@@ -345,8 +362,8 @@ difference.
      must tolerate and reclaim leaked handles.
   4. Open SQLite through the VFS, which replays any hot journal.
 - **If `clean = 0`** (an unclean close):
-  1. Mark as used: the superblock pages, the TOC extents, live extents and thumbnail segments.
-  2. Rebuild `free_extents` and `thumb_free` as the complement of that set below the file end.
+  1. Mark as used: the superblock pages, the TOC extents, live extents and small-object segments.
+  2. Rebuild `nvlhd_free` and `nvlhd_small_free` as the complement of that set below the file end.
   3. Set the arena end to the highest used page, and optionally truncate the file there.
 
   This recovers pages written by transactions that never committed. The arena end is never persisted;
@@ -355,7 +372,7 @@ difference.
   No `VACUUM`. By default it also compacts in the same pass (§8.1).
 - **Compact:** optional. Slide live extents and TOC extents toward the front (§5.2 ordering for TOC),
   then truncate. This returns space to the OS.
-- **`naivault-cli nvlhd check [--deep] [--repair]`:** read-only by default. It checks the superblock,
+- **`nvlhd check [--deep] [--repair]`** (a crate function, exposed through `naivault-cli`): read-only by default. It checks the superblock,
   the TOC (`integrity_check`), extent bounds, and that live, free, TOC and superblock pages never
   overlap. `--deep` also authenticates every used page and checks stream digests.
 
@@ -374,7 +391,7 @@ A compression run can compact the file at the same time, so the vault is copied 
 5. **Streams that need no recompression** are still moved if a lower free range fits them. This covers
    ones already in the target codec, as on a resumed run. A move decrypts and re-encrypts the pages,
    because their AAD includes the page number. The digest does not change.
-6. **Thumbnail segments and TOC extents** are moved last with the normal compaction ordering (§5.2).
+6. **Small-object segments and TOC extents** are moved last with the normal compaction ordering (§5.2).
 7. **Finish.** Truncate the file after the highest used page.
 
 | | Today (rewrite rows + `VACUUM`) | Compress, then compact | One pass |
@@ -404,7 +421,7 @@ open foo.naivl
   every row, deletion of the v1 tag tables, and a full `VACUUM` (`captions.rs`). That even runs on
   vaults already at v3 (`migration.rs`). With `1` there is no discard and no `VACUUM`, and the upgraded
   `.naivl` still opens in older NaiVault builds, which makes it a real fallback.
-- **The legacy module shrinks to `legacy/`.** It keeps:
+- **The legacy code moves to `naivault-vault`'s `legacy-import` feature** (§10). It keeps:
   - unlock
   - the v1→v2→v3 batch migrations (`schema.rs`, `migration.rs`)
   - a v3 export reader
@@ -430,46 +447,134 @@ open foo.naivl
   - per-image tag sets
   - stream digests against freshly decrypted legacy bytes
 
-## 10. Code plan
+## 10. Crates and APIs
+
+There are three layers. Each depends only on the one below it.
+
+| Crate | For | Contains |
+| --- | --- | --- |
+| **`nvlhd`** | Anyone who wants the container format | Superblock, page crypto, allocator, objects, streams, small objects, tags, collections, query builder, `raw_sql()`, `check`. Nothing NovelAI-specific. |
+| **`naivault-vault`** | Anyone who wants to link against NaiVault's vault logic | The NaiVault model on top of `nvlhd`: PNG import, NovelAI metadata, thumbnails, categories, gallery queries, compression, paired-device records. Feature `legacy-import`: the `.naivl` v1→v2→v3 upgrade and converter (§9). |
+| **`naivault-core`** | The app only | Network server, discovery, pairing transport, and wiring for `naivault-node` and `naivault-cli` |
+
+**Why separate crates and not one crate with features:**
+- **Different release pace.** The container format should almost never change. NovelAI metadata
+  changes whenever NovelAI ships a new version, and NovelAI fixes should not force a new release of
+  the container SDK.
+- **Dependencies.** `image`, PNG chunk handling and the metadata types stay out of `nvlhd`.
+- **The app is a user.** `naivault-core` uses `naivault-vault` as its store, so every app test
+  exercises the NaiVault-level API.
+
+`legacy-import` is a feature because it is optional for the same layer: it adds the old SQLite schema
+code and nothing else.
+
+### 10.1 `nvlhd` API
+
+```rust
+let c = Container::open("x.nvlhd", Unlock::Password(pw))?;
+
+c.write(|tx| {
+    let obj = tx.create_object(ObjectSpec { kind: "image/png", created_at })?;
+    obj.put_stream("image", &png, Codec::Zstd)?;
+    obj.put_small("thumb", &thumb)?;
+    obj.put_meta("novelai", &json, Codec::Zstd)?;
+    let t = tx.tag("generic", "1girl")?;               // get-or-create
+    tx.link_tag(obj.id(), t, None)?;
+    tx.link_tag(obj.id(), tx.tag("chara", "blue hair")?, Some(0))?;
+    tx.add_to_collection(obj.id(), favorites)?;
+    Ok(())
+})?;                                                   // one commit for bytes + rows
+
+let page = c.query()
+    .collections_all(&[favorites])                     // also any / none
+    .tags_any(&[t1, t2])
+    .text("blue")                                      // substring over tags + collection titles
+    .created_after(ts)
+    .sort(Sort::Newest)
+    .page(0, 100)
+    .run()?;                                           // ids + small fields; streams load lazily
+
+let mut r = c.open_stream(id, "image")?;               // Read + Seek
+
+c.raw_sql().query(..)?;                                // read-only; can read every table
+c.write(|tx| tx.raw_sql().execute(..))?;               // writes: application tables only
+c.app_schema_version()?; c.migrate_app(|tx, from| { … })?;
+```
+
+The crate also owns the in-memory read cache that replaces today's `link_index`, so every user gets
+fast queries. **Bindings:** the Rust API is the source of truth. A C ABI and napi bindings are
+generated from it later. Neither is stable until the format is frozen after phase 3. Until then the
+crates keep `publish = false`.
+
+### 10.2 `naivault-vault` API
+
+```rust
+let v = Vault::create("x.nvlhd", Lock::Password(pw))?;
+let id = v.import_png(&png_bytes)?;          // NovelAI metadata, thumbnail, tags, compression
+let fav = v.create_category("Favorites")?;
+v.assign(id, fav)?;
+
+let page = v.gallery().category(fav).search("blue hair").sort(Sort::Newest).page(0, 100)?;
+let png  = v.export_png(id, WithMetadata::Yes)?;  // re-attaches the NovelAI comment chunk
+let meta = v.metadata(id)?;                       // typed prompt, settings, characters
+v.compress(Codec::Zstd, |progress| { … })?;       // §8.1 one-pass compress + compact
+v.container()                                     // drop down to the nvlhd API
+
+#[cfg(feature = "legacy-import")]
+naivault_vault::legacy::upgrade("foo.naivl", pw, "foo.nvlhd", |progress| { … })?;
+```
+
+This is today's `VaultStore` method set minus SQLite. **Moving into the crate:**
+- metadata parsing (`metadata.rs`)
+- tag extraction
+- compression settings
+- thumbnail generation (from `naivault-node/.../thumbnail.rs`), so `import_png` works on its own
+- the `store/tests.rs` parity suite
+
+### 10.3 Layout
 
 ```text
 native/
-├── nvlhd/                     # new crate: container only, nothing NovelAI-specific
+├── nvlhd/                     # container SDK
 │   ├── superblock.rs          # slots, crc, HMAC, key_slot, toc_map
 │   ├── page_crypto.rs         # §4
 │   ├── pages.rs               # encrypted page runs, coalescing pread/pwrite
 │   ├── allocator.rs           # best-fit, coalesce, deferred free, pins
-│   ├── thumbs.rs              # segments + thumb_free
+│   ├── small.rs               # small-object segments + small_free
 │   ├── stream.rs              # streams over extents, digests, Read + Seek
+│   ├── model.rs               # objects, meta, tags, collections
+│   ├── query.rs               # query builder + in-memory read cache
+│   ├── raw_sql.rs             # authorizer, app schema versioning
 │   ├── toc_vfs.rs             # SQLite VFS (all `unsafe` here)
-│   ├── toc.rs                 # schema, user_version migrations
+│   ├── toc.rs                 # nvlhd_* schema + migrations
 │   ├── recover.rs             # clean flag, free-space reconcile
 │   ├── check.rs
 │   └── lock.rs                # flock + process registry
-└── naivault-core/src/
-    ├── store/                 # NvlhdStore: VaultStore's method API (~39 pub methods)
-    └── legacy/                # unlock + v1→v3 migrations + v3 export reader, upgrade-only
+├── naivault-vault/            # NaiVault model on nvlhd
+│   └── src/{vault, import, metadata, thumbnail, gallery, compression, devices}.rs
+│       └── legacy/            # feature "legacy-import": v1→v3 migrations, v3 reader, converter
+└── naivault-core/             # server, discovery, transport (uses naivault-vault)
 ```
 
-`server.rs`, `naivault-node` and the TS backend keep the same method calls. **Constructors change**:
-`VaultStore::create` and `unlock` take a `rusqlite::Connection` today (`naivault-node/.../vault.rs`).
-They become path-based. On top of that, the file extension and the upgrade flow change. The 2.4k
-lines of `store/tests.rs` become the parity suite.
+`server.rs`, `naivault-node` and the TS backend keep the same method calls, now on
+`naivault_vault::Vault`. **Constructors change**: `VaultStore::create` and `unlock` take a
+`rusqlite::Connection` today (`naivault-node/.../vault.rs`). They become path-based. On top of that,
+the file extension and the upgrade flow change.
 
 | Phase | Scope | Done when |
 | --- | --- | --- |
 | 0 | Spike: VFS via raw FFI with reserved bytes + page codec + encrypted journal; the in-header size with `xFileSize` = mapped capacity; `integrity_check` with spare mapped pages | Hot-journal rollback works through the VFS in a kill-9 test |
-| 1 | `nvlhd` crate with a **sidecar** plaintext TOC: superblock, page crypto, allocator (deferred free), segments, streams | Allocator property tests (no overlap, coalesce, bounds, no same-tx reuse); page tamper/swap tests; stream digest and range tests |
-| 2 | `NvlhdStore` with API parity; `bench.rs` comparison | Ported store tests pass; gallery, full image and batched import no slower than schema 3 |
+| 1 | `nvlhd` crate with a **sidecar** plaintext TOC: superblock, page crypto, allocator (deferred free), small objects, streams, model + query API, `raw_sql` authorizer | Allocator property tests (no overlap, coalesce, bounds, no same-tx reuse); page tamper/swap tests; stream digest and range tests |
+| 2 | `naivault-vault` with `VaultStore` parity; `bench.rs` comparison | Ported store tests pass; gallery, full image and batched import no slower than schema 3 |
 | 3 | Embedded TOC via VFS, superblock lifecycle, recovery, lock registry | Kill-9 tests (style of `compression_recovery.rs`) during import, rewrite, TOC growth and compaction; `nvlhd check` clean |
-| 4 | `legacy/` shim, converter, upgrade UI; delete the old runtime store | v1, v2, v3, compressed and read-only fixtures convert and verify; a paired device still connects |
+| 4 | `legacy-import` feature, converter, upgrade UI; delete the old runtime store | v1, v2, v3, compressed and read-only fixtures convert and verify; a paired device still connects |
 | 5 | `check / ls / export` CLI, compaction, range reads | — |
 
 ## 11. Open questions
 
 - **Network filesystems.** fsync on SMB/NFS is not always honest. Warn or refuse writes when
   `journal.rs`'s detection says the vault is on a network share?
-- **Thumbnail segments vs. thumbnails as TOC rows.** Benchmark in phase 2.
+- **Small-object segments vs. thumbnails as `nvlhd_meta` rows.** Benchmark in phase 2.
 - **Rollback protection** (Merkle root in the superblock). Deferred to a later format version.
 - **Fallback for the TOC codec if phase 0 fails:** SQLCipher, with rusqlite's
   `bundled-sqlcipher-vendored-openssl` feature set at workspace level. Risk: vendored OpenSSL can clash

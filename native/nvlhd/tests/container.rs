@@ -851,3 +851,101 @@ fn repair_rebuilds_lost_free_space() {
     assert!(c.file_size().unwrap() <= before);
     assert_clean(&c);
 }
+
+#[test]
+fn compaction_moves_index_extents_with_unwritten_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index-move.nvlhd");
+    let c = create(&path);
+    // A large stream right after the first index extent...
+    add_object(&c, "big", 3 << 20);
+    // ...then grow the index past it, so its next extent lands after the
+    // stream with spare (never written) pages at its end.
+    c.migrate_app(1, |tx, _| {
+        tx.raw_execute_batch("CREATE TABLE app_blobs (id INTEGER PRIMARY KEY, data BLOB NOT NULL)")
+    })
+    .unwrap();
+    c.write(|tx| {
+        for n in 0..300_i64 {
+            tx.raw_execute(
+                "INSERT INTO app_blobs (id, data) VALUES (?1, ?2)",
+                nvlhd::rusqlite::params![n, bytes(n as u64, 5_000)],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    c.write(|tx| tx.delete_object("big").map(|_| ())).unwrap();
+
+    let stats = c.compact(|_| {}).unwrap();
+    assert!(stats.index_extents_moved > 0, "{stats:?}");
+    assert_clean(&c);
+    c.close().unwrap();
+
+    let c = open(&path);
+    assert_clean(&c);
+    let rows: Vec<i64> = c
+        .raw_query("SELECT COUNT(*) FROM app_blobs", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, [300]);
+}
+
+#[test]
+fn reads_across_extent_boundaries() {
+    use std::io::{Read, Seek, SeekFrom};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("split.nvlhd");
+    let c = create(&path);
+    // Leave two holes, then fill them (and the arena end) with one stream.
+    for n in 0..5 {
+        add_object(&c, &format!("x{n}"), 100_000);
+    }
+    c.write(|tx| {
+        tx.delete_object("x1")?;
+        tx.delete_object("x3")?;
+        Ok(())
+    })
+    .unwrap();
+    let data = bytes(9, 400_000);
+    c.write(|tx| {
+        tx.create_object(NewObject {
+            id: Some("s"),
+            kind: "blob",
+            created_at: 1,
+        })?;
+        tx.put_stream_with(
+            "s",
+            "data",
+            &Encoded::raw(data.clone()),
+            Alloc::LowestBelow(u64::MAX),
+        )
+    })
+    .unwrap();
+    let extents = c.stream_extents("s", "data").unwrap();
+    assert!(extents.len() >= 3, "{extents:?}");
+
+    assert_eq!(c.read_stream("s", "data").unwrap(), data);
+    let payload = nvlhd::PAYLOAD_LEN as u64;
+    let mut offsets = vec![0, 1, payload - 1, payload, 399_999];
+    for extent in &extents[1..] {
+        let boundary = extent.logical_page * payload;
+        offsets.extend([boundary - 7, boundary - 1, boundary, boundary + 1]);
+    }
+    let mut reader = c.open_stream("s", "data").unwrap();
+    for &offset in &offsets {
+        for len in [1_u64, 9, payload, 3 * payload + 5, 1_000_000] {
+            let end = (offset + len).min(data.len() as u64) as usize;
+            let want = &data[offset as usize..end];
+            assert_eq!(
+                c.read_stream_range("s", "data", offset, len).unwrap(),
+                want,
+                "range {offset}+{len}"
+            );
+            let mut got = vec![0_u8; want.len()];
+            reader.seek(SeekFrom::Start(offset)).unwrap();
+            reader.read_exact(&mut got).unwrap();
+            assert_eq!(got, want, "reader {offset}+{len}");
+        }
+    }
+    assert_clean(&c);
+}

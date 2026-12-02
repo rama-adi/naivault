@@ -86,7 +86,7 @@ pub struct Container {
     /// A rolled-back write left pages this session could not return to the
     /// free list; the container then closes unclean so the next open
     /// rebuilds the free lists.
-    leaked_pages: Cell<bool>,
+    pub(crate) leaked_pages: Cell<bool>,
 }
 
 fn read_superblocks(file: &File) -> Result<(Superblock, u64, Vec<u8>)> {

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::codec::Codec;
 use crate::container::Container;
 use crate::error::{Error, Result};
-use crate::page_crypto::PAYLOAD_LEN;
+use crate::page_crypto::{PAGE_SIZE, PAYLOAD_LEN};
 use crate::pages::Core;
 use crate::stream::{Extent, StreamInfo};
 
@@ -34,8 +34,12 @@ pub struct StreamReader<'c> {
     info: StreamInfo,
     extents: Vec<Extent>,
     pos: u64,
-    /// Decrypted payload of consecutive pages from `.0` (logical page).
-    buffered: Option<(u64, Vec<u8>)>,
+    /// Consecutive pages from logical page `first`, decrypted in place and
+    /// still in page layout (payload, then the spent trailer). `pages` is
+    /// 0 when nothing is buffered; `raw` keeps its allocation either way.
+    first: u64,
+    pages: u64,
+    raw: Vec<u8>,
     _pin: Pin,
 }
 
@@ -62,7 +66,9 @@ impl Container {
             info,
             extents,
             pos: 0,
-            buffered: None,
+            first: 0,
+            pages: 0,
+            raw: Vec::new(),
             _pin: pin,
         })
     }
@@ -93,44 +99,51 @@ impl<'c> StreamReader<'c> {
         })
     }
 
-    /// Makes sure the page holding `logical` is buffered.
-    fn fill(&mut self, logical: u64) -> Result<()> {
-        if let Some((first, bytes)) = &self.buffered {
-            let pages = (bytes.len() / PAYLOAD_LEN) as u64;
-            if logical >= *first && logical < first + pages {
-                return Ok(());
-            }
+    /// Makes sure the page holding `logical` is buffered, and returns its
+    /// payload.
+    fn page(&mut self, logical: u64) -> Result<&[u8]> {
+        if !(self.first..self.first + self.pages).contains(&logical) {
+            let extent = self
+                .extents
+                .iter()
+                .find(|e| logical >= e.logical_page && logical < e.logical_page + e.page_count)
+                .ok_or_else(|| Error::corrupt("stream position outside its extents"))?;
+            let offset = logical - extent.logical_page;
+            let pages = (extent.page_count - offset).min(READ_AHEAD_PAGES);
+            // Decrypt into the same allocation every time; nothing is
+            // copied until `read` hands bytes to the caller.
+            self.pages = 0;
+            self.c
+                .core
+                .read_pages_into(extent.start_page + offset, pages, &mut self.raw)?;
+            (self.first, self.pages) = (logical, pages);
         }
-        let extent = self
-            .extents
-            .iter()
-            .find(|e| logical >= e.logical_page && logical < e.logical_page + e.page_count)
-            .ok_or_else(|| Error::corrupt("stream position outside its extents"))?;
-        let offset = logical - extent.logical_page;
-        let pages = (extent.page_count - offset).min(READ_AHEAD_PAGES);
-        let payload = self
-            .c
-            .core
-            .read_payload(extent.start_page + offset, pages)?;
-        self.buffered = Some((logical, payload));
-        Ok(())
+        let at = (logical - self.first) as usize * PAGE_SIZE;
+        Ok(&self.raw[at..at + PAYLOAD_LEN])
     }
 }
 
 impl Read for StreamReader<'_> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        if self.pos >= self.info.stored_size || out.is_empty() {
-            return Ok(0);
+        let mut done = 0;
+        while done < out.len() && self.pos < self.info.stored_size {
+            let logical = self.pos / PAYLOAD_LEN as u64;
+            let within = (self.pos % PAYLOAD_LEN as u64) as usize;
+            let left = self.info.stored_size - self.pos;
+            let page = match self.page(logical) {
+                Ok(page) => page,
+                // Hand over what was read; the next call reports the error.
+                Err(_) if done > 0 => break,
+                Err(error) => return Err(std::io::Error::other(error)),
+            };
+            let take = (PAYLOAD_LEN - within)
+                .min(out.len() - done)
+                .min(usize::try_from(left).unwrap_or(usize::MAX));
+            out[done..done + take].copy_from_slice(&page[within..within + take]);
+            done += take;
+            self.pos += take as u64;
         }
-        let logical = self.pos / PAYLOAD_LEN as u64;
-        self.fill(logical).map_err(std::io::Error::other)?;
-        let (first, bytes) = self.buffered.as_ref().expect("filled above");
-        let at = (self.pos - first * PAYLOAD_LEN as u64) as usize;
-        let available = (bytes.len() - at).min((self.info.stored_size - self.pos) as usize);
-        let take = available.min(out.len());
-        out[..take].copy_from_slice(&bytes[at..at + take]);
-        self.pos += take as u64;
-        Ok(take)
+        Ok(done)
     }
 }
 

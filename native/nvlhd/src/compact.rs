@@ -10,6 +10,14 @@ use crate::error::{Error, Result};
 use crate::recover::trim_tail;
 use crate::stream::StreamInfo;
 
+/// How moving an index extent failed.
+enum Flip {
+    /// Before the map changed.
+    Unused(Error),
+    /// While writing the new map.
+    Unknown(Error),
+}
+
 /// An extent-placed stream and where it starts.
 #[derive(Debug, Clone)]
 pub struct PositionedStream {
@@ -113,16 +121,46 @@ impl Container {
                 Ok(())
             })?;
             // 2. Copy, 3. flip the map. Nothing else writes the index now.
-            {
-                let mut state = self.core.state()?;
+            // The state lock is released before any recovery below, which
+            // writes the index and so needs it.
+            let flipped = (|| {
+                let mut state = self.core.state().map_err(Flip::Unused)?;
                 if state.sb.toc_map.get(index) != Some(&(start, count as u32)) {
-                    return Err(Error::corrupt("index map changed during compaction"));
+                    return Err(Flip::Unused(Error::corrupt(
+                        "index map changed during compaction",
+                    )));
                 }
-                self.core.move_pages(start, target.0, count)?;
-                self.core.sync()?;
+                self.core
+                    .move_pages(start, target.0, count)
+                    .and_then(|()| self.core.sync())
+                    .map_err(Flip::Unused)?;
                 let mut sb = state.sb.clone();
                 sb.toc_map[index] = (target.0, count as u32);
-                self.core.commit_superblock(&mut state, sb)?;
+                self.core
+                    .commit_superblock(&mut state, sb)
+                    .map_err(Flip::Unknown)
+            })();
+            match flipped {
+                Ok(()) => {}
+                // The map still points at the old extent: the claimed range
+                // holds nothing yet, so it goes back to the free list.
+                Err(Flip::Unused(error)) => {
+                    let returned = self.write(|tx| {
+                        tx.free(target.0, count);
+                        Ok(())
+                    });
+                    if returned.is_err() {
+                        self.leaked_pages.set(true);
+                    }
+                    return Err(error);
+                }
+                // The superblock write failed part way: which map is on disk
+                // is unknown. Close unclean, so the next open rebuilds the
+                // free lists from the map it finds.
+                Err(Flip::Unknown(error)) => {
+                    self.leaked_pages.set(true);
+                    return Err(error);
+                }
             }
             // 4. Free the old extent.
             self.write(|tx| {

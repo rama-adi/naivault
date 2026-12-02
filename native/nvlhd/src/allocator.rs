@@ -132,7 +132,9 @@ impl Tx<'_> {
                     let lowest = self.first_unpinned(
                         "SELECT start_page, page_count FROM nvlhd_free
                          WHERE start_page < ?1 ORDER BY start_page LIMIT 256",
-                        params![below as i64],
+                        // SQLite integers are i64: clamp, so `u64::MAX` means
+                        // "anywhere" instead of wrapping to -1.
+                        params![below.min(i64::MAX as u64) as i64],
                     )?;
                     let Some((start, count)) = lowest else {
                         break;

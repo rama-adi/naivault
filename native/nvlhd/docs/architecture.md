@@ -263,7 +263,7 @@ After:   [TOC 0][stream A][stream B][stream C][TOC 1]  ◄── file truncated 
 2. **Small-object segments:** Relocates each whole 1 MiB segment into a single lower free range big enough to hold it, copying only the slots in use, and repeats until no segment moves.
 3. **TOC extents:** Moves each TOC extent in strict crash-safe order:
    1. Claim a lower free range in a SQLite transaction.
-   2. Copy and re-encrypt the extent into it (`fsync`).
+   2. Copy and re-encrypt the extent into it (`fsync`). Spare index pages SQLite never wrote (all-zero trailer) are copied as blank pages.
    3. Update `toc_map` in the inactive superblock slot (`fsync`).
    4. Free the old TOC pages in a subsequent SQLite transaction.
 

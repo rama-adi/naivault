@@ -152,20 +152,62 @@ impl Core {
 
     // ---- encrypted arena pages ---------------------------------------
 
-    /// Reads and decrypts `count` arena pages from `start`, returning their
-    /// payloads back to back (`count * PAYLOAD_LEN` bytes).
-    pub(crate) fn read_payload(&self, start: u64, count: u64) -> Result<Vec<u8>> {
-        let mut raw = vec![0_u8; count as usize * PAGE_SIZE];
-        self.pread(&mut raw, start * PAGE_SIZE as u64)?;
-        let mut out = Vec::with_capacity(count as usize * PAYLOAD_LEN);
+    /// Reads `raw.len() / PAGE_SIZE` arena pages from `start` into `raw` and
+    /// decrypts each in place: page `i`'s payload is then
+    /// `raw[i * PAGE_SIZE..][..PAYLOAD_LEN]`.
+    fn read_pages_in_place(&self, start: u64, raw: &mut [u8]) -> Result<()> {
+        self.pread(raw, start * PAGE_SIZE as u64)?;
         for (index, page) in raw.chunks_exact_mut(PAGE_SIZE).enumerate() {
             let page_no = start + index as u64;
             self.codec
                 .open(Domain::Arena, page_no, &ZERO_FILE_ID, page)
                 .map_err(|_| Error::corrupt(format!("page {page_no} failed to authenticate")))?;
-            out.extend_from_slice(&page[..PAYLOAD_LEN]);
         }
-        Ok(out)
+        Ok(())
+    }
+
+    /// Reads and decrypts `count` arena pages from `start` into `buf`, sized
+    /// to `count * PAGE_SIZE` and left in page layout (see
+    /// [`Self::read_pages_in_place`]). A reused `buf` that is already big
+    /// enough is neither reallocated nor zeroed.
+    pub(crate) fn read_pages_into(&self, start: u64, count: u64, buf: &mut Vec<u8>) -> Result<()> {
+        buf.resize(count as usize * PAGE_SIZE, 0);
+        self.read_pages_in_place(start, buf)
+    }
+
+    /// Reads and decrypts `count` arena pages from `start`, appending their
+    /// payloads back to back (`count * PAYLOAD_LEN` bytes) to `out`. The pages are read
+    /// into `out`'s own spare room, decrypted there in place and then packed
+    /// down over their trailers, so the data never passes through a second
+    /// buffer. `out` needs `count * PAGE_SIZE` bytes of room while it works
+    /// and keeps that capacity, so a reused buffer stops allocating. On
+    /// error `out` is left as it was.
+    pub(crate) fn read_payload_into(
+        &self,
+        start: u64,
+        count: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let base = out.len();
+        let count = count as usize;
+        out.resize(base + count * PAGE_SIZE, 0);
+        let filled = (|| {
+            let raw = &mut out[base..];
+            self.read_pages_in_place(start, raw)?;
+            // Page 0's payload is already in place; each later one moves
+            // down by 32 bytes per page before it (ranges may overlap,
+            // which `copy_within` allows).
+            for index in 1..count {
+                let from = index * PAGE_SIZE;
+                raw.copy_within(from..from + PAYLOAD_LEN, index * PAYLOAD_LEN);
+            }
+            Ok(())
+        })();
+        match filled {
+            Ok(()) => out.truncate(base + count * PAYLOAD_LEN),
+            Err(_) => out.truncate(base),
+        }
+        filled
     }
 
     /// Encrypts `data` into consecutive pages from `start` (the last page
@@ -186,14 +228,32 @@ impl Core {
     }
 
     /// Re-encrypts pages under their new page numbers (their AAD binds the
-    /// position): `count` pages from `from` to `to`.
+    /// position): `count` pages from `from` to `to`, front to back in
+    /// chunks, so a move to lower pages may overlap its source.
+    ///
+    /// Each page is opened and resealed in place in one buffer. A blank page
+    /// (never written: an index extent's spare room) stays blank, since it
+    /// has no tag to check and must still read as blank at its new place.
     pub(crate) fn move_pages(&self, from: u64, to: u64, count: u64) -> Result<()> {
         const CHUNK: u64 = 256;
+        let mut raw = vec![0_u8; count.min(CHUNK) as usize * PAGE_SIZE];
         let mut done = 0;
         while done < count {
             let run = (count - done).min(CHUNK);
-            let payload = self.read_payload(from + done, run)?;
-            self.write_payload(to + done, &payload)?;
+            let chunk = &mut raw[..run as usize * PAGE_SIZE];
+            self.pread(chunk, (from + done) * PAGE_SIZE as u64)?;
+            for (index, page) in chunk.chunks_exact_mut(PAGE_SIZE).enumerate() {
+                let (old, new) = (from + done + index as u64, to + done + index as u64);
+                if is_blank(page) {
+                    page.fill(0);
+                    continue;
+                }
+                self.codec
+                    .open(Domain::Arena, old, &ZERO_FILE_ID, page)
+                    .map_err(|_| Error::corrupt(format!("page {old} failed to authenticate")))?;
+                self.codec.seal(Domain::Arena, new, &ZERO_FILE_ID, page)?;
+            }
+            self.pwrite(chunk, (to + done) * PAGE_SIZE as u64)?;
             done += run;
         }
         Ok(())

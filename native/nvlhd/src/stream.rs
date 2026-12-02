@@ -225,16 +225,18 @@ impl Container {
         let info = self
             .stream_info(object_id, name)?
             .ok_or(Error::NotFound("stream"))?;
-        let mut bytes = Vec::with_capacity(info.stored_size as usize);
-        for extent in self.stream_extents(object_id, name)? {
+        let extents = self.stream_extents(object_id, name)?;
+        // Room for the last extent's pages with their trailers, which
+        // `read_payload_into` needs before it packs them down.
+        let room = extents.iter().map(|extent| extent.page_count).sum::<u64>() as usize
+            * crate::page_crypto::PAGE_SIZE;
+        let mut bytes = Vec::with_capacity(room);
+        for extent in extents {
             if extent.logical_page * PAYLOAD_LEN as u64 != bytes.len() as u64 {
                 return Err(Error::corrupt("stream extents are not contiguous"));
             }
-            bytes.extend_from_slice(
-                &self
-                    .core
-                    .read_payload(extent.start_page, extent.page_count)?,
-            );
+            self.core
+                .read_payload_into(extent.start_page, extent.page_count, &mut bytes)?;
         }
         if (bytes.len() as u64) < info.stored_size {
             return Err(Error::corrupt("stream shorter than recorded"));
@@ -269,20 +271,29 @@ impl Container {
         }
         let first_page = offset / PAYLOAD_LEN as u64;
         let last_page = (end - 1) / PAYLOAD_LEN as u64;
-        let mut out = Vec::with_capacity((end - offset) as usize);
+        // Room for the touched pages with their trailers (see
+        // `read_payload_into`).
+        let mut out = Vec::with_capacity(
+            (last_page - first_page + 1) as usize * crate::page_crypto::PAGE_SIZE,
+        );
         for extent in self.stream_extents(object_id, name)? {
             let lo = extent.logical_page.max(first_page);
             let hi = (extent.logical_page + extent.page_count).min(last_page + 1);
             if lo >= hi {
                 continue;
             }
-            let payload = self
-                .core
-                .read_payload(extent.start_page + (lo - extent.logical_page), hi - lo)?;
+            let kept = out.len();
+            self.core.read_payload_into(
+                extent.start_page + (lo - extent.logical_page),
+                hi - lo,
+                &mut out,
+            )?;
+            // Keep `[from, to)` of what was just appended.
             let base = lo * PAYLOAD_LEN as u64;
-            let from = offset.max(base) - base;
-            let to = end.min(hi * PAYLOAD_LEN as u64) - base;
-            out.extend_from_slice(&payload[from as usize..to as usize]);
+            let from = (offset.max(base) - base) as usize;
+            let to = (end.min(hi * PAYLOAD_LEN as u64) - base) as usize;
+            out.truncate(kept + to);
+            out.drain(kept..kept + from);
         }
         Ok(out)
     }

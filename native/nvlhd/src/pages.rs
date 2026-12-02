@@ -38,6 +38,7 @@ pub(crate) struct Core {
     pub(crate) file: File,
     pub(crate) path: PathBuf,
     pub(crate) journal_path: PathBuf,
+    pub(crate) wal_path: PathBuf,
     pub(crate) codec: PageCodec,
     pub(crate) writable: bool,
     pub(crate) sync_mode: SyncMode,
@@ -47,6 +48,8 @@ pub(crate) struct Core {
     /// allocator never hands them out, even once they are freed.
     pins: Mutex<Vec<(u64, u64, u64)>>,
     next_pin: std::sync::atomic::AtomicU64,
+    /// Stream pages were written since the last sync.
+    data_unsynced: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) struct CoreState {
@@ -87,9 +90,9 @@ pub(crate) fn pages_for(bytes: usize) -> u64 {
     bytes.div_ceil(PAYLOAD_LEN) as u64
 }
 
-pub(crate) fn journal_path_for(path: &Path) -> PathBuf {
+pub(crate) fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
-    name.push("-journal");
+    name.push(suffix);
     PathBuf::from(name)
 }
 
@@ -107,7 +110,9 @@ impl Core {
     ) -> Self {
         Self {
             file,
-            journal_path: journal_path_for(&path),
+            journal_path: sidecar_path(&path, "-journal"),
+            wal_path: sidecar_path(&path, "-wal"),
+            data_unsynced: std::sync::atomic::AtomicBool::new(false),
             path,
             codec,
             writable,
@@ -166,6 +171,25 @@ impl Core {
             return Err(Error::ReadOnly);
         }
         pwrite(&self.file, buf, offset)
+    }
+
+    /// Syncs the file if stream pages were written since the last sync.
+    pub(crate) fn sync_data(&self) -> Result<()> {
+        if self
+            .data_unsynced
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+            && let Err(error) = self.sync()
+        {
+            self.data_unsynced
+                .store(true, std::sync::atomic::Ordering::Release);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mark_data_written(&self) {
+        self.data_unsynced
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn sync(&self) -> Result<()> {
@@ -274,6 +298,7 @@ impl Core {
     /// zero padded, [`IO_PAGES`] at a time through one scratch buffer.
     /// `seal` takes each page's tag.
     pub(crate) fn write_payload(&self, start: u64, data: &[u8], seal: &mut Seal) -> Result<()> {
+        self.mark_data_written();
         let pages = pages_for(data.len()) as usize;
         let mut scratch = vec![0_u8; pages.min(IO_PAGES) * PAGE_SIZE];
         for (first, batch) in (start..)
@@ -313,6 +338,7 @@ impl Core {
         count: u64,
         mut seal: Option<&mut Seal>,
     ) -> Result<()> {
+        self.mark_data_written();
         let mut scratch = vec![0_u8; (count as usize).min(IO_PAGES) * PAGE_SIZE];
         let mut opener = self.codec.opener();
         let mut done = 0;
@@ -431,6 +457,17 @@ impl Core {
                 .seal(Domain::Arena, physical, &ZERO_FILE_ID, &mut page)?;
             self.pwrite(&page, physical * PAGE_SIZE as u64)?;
             done += take;
+        }
+        Ok(())
+    }
+
+    /// Makes room for an index of `pages` pages. Commits go to the log, and
+    /// index pages reach the file only at a checkpoint, so the space is
+    /// taken at commit time, where it would have been without a log.
+    pub(crate) fn reserve_toc(&self, pages: u64) -> Result<()> {
+        let mut state = self.state()?;
+        if pages > state.sb.toc_map.capacity_pages() {
+            self.grow_toc(&mut state, pages)?;
         }
         Ok(())
     }

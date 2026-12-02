@@ -88,6 +88,8 @@ impl Container {
     /// reconcile returns.
     pub fn compact_index(&self) -> Result<u64> {
         self.require_writable()?;
+        // Index pages still in the log reach their extents first.
+        crate::toc::checkpoint(self.conn())?;
         let mut moved = 0;
         loop {
             let toc_map = self.core.state()?.sb.toc_map.clone();
@@ -170,6 +172,7 @@ impl Container {
     /// the new file size.
     pub fn trim(&self) -> Result<u64> {
         self.require_writable()?;
+        crate::toc::checkpoint(self.conn())?;
         trim_tail(&self.core, self.conn())?;
         self.core.file_len()
     }

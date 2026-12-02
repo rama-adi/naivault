@@ -17,7 +17,7 @@ Storing lots of binary files (images, audio, documents, thumbnails) alongside st
 For detailed documentation, see:
 - [`docs/quickstart.md`](docs/quickstart.md): step-by-step developer guide (setup, batching, streams, querying, custom SQL tables, maintenance, error handling)
 - [`docs/architecture.md`](docs/architecture.md): first-principles walkthrough of how the page layer, SQLite VFS, seeking, crash recovery, and compaction work
-- [`docs/format.md`](docs/format.md): on-disk binary specification, superblock, key derivation, page/journal encryption, schema DDL, and threat model
+- [`docs/format.md`](docs/format.md): on-disk binary specification, superblock, key derivation, page/log encryption, schema DDL, and threat model
 - [`examples/`](examples): runnable programs. `basic.rs` covers create, write, query, read, stream, delete and reopen. `app_tables.rs` covers migrations, raw SQL, the authorizer, compaction, checks and password changes.
 
 ## Features
@@ -25,7 +25,7 @@ For detailed documentation, see:
 - **Pure userspace, no kernel drivers:** Runs entirely inside your application on macOS, Linux, and Windows with no OS filesystem driver (NTFS/exFAT/APFS), FUSE/WinFsp install, mounting, or admin privileges required. You *can* build a virtual-filesystem driver on top of `nvlhd` if you ever want a mounted folder view, but you don't have to.
 - **Full-container page encryption:** Every page after the superblock (index and payloads alike) is encrypted with AES-256-GCM (`ring`) using a fresh random 12-byte nonce per write and AAD bound to the container UUID, domain, page number, and key epoch.
 - **Dual-slot superblock:** Two alternating plaintext header slots protected by CRC32C and an HMAC-SHA256 tag. Supports password-protected containers (Argon2id-wrapped vault key) and open containers (the key is stored unwrapped in the file, so there is no confidentiality; see [Security notes](#container-layout--security-notes)).
-- **Embedded SQLite index:** Runs bundled SQLite (`rusqlite`, no system SQLite or OpenSSL required) over a custom VFS that maps database pages into the encrypted arena, with an encrypted sidecar rollback journal (`journal_mode=DELETE`, `locking_mode=EXCLUSIVE`, `synchronous=FULL`) while the container is open for writing.
+- **Embedded SQLite index:** Runs bundled SQLite (`rusqlite`, no system SQLite or OpenSSL required) over a custom VFS that maps database pages into the encrypted arena, with an encrypted sidecar write-ahead log (`journal_mode=WAL`, `locking_mode=EXCLUSIVE`, `synchronous=FULL`) while the container is open for writing: a commit costs one fsync, plus one if it wrote streams.
 - **Objects, streams, tags, and collections:** Flat object namespace with named streams (extent-allocated, with automatic 1 MiB small-object segment packing for streams whose stored size is under 64 KiB), optional zstd compression (`Codec::None`, `Codec::Zstd`, `Codec::ZstdMax`), inline metadata blobs, collections, namespaced tags, and an in-memory `ReadCache`.
 - **Streaming reads with extent pinning:** `Container::open_stream` returns a `Read + Seek` reader (plus `.decoded()` for transparent decompression) that pins its extents so concurrent writes never overwrite pages still being read. Every page is authenticated; only full reads (`read_stream`) also check the stream's seal, a hash over its pages' authentication tags.
 - **Application tables & migrations:** Store your own SQLite tables alongside the container index via `raw_query`, `raw_execute`, `raw_execute_batch`, `app_setting`, and `migrate_app`. A SQLite authorizer prevents application SQL from modifying internal `nvlhd_*` tables.
@@ -185,7 +185,7 @@ file.nvlhd  (4 KiB physical pages)
 ```
 
 - **Visible without the password:** format magic (`NVLHD\r\n\x1a`), lock mode, KDF parameters, container UUID, clean/incomplete flags, write counters (`generation`, `key_epoch`), file size, approximate index size (from the superblock's `toc_map`), and each page's key epoch (which writable session last wrote it). Object metadata, tags, collections, and stream payloads are all encrypted.
-- **Not prevented by page encryption:** whole-file or per-page rollback to an older valid snapshot (stream seals catch mixed pages within a single stream, but not a full rollback), and the existence/size of the encrypted sidecar journal (`<file>-journal`) while the container is open for writing.
+- **Not prevented by page encryption:** whole-file or per-page rollback to an older valid snapshot (stream seals catch mixed pages within a single stream, but not a full rollback), and the existence/size of the encrypted write-ahead log (`<file>-wal`) while the container is open for writing.
 - **Open mode is not confidential:** an open container stores its vault key in the superblock. Anyone with the file can read it, and the GCM tags / HMAC only catch accidental corruption, not deliberate tampering.
 
 See [`docs/format.md`](docs/format.md) §6 for the full threat model.

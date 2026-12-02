@@ -8,9 +8,12 @@
 //!   `page_size = 4096` and 32 reserved bytes, so each SQLite page fills one
 //!   physical page and the trailer lives in the reserved bytes. `xFileSize`
 //!   reports the mapped capacity; SQLite trusts the in-header size.
-//! - **Rollback journal:** the sidecar `<container>-journal`, encrypted as a
-//!   journal-domain page stream under a random per-file id (see
-//!   [`JournalFile`]). Kept between transactions; deleted on close.
+//! - **Write-ahead log:** while the container is open for writing, commits
+//!   append to `<container>-wal`, which a checkpoint copies into the index
+//!   and which closing deletes. A rollback journal, `<container>-journal`,
+//!   exists only while the index is out of log mode (creating it, closing).
+//!   Both are [`Sidecar`]s: journal-domain page streams under a random
+//!   per-file id.
 //! - Locks are no-ops: the container is locked as a whole when it opens
 //!   (`lock.rs`), and only this process's one connection uses it.
 //! - Temporary files are refused: the connection runs `temp_store=MEMORY`.
@@ -34,6 +37,7 @@ use crate::sys::{pread, pwrite, sync_dir, sync_file};
 pub(crate) const VFS_NAME: &str = "nvlhd";
 const VFS_NAME_C: &CStr = c"nvlhd";
 const JOURNAL_SUFFIX: &str = "-journal";
+const WAL_SUFFIX: &str = "-wal";
 const MAX_PATHNAME: c_int = 512;
 
 /// Open containers by the database name their connection uses.
@@ -135,7 +139,7 @@ struct NvFile {
 
 enum FileKind {
     Main(Arc<Core>),
-    Journal(JournalFile),
+    Sidecar(Sidecar),
 }
 
 static IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
@@ -168,11 +172,31 @@ fn c_str<'a>(name: *const c_char) -> Option<&'a str> {
     unsafe { CStr::from_ptr(name) }.to_str().ok()
 }
 
-/// The registered container a database or journal name belongs to.
-fn resolve(name: &str) -> Option<(Arc<Core>, bool)> {
-    match name.strip_suffix(JOURNAL_SUFFIX) {
-        Some(main) => lookup(main).map(|core| (core, true)),
-        None => lookup(name).map(|core| (core, false)),
+/// The registered container a database, log or journal name belongs to.
+fn resolve(name: &str) -> Option<(Arc<Core>, Role)> {
+    if let Some(main) = name.strip_suffix(JOURNAL_SUFFIX) {
+        lookup(main).map(|core| (core, Role::Journal))
+    } else if let Some(main) = name.strip_suffix(WAL_SUFFIX) {
+        lookup(main).map(|core| (core, Role::Wal))
+    } else {
+        lookup(name).map(|core| (core, Role::Main))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Main,
+    Journal,
+    Wal,
+}
+
+impl Role {
+    fn sidecar(self, core: &Core) -> Option<&std::path::Path> {
+        match self {
+            Role::Main => None,
+            Role::Journal => Some(&core.journal_path),
+            Role::Wal => Some(&core.wal_path),
+        }
     }
 }
 
@@ -190,16 +214,19 @@ unsafe extern "C" fn x_open(
         (*nv).base.pMethods = std::ptr::null();
         (*nv).kind = std::ptr::null_mut();
     }
-    let Some((core, is_journal)) = c_str(name).and_then(resolve) else {
+    let Some((core, role)) = c_str(name).and_then(resolve) else {
         return ffi::SQLITE_CANTOPEN;
     };
-    let kind = if flags & ffi::SQLITE_OPEN_MAIN_DB != 0 && !is_journal {
+    let sidecar = (flags & ffi::SQLITE_OPEN_MAIN_JOURNAL != 0 && role == Role::Journal)
+        || (flags & ffi::SQLITE_OPEN_WAL != 0 && role == Role::Wal);
+    let kind = if flags & ffi::SQLITE_OPEN_MAIN_DB != 0 && role == Role::Main {
         FileKind::Main(core)
-    } else if flags & ffi::SQLITE_OPEN_MAIN_JOURNAL != 0 && is_journal {
+    } else if sidecar {
         let create = flags & ffi::SQLITE_OPEN_CREATE != 0;
         let read_only = flags & ffi::SQLITE_OPEN_READONLY != 0 || !core.writable;
-        match JournalFile::open(core, create, read_only) {
-            Ok(journal) => FileKind::Journal(journal),
+        let path = role.sidecar(&core).unwrap().to_path_buf();
+        match Sidecar::open_at(core, &path, create, read_only) {
+            Ok(sidecar) => FileKind::Sidecar(sidecar),
             Err(_) => return ffi::SQLITE_CANTOPEN,
         }
     } else {
@@ -207,7 +234,7 @@ unsafe extern "C" fn x_open(
     };
     let read_only = match &kind {
         FileKind::Main(core) => !core.writable,
-        FileKind::Journal(journal) => journal.read_only,
+        FileKind::Sidecar(sidecar) => sidecar.read_only,
     };
     // SAFETY: as above; `kind` is reclaimed in x_close.
     unsafe {
@@ -229,10 +256,13 @@ unsafe extern "C" fn x_delete(
     name: *const c_char,
     sync_dir_flag: c_int,
 ) -> c_int {
-    let Some((core, true)) = c_str(name).and_then(resolve) else {
+    let Some((core, role)) = c_str(name).and_then(resolve) else {
         return ffi::SQLITE_IOERR_DELETE;
     };
-    match std::fs::remove_file(&core.journal_path) {
+    let Some(path) = role.sidecar(&core) else {
+        return ffi::SQLITE_IOERR_DELETE;
+    };
+    match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return ffi::SQLITE_IOERR_DELETE_NOENT;
@@ -252,10 +282,12 @@ unsafe extern "C" fn x_access(
     out: *mut c_int,
 ) -> c_int {
     let exists = match c_str(name).and_then(resolve) {
-        Some((core, true)) => std::fs::metadata(&core.journal_path)
-            .map(|meta| meta.len() > 0)
-            .unwrap_or(false),
-        Some((_, false)) => true,
+        Some((core, role)) => match role.sidecar(&core) {
+            Some(path) => std::fs::metadata(path)
+                .map(|meta| meta.len() > 0)
+                .unwrap_or(false),
+            None => true,
+        },
         None => false,
     };
     // SAFETY: SQLite passes a valid out pointer.
@@ -343,7 +375,7 @@ unsafe extern "C" fn x_close(file: *mut ffi::sqlite3_file) -> c_int {
     unsafe { (*nv).kind = std::ptr::null_mut() };
     match *kind {
         FileKind::Main(_) => ffi::SQLITE_OK,
-        FileKind::Journal(mut journal) => match journal.flush() {
+        FileKind::Sidecar(mut sidecar) => match sidecar.flush() {
             Ok(()) => ffi::SQLITE_OK,
             Err(_) => ffi::SQLITE_IOERR_CLOSE,
         },
@@ -360,7 +392,7 @@ unsafe extern "C" fn x_read(
     let out = unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), amount as usize) };
     let result = match kind(file) {
         FileKind::Main(core) => core.toc_read(offset as u64, out),
-        FileKind::Journal(journal) => Ok(journal.read(offset as u64, out)),
+        FileKind::Sidecar(sidecar) => Ok(sidecar.read(offset as u64, out)),
     };
     match result {
         Ok(false) => ffi::SQLITE_OK,
@@ -379,7 +411,7 @@ unsafe extern "C" fn x_write(
     let data = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), amount as usize) };
     let result = match kind(file) {
         FileKind::Main(core) => core.toc_write(offset as u64, data),
-        FileKind::Journal(journal) => journal.write(offset as u64, data),
+        FileKind::Sidecar(sidecar) => sidecar.write(offset as u64, data),
     };
     match result {
         Ok(()) => ffi::SQLITE_OK,
@@ -392,8 +424,8 @@ unsafe extern "C" fn x_truncate(file: *mut ffi::sqlite3_file, size: ffi::sqlite3
     match kind(file) {
         // Mapped pages stay mapped; only compaction returns index space.
         FileKind::Main(_) => ffi::SQLITE_OK,
-        FileKind::Journal(journal) => {
-            journal.truncate(size as u64);
+        FileKind::Sidecar(sidecar) => {
+            sidecar.truncate(size as u64);
             ffi::SQLITE_OK
         }
     }
@@ -402,7 +434,7 @@ unsafe extern "C" fn x_truncate(file: *mut ffi::sqlite3_file, size: ffi::sqlite3
 unsafe extern "C" fn x_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c_int {
     let result = match kind(file) {
         FileKind::Main(core) => core.sync(),
-        FileKind::Journal(journal) => journal.sync(),
+        FileKind::Sidecar(sidecar) => sidecar.sync(),
     };
     match result {
         Ok(()) => ffi::SQLITE_OK,
@@ -419,7 +451,7 @@ unsafe extern "C" fn x_file_size(
             Ok(size) => size,
             Err(_) => return ffi::SQLITE_IOERR_FSTAT,
         },
-        FileKind::Journal(journal) => journal.data.len() as u64,
+        FileKind::Sidecar(sidecar) => sidecar.data.len() as u64,
     };
     // SAFETY: SQLite passes a valid out pointer.
     unsafe { *out = size as ffi::sqlite3_int64 };
@@ -451,44 +483,45 @@ unsafe extern "C" fn x_sector_size(_file: *mut ffi::sqlite3_file) -> c_int {
     PAGE_SIZE as c_int
 }
 
-/// `SAFE_APPEND`: a journal that grew but was torn by a crash never shows
-/// garbage. Each journal chunk is sealed, and one that did not reach the
-/// disk fails to authenticate and reads as zeros, where SQLite's playback
-/// stops. SQLite then trusts the journal's size instead of writing and
-/// syncing a record count, one fsync less per commit.
+/// A crash during a sidecar flush leaves the last synced sidecar or the new
+/// one, never torn or stray bytes ([`Sidecar`]):
+/// - `SAFE_APPEND`: SQLite trusts a rollback journal's size instead of
+///   writing and syncing a record count.
+/// - `POWERSAFE_OVERWRITE`: SQLite does not pad log commits to a sector
+///   boundary with copies of the last frame.
 unsafe extern "C" fn x_device_characteristics(_file: *mut ffi::sqlite3_file) -> c_int {
-    ffi::SQLITE_IOCAP_SAFE_APPEND
+    ffi::SQLITE_IOCAP_SAFE_APPEND | ffi::SQLITE_IOCAP_POWERSAFE_OVERWRITE
 }
 
-// ---- the encrypted sidecar journal --------------------------------------
+// ---- encrypted sidecar files --------------------------------------------
 
-const JOURNAL_MAGIC: [u8; 8] = *b"NVLHDJ\0\x02";
+const SIDECAR_MAGIC: [u8; 8] = *b"NVLHDJ\0\x02";
 
-/// The journal's plaintext header, at the start of physical page 0
+/// The sidecar's plaintext header, at the start of physical page 0
 /// (`docs/format.md` §4.2).
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
 #[repr(C)]
-struct JournalHeader {
+struct SidecarHeader {
     magic: [u8; 8],
     container_uuid: [u8; 16],
-    journal_id: [u8; 16],
+    sidecar_id: [u8; 16],
     /// CRC32C over the fields above.
     crc32c: U32,
 }
 
-const JOURNAL_CRC_AT: usize = std::mem::offset_of!(JournalHeader, crc32c);
+const SIDECAR_CRC_AT: usize = std::mem::offset_of!(SidecarHeader, crc32c);
 const _: () = {
-    assert!(JOURNAL_CRC_AT == 40);
-    assert!(std::mem::size_of::<JournalHeader>() == 44);
+    assert!(SIDECAR_CRC_AT == 40);
+    assert!(std::mem::size_of::<SidecarHeader>() == 44);
 };
 
-/// The start of a commit record: which journal state it describes.
+/// The start of a commit record: which state of the file it describes.
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
 #[repr(C)]
 struct RecordHead {
     /// Higher is newer.
     seq: U64,
-    /// The journal's length in bytes.
+    /// The file's length in bytes.
     len: U64,
     /// SHA-256 over the GCM tags of the full chunks, in order.
     seal: [u8; 32],
@@ -499,7 +532,7 @@ struct RecordHead {
 const CHUNK: usize = 4000;
 /// Commit records are physical pages 1 and 2; data chunk `k` is page
 /// `k + 3`. Every page is sealed with its physical page number.
-const JOURNAL_DATA_AT: u64 = 3;
+const SIDECAR_DATA_AT: u64 = 3;
 const _: () = assert!(size_of::<RecordHead>() + CHUNK - 1 <= PAYLOAD_LEN);
 
 fn record_page(slot: Slot) -> u64 {
@@ -526,22 +559,24 @@ impl Record {
     }
 }
 
-/// The rollback journal as a byte stream over journal-domain pages
-/// (`docs/format.md` §4.2).
+/// A write-ahead log or rollback journal as a byte stream over
+/// journal-domain pages (`docs/format.md` §4.2).
 ///
-/// The whole journal is mirrored in memory (it holds original copies of
-/// index pages, so it is bounded by the index size). Writes land in memory
-/// and are encrypted to disk on `xSync` and `xClose`.
+/// The whole file is mirrored in memory (a log is checkpointed at about
+/// 4 MiB; a journal holds original copies of index pages). Writes land in
+/// memory and are encrypted to disk on `xSync` and `xClose`.
 ///
 /// Crash safety rests on one rule: nothing the last synced commit record
-/// covers is overwritten until the next sync completes. The full chunks it
-/// covers are never rewritten while the journal is live (SQLite only
-/// appends to a live journal; it rewrites its header only once the journal
-/// is no longer needed), its partial last chunk lives inside the record,
-/// and new records go to the other slot. A record counts only if every
-/// chunk it covers matches its seal, so a torn flush leaves the last
-/// synced state or the new one, never a mix.
-struct JournalFile {
+/// covers is overwritten until the next sync completes. SQLite only
+/// appends to the part of a log or journal it still needs: it rewrites a
+/// log from the start only after a checkpoint copied it into the index and
+/// synced, and a journal's header only after the commit. So the full
+/// chunks a record covers are not rewritten while they matter, its partial
+/// last chunk lives inside the record, and new records go to the other
+/// slot. A record counts only if every chunk it covers matches its seal,
+/// so a torn flush leaves the last synced state or the new one, never a
+/// mix.
+struct Sidecar {
     core: Arc<Core>,
     file: File,
     id: [u8; 16],
@@ -562,12 +597,7 @@ struct JournalFile {
     disk_chunks: u64,
 }
 
-impl JournalFile {
-    fn open(core: Arc<Core>, create: bool, read_only: bool) -> Result<Self> {
-        let path = core.journal_path.clone();
-        Self::open_at(core, &path, create, read_only)
-    }
-
+impl Sidecar {
     fn open_at(
         core: Arc<Core>,
         path: &std::path::Path,
@@ -584,7 +614,7 @@ impl JournalFile {
                 .truncate(false)
                 .open(path)?
         };
-        let mut journal = Self {
+        let mut sidecar = Self {
             core,
             file,
             id: rand::random(),
@@ -601,12 +631,12 @@ impl JournalFile {
             unsynced: None,
             disk_chunks: 0,
         };
-        journal.load();
-        Ok(journal)
+        sidecar.load();
+        Ok(sidecar)
     }
 
-    /// Reads an existing journal into memory: the newest commit record
-    /// whose chunks all match its seal. Without one the journal is empty,
+    /// Reads an existing file into memory: the newest commit record whose
+    /// chunks all match its seal. Without one the file is empty,
     /// and the next flush starts over under a new id, so nothing old can
     /// authenticate again.
     fn load(&mut self) {
@@ -617,16 +647,16 @@ impl JournalFile {
         let Ok(read) = pread(&self.file, &mut page, 0) else {
             return;
         };
-        let Ok((header, _)) = JournalHeader::ref_from_prefix(&page[..read]) else {
+        let Ok((header, _)) = SidecarHeader::ref_from_prefix(&page[..read]) else {
             return;
         };
-        if header.magic != JOURNAL_MAGIC
+        if header.magic != SIDECAR_MAGIC
             || header.container_uuid != *self.core.codec.uuid()
-            || crc32c(&header.as_bytes()[..JOURNAL_CRC_AT]) != header.crc32c.get()
+            || crc32c(&header.as_bytes()[..SIDECAR_CRC_AT]) != header.crc32c.get()
         {
             return;
         }
-        let id = header.journal_id;
+        let id = header.sidecar_id;
         let codec = &self.core.codec;
         let mut records = Vec::new();
         for slot in Slot::BOTH {
@@ -647,7 +677,7 @@ impl JournalFile {
             }
         }
         records.sort_by_key(|(record, ..)| std::cmp::Reverse(record.seq));
-        let on_disk = (file_len / PAGE_SIZE as u64).saturating_sub(JOURNAL_DATA_AT);
+        let on_disk = (file_len / PAGE_SIZE as u64).saturating_sub(SIDECAR_DATA_AT);
         let wanted = records
             .iter()
             .map(|(_, head, _)| head.len.get() / CHUNK as u64)
@@ -656,13 +686,13 @@ impl JournalFile {
             .min(on_disk);
         // Each chunk's plaintext and tag, or None if it did not authenticate.
         let mut raw = vec![0_u8; wanted as usize * PAGE_SIZE];
-        if pread(&self.file, &mut raw, JOURNAL_DATA_AT * PAGE_SIZE as u64).is_err() {
+        if pread(&self.file, &mut raw, SIDECAR_DATA_AT * PAGE_SIZE as u64).is_err() {
             return;
         }
         let mut opener = codec.opener();
         let chunks: Vec<Option<[u8; 16]>> = raw
             .chunks_exact_mut(PAGE_SIZE)
-            .zip(JOURNAL_DATA_AT..)
+            .zip(SIDECAR_DATA_AT..)
             .map(|(page, at)| {
                 let tag: [u8; 16] = trailer_tag(&page[PAYLOAD_LEN..]).try_into().unwrap();
                 opener
@@ -734,20 +764,20 @@ impl JournalFile {
     }
 
     /// Encrypts the full chunks that changed, then a commit record for the
-    /// whole journal into the slot the last sync did not make durable.
+    /// whole file into the slot the last sync did not make durable.
     fn flush(&mut self) -> Result<()> {
         if self.read_only || !(self.changed || self.header_dirty) {
             return Ok(());
         }
         let codec = &self.core.codec;
         if self.header_dirty {
-            let mut header = JournalHeader {
-                magic: JOURNAL_MAGIC,
+            let mut header = SidecarHeader {
+                magic: SIDECAR_MAGIC,
                 container_uuid: *codec.uuid(),
-                journal_id: self.id,
+                sidecar_id: self.id,
                 crc32c: 0.into(),
             };
-            header.crc32c = crc32c(&header.as_bytes()[..JOURNAL_CRC_AT]).into();
+            header.crc32c = crc32c(&header.as_bytes()[..SIDECAR_CRC_AT]).into();
             let mut page = [0_u8; PAGE_SIZE];
             page[..size_of_val(&header)].copy_from_slice(header.as_bytes());
             pwrite(&self.file, &page, 0)?;
@@ -776,14 +806,14 @@ impl JournalFile {
                 let from = chunk as usize * CHUNK;
                 page[..CHUNK].copy_from_slice(&self.data[from..from + CHUNK]);
             }
-            codec.seal_pages(Domain::Journal, JOURNAL_DATA_AT + first, &self.id, &mut run)?;
+            codec.seal_pages(Domain::Journal, SIDECAR_DATA_AT + first, &self.id, &mut run)?;
             for (page, chunk) in run.chunks_exact(PAGE_SIZE).zip(first..) {
                 self.tags[chunk as usize] = trailer_tag(&page[PAYLOAD_LEN..]).try_into().unwrap();
             }
             pwrite(
                 &self.file,
                 &run,
-                (JOURNAL_DATA_AT + first) * PAGE_SIZE as u64,
+                (SIDECAR_DATA_AT + first) * PAGE_SIZE as u64,
             )?;
             self.disk_chunks = self.disk_chunks.max(last + 1);
         }
@@ -818,7 +848,7 @@ impl JournalFile {
         let full = self.tags.len() as u64;
         if full < self.disk_chunks {
             self.file
-                .set_len((JOURNAL_DATA_AT + full) * PAGE_SIZE as u64)?;
+                .set_len((SIDECAR_DATA_AT + full) * PAGE_SIZE as u64)?;
             self.disk_chunks = full;
         }
         Ok(())
@@ -840,13 +870,6 @@ fn seal_of(tags: &[[u8; 16]]) -> [u8; 32] {
 pub(crate) fn set_reserve_bytes(conn: &rusqlite::Connection, bytes: c_int) -> Result<()> {
     let mut value = bytes;
     file_control_reserve(conn, &mut value)
-}
-
-/// The reserved bytes per page the database actually uses.
-pub(crate) fn reserve_bytes(conn: &rusqlite::Connection) -> Result<c_int> {
-    let mut value: c_int = -1;
-    file_control_reserve(conn, &mut value)?;
-    Ok(value)
 }
 
 fn file_control_reserve(conn: &rusqlite::Connection, value: &mut c_int) -> Result<()> {
@@ -875,7 +898,9 @@ mod tests {
     use crate::{Container, CreateOptions, NewKey};
 
     fn pattern(len: usize, seed: u8) -> Vec<u8> {
-        (0..len).map(|i| (i as u8).wrapping_mul(31) ^ seed).collect()
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(31) ^ seed)
+            .collect()
     }
 
     /// Runs `change` as one unsynced flush on a synced journal, then loads
@@ -885,8 +910,8 @@ mod tests {
     fn tear(
         core: &Arc<Core>,
         dir: &std::path::Path,
-        journal: &mut JournalFile,
-        change: impl FnOnce(&mut JournalFile),
+        journal: &mut Sidecar,
+        change: impl FnOnce(&mut Sidecar),
         allowed: &[&[u8]],
     ) {
         let path = dir.join("journal");
@@ -923,7 +948,7 @@ mod tests {
                 code /= 3;
             }
             std::fs::write(&image_path, &image).unwrap();
-            let loaded = JournalFile::open_at(core.clone(), &image_path, false, true).unwrap();
+            let loaded = Sidecar::open_at(core.clone(), &image_path, false, true).unwrap();
             assert!(
                 allowed.contains(&loaded.data.as_slice()),
                 "a torn flush loaded {} bytes, none of the allowed states",
@@ -931,7 +956,7 @@ mod tests {
             );
         }
         journal.sync().unwrap();
-        let reloaded = JournalFile::open_at(core.clone(), &path, false, true).unwrap();
+        let reloaded = Sidecar::open_at(core.clone(), &path, false, true).unwrap();
         assert_eq!(reloaded.data, journal.data);
     }
 
@@ -946,7 +971,7 @@ mod tests {
         .unwrap();
         let core = c.core.clone();
         let mut journal =
-            JournalFile::open_at(core.clone(), &dir.path().join("journal"), true, false).unwrap();
+            Sidecar::open_at(core.clone(), &dir.path().join("journal"), true, false).unwrap();
 
         // A transaction's first sync, ending inside a chunk.
         let first = pattern(3 * CHUNK + 1234, 1);
@@ -975,7 +1000,8 @@ mod tests {
             &[&grown, &zeroed, &[]],
         );
 
-        // The next transaction overwrites it from the start, shorter.
+        // The next transaction overwrites it from the start, shorter (as a
+        // log does after a checkpoint).
         let next = pattern(CHUNK + 5, 3);
         tear(
             &core,

@@ -347,7 +347,9 @@ impl Upgrader {
             Some(vault) => vault,
             None => {
                 let _ = std::fs::remove_file(&self.partial);
-                let _ = std::fs::remove_file(nvlhd_journal(&self.partial));
+                for sidecar in nvlhd_sidecars(&self.partial) {
+                    let _ = std::fs::remove_file(sidecar);
+                }
                 let vault_key = Zeroizing::new(material.vault_key);
                 let slot = match material.wrapped {
                     None => KeySlot::Open {
@@ -621,10 +623,14 @@ impl Drop for Upgrader {
     }
 }
 
-fn nvlhd_journal(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push("-journal");
-    PathBuf::from(name)
+/// The files a container can leave next to itself: its write-ahead log
+/// and rollback journal.
+fn nvlhd_sidecars(path: &Path) -> [PathBuf; 2] {
+    ["-wal", "-journal"].map(|suffix| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    })
 }
 
 fn mismatch(what: &'static str) -> StoreError {

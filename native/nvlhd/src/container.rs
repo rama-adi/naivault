@@ -208,12 +208,14 @@ impl Container {
                 ARENA_START,
             ));
             let container = Self::attach(core, lock, true)?;
-            toc::create(container.conn())?;
+            toc::create(container.conn(), &container.core)?;
             Ok(container)
         })();
         if created.is_err() {
             let _ = std::fs::remove_file(&path);
-            let _ = std::fs::remove_file(crate::pages::journal_path_for(&path));
+            for suffix in ["-wal", "-journal"] {
+                let _ = std::fs::remove_file(crate::pages::sidecar_path(&path, suffix));
+            }
         }
         created
     }
@@ -402,10 +404,13 @@ impl Container {
             Ok(value)
         });
         let outcome = match outcome {
-            Ok(value) => match self.conn().execute_batch("COMMIT") {
-                Ok(()) => Ok(value),
-                Err(error) => Err(error.into()),
-            },
+            // Stream pages must be durable before the commit that
+            // references them: the commit syncs only the log.
+            Ok(value) => self
+                .reserve_index()
+                .and_then(|()| self.core.sync_data())
+                .and_then(|()| Ok(self.conn().execute_batch("COMMIT")?))
+                .map(|()| value),
             Err(error) => Err(error),
         };
         match outcome {
@@ -424,6 +429,14 @@ impl Container {
                 Err(error)
             }
         }
+    }
+
+    /// Maps index space for the pages the open transaction will commit.
+    fn reserve_index(&self) -> Result<()> {
+        let pages: i64 = self
+            .conn()
+            .query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        self.core.reserve_toc(pages as u64)
     }
 
     /// After a rollback: pages a transaction took from the arena end are
@@ -460,21 +473,30 @@ impl Container {
             return Ok(());
         };
         let writable = self.core.writable;
+        // Checkpoint the log into the index and delete it first: index
+        // pages reach the file (and grow its map) only then, so trimming
+        // after it sees the final layout.
+        let unlogged = if writable {
+            toc::end_wal(&conn)
+        } else {
+            Ok(())
+        };
         let mut trimmed = Ok(());
-        if writable && !self.leaked_pages.get() {
+        if writable && unlogged.is_ok() && !self.leaked_pages.get() {
             trimmed = recover::trim_tail(&self.core, &conn);
         }
         let closed = conn.close().map_err(|(_, error)| Error::from(error));
         toc_vfs::unregister(&self.db_name);
         closed?;
+        unlogged?;
         trimmed?;
-        // With exclusive locking SQLite keeps its journal between
-        // transactions and only invalidates the header. Every transaction
-        // has ended once the connection closed, so the file is spent.
+        // The rollback journal a trim used is spent once the connection
+        // closed. The write-ahead log is never deleted here: if it still
+        // exists, it may hold commits, and the next open replays it.
         let journal_gone = match std::fs::remove_file(&self.core.journal_path) {
             Ok(()) => true,
             Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-        };
+        } && !self.core.wal_path.exists();
         if writable && journal_gone && !self.leaked_pages.get() {
             let mut state = self.core.state()?;
             let mut sb = state.sb.clone();

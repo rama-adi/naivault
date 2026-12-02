@@ -96,7 +96,7 @@ A writable open takes an exclusive OS lock. A read-only open takes a shared lock
 
 ### Closing cleanly
 
-Always prefer calling `c.close()?` at the end of a session. `Drop` also closes the container, but ignores errors. `close()` returns any I/O error, truncates trailing free space, and marks the superblock `clean = 1` so the next open skips free-list reconciliation. If a rolled-back write could not return its pages or a `-journal` is left behind, the container stays unclean and the next writable open reconciles it.
+Always prefer calling `c.close()?` at the end of a session. `Drop` also closes the container, but ignores errors. `close()` returns any I/O error, truncates trailing free space, and marks the superblock `clean = 1` so the next open skips free-list reconciliation. If a rolled-back write could not return its pages or a `-wal` is left behind, the container stays unclean and the next writable open reconciles it.
 
 ---
 
@@ -139,7 +139,7 @@ let id = c.write(|tx| {
 
 ### Batch your imports
 
-Because the embedded index runs with `synchronous = FULL`, each `c.write(...)` commit performs three fsyncs (data pages, journal, index). When importing many files, encode them first (e.g. across worker threads) and commit them in batches of 50–500 objects inside a single `c.write(|tx| { ... })`.
+Each `c.write(...)` commit performs one fsync (the index's write-ahead log), plus one more if it wrote streams (their pages must be durable first). When importing many files, encode them first (e.g. across worker threads) and commit them in batches of 50–500 objects inside a single `c.write(|tx| { ... })`.
 
 ### Updating & deleting
 

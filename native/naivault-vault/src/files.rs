@@ -49,9 +49,17 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Files that can sit next to a vault: the container's rollback journal,
-/// an unfinished upgrade, and SQLite's sidecars for a legacy vault.
-const SIDECARS: [&str; 5] = ["-journal", ".partial", ".partial-journal", "-wal", "-shm"];
+/// Files that can sit next to a vault: the container's write-ahead log and
+/// rollback journal, an unfinished upgrade and its own, and SQLite's
+/// sidecars for a legacy vault.
+const SIDECARS: [&str; 6] = [
+    "-wal",
+    "-journal",
+    ".partial",
+    ".partial-wal",
+    ".partial-journal",
+    "-shm",
+];
 
 /// Removes the vault at `path` and its sidecars, so a new vault can be
 /// created there. Only an empty file, a container or a legacy vault is

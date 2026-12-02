@@ -11,23 +11,28 @@ pub const TOC_SCHEMA_VERSION: i64 = 2;
 /// Connection settings for the index. `temp_store=MEMORY` keeps every
 /// temporary file off disk (the VFS refuses them); the index is megabytes.
 pub(crate) fn configure(conn: &Connection, writable: bool) -> Result<()> {
+    // The container is locked as a whole while open (`lock.rs`), so
+    // SQLite may hold its locks for the connection's life. With that it
+    // keeps the write-ahead log's index in its own memory (no `-shm`
+    // file) and skips re-reading the header per read. It must come first:
+    // log mode without shared memory needs it before the first read, and
+    // `cache_size` reads the schema.
+    conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "cache_size", -16384)?;
-    // The container is locked as a whole while open (`lock.rs`), so
-    // SQLite may hold its locks for the connection's life. With that it
-    // keeps the journal file between transactions, invalidating its header
-    // at commit instead of creating and deleting a file (and syncing the
-    // directory) every time, and skips re-reading the header per read.
-    conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
     if writable {
-        conn.pragma_update(None, "journal_mode", "DELETE")?;
-        // FULL: the commit point (the synced header invalidation) is
-        // durable before `commit` returns, so a committed free can never be
-        // undone after its pages are reused.
+        // FULL: every commit syncs the log before `commit` returns, so a
+        // committed free can never be undone after its pages are reused.
         conn.pragma_update(None, "synchronous", "FULL")?;
-        // A journal that a big transaction grew is cut back after it.
+        // A log that a big transaction grew is cut back after it.
         conn.pragma_update(None, "journal_size_limit", 4 << 20)?;
+        let pages: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        // A new index switches once its layout is fixed (`create`): the
+        // switch writes page 1, which fixes the page size and reserve.
+        if pages > 0 {
+            use_wal(conn)?;
+        }
     }
     conn.set_prepared_statement_cache_capacity(64);
     Ok(())
@@ -35,13 +40,47 @@ pub(crate) fn configure(conn: &Connection, writable: bool) -> Result<()> {
 
 /// Lays out a brand-new index: 4 KiB pages with 32 reserved bytes (so each
 /// SQLite page fills one sealed physical page) and the schema.
-pub(crate) fn create(conn: &Connection) -> Result<()> {
+pub(crate) fn create(conn: &Connection, core: &crate::pages::Core) -> Result<()> {
     conn.pragma_update(None, "page_size", 4096)?;
     crate::toc_vfs::set_reserve_bytes(conn, crate::page_crypto::TRAILER_LEN as i32)?;
     conn.execute_batch(SCHEMA)?;
     conn.pragma_update(None, "user_version", TOC_SCHEMA_VERSION)?;
-    if crate::toc_vfs::reserve_bytes(conn)? != crate::page_crypto::TRAILER_LEN as i32 {
+    // The header SQLite wrote, not the setting it was asked for: a page
+    // laid out without the reserve would lose its last bytes to the
+    // trailer.
+    let mut header = [0_u8; 100];
+    core.toc_read(0, &mut header)?;
+    if header[20] != crate::page_crypto::TRAILER_LEN as u8 {
         return Err(Error::corrupt("index reserved bytes"));
+    }
+    use_wal(conn)
+}
+
+/// Commits append to a write-ahead log (`docs/format.md` §4.2) while the
+/// container is open for writing; [`end_wal`] goes back before closing.
+pub(crate) fn use_wal(conn: &Connection) -> Result<()> {
+    let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+    if mode != "wal" {
+        return Err(Error::corrupt("index refused write-ahead logging"));
+    }
+    Ok(())
+}
+
+/// Copies every logged page into the index and empties the log.
+pub(crate) fn checkpoint(conn: &Connection) -> Result<()> {
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+    if busy != 0 {
+        return Err(Error::corrupt("index log checkpoint was blocked"));
+    }
+    Ok(())
+}
+
+/// Checkpoints the log into the index and deletes it, leaving an index
+/// that read-only opens use without a log.
+pub(crate) fn end_wal(conn: &Connection) -> Result<()> {
+    let mode: String = conn.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))?;
+    if mode != "delete" {
+        return Err(Error::corrupt("index kept its write-ahead log"));
     }
     Ok(())
 }

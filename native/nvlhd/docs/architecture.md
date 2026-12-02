@@ -61,10 +61,10 @@ Why this layout matters:
 2. **Fresh random nonce on every write:** Unlike read-only disk images that derive an IV from the page number, a mutable container rewrites pages over time. A fresh random 12-byte nonce ensures rewriting the same page never reuses a nonce and produces completely different ciphertext (so diffing two backups doesn't leak plaintext differences).
 3. **Authenticated position (AAD):** Each page's AES-256-GCM Additional Authenticated Data (AAD) binds the ciphertext to:
    - `container_uuid` (can't transplant a page from another container),
-   - `domain` (arena vs. rollback journal),
+   - `domain` (arena vs. sidecar file),
    - `page_number` (can't swap page 100 with page 200),
    - `epoch` (can't downgrade the epoch field),
-   - `file_id` (prevents replaying pages from an older journal).
+   - `file_id` (prevents replaying pages from an older sidecar file).
 4. **Key epochs:** Every writable open increments `key_epoch` and derives a new `page_key[epoch]` via HKDF from the vault key. New writes use the new epoch; old pages still decrypt because their epoch is recorded in their 4-byte trailer. This keeps the number of encryptions per key far below AES-GCM's random-nonce limits.
 5. **Integrity on every read:** A torn write or bit-flip fails GCM authentication instead of silently returning corrupt bytes.
 
@@ -92,7 +92,7 @@ If the process crashes halfway through updating a single header page, the contai
 3. Once the vault key is unlocked, `nvlhd` verifies the slot's **HMAC-SHA256** tag (`auth`), ensuring nobody without the key tampered with `toc_map`, `key_slot`, `clean`, or feature flags. (In an open-mode container the key is stored in the file itself, so this only catches accidental damage; see `format.md` §6.)
 
 ### Why the superblock is never written per commit
-The superblock is only updated when opening for writing (`clean = 0`, `key_epoch += 1`), closing cleanly (`clean = 1`), growing/compacting `toc_map`, or changing the password/incomplete flag. Because it is *not* written on normal data commits, it can never fall out of sync with SQLite's rollback journal.
+The superblock is only updated when opening for writing (`clean = 0`, `key_epoch += 1`), closing cleanly (`clean = 1`), growing/compacting `toc_map`, or changing the password/incomplete flag. Because it is *not* written on normal data commits, it can never fall out of sync with SQLite's write-ahead log.
 
 ---
 
@@ -102,7 +102,7 @@ The superblock is only updated when opening for writing (`clean = 0`, `key_epoch
 
 Every container needs a table of contents (TOC) to track which objects exist, which pages hold their streams, and which pages are free. Instead of building a bespoke binary TOC format from scratch, `nvlhd` embeds SQLite, solving three problems at once:
 
-1. **Battle-tested storage & crash safety for free:** SQLite is one of, if not the most widely deployed relational databases in the world, embedded in millions of apps and devices and thoroughly tested across decades of edge cases. Using it gives the TOC ACID transactions, B-tree indexes, foreign keys, and rollback-journal crash recovery out of the box without inventing a custom index format or recovery log.
+1. **Battle-tested storage & crash safety for free:** SQLite is one of, if not the most widely deployed relational databases in the world, embedded in millions of apps and devices and thoroughly tested across decades of edge cases. Using it gives the TOC ACID transactions, B-tree indexes, foreign keys, and write-ahead-log crash recovery out of the box without inventing a custom index format or recovery log.
 2. **Rich built-in indexing becomes trivial:** Once the TOC is a relational database, features like many-to-many collections, namespaced tags, sorting, and filtered pagination are just ordinary indexed SQL queries rather than bespoke on-disk structures.
 3. **An embedded relational DB for your own app:** Think of it this way: you get a random-access encrypted storage container for binary payloads *and* a fast SQL database to store and search your own metadata alongside it, all in one file. That is exactly how NaiVault uses `nvlhd` (and why it originally started on SQLite in the first place): applications aren't boxed into `nvlhd`'s built-in types, and can create their own tables, schemas, and indexes inside the same encrypted container (`migrate_app`, `raw_execute`, `raw_query`).
 
@@ -153,16 +153,17 @@ Unwritten pages in a newly mapped extent have an all-zero trailer; `read_toc_pag
 
 SQLite never reads the whole database up front. It only calls `xRead` for the specific 4 KiB B-tree pages needed by the current query, and caches decrypted plaintext pages in its in-memory page cache (`PRAGMA cache_size = -16384`, ~16 MiB).
 
-### The Encrypted Sidecar Rollback Journal
+### The Encrypted Write-Ahead Log
 
-SQLite runs in `journal_mode = DELETE` with `locking_mode = EXCLUSIVE`, `synchronous = FULL` and `temp_store = MEMORY`:
-- During a write transaction, SQLite writes original pre-change index pages to `<container>-journal`.
-- The VFS intercepts journal I/O and encrypts it as a stream of `Domain::Journal` pages under a random 16-byte `journal_id` (bound into the AAD so pages from an old journal can never be replayed). The journal is buffered in memory (it is bounded by the index size) and encrypted to disk on SQLite's `xSync` and `xClose`.
-- On `COMMIT`, exclusive locking lets SQLite keep the file and zero (and sync) its header instead of unlinking it and syncing the directory. A reused journal costs no file creation or directory sync per transaction. SQLite trims it back to 4 MiB (`journal_size_limit`) after a large transaction.
-- Each journal sync writes the changed full chunks, then a commit record (length, partial last chunk, and a seal over the chunks' tags) into whichever of two record slots the previous sync did not make durable. Nothing the durable record covers is overwritten, so a crash mid-flush, even one that tears a page, leaves either the last synced journal or the new one (`format.md` §4.2).
-- Because a torn append can never show up, the VFS reports `SQLITE_IOCAP_SAFE_APPEND`, and SQLite syncs the journal once per commit instead of twice.
-- `close()` deletes the journal, so a closed container is once again a **single file**.
-- If the process crashes mid-transaction, the encrypted `-journal` remains on disk; on the next open, SQLite detects it and replays it through the VFS, cleanly rolling back the uncommitted index changes.
+While the container is open for writing, SQLite runs in `journal_mode = WAL` with `locking_mode = EXCLUSIVE`, `synchronous = FULL` and `temp_store = MEMORY`:
+- A commit appends the changed index pages to `<container>-wal` and syncs it, one fsync. A transaction that wrote stream pages syncs the container first, so the log never commits references to data that is not on disk.
+- Exclusive locking lets SQLite keep the log's index in its own memory, so there is no `-shm` file. It has to be set before the first read.
+- Reads check the log first. A **checkpoint** (automatic at about 1,000 logged pages, and before compaction, trimming and close) copies the logged pages into their index extents, syncs the container, and lets SQLite reuse the log from the start. SQLite cuts the log back to 4 MiB (`journal_size_limit`) after a large transaction.
+- Index pages reach the container only at a checkpoint, so the index's extent map grows at commit time instead: `Container::write` reserves the room for the index's new page count before `COMMIT`.
+- The VFS encrypts the log as a stream of `Domain::Journal` pages under a random 16-byte `sidecar_id`, bound into the AAD so pages from an older file can never be replayed. The log is buffered in memory (a checkpoint keeps it near 4 MiB) and encrypted to disk on SQLite's `xSync` and `xClose`.
+- Each sync writes the changed full chunks, then a commit record (length, partial last chunk, and a seal over the chunks' tags) into whichever of two record slots the previous sync did not make durable. Nothing the durable record covers is overwritten while it matters, so a crash mid-flush, even one that tears a page, leaves either the last synced log or the new one (`format.md` §4.2). The VFS therefore reports `SQLITE_IOCAP_POWERSAFE_OVERWRITE`, and SQLite does not pad commits with copies of their last frame.
+- `close()` checkpoints the log and switches the index back to `journal_mode = DELETE`, which deletes the log. A closed container is once again a **single file**, and read-only opens need no log.
+- If the process crashes, the encrypted `-wal` remains on disk. On the next open, SQLite reads its committed transactions and ignores any uncommitted tail.
 
 ---
 
@@ -237,19 +238,19 @@ Imagine a write transaction rewrites stream `"image"` (freeing old pages `300..3
 `nvlhd` prevents this with **copy-on-write + deferred free**:
 1. Rewrites always write new encrypted bytes to **different** physical pages and `fsync` them before committing the index.
 2. Pages freed during a `Container::write` transaction are held in an in-memory `freed` list and are **not** inserted into `nvlhd_free` / `nvlhd_small_free` until the very end of the transaction, right before `COMMIT`.
-3. SQLite commits with `synchronous = FULL` (syncing the zeroed journal header and the index), making the commit point durable before any subsequent transaction can reuse those freed pages.
+3. SQLite commits with `synchronous = FULL` (syncing the write-ahead log), making the commit point durable before any subsequent transaction can reuse those freed pages.
 4. If a transaction rolls back after extending `arena_end`, `nvlhd` returns the unused tail pages to `nvlhd_free` in a follow-up transaction (or, if that fails, marks the container unclean so the next open reconciles them).
 
 ### Unclean-Close Recovery
 
 If the process is killed (`SIGKILL` / power cut) while `clean == 0`:
-1. On the next open, SQLite replays any hot encrypted `-journal` through the VFS.
+1. On the next open, SQLite reads the committed transactions in the encrypted `-wal` through the VFS (and replays a hot `-journal`, if a crash hit while the index was out of log mode).
 2. On a **writable** open, `recover::reconcile` collects every live page range referenced by the superblock (`toc_map`) and the committed index (`nvlhd_extents`, `nvlhd_small_segments`).
 3. It rebuilds `nvlhd_free` and `nvlhd_small_free` as the exact complement of those live pages, and truncates the file after the last live page.
 
-After a clean close, a writable open skips the rebuild. It only recomputes `arena_end` from the index and free lists, and truncates anything past it. `close()` leaves the container marked unclean if a `-journal` is still on disk or a rolled-back write could not return its pages, so the next writable open reconciles.
+After a clean close, a writable open skips the rebuild. It only recomputes `arena_end` from the index and free lists, and truncates anything past it. `close()` leaves the container marked unclean if a `-wal` or `-journal` is still on disk or a rolled-back write could not return its pages, so the next writable open reconciles.
 
-You can also invoke this on demand with `Container::repair()`, or verify everything read-only with `Container::check(deep)`. `repair` fixes lost or doubly-free space and removes tag links stored more than once; it does not fix overlapping data.
+You can also invoke this on demand with `Container::repair()`, or verify everything read-only with `Container::check(deep)`. `repair` fixes lost or doubly-free space; it does not fix overlapping data.
 
 ---
 
@@ -266,14 +267,14 @@ After:   [TOC 0][stream A][stream B][stream C][TOC 1]  ◄── file truncated 
 
 1. **Streams:** Walks regular (extent-placed) streams in ascending order of their first page, 64 per transaction. A stream only moves if the free space below its first page can hold the whole stream, filling the lowest free ranges first (so it may be split across several extents). Moving a page decrypts and re-encrypts it at its new page number (since AAD includes `page_number`), straight from the old pages to the new ones. The stream's `seal` is rewritten from the new tags; its `digest` stays the same.
 2. **Small-object segments:** Relocates each whole 1 MiB segment into a single lower free range big enough to hold it, copying only the slots in use, and repeats until no segment moves.
-3. **TOC extents:** Moves each TOC extent in strict crash-safe order:
+3. **TOC extents:** First checkpoints the write-ahead log, so every index page is in its extent. Then moves each TOC extent in strict crash-safe order:
    1. Claim a lower free range in a SQLite transaction.
    2. Copy and re-encrypt the extent into it (`fsync`). Spare index pages SQLite never wrote (all-zero trailer) are copied as blank pages.
    3. Update `toc_map` in the inactive superblock slot (`fsync`).
    4. Free the old TOC pages in a subsequent SQLite transaction.
 
    A crash between steps leaves pages that the next open's reconcile returns.
-4. **Trim:** Truncates trailing free space after the highest used page, returning space to the OS.
+4. **Trim:** Checkpoints the log, then truncates trailing free space after the highest used page, returning space to the OS.
 
 Free ranges that overlap pages pinned by open `StreamReader`s are never used as move targets or trimmed. A stream that is being read can still be moved, because its old pages stay pinned until the reader drops. Unlike SQLite's `VACUUM`, compaction needs no extra temporary copy of the file and keeps every committed batch if interrupted.
 

@@ -544,6 +544,17 @@ fn run_child_scenario() -> bool {
         // Many index rows with a tiny page cache: SQLite spills modified
         // pages into the container before the commit.
         "index" => {
+            // Committed, still only in the write-ahead log: must survive.
+            c.write(|tx| {
+                for index in 0..10 {
+                    tx.raw_execute(
+                        "INSERT INTO notes (body) VALUES (?1)",
+                        [format!("kept {index}")],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
             c.debug_pragma("cache_size", 8).unwrap();
             let _: nvlhd::Result<()> = c.write(|tx| {
                 for index in 0..3000 {
@@ -599,21 +610,37 @@ fn crash_mid_index_transaction_rolls_back() {
     drop(c);
     crash_child("crash_mid_index_transaction_rolls_back", "index", &path);
     assert!(
-        dir.path().join("crash.nvlhd-journal").exists(),
-        "the crash should leave a hot journal"
+        dir.path().join("crash.nvlhd-wal").exists(),
+        "the crash should leave a write-ahead log"
     );
     assert!(!Container::peek(&path).unwrap().clean);
-
-    let c = open(&path);
-    let rows = c
-        .raw_query("SELECT COUNT(*), MIN(id) FROM notes", [], |row| {
+    let count = |c: &Container| {
+        c.raw_query("SELECT COUNT(*), MIN(id) FROM notes", [], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
         })
-        .unwrap();
-    assert_eq!(rows, [(200, 1)]);
+        .unwrap()
+    };
+
+    // A read-only open sees the committed state without changing the file.
+    let before = std::fs::read(&path).unwrap();
+    let c = Container::open(
+        &path,
+        Unlock::Open,
+        OpenOptions {
+            read_only: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(count(&c), [(210, 1)]);
+    drop(c);
+    assert!(std::fs::read(&path).unwrap() == before);
+
+    let c = open(&path);
+    assert_eq!(count(&c), [(210, 1)]);
     assert_clean(&c);
     drop(c);
-    assert!(!dir.path().join("crash.nvlhd-journal").exists());
+    assert!(!dir.path().join("crash.nvlhd-wal").exists());
 }
 
 #[test]

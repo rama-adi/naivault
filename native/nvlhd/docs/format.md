@@ -112,7 +112,7 @@ All HKDF expansions use RFC 5869 HKDF-SHA256 with an empty salt (`None`).
 
 ### 3.2 Encrypted Physical Page Format
 
-Every arena page (`page_number >= 16`) and every encrypted journal page has this exact 4,096-byte layout:
+Every arena page (`page_number >= 16`) and every encrypted sidecar page (after page 0) has this exact 4,096-byte layout:
 
 ```text
 +------------------------------------------+-----------+----------+---------------+
@@ -126,10 +126,10 @@ Every arena page (`page_number >= 16`) and every encrypted journal page has this
 | Offset | Size | Field | Value |
 | ---: | ---: | --- | --- |
 | `0` | 16 | `container_uuid` | From superblock |
-| `16` | 1 | `domain` | `0` = Arena (main file), `1` = Sidecar journal |
-| `17` | 8 | `page_number` | `u64 LE`, physical page number (Arena) or logical journal page number (Journal) |
+| `16` | 1 | `domain` | `0` = Arena (main file), `1` = Sidecar file (§4.2) |
+| `17` | 8 | `page_number` | `u64 LE`, physical page number in its file |
 | `25` | 4 | `epoch` | `u32 LE`, matches the page's trailer `epoch` |
-| `29` | 16 | `file_id` | `[0; 16]` for Arena; `journal_id` for Journal |
+| `29` | 16 | `file_id` | `[0; 16]` for Arena; `sidecar_id` for a sidecar file |
 
 **Sealing a page:**
 1. Generate 12 cryptographically random bytes for `nonce`.
@@ -146,52 +146,52 @@ Every arena page (`page_number >= 16`) and every encrypted journal page has this
 
 ---
 
-## 4. Embedded SQLite Index & Sidecar Journal
+## 4. Embedded SQLite Index & Sidecar Files
 
 ### 4.1 SQLite Configuration
 
 The embedded index is a standard SQLite database opened through the `"nvlhd"` VFS with:
-- `PRAGMA page_size = 4096`
-- `SQLITE_FCNTL_RESERVE_BYTES = 32`
+- `PRAGMA locking_mode = EXCLUSIVE` (set first, see below)
 - `PRAGMA foreign_keys = ON`
 - `PRAGMA temp_store = MEMORY`
 - `PRAGMA cache_size = -16384` (~16 MiB)
-- `PRAGMA locking_mode = EXCLUSIVE`
-- When writable: `PRAGMA journal_mode = DELETE`, `PRAGMA synchronous = FULL` and `PRAGMA journal_size_limit = 4194304`
-- The VFS reports `SQLITE_IOCAP_SAFE_APPEND` (see §4.2)
+- When writable: `PRAGMA synchronous = FULL`, `PRAGMA journal_size_limit = 4194304` and `PRAGMA journal_mode = WAL`
+- At creation: `PRAGMA page_size = 4096` and `SQLITE_FCNTL_RESERVE_BYTES = 32`, then the schema, then `journal_mode = WAL`
+- The VFS reports `SQLITE_IOCAP_SAFE_APPEND` and `SQLITE_IOCAP_POWERSAFE_OVERWRITE` (see §4.2)
 
 Logical SQLite page `L` maps to physical arena page `P` through `superblock.toc_map` in order (a binary search over the running page counts). `xFileSize` reports `sum(page_count) * 4096` (mapped capacity); SQLite uses its own in-header page count to ignore spare mapped pages.
 
-**Growing the map:** When SQLite writes past the mapped capacity, `nvlhd` takes `max(pages needed, 256, capacity / 8)` pages at the arena end and zeroes them so they read as blank. If they directly follow the last `toc_map` entry, it extends that entry; otherwise it appends a new one. It then commits the new map to the inactive superblock slot before the write proceeds. If all 128 entries are in use, the write fails with `SQLITE_FULL`.
+**Journal modes:** while the container is open for writing, the index runs in write-ahead-log mode (§4.2). Closing checkpoints the log and switches back to `journal_mode = DELETE`, so a closed index is an ordinary rollback-mode database that read-only opens use as is. After a crash the index is still in log mode, and the next open (read-only or writable) reads the log. A new index switches to log mode only after its schema exists, because the switch writes page 1 and so fixes the page size and reserved bytes. `locking_mode = EXCLUSIVE` must be set before the first read: without it, log mode needs a shared-memory `-shm` file, which the VFS does not provide. With it, SQLite keeps the log's index in its own memory.
+
+**Growing the map:** before a write transaction commits, `nvlhd` makes sure the map holds the index's new page count. When SQLite writes past the mapped capacity, or a commit will need more, `nvlhd` takes `max(pages needed, 256, capacity / 8)` pages at the arena end and zeroes them so they read as blank. If they directly follow the last `toc_map` entry, it extends that entry; otherwise it appends a new one. It then commits the new map to the inactive superblock slot. If all 128 entries are in use, the write fails with `SQLITE_FULL`.
 
 **Locks and temporary files:** The VFS's `xLock` is a no-op because the container file is locked as a whole when it opens; `locking_mode = EXCLUSIVE` tells SQLite it may keep its locks for the connection's life. The VFS refuses temporary files, which is why the connection runs with `temp_store = MEMORY`.
 
-### 4.2 Sidecar Rollback Journal (`<container>-journal`)
+### 4.2 Sidecar Files (`<container>-wal`, `<container>-journal`)
 
-Exists while a writable container is open. With exclusive locking, SQLite keeps the file between transactions and ends each one by zeroing the rollback journal's header (and syncing it) instead of deleting the file. A clean close deletes it. After a crash, the next open replays it if its header is still valid.
+Two sidecar files can exist next to the container, both in the format below:
+- **`<container>-wal`**, SQLite's write-ahead log: exists while the container is open for writing. Commits append to it; a checkpoint (automatic at about 1,000 pages, and on compaction, trimming and close) copies the logged pages into the index and syncs the container, after which SQLite reuses the log from the start. Closing deletes it. After a crash, the next open replays it.
+- **`<container>-journal`**, a rollback journal: exists only while the index is out of log mode (while a container is created, and for the free-space trim at close). Closing deletes it.
 
 | Physical Page | Contents |
 | --- | --- |
-| Page `0` | **Plaintext header** (44 bytes, zero-padded to 4,096):<br>`0..8`: magic `"NVLHDJ\0\x02"`<br>`8..24`: `container_uuid` (`[u8; 16]`)<br>`24..40`: random `journal_id` (`[u8; 16]`, used as `file_id` in AAD)<br>`40..44`: `crc32c` over `0..40` |
-| Pages `1`, `2` | **Commit records** (two slots), each: `seq: u64 LE` at `0..8`, `len: u64 LE` (journal length in bytes) at `8..16`, `seal: [u8; 32]` at `16..48`, then the journal's partial last chunk (`len % 4000` bytes), zero-padded |
-| Page `k + 3` | **Data chunk `k`:** bytes `[k*4000 .. (k+1)*4000]` of the SQLite rollback journal (the rest of the payload zeroed), present for every full chunk |
+| Page `0` | **Plaintext header** (44 bytes, zero-padded to 4,096):<br>`0..8`: magic `"NVLHDJ\0\x02"`<br>`8..24`: `container_uuid` (`[u8; 16]`)<br>`24..40`: random `sidecar_id` (`[u8; 16]`, used as `file_id` in AAD)<br>`40..44`: `crc32c` over `0..40` |
+| Pages `1`, `2` | **Commit records** (two slots), each: `seq: u64 LE` at `0..8`, `len: u64 LE` (the file's length in bytes) at `8..16`, `seal: [u8; 32]` at `16..48`, then the file's partial last chunk (`len % 4000` bytes), zero-padded |
+| Page `k + 3` | **Data chunk `k`:** bytes `[k*4000 .. (k+1)*4000]` of the file (the rest of the payload zeroed), present for every full chunk |
 
-Every page after page 0 is sealed with `domain = 1`, `page_number` = its physical page number and `file_id = journal_id`. A record's `seal` is SHA-256 over the 16-byte GCM tags of data chunks `0 .. len / 4000`, in order.
+Every page after page 0 is sealed with `domain = 1`, `page_number` = its physical page number and `file_id = sidecar_id`. A record's `seal` is SHA-256 over the 16-byte GCM tags of data chunks `0 .. len / 4000`, in order.
 
-**Loading:** if the header fails validation or `container_uuid` does not match, the journal is empty (0 bytes), which SQLite treats as a cold journal. Otherwise the journal is the newest record (highest `seq`) that authenticates and whose full chunks all authenticate and match its `seal`; the journal's bytes are those chunks followed by the record's partial chunk. If no record qualifies, the journal is empty, and the next write starts over under a new `journal_id`.
+**Loading:** if the header fails validation or `container_uuid` does not match, the file is empty (0 bytes). Otherwise its bytes are those of the newest record (highest `seq`) that authenticates and whose full chunks all authenticate and match its `seal`: those chunks followed by the record's partial chunk. If no record qualifies, the file is empty, and the next write starts over under a new `sidecar_id`.
 
-**Writing:** writes stay in memory until SQLite syncs (or closes) the journal. A flush writes the full chunks that changed, then a record for the whole journal into the slot the last sync did not make durable, with `seq` one higher. The record that slot replaces is never the durable one, and the chunks the durable record covers are never rewritten while the journal is live: SQLite only appends to a live journal, and the partial chunk it appends to lives in the record. So a crash during a flush leaves the last synced journal or the new one, never a mix, even if a page write is torn.
+**Writing:** writes stay in memory until SQLite syncs (or closes) the file. A flush writes the full chunks that changed, then a record for the whole file into the slot the last sync did not make durable, with `seq` one higher. The slot it replaces never holds the durable record. SQLite only appends to the part of a log or journal it still needs: it rewrites a log from the start only after a checkpoint copied it into the index and synced, and a journal's header only after its transaction ended. So the chunks the durable record covers are not rewritten while they matter, and the partial chunk being appended to lives in the record. A crash during a flush therefore leaves the last synced file or the new one, never a mix, even if a page write is torn.
 
-This is why the VFS can report `SQLITE_IOCAP_SAFE_APPEND`: an append torn by a crash never shows up, so SQLite takes the record count from the journal's size and syncs the journal once before writing index pages, instead of twice.
+That guarantee is why the VFS reports:
+- `SQLITE_IOCAP_SAFE_APPEND`: SQLite takes a journal's record count from its size instead of writing and syncing it separately.
+- `SQLITE_IOCAP_POWERSAFE_OVERWRITE`: SQLite does not pad each log commit to a sector boundary with copies of its last frame.
 
---- | --- |
-| Page `0` | **Plaintext header** (44 bytes, zero-padded to 4,096):<br>`0..8`: magic `"NVLHDJ\0\x01"`<br>`8..24`: `container_uuid` (`[u8; 16]`)<br>`24..40`: random `journal_id` (`[u8; 16]`, used as `file_id` in AAD)<br>`40..44`: `crc32c` over `0..40` |
-| Page `1` | **Encrypted logical length:** `logical_len: u64 LE` at bytes `0..8` (rest zeroed), sealed with `domain = 1`, `page_number = 0`, `file_id = journal_id` |
-| Page `k + 2` | **Encrypted data chunk `k`:** bytes `[k*4064 .. (k+1)*4064]` of the SQLite rollback journal, sealed with `domain = 1`, `page_number = k + 1`, `file_id = journal_id` |
+### 4.3 Commit Order
 
-If the header fails validation, `container_uuid` does not match, or page 1 fails authentication, the journal is treated as empty (0 bytes), which SQLite treats as a cold journal. A data chunk that fails authentication reads as zeros; SQLite's own journal header and record checksums then reject the damaged part.
-
-This is why the VFS can report `SQLITE_IOCAP_SAFE_APPEND`: a journal that grew but was torn by a crash never shows garbage, only zeros where playback stops. SQLite then takes the record count from the journal's size and syncs the journal once before writing index pages, instead of twice.
+A write transaction that wrote stream pages syncs the container before `COMMIT`. The commit itself appends the changed index pages to the log and syncs the log: that sync is the commit point. So a commit costs one fsync, plus one more if it wrote stream data. Index pages reach the container only at a checkpoint, which syncs the container before the log is reused.
 
 ---
 
@@ -306,14 +306,14 @@ CREATE INDEX nvlhd_idx_object_tags_tag ON nvlhd_object_tags(tid, oid);
 - Total file size
 - Approximate index capacity (from `toc_map`, which grows by at least 256 pages / 1 MiB or 12.5% of current capacity, whichever is larger)
 - The plaintext `epoch` in each page trailer: which writable session last wrote each page, and which index pages were never written (all-zero trailer)
-- While the container is open for writing, the existence and size of `<container>-journal` (its size follows the largest recent transaction, up to 4 MiB once trimmed)
+- While the container is open for writing, the existence and size of `<container>-wal` (its size follows recent commits since the last checkpoint, cut back to 4 MiB after a large one)
 
 ### What an attacker **cannot** see or forge without the password
 - Object IDs, counts, kinds, timestamps, or individual payload sizes
 - Collection titles, tag names, memberships, metadata blobs, or stream contents
 - Any custom application tables or settings
 - Modifications to the superblock (`toc_map`, `key_slot`, `clean`, feature flags), which are caught by `auth` HMAC-SHA256
-- Modifications, truncation, or swapping of any arena or journal page, which are caught by the AES-256-GCM tag and 45-byte AAD
+- Modifications, truncation, or swapping of any arena or sidecar page, which are caught by the AES-256-GCM tag and 45-byte AAD
 
 ### Open-mode containers (`KeySlot::Open`)
 The `vault_key` is stored unwrapped in the superblock, so anyone with a copy of the file can read everything: object IDs, metadata, tags, collections, application tables and stream contents.

@@ -33,8 +33,9 @@ pub enum Error {
     NotFound(&'static str),
     #[error("invalid argument: {0}")]
     Invalid(&'static str),
-    /// `raw_sql()` tried to change something only the crate may change.
-    #[error("not allowed through raw_sql: {0}")]
+    /// Raw SQL (`raw_query`, `raw_execute`) tried something the authorizer
+    /// forbids, such as changing an `nvlhd_*` table.
+    #[error("not allowed through raw SQL: {0}")]
     Denied(String),
 }
 

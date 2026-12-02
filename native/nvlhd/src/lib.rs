@@ -1,6 +1,15 @@
 //! NVLHD ("NaiVault Hard Disk"): one file holding named object streams and
 //! an embedded SQLite index, encrypted as a whole in 4 KiB AES-256-GCM
-//! pages. See `docs/nvlhd-format.md` for the format.
+//! pages.
+//!
+//! Guides, in the crate's `docs/` directory:
+//! - `docs/quickstart.md`: using the API, from creating a container to
+//!   maintenance and error handling.
+//! - `docs/architecture.md`: how the page layer, the SQLite VFS, streams,
+//!   crash recovery and compaction work.
+//! - `docs/format.md`: the on-disk format and the threat model.
+//!
+//! Runnable examples live in `examples/` (`cargo run --example basic`).
 //!
 //! ```no_run
 //! use nvlhd::{Codec, Container, CreateOptions, Encoded, NewKey, NewObject};
@@ -9,11 +18,11 @@
 //! c.write(|tx| {
 //!     let id = tx.create_object(NewObject { id: None, kind: "image/png", created_at: 0 })?;
 //!     tx.put_stream(&id, "image", &Encoded::encode(b"bytes", Codec::Zstd)?)?;
-//!     let tag = tx.tag("generic", "1girl")?;
+//!     let tag = tx.tag("subject", "landscape")?;
 //!     tx.link_tag(&id, &tag, None)?;
 //!     Ok(())
 //! })?;
-//! let page = c.query().text("girl").page(0, 100)?;
+//! let page = c.query().text("land").page(0, 100)?;
 //! # Ok(()) }
 //! ```
 

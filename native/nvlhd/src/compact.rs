@@ -1,4 +1,4 @@
-//! Compaction (§8, §8.1): slide streams, small-object segments and index
+//! Compaction (`docs/architecture.md` §9): slide streams, small-object segments and index
 //! extents toward the front of the file, then give the free tail back to
 //! the OS. Every move goes through the page layer, so pages are re-sealed
 //! under their new position; digests do not change.
@@ -81,7 +81,7 @@ impl Container {
 
     /// Moves each index extent into a lower free range that holds it:
     /// claim the range, copy, flip the superblock, then free the old pages
-    /// (§5.2). A crash in between leaves pages that the next open's
+    /// (`docs/architecture.md` §9). A crash in between leaves pages that the next open's
     /// reconcile returns.
     pub fn compact_index(&self) -> Result<u64> {
         self.require_writable()?;

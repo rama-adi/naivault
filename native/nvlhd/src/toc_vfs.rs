@@ -1,4 +1,5 @@
-//! SQLite VFS that stores the embedded index inside the container (§5.1).
+//! SQLite VFS that stores the embedded index inside the container
+//! (`docs/format.md` §4, `docs/architecture.md` §4).
 //! Every `unsafe` block of the crate lives in this file.
 //!
 //! - **Main database:** logical pages map through the superblock's index

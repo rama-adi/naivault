@@ -33,7 +33,8 @@ pub(crate) struct Core {
     pub(crate) writable: bool,
     pub(crate) sync_mode: SyncMode,
     state: Mutex<CoreState>,
-    /// Page ranges open stream readers still read (§7 reader pins): the
+    /// Page ranges open stream readers still read (reader pins,
+    /// `docs/architecture.md` §6): the
     /// allocator never hands them out, even once they are freed.
     pins: Mutex<Vec<(u64, u64, u64)>>,
     next_pin: std::sync::atomic::AtomicU64,
@@ -274,7 +275,7 @@ impl Core {
     }
 
     /// `xWrite` of the main database file. Grows the index map first when
-    /// the write runs past it (§5.2).
+    /// the write runs past it (`docs/format.md` §4.1).
     pub(crate) fn toc_write(&self, offset: u64, data: &[u8]) -> Result<()> {
         let end_logical = (offset + data.len() as u64).div_ceil(PAGE_SIZE as u64);
         let mut state = self.state()?;

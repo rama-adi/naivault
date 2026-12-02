@@ -1,4 +1,5 @@
-//! `raw_sql()`: SQL against the index for application tables. Reads may see
+//! Raw SQL against the index for application tables (`raw_query`,
+//! `raw_execute`, `raw_execute_batch`; `docs/architecture.md` §10). Reads may see
 //! every table; writes may only touch application tables. An authorizer
 //! enforces both while such a statement is prepared.
 

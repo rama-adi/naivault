@@ -1,4 +1,4 @@
-//! Page allocation (§7): best fit from `nvlhd_free`, else the arena end;
+//! Page allocation (`docs/architecture.md` §5, §8): best fit from `nvlhd_free`, else the arena end;
 //! small objects packed into 1 MiB segments. Frees are deferred: a
 //! transaction's freed pages reach the free lists only as it commits, so it
 //! never writes into pages its own rollback would need.

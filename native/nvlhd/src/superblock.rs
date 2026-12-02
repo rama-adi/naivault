@@ -1,4 +1,4 @@
-//! The two plaintext superblock slots (§3.1): everything needed before
+//! The two plaintext superblock slots (`docs/format.md` §2): everything needed before
 //! unlock, and the map of the embedded index's extents.
 //!
 //! Byte layout of a slot (little-endian, one 4 KiB page each):
@@ -64,7 +64,8 @@ impl Default for KdfParams {
 
 #[derive(Clone)]
 pub enum KeySlot {
-    /// No password: the vault key is stored as is (today's `vault_key_plain`).
+    /// No password: the vault key is stored unwrapped in the superblock, so
+    /// anyone with the file can read the container (`docs/format.md` §6).
     Open { vault_key: Zeroizing<[u8; KEY_LEN]> },
     /// The vault key wrapped under an Argon2id key-encryption key.
     Password {
@@ -100,8 +101,9 @@ impl KeySlot {
         })
     }
 
-    /// A password slot from an existing wrap (`.naivl`'s KDF parameters,
-    /// salt and `vault_key_wrapped`, which use the same layout).
+    /// A password slot from a vault key another store already wrapped: its
+    /// Argon2id parameters, salt and wrapped key, which must use the same
+    /// layout (`nonce (12) || ciphertext (32) || tag (16)`, `docs/format.md` §2.2).
     pub fn from_wrapped(kdf: KdfParams, salt: [u8; SALT_LEN], wrapped: &[u8]) -> Result<Self> {
         Ok(Self::Password {
             kdf,

@@ -2,7 +2,8 @@
 //! a process-wide registry keyed by the file's identity (this process, where
 //! the OS lock would not stop a second open on some platforms).
 //!
-//! A Node worker can be terminated with a native handle still alive. Its
+//! An embedding runtime (e.g. a terminated worker thread) can leave a
+//! handle that is never dropped normally. Its
 //! registry entry holds only a weak reference, so once that handle is
 //! finally dropped (or was never really alive) the entry is reclaimed.
 

@@ -1,4 +1,4 @@
-//! Page encryption (§4): every page after the superblock area is
+//! Page encryption (`docs/format.md` §3): every page after the superblock area is
 //! AES-256-GCM encrypted on its own, with a fresh random nonce on every write
 //! and the nonce, tag and key epoch stored in a 32-byte trailer.
 //!
@@ -164,7 +164,7 @@ pub(crate) fn hkdf(ikm: &[u8], info: &[u8], out: &mut [u8]) -> Result<()> {
 }
 
 /// AES-256-GCM with a random nonce: `nonce (12) || ciphertext || tag (16)`,
-/// the layout `.naivl` uses for its wrapped vault key.
+/// the layout of a password key slot's wrapped vault key.
 pub(crate) fn seal_blob(key: &[u8; KEY_LEN], plain: &[u8]) -> Result<Vec<u8>> {
     let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).map_err(|_| Error::Crypto)?);
     let mut nonce = [0_u8; NONCE_LEN];

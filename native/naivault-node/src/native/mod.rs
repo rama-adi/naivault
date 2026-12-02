@@ -20,7 +20,10 @@ pub use transport::{
     NativeHandshakeTranscript, NativeSessionKeys, Spake2Client, owner_session_keys,
 };
 pub use types::*;
-pub use vault::NativeVaultStore;
+pub use vault::{
+    NativeUpgradeBatch, NativeVaultFileInfo, NativeVaultStore, NativeVaultUpgrader,
+    inspect_vault_file,
+};
 
 /// Browses the LAN for naivault hubs and waits up to `timeoutMs` (default
 /// 2000) for answers. Only hubs sharing at least one vault on the LAN answer;

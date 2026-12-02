@@ -4,7 +4,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use rand::RngCore;
 
 use crate::error::StoreError;
-use crate::store::KdfParams;
+use crate::legacy::store::KdfParams;
 
 pub const VAULT_KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;

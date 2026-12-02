@@ -1,13 +1,13 @@
-//! N-API object wrapping a core [`VaultStore`] behind the same JS contract as
+//! N-API object wrapping a [`core::Vault`] behind the same JS contract as
 //! before: one open session, explicit close, and an optional mount on the
-//! process's server.
+//! process's server. A legacy `.naivl` does not open here; it is upgraded
+//! with [`NativeVaultUpgrader`] first.
 
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use napi::Result;
 use napi_derive::napi;
-use rusqlite::Connection;
 
 use naivault_core as core;
 
@@ -15,7 +15,7 @@ use super::{
     NativeCompressionBatch, NativeCompressionConfig, NativeMigrationBatch, NativePairedDevice,
     NativePairingStatus, NativeServerAccessRule, NativeServerConfig, NativeServerInfo,
     NativeTagRebuildBatch, NativeTagSummary, code_error, js_mount_config, js_port,
-    map_db_create_error, map_db_open_error, map_replace_error, map_store_error, parse_lock_mode,
+    map_replace_error, map_store_error, parse_lock_mode,
 };
 
 /// The process's one hub. Every vault store mounts on it, whichever worker
@@ -38,7 +38,7 @@ fn process_hub(port: Option<u16>) -> Result<core::Hub> {
 
 #[napi]
 pub struct NativeVaultStore {
-    inner: Arc<Mutex<Option<core::VaultStore>>>,
+    inner: Arc<Mutex<Option<core::Vault>>>,
     server: Mutex<Option<core::VaultMount>>,
 }
 
@@ -55,22 +55,38 @@ impl NativeVaultStore {
         password: Option<String>,
     ) -> Result<Self> {
         let mode = parse_lock_mode(&lock_mode)?;
-        core::remove_vault_files(Path::new(&vault_path)).map_err(map_replace_error)?;
-        let conn = Connection::open(vault_path).map_err(map_db_create_error)?;
-        core::configure_connection(&conn).map_err(map_db_create_error)?;
+        let path = Path::new(&vault_path);
+        core::vault::remove_vault_files(path).map_err(map_replace_error)?;
         let store =
-            core::VaultStore::create(conn, mode, password.as_deref()).map_err(map_store_error)?;
+            core::Vault::create(path, mode, password.as_deref()).map_err(map_create_error)?;
         Ok(Self::new(store))
     }
 
+    /// Opens an `.nvlhd` vault. A legacy `.naivl` fails with `legacy_vault`:
+    /// upgrade it first.
     #[napi(factory)]
     pub fn open_vault(vault_path: String, password: Option<String>) -> Result<Self> {
-        if !Path::new(&vault_path).exists() {
+        let path = Path::new(&vault_path);
+        if !path.exists() {
             return Err(code_error("missing_file", "vault file does not exist"));
         }
-        let conn = Connection::open(vault_path).map_err(map_db_open_error)?;
-        core::configure_connection(&conn).map_err(map_db_open_error)?;
-        let store = core::VaultStore::unlock(conn, password.as_deref()).map_err(map_store_error)?;
+        match core::vault::inspect(path) {
+            Ok(core::vault::VaultFileKind::Container) => {}
+            Ok(core::vault::VaultFileKind::Legacy) => {
+                return Err(code_error(
+                    "legacy_vault",
+                    "this vault was made by an older NaiVault and must be upgraded before it opens",
+                ));
+            }
+            Ok(_) => {
+                return Err(code_error(
+                    "invalid_vault",
+                    "this file cannot be opened as a vault",
+                ));
+            }
+            Err(error) => return Err(map_replace_error(error)),
+        }
+        let store = core::Vault::open(path, password.as_deref()).map_err(map_store_error)?;
         Ok(Self::new(store))
     }
 
@@ -331,7 +347,7 @@ impl NativeVaultStore {
 }
 
 impl NativeVaultStore {
-    fn new(store: core::VaultStore) -> Self {
+    fn new(store: core::Vault) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Some(store))),
             server: Mutex::new(None),
@@ -346,7 +362,7 @@ impl NativeVaultStore {
 
     fn with_store<T>(
         &self,
-        action: impl FnOnce(&core::VaultStore) -> std::result::Result<T, core::StoreError>,
+        action: impl FnOnce(&core::Vault) -> std::result::Result<T, core::StoreError>,
     ) -> Result<T> {
         let guard = self
             .inner
@@ -356,5 +372,148 @@ impl NativeVaultStore {
             .as_ref()
             .ok_or_else(|| code_error("closed_session", "vault session is closed"))?;
         action(store).map_err(map_store_error)
+    }
+}
+
+/// Creating a vault: a folder or file that cannot be written reports
+/// `read_only_vault`; the rest maps like any store error.
+fn map_create_error(error: core::StoreError) -> napi::Error {
+    if error.is_read_only() {
+        return code_error(
+            "read_only_vault",
+            format!("cannot create a vault file in this folder: {error}"),
+        );
+    }
+    map_store_error(error)
+}
+
+#[napi(object)]
+pub struct NativeVaultFileInfo {
+    /// `nvlhd`, `naivl` (a legacy vault to upgrade), `empty` or `other`.
+    pub format: String,
+    /// Whether unlocking needs the master password (vaults only).
+    pub password_required: Option<bool>,
+    /// For a legacy vault: where its upgrade goes.
+    pub upgraded_path: Option<String>,
+    /// For a legacy vault: whether that upgrade already exists.
+    pub upgraded_exists: Option<bool>,
+}
+
+/// Tells vault formats apart without unlocking anything.
+#[napi(js_name = "inspectVaultFile")]
+pub fn inspect_vault_file(vault_path: String) -> Result<NativeVaultFileInfo> {
+    let path = Path::new(&vault_path);
+    let kind = core::vault::inspect(path).map_err(map_replace_error)?;
+    Ok(match kind {
+        core::vault::VaultFileKind::Container => NativeVaultFileInfo {
+            format: "nvlhd".into(),
+            password_required: Some(
+                core::vault::nvlhd::Container::peek(path)
+                    .map_err(|error| map_store_error(error.into()))?
+                    .password,
+            ),
+            upgraded_path: None,
+            upgraded_exists: None,
+        },
+        core::vault::VaultFileKind::Legacy => {
+            let target = core::vault::legacy::upgraded_path(path);
+            NativeVaultFileInfo {
+                format: "naivl".into(),
+                password_required: Some(
+                    core::vault::legacy::legacy_lock_mode(path).map_err(map_store_error)?
+                        == core::LockMode::MasterPassword,
+                ),
+                upgraded_exists: Some(target.exists()),
+                upgraded_path: Some(target.to_string_lossy().into_owned()),
+            }
+        }
+        core::vault::VaultFileKind::Empty => NativeVaultFileInfo {
+            format: "empty".into(),
+            password_required: None,
+            upgraded_path: None,
+            upgraded_exists: None,
+        },
+        core::vault::VaultFileKind::Other => NativeVaultFileInfo {
+            format: "other".into(),
+            password_required: None,
+            upgraded_path: None,
+            upgraded_exists: None,
+        },
+    })
+}
+
+#[napi(object)]
+pub struct NativeUpgradeBatch {
+    /// `migrating`, `converting`, `verifying` or `done`.
+    pub phase: String,
+    pub processed: u32,
+    pub total: u32,
+    pub finalized: bool,
+}
+
+/// Upgrades a legacy `.naivl` into a `.nvlhd`, a bounded step at a time so
+/// a worker can report progress. Resumes an interrupted upgrade; the
+/// `.naivl` is kept.
+#[napi]
+pub struct NativeVaultUpgrader {
+    inner: Mutex<Option<core::vault::legacy::Upgrader>>,
+    target: String,
+}
+
+#[napi]
+impl NativeVaultUpgrader {
+    /// Unlocks `legacy_path`; the upgrade is written to `target_path`
+    /// (default: the same name with `.nvlhd`), which must not exist.
+    #[napi(factory)]
+    pub fn open(
+        legacy_path: String,
+        password: Option<String>,
+        target_path: Option<String>,
+    ) -> Result<Self> {
+        let legacy = Path::new(&legacy_path);
+        let target = target_path
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| core::vault::legacy::upgraded_path(legacy));
+        let upgrader = core::vault::legacy::Upgrader::open(legacy, password.as_deref(), &target)
+            .map_err(map_store_error)?;
+        Ok(Self {
+            inner: Mutex::new(Some(upgrader)),
+            target: target.to_string_lossy().into_owned(),
+        })
+    }
+
+    #[napi(getter, js_name = "targetPath")]
+    pub fn target_path(&self) -> String {
+        self.target.clone()
+    }
+
+    /// Does up to `limit` images of work and reports where the upgrade is.
+    #[napi]
+    pub fn step(&self, limit: u32) -> Result<NativeUpgradeBatch> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| code_error("native_failure", "upgrader mutex poisoned"))?;
+        let upgrader = guard
+            .as_mut()
+            .ok_or_else(|| code_error("closed_session", "upgrade is closed"))?;
+        let batch = upgrader.step(limit as usize).map_err(map_store_error)?;
+        Ok(NativeUpgradeBatch {
+            phase: batch.phase.as_str().into(),
+            processed: batch.processed,
+            total: batch.total,
+            finalized: batch.finalized,
+        })
+    }
+
+    /// Releases both vaults. An unfinished upgrade resumes next time.
+    #[napi]
+    pub fn close(&self) -> Result<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| code_error("native_failure", "upgrader mutex poisoned"))?;
+        *guard = None;
+        Ok(())
     }
 }

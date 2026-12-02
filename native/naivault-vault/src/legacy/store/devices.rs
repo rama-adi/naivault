@@ -10,21 +10,6 @@ use super::*;
 use zeroize::Zeroizing;
 
 const PAIRING_REQUIRED_KEY: &str = "pairing_required";
-/// More than any household needs; keeps the table (and the list a host
-/// renders) small even if something pairs in a loop.
-pub const MAX_PAIRED_DEVICES: usize = 100;
-pub const DEVICE_KEY_LEN: usize = 32;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PairedDeviceRecord {
-    pub id: String,
-    pub name: String,
-    /// Unix seconds.
-    pub created_at: i64,
-    /// Unix seconds of the last login with this device's key, if any.
-    pub last_seen: Option<i64>,
-}
-
 impl VaultStore {
     /// A stable, non-secret identifier of this vault, the same for every
     /// copy of the file: clients key their stored device credentials by it.

@@ -1049,7 +1049,6 @@ dependencies = [
  "crossterm 0.29.0",
  "naivault-core",
  "ratatui",
- "rusqlite",
  "serde_json",
  "sha2",
  "signal-hook",
@@ -1061,18 +1060,15 @@ dependencies = [
 name = "naivault-core"
 version = "0.1.0"
 dependencies = [
- "aes-gcm",
- "argon2",
  "base64",
  "crossbeam-channel",
  "hkdf",
  "hmac",
  "hostname",
- "image",
  "libc",
  "mdns-sd",
+ "naivault-vault",
  "rand",
- "rayon",
  "ring",
  "rusqlite",
  "serde",
@@ -1094,7 +1090,24 @@ dependencies = [
 name = "naivault-vault"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
+ "argon2",
+ "base64",
+ "libc",
  "nvlhd",
+ "rand",
+ "rayon",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "uuid",
+ "windows-sys 0.61.2",
+ "zeroize",
+ "zstd",
 ]
 
 [[package]]

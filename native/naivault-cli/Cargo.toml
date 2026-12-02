@@ -14,7 +14,7 @@ crossbeam-channel = "0.5"
 crossterm = "0.29"
 naivault-core.workspace = true
 ratatui = "0.29"
-rusqlite.workspace = true
+
 serde_json.workspace = true
 signal-hook = "0.3"
 sha2.workspace = true

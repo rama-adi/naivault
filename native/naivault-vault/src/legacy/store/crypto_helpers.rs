@@ -7,7 +7,7 @@ use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 /// Uses ring because it picks hardware AES/GHASH on every target at runtime;
 /// the RustCrypto `aes-gcm` backend only uses ARMv8 crypto instructions behind
 /// compile-time cfg flags, which made Apple Silicon decrypt at ~200 MB/s. The
-/// payload layout matches `crate::crypto`: nonce (12) || ciphertext || tag (16).
+/// payload layout matches `crate::legacy::crypto`: nonce (12) || ciphertext || tag (16).
 #[derive(Clone)]
 pub(super) struct VaultCipher(LessSafeKey);
 

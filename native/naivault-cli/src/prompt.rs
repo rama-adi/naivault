@@ -7,7 +7,7 @@ use crate::args::Acl;
 
 pub fn ask_vault_path() -> Result<String, String> {
     loop {
-        let answer = ask("Vault file (.naivl) path: ")?;
+        let answer = ask("Vault file (.nvlhd) path: ")?;
         if !answer.trim().is_empty() {
             return Ok(answer.trim().to_string());
         }

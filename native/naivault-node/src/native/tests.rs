@@ -18,7 +18,7 @@ fn metadata() -> String {
 #[test]
 fn create_open_password_failure_and_close() {
     let dir = tempdir().unwrap();
-    let path = dir.path().join("vault.naivl");
+    let path = dir.path().join("vault.nvlhd");
     let vault = NativeVaultStore::create_vault(
         path.to_string_lossy().to_string(),
         "password".to_string(),
@@ -90,27 +90,19 @@ fn create_over_an_existing_vault_replaces_it_with_an_empty_one() {
 
 #[cfg(unix)]
 #[test]
-fn read_only_vaults_fail_with_read_only_vault() {
+fn read_only_vaults_open_for_reading_and_refuse_writes() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempdir().unwrap();
     let path = seeded_vault_path(&dir);
-    // A schema 2 vault: opening it creates the schema 3 thumbnail table.
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch(
-        "UPDATE images SET thumbnail = (SELECT t.thumbnail FROM image_thumbnails t
-                                        WHERE t.image_id = images.id);
-         DROP TABLE image_thumbnails;
-         UPDATE vault_metadata SET value = CAST('2' AS BLOB) WHERE key = 'schema_version';",
-    )
-    .unwrap();
-    drop(conn);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
     if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
         return; // Running as root: permissions are not enforced.
     }
 
-    let error = match NativeVaultStore::open_vault(path.clone(), None) {
-        Ok(_) => panic!("a read-only schema 2 vault opened"),
+    let vault = NativeVaultStore::open_vault(path.clone(), None).unwrap();
+    assert!(!vault.load_tag_summaries().unwrap().is_empty());
+    let error = match vault.set_pairing_required(true) {
+        Ok(_) => panic!("wrote to a read-only vault"),
         Err(error) => error,
     };
     assert!(
@@ -118,12 +110,13 @@ fn read_only_vaults_fail_with_read_only_vault() {
         "{}",
         error.reason
     );
+    vault.close().unwrap();
 
     let locked = dir.path().join("locked");
     std::fs::create_dir(&locked).unwrap();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
     let error = match NativeVaultStore::create_vault(
-        locked.join("new.naivl").to_string_lossy().to_string(),
+        locked.join("new.nvlhd").to_string_lossy().to_string(),
         "open".to_string(),
         None,
     ) {
@@ -136,15 +129,76 @@ fn read_only_vaults_fail_with_read_only_vault() {
         error.reason
     );
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[test]
+fn legacy_vaults_are_refused_then_upgraded() {
+    use naivault_core::vault::legacy::{VaultStore, configure_connection};
+    let dir = tempdir().unwrap();
+    let legacy = dir.path().join("old.naivl");
+    let conn = rusqlite::Connection::open(&legacy).unwrap();
+    configure_connection(&conn).unwrap();
+    let store = VaultStore::create(conn, core::LockMode::Open, None).unwrap();
+    store
+        .insert_image(core::ImageInput {
+            id: Some("image-1"),
+            metadata_comment_json: &metadata(),
+            image_type: "image/png",
+            image_bytes: &[1, 2, 3, 4],
+            thumbnail_bytes: &[9, 8, 7],
+            created_at: Some(10),
+        })
+        .unwrap();
+    drop(store);
+    let legacy = legacy.to_string_lossy().to_string();
+
+    let info = inspect_vault_file(legacy.clone()).unwrap();
+    assert_eq!(info.format, "naivl");
+    assert_eq!(info.password_required, Some(false));
+    assert_eq!(info.upgraded_exists, Some(false));
+    let target = info.upgraded_path.unwrap();
+    assert!(target.ends_with("old.nvlhd"));
+    let error = match NativeVaultStore::open_vault(legacy.clone(), None) {
+        Ok(_) => panic!("a legacy vault opened"),
+        Err(error) => error,
+    };
+    assert!(
+        error.reason.starts_with("legacy_vault:"),
+        "{}",
+        error.reason
+    );
+
+    let upgrader = NativeVaultUpgrader::open(legacy.clone(), None, None).unwrap();
+    assert_eq!(upgrader.target_path(), target);
+    let mut phases = Vec::new();
+    loop {
+        let batch = upgrader.step(1).unwrap();
+        phases.push(batch.phase.clone());
+        if batch.finalized {
+            break;
+        }
+    }
+    assert_eq!(phases.last().map(String::as_str), Some("done"));
+    upgrader.close().unwrap();
+    assert_eq!(
+        inspect_vault_file(legacy).unwrap().upgraded_exists,
+        Some(true)
+    );
+    let info = inspect_vault_file(target.clone()).unwrap();
+    assert_eq!(info.format, "nvlhd");
+    let vault = NativeVaultStore::open_vault(target, None).unwrap();
+    assert_eq!(
+        vault.load_tag_summaries().unwrap()[0].image_ids,
+        ["image-1"]
+    );
 }
 
 /// Writes go over HTTP now, so the fixture is seeded straight through the
 /// core store, as the server's write routes would.
 fn seeded_vault_path(dir: &tempfile::TempDir) -> String {
-    let path = dir.path().join("vault.naivl");
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    core::configure_connection(&conn).unwrap();
-    let store = core::VaultStore::create(conn, core::LockMode::Open, None).unwrap();
+    let path = dir.path().join("vault.nvlhd");
+    let store = core::Vault::create(&path, core::LockMode::Open, None).unwrap();
     store
         .insert_image(core::ImageInput {
             id: Some("image-1"),
@@ -332,7 +386,7 @@ fn spake2_client_is_single_use_and_reports_a_wrong_secret() {
 #[test]
 fn missing_file_maps_to_stable_code() {
     let dir = tempdir().unwrap();
-    let path = dir.path().join("missing.naivl");
+    let path = dir.path().join("missing.nvlhd");
     let error = match NativeVaultStore::open_vault(path.to_string_lossy().to_string(), None) {
         Ok(_) => panic!("missing file unexpectedly opened vault"),
         Err(error) => error,

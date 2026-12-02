@@ -132,7 +132,7 @@ fn time_op(name: &str, runs: usize, mut op: impl FnMut()) -> Timing {
 /// extra `STORE_BENCH_PRAGMAS` for experiments such as WAL.
 fn open_connection(path: &std::path::Path) -> Connection {
     let conn = Connection::open(path).expect("open vault file");
-    crate::connection::configure_connection(&conn).expect("configure connection");
+    crate::legacy::connection::configure_connection(&conn).expect("configure connection");
     if let Ok(pragmas) = std::env::var("STORE_BENCH_PRAGMAS") {
         conn.execute_batch(&pragmas).expect("bench pragmas");
     }

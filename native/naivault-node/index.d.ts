@@ -17,6 +17,10 @@ export declare class NativeVaultStore {
    * open session uses that path.
    */
   static createVault(vaultPath: string, lockMode: string, password?: string | undefined | null): NativeVaultStore
+  /**
+   * Opens an `.nvlhd` vault. A legacy `.naivl` fails with `legacy_vault`:
+   * upgrade it first.
+   */
   static openVault(vaultPath: string, password?: string | undefined | null): NativeVaultStore
   close(): void
   /**
@@ -62,6 +66,24 @@ export declare class NativeVaultStore {
   loadTagSummaries(): Array<NativeTagSummary>
 }
 
+/**
+ * Upgrades a legacy `.naivl` into a `.nvlhd`, a bounded step at a time so
+ * a worker can report progress. Resumes an interrupted upgrade; the
+ * `.naivl` is kept.
+ */
+export declare class NativeVaultUpgrader {
+  /**
+   * Unlocks `legacy_path`; the upgrade is written to `target_path`
+   * (default: the same name with `.nvlhd`), which must not exist.
+   */
+  static open(legacyPath: string, password?: string | undefined | null, targetPath?: string | undefined | null): NativeVaultUpgrader
+  get targetPath(): string
+  /** Does up to `limit` images of work and reports where the upgrade is. */
+  step(limit: number): NativeUpgradeBatch
+  /** Releases both vaults. An unfinished upgrade resumes next time. */
+  close(): void
+}
+
 /** The client half of one SPAKE2 handshake. Single use: `finish` consumes it. */
 export declare class Spake2Client {
   /**
@@ -83,6 +105,9 @@ export declare function generateThumbnailPayload(image: Buffer, width: number, h
 
 /** Decode, resize, and encode on libuv's worker pool instead of the JS event loop. */
 export declare function generateThumbnailPayloadAsync(image: Buffer, width: number, height: number, maxEdge: number, maxBytes: number): Promise<Buffer>
+
+/** Tells vault formats apart without unlocking anything. */
+export declare function inspectVaultFile(vaultPath: string): NativeVaultFileInfo
 
 export interface NativeCompressionBatch {
   processed: number
@@ -246,6 +271,25 @@ export interface NativeTagSummary {
   captionType: string
   imageCount: number
   imageIds: Array<string>
+}
+
+export interface NativeUpgradeBatch {
+  /** `migrating`, `converting`, `verifying` or `done`. */
+  phase: string
+  processed: number
+  total: number
+  finalized: boolean
+}
+
+export interface NativeVaultFileInfo {
+  /** `nvlhd`, `naivl` (a legacy vault to upgrade), `empty` or `other`. */
+  format: string
+  /** Whether unlocking needs the master password (vaults only). */
+  passwordRequired?: boolean
+  /** For a legacy vault: where its upgrade goes. */
+  upgradedPath?: string
+  /** For a legacy vault: whether that upgrade already exists. */
+  upgradedExists?: boolean
 }
 
 /**

@@ -1,4 +1,5 @@
-use naivault_core::{ImageInput, LockMode, VaultStore, configure_connection};
+use naivault_vault::legacy::{VaultStore, configure_connection};
+use naivault_vault::{ImageInput, LockMode};
 use rusqlite::Connection;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -35,7 +36,7 @@ fn disk_full_rewrite_preserves_payload_and_can_retry() {
         .compress_vault_batch("none", None, 1, 2 * 1024 * 1024)
         .unwrap_err();
     assert!(
-        matches!(error, naivault_core::StoreError::Db(rusqlite::Error::SqliteFailure(code, _))
+        matches!(error, naivault_vault::StoreError::Db(rusqlite::Error::SqliteFailure(code, _))
         if code.code == rusqlite::ErrorCode::DiskFull)
     );
     assert_eq!(store.load_full_image_bytes("image").unwrap().1, image);

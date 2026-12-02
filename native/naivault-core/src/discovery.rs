@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::error::StoreError;
+use naivault_vault::StoreError;
 
 /// The DNS-SD service type every naivault LAN server registers.
 const SERVICE_TYPE: &str = "_naivault._tcp.local.";

@@ -10,18 +10,18 @@
 //! one is.
 //!
 //! It deliberately owns no SQLite connection: every request borrows the same
-//! `VaultStore` mutex as the embedder. This keeps the vault key and SQLite
+//! `Vault` mutex as the embedder. This keeps the vault key and SQLite
 //! lifecycle in one place and makes closing the store authoritative.
 
 use crate::discovery::{announce, computer_name};
-use crate::error::StoreError;
-use crate::metadata::ImageInput;
-use crate::store::{
-    CategoryRecord, PairedDeviceRecord, ThumbnailSummaryCategoryMode, ThumbnailSummaryFilter,
-    ThumbnailSummarySort, VaultStore,
-};
 use crate::transport::{KEY_LEN, TAG_LEN};
 use crossbeam_channel as channel;
+use naivault_vault::ImageInput;
+use naivault_vault::StoreError;
+use naivault_vault::{
+    CategoryRecord, PairedDeviceRecord, ThumbnailSummaryCategoryMode, ThumbnailSummaryFilter,
+    ThumbnailSummarySort, Vault,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -489,7 +489,7 @@ impl Hub {
     /// Serves `store` on this hub until the returned mount is dropped.
     pub fn mount(
         &self,
-        store: Arc<Mutex<Option<VaultStore>>>,
+        store: Arc<Mutex<Option<Vault>>>,
         config: MountConfig,
     ) -> std::result::Result<VaultMount, StoreError> {
         let policy = AccessPolicy::from_config(&config)?;
@@ -729,7 +729,7 @@ impl VaultMount {
     }
 
     pub fn paired_devices(&self) -> std::result::Result<Vec<PairedDeviceRecord>, StoreError> {
-        with_store(&self.state, VaultStore::list_paired_devices)
+        with_store(&self.state, Vault::list_paired_devices)
     }
 
     /// Forgets a paired device and ends its sessions at once.
@@ -791,7 +791,7 @@ pub enum ServerEvent {
 
 /// One mounted vault: everything a request to it needs.
 pub(crate) struct ServerState {
-    store: Arc<Mutex<Option<VaultStore>>>,
+    store: Arc<Mutex<Option<Vault>>>,
     /// Handshakes, sessions (the owner's included), rate limits and pairing.
     /// Its instance id is the mount id.
     auth: Auth,
@@ -1470,7 +1470,7 @@ fn route(request: Request, state: &ServerState, caller: Caller) -> Response {
             // member IDs. Until ACL predicates move into SQL, suppress this
             // aggregate under a restrictive item policy rather than leak it.
             if state.policy(caller).is_unrestricted() {
-                with_store(state, VaultStore::load_categories)
+                with_store(state, Vault::load_categories)
                     .and_then(|categories| cbor_response(&categories))
             } else {
                 cbor_response(&Vec::<CategoryRecord>::new())
@@ -1549,9 +1549,8 @@ fn route(request: Request, state: &ServerState, caller: Caller) -> Response {
         // actionable messages instead of a generic server error.
         Err(StoreError::WriteDenied) => error_response(403, "forbidden"),
         Err(StoreError::InvalidMetadata(_)) => error_response(400, "bad_request"),
-        Err(StoreError::Db(error)) if crate::error::is_read_only_db_error(&error) => {
-            error_response(409, "read_only_vault")
-        }
+        Err(StoreError::NotFound(_)) => error_response(404, "not_found"),
+        Err(error) if error.is_read_only() => error_response(409, "read_only_vault"),
         Err(_) => error_response(500, "server_error"),
     }
 }
@@ -1576,7 +1575,7 @@ struct ItemPage {
 /// `GET /v1/items`: one page of gallery rows, by `ids` (in that order) or by
 /// the date/category/caption/search filters, without image bytes.
 fn load_items(
-    store: &VaultStore,
+    store: &Vault,
     query: &HashMap<String, String>,
 ) -> std::result::Result<ItemPage, StoreError> {
     let (limit, offset, category) = page_params(query)?;
@@ -1708,7 +1707,7 @@ fn is_readable(state: &ServerState, caller: Caller, id: &str) -> bool {
 fn write_route<T>(
     state: &ServerState,
     caller: Caller,
-    action: impl FnOnce(&VaultStore) -> std::result::Result<T, StoreError>,
+    action: impl FnOnce(&Vault) -> std::result::Result<T, StoreError>,
 ) -> std::result::Result<T, StoreError> {
     if !state
         .policy(caller)
@@ -1758,7 +1757,7 @@ fn changes_route(
 /// compression and ACL filtering happen on its result, after the lock is gone.
 fn with_store<T>(
     state: &ServerState,
-    action: impl FnOnce(&VaultStore) -> std::result::Result<T, StoreError>,
+    action: impl FnOnce(&Vault) -> std::result::Result<T, StoreError>,
 ) -> std::result::Result<T, StoreError> {
     let guard = state
         .store
@@ -1980,8 +1979,7 @@ fn local_ipv4_addresses() -> Vec<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::LockMode;
-    use rusqlite::Connection;
+    use naivault_vault::LockMode;
     use serde_json::json;
     use std::io::Cursor;
     use std::time::Instant;
@@ -2242,7 +2240,7 @@ mod tests {
         assert_eq!(named["mode"], "read");
         assert_eq!(
             named["vaultId"],
-            with_store_result(&archive, VaultStore::vault_id)
+            with_store_result(&archive, Vault::vault_id)
         );
         let other = vaults
             .iter()
@@ -3490,9 +3488,8 @@ mod tests {
         dir: &tempfile::TempDir,
         file: &str,
         images: &[(&str, &str, i64)],
-    ) -> Arc<Mutex<Option<VaultStore>>> {
-        let connection = Connection::open(dir.path().join(file)).unwrap();
-        let store = VaultStore::create(connection, LockMode::Open, None).unwrap();
+    ) -> Arc<Mutex<Option<Vault>>> {
+        let store = Vault::create(dir.path().join(file), LockMode::Open, None).unwrap();
         for (id, metadata, created_at) in images {
             store
                 .insert_image(ImageInput {
@@ -3521,11 +3518,11 @@ mod tests {
         (TestServer(mount), target)
     }
 
-    fn with_server_store(server: &VaultMount, action: impl FnOnce(&VaultStore)) {
+    fn with_server_store(server: &VaultMount, action: impl FnOnce(&Vault)) {
         with_store_result(server, action);
     }
 
-    fn with_store_result<T>(server: &VaultMount, action: impl FnOnce(&VaultStore) -> T) -> T {
+    fn with_store_result<T>(server: &VaultMount, action: impl FnOnce(&Vault) -> T) -> T {
         action(server.state.store.lock().unwrap().as_ref().unwrap())
     }
 

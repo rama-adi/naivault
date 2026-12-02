@@ -27,15 +27,20 @@ impl Acl {
 #[derive(Debug, clap::Parser)]
 #[command(
     name = "naivault-headless",
-    about = "Serve NaiVault .naivl vaults over LAN without the desktop app.",
+    about = "Serve NaiVault .nvlhd vaults over LAN without the desktop app.",
     after_help = "Every vault given is served on one port. Clients connect with the desktop app's \
 \"Connect to remote vault\", or any protocol v4 client, and pick a vault there. \
 Password vaults log clients in with the vault password; open vaults can require a pairing code \
 (--pairing), shown on the dashboard and in the logs."
 )]
 pub struct Cli {
-    /// Paths to the .naivl vault files to serve.
+    /// Paths to the .nvlhd vault files to serve.
     pub vault_paths: Vec<String>,
+
+    /// Upgrade any legacy .naivl given into a .nvlhd next to it (the .naivl
+    /// is left in place), then serve the .nvlhd.
+    #[arg(long)]
+    pub upgrade: bool,
 
     /// Default access for connected clients: none, read, or write.
     #[arg(long, value_enum)]
@@ -77,6 +82,7 @@ pub struct Options {
     pub pairing: Option<bool>,
     pub loopback: bool,
     pub no_tui: bool,
+    pub upgrade: bool,
 }
 
 pub fn parse() -> Result<Options, String> {
@@ -125,6 +131,7 @@ fn resolve(cli: Cli) -> Result<Options, String> {
         pairing,
         loopback: cli.loopback,
         no_tui: cli.no_tui,
+        upgrade: cli.upgrade,
     })
 }
 

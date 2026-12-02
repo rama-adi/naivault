@@ -1,4 +1,4 @@
-//! `naivault-headless` — serve `.naivl` vaults over the embedded HTTP
+//! `naivault-headless` — serve `.nvlhd` vaults over the embedded HTTP
 //! protocol without the desktop app.
 //!
 //! The binary opens each vault with the same Rust store the Electron app uses,
@@ -22,10 +22,10 @@ use naivault_core as core;
 pub(crate) struct Served {
     /// As given on the command line.
     pub path: String,
-    /// The file name clients see, e.g. `archive.naivl`.
+    /// The file name clients see, e.g. `archive.nvlhd`.
     pub name: String,
     pub mount: core::VaultMount,
-    store: Arc<Mutex<Option<core::VaultStore>>>,
+    store: Arc<Mutex<Option<core::Vault>>>,
 }
 
 fn main() {
@@ -48,9 +48,12 @@ fn run(options: args::Options) -> Result<(), String> {
     // fails the start instead of leaving some vaults up.
     let mut opened = Vec::new();
     for raw in &options.vault_paths {
-        let path = expand_home(raw);
+        let mut path = expand_home(raw);
         if !path.exists() {
             return Err(format!("no vault file at {}", path.display()));
+        }
+        if core::vault::legacy::is_legacy_vault(&path).unwrap_or(false) {
+            path = upgrade_legacy(&path, &options)?;
         }
         let (store, password) = open_vault(&path, &options.passwords)?;
         let name = path
@@ -102,7 +105,7 @@ fn run(options: args::Options) -> Result<(), String> {
         // Unmounting the last vault joins every server thread and frees the port.
         drop(vault.mount);
         // Close the store here, not whenever the last request thread lets go
-        // of it: the clean close checkpoints the WAL and leaves one vault file.
+        // of it: the clean close marks the vault clean and drops its journal.
         let store = match vault.store.lock() {
             Ok(mut guard) => guard.take(),
             Err(poisoned) => poisoned.into_inner().take(),
@@ -133,16 +136,21 @@ fn install_shutdown_signals() -> Arc<AtomicBool> {
 fn open_vault(
     vault_path: &Path,
     passwords: &[String],
-) -> Result<(core::VaultStore, Option<String>), String> {
-    let connect = |password: Option<&str>| -> Result<core::VaultStore, core::StoreError> {
-        let conn = rusqlite::Connection::open(vault_path)?;
-        core::configure_connection(&conn)?;
-        core::VaultStore::unlock(conn, password)
-    };
-    let name = vault_path.display();
+) -> Result<(core::Vault, Option<String>), String> {
+    with_passwords(vault_path, passwords, |password| {
+        core::Vault::open(vault_path, password)
+    })
+}
 
-    match connect(None) {
-        Ok(store) => return Ok((store, None)),
+/// Runs `attempt` without a password, then with each given password.
+fn with_passwords<T>(
+    vault_path: &Path,
+    passwords: &[String],
+    mut attempt: impl FnMut(Option<&str>) -> Result<T, core::StoreError>,
+) -> Result<(T, Option<String>), String> {
+    let name = vault_path.display();
+    match attempt(None) {
+        Ok(value) => return Ok((value, None)),
         Err(core::StoreError::MissingPassword) => {}
         Err(error) => return Err(format!("{name}: {error}")),
     }
@@ -153,8 +161,8 @@ fn open_vault(
     }
     let mut last_error = None;
     for password in passwords {
-        match connect(Some(password)) {
-            Ok(store) => return Ok((store, Some(password.clone()))),
+        match attempt(Some(password)) {
+            Ok(value) => return Ok((value, Some(password.clone()))),
             Err(error) => last_error = Some(error),
         }
     }
@@ -164,6 +172,41 @@ fn open_vault(
             .map(|error| error.to_string())
             .unwrap_or_default()
     ))
+}
+
+/// Upgrades a `.naivl` into the `.nvlhd` next to it (reusing one an earlier
+/// run made) and returns that path.
+fn upgrade_legacy(path: &Path, options: &args::Options) -> Result<PathBuf, String> {
+    let target = core::vault::legacy::upgraded_path(path);
+    if target.exists() {
+        println!(
+            "{} was upgraded before; serving {}",
+            path.display(),
+            target.display()
+        );
+        return Ok(target);
+    }
+    if !options.upgrade {
+        return Err(format!(
+            "{} is a legacy .naivl vault; rerun with --upgrade to convert it to {} (the .naivl is kept)",
+            path.display(),
+            target.display()
+        ));
+    }
+    println!("Upgrading {} to {} ...", path.display(), target.display());
+    let (upgrader, _) = with_passwords(path, &options.passwords, |password| {
+        core::vault::legacy::Upgrader::open(path, password, &target)
+    })?;
+    upgrader
+        .run(256, |batch| {
+            println!(
+                "  {}: {} of {}",
+                batch.phase.as_str(),
+                batch.processed,
+                batch.total
+            );
+        })
+        .map_err(|error| format!("upgrading {}: {error}", path.display()))
 }
 
 fn expand_home(path: &str) -> PathBuf {

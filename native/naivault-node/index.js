@@ -836,8 +836,10 @@ function __napiStampBindingTarget(exportsObject, target) {
 module.exports.__napiBindingTarget = __napiStampBindingTarget(nativeBinding, __napiLoadedBindingTarget)
 module.exports = nativeBinding
 module.exports.NativeVaultStore = nativeBinding.NativeVaultStore
+module.exports.NativeVaultUpgrader = nativeBinding.NativeVaultUpgrader
 module.exports.Spake2Client = nativeBinding.Spake2Client
 module.exports.generateThumbnailPayload = nativeBinding.generateThumbnailPayload
 module.exports.generateThumbnailPayloadAsync = nativeBinding.generateThumbnailPayloadAsync
+module.exports.inspectVaultFile = nativeBinding.inspectVaultFile
 module.exports.ownerSessionKeys = nativeBinding.ownerSessionKeys
 module.exports.scanLanHosts = nativeBinding.scanLanHosts

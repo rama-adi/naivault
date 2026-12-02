@@ -49,4 +49,4 @@ pub use pages::SyncMode;
 pub use query::{CachedCollection, CachedTag, Query, QueryPage, ReadCache, Sort};
 pub use rusqlite;
 pub use stream::{Extent, Placement, StreamInfo};
-pub use superblock::{KdfParams, KeySlot, SALT_LEN, derive_kek};
+pub use superblock::{KdfParams, KeySlot, MAGIC, SALT_LEN, derive_kek};

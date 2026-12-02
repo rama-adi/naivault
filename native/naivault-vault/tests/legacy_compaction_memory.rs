@@ -1,4 +1,5 @@
-use naivault_core::{LockMode, VaultStore, configure_connection};
+use naivault_vault::LockMode;
+use naivault_vault::legacy::{VaultStore, configure_connection};
 use rusqlite::Connection;
 
 // Keep this in its own integration-test executable: SQLite's hard heap limit

@@ -111,10 +111,10 @@ fn cross_type_metadata() -> String {
 #[test]
 fn schema_marks_created_at_backfill_complete() {
     let conn = Connection::open_in_memory().expect("in-memory db");
-    crate::schema::initialize_schema(&conn).expect("initialize schema");
+    crate::legacy::schema::initialize_schema(&conn).expect("initialize schema");
 
     assert_eq!(
-        crate::schema::get_meta(&conn, "created_at_backfill_v1").expect("read marker"),
+        crate::legacy::schema::get_meta(&conn, "created_at_backfill_v1").expect("read marker"),
         Some(b"1".to_vec())
     );
 }
@@ -122,7 +122,7 @@ fn schema_marks_created_at_backfill_complete() {
 #[test]
 fn compression_scans_use_the_payload_free_covering_index() {
     let conn = Connection::open_in_memory().expect("in-memory db");
-    crate::schema::initialize_schema(&conn).expect("initialize schema");
+    crate::legacy::schema::initialize_schema(&conn).expect("initialize schema");
     let images_root: i64 = conn
         .query_row(
             "SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = 'images'",
@@ -658,7 +658,7 @@ fn tag_summaries_load_all_linked_image_ids_from_associations() {
 fn migrates_v1_vaults_with_lossy_backfilled_metadata() {
     let conn = Connection::open_in_memory().expect("in-memory db");
     let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
-    crate::schema::write_backcompat_target(&store.conn, Some(1))
+    crate::legacy::schema::write_backcompat_target(&store.conn, Some(1))
         .expect("enable v1-compatible legacy writes");
     store
         .insert_image(ImageInput {
@@ -725,7 +725,7 @@ fn migrates_v1_vaults_with_lossy_backfilled_metadata() {
 fn no_backcompat_migration_discards_legacy_v1_metadata() {
     let conn = Connection::open_in_memory().expect("in-memory db");
     let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
-    crate::schema::write_backcompat_target(&store.conn, Some(1))
+    crate::legacy::schema::write_backcompat_target(&store.conn, Some(1))
         .expect("enable v1-compatible legacy writes");
     store
         .insert_image(ImageInput {
@@ -1181,7 +1181,8 @@ fn tag_rebuild_repairs_cross_type_caption_identity_from_metadata() {
 fn tag_rebuild_is_batched_cancellable_and_preserves_backcompat_tables() {
     let conn = Connection::open_in_memory().expect("in-memory db");
     let store = VaultStore::create(conn, LockMode::Open, None).expect("open vault create");
-    crate::schema::write_backcompat_target(&store.conn, Some(1)).expect("enable backcompat");
+    crate::legacy::schema::write_backcompat_target(&store.conn, Some(1))
+        .expect("enable backcompat");
 
     for image_id in ["img-1", "img-2"] {
         store
@@ -1366,7 +1367,7 @@ fn filtered_summary_page_applies_sql_eligible_filters_and_paging() {
 #[test]
 fn schema_indexes_caption_links_by_caption_id_for_filtered_lookup() {
     let conn = Connection::open_in_memory().expect("in-memory db");
-    crate::schema::initialize_schema(&conn).expect("initialize schema");
+    crate::legacy::schema::initialize_schema(&conn).expect("initialize schema");
     for (table, expected_index) in [
         ("image_captions", "idx_image_captions_caption_id_image_id"),
         (
@@ -1532,14 +1533,14 @@ fn summary_page_by_ids_returns_only_those_images_in_request_order() {
 
 #[test]
 fn vault_cipher_is_wire_compatible_with_crypto_module() {
-    let key = crate::crypto::new_vault_key();
+    let key = crate::legacy::crypto::new_vault_key();
     let cipher = crypto_helpers::VaultCipher::new(&key).expect("cipher");
     for plain in [&b""[..], b"long hair", &[7_u8; 20_000][..]] {
-        let legacy = crate::crypto::encrypt_with_key(&key, plain).expect("legacy encrypt");
+        let legacy = crate::legacy::crypto::encrypt_with_key(&key, plain).expect("legacy encrypt");
         assert_eq!(cipher.decrypt(&legacy).expect("decrypt legacy"), plain);
         let sealed = cipher.encrypt(plain).expect("encrypt");
         assert_eq!(
-            crate::crypto::decrypt_with_key(&key, &sealed).expect("legacy decrypt"),
+            crate::legacy::crypto::decrypt_with_key(&key, &sealed).expect("legacy decrypt"),
             plain
         );
         let mut tampered = sealed.clone();
@@ -2164,7 +2165,11 @@ fn v2_vault_migrates_thumbnails_out_of_images_in_resumable_batches() {
     let by_ids = store.load_thumbnail_summary_by_ids(&ids, 10, 0).unwrap();
     assert_eq!(by_ids.items.len(), 7);
     for item in &by_ids.items {
-        assert!(store.load_thumbnail(&item.id).unwrap().is_some(), "{}", item.id);
+        assert!(
+            store.load_thumbnail(&item.id).unwrap().is_some(),
+            "{}",
+            item.id
+        );
     }
     assert!(store.update_thumbnail("img-6", b"replaced").unwrap());
     assert!(store.delete_image("img-5").unwrap());

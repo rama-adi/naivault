@@ -8,13 +8,13 @@
 //! handshakes in parallel before any of them counts.
 
 use super::{Caller, ServerEvent, ServerState, emit, error_response_body, with_store};
-use crate::error::StoreError;
-use crate::store::DEVICE_KEY_LEN;
 use crate::transport::{
     C2S_NONCE_PREFIX, COUNTER_LEN, EnvelopeKey, HANDSHAKE_COUNTER, KEY_LEN, ReplayWindow,
     S2C_NONCE_PREFIX, SessionKeys, Transcript, TransportError, confirmation_matches, spake2_server,
 };
 use base64::Engine;
+use naivault_vault::DEVICE_KEY_LEN;
+use naivault_vault::StoreError;
 use rand::{Rng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

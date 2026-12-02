@@ -4,6 +4,7 @@ A practical, step-by-step guide to using `nvlhd` in your Rust application, from 
 
 - Want to understand how `nvlhd` works under the hood? Read [`architecture.md`](architecture.md).
 - Need exact byte offsets, crypto details, or SQL DDL? Read [`format.md`](format.md).
+- Prefer running code? See [`examples/basic.rs`](../examples/basic.rs) and [`examples/app_tables.rs`](../examples/app_tables.rs) (`cargo run --example basic`).
 
 ---
 
@@ -39,9 +40,14 @@ let c = Container::create(
     CreateOptions::default(),
 )?;
 
-// Option B: Open container (no password required; still page-encrypted & integrity-checked)
+// Option B: Open container (no password). Pages are still encrypted, but the
+// key is stored in the file, so anyone with the file can read it.
 let open_c = Container::create("open.nvlhd", NewKey::Open, CreateOptions::default())?;
 ```
+
+Use open mode only when you don't need confidentiality. Its checksums catch accidental corruption, not deliberate tampering (see [`format.md`](format.md) §6).
+
+`CreateOptions { incomplete: true, .. }` marks a container `INCOMPLETE` (for example, while converting from another store). Normal opens refuse it until `c.set_incomplete(false)` clears the flag. `NewKey::Existing { vault_key, slot }` creates a container around a vault key and key slot you already have (see `KeySlot::from_wrapped`).
 
 ### Peek before unlocking
 
@@ -56,6 +62,7 @@ if Container::is_container("vault.nvlhd")? {
         "password={}, clean={}, incomplete={}",
         header.password, header.clean, header.incomplete
     );
+    // header.kdf holds the Argon2id parameters of a password-protected container.
 }
 ```
 
@@ -85,9 +92,11 @@ let ro = Container::open(
 
 > **Tip:** On macOS/Apple platforms, set `sync: SyncMode::Full` in `CreateOptions` / `OpenOptions` if you want `F_FULLFSYNC` durability across power loss.
 
+A writable open takes an exclusive OS lock. A read-only open takes a shared lock, so several processes can read the same container while nobody is writing it. Within one process, a file can be open through only one `Container` at a time; a second open returns `Error::Locked`.
+
 ### Closing cleanly
 
-Always prefer calling `c.close()?` at the end of a session. `Drop` also closes the container, but `close()` returns any I/O error and marks the superblock `clean = 1` (skipping free-list reconciliation on the next open).
+Always prefer calling `c.close()?` at the end of a session. `Drop` also closes the container, but ignores errors. `close()` returns any I/O error, truncates trailing free space, and marks the superblock `clean = 1` so the next open skips free-list reconciliation. If a rolled-back write could not return its pages or a `-journal` is left behind, the container stays unclean and the next writable open reconciles it.
 
 ---
 
@@ -116,7 +125,8 @@ let id = c.write(|tx| {
         created_at: unix_now(),
     })?;
 
-    // Streams >= 64 KiB go to arena extents; < 64 KiB pack into 1 MiB segments automatically.
+    // Streams whose stored (post-compression) size is >= 64 KiB go to arena
+    // extents; smaller ones pack into 1 MiB segments automatically.
     tx.put_stream(&id, "image", &encoded_image)?;
     tx.put_stream(&id, "thumb", &encoded_thumb)?;
 
@@ -134,8 +144,22 @@ Because the embedded index runs with `journal_mode = DELETE` and `synchronous = 
 ### Updating & deleting
 
 - **Overwrite a stream:** Calling `tx.put_stream(&id, "image", &new_data)` writes the new bytes to fresh pages and frees the old pages only when the transaction commits.
-- **Delete a stream:** `tx.delete_stream(&id, "thumb")?`
-- **Delete an object:** `tx.delete_object(&id)?` deletes the object, its metadata, its collection/tag links, and frees all of its stream pages.
+- **Delete a stream:** `tx.delete_stream(&id, "thumb")?` (returns `false` if it did not exist)
+- **Delete metadata:** `tx.delete_meta(&id, "exif")?`
+- **Delete an object:** `tx.delete_object(&id)?` deletes the object, its metadata, its collection/tag links, and frees all of its stream pages. The tags themselves remain. It returns the IDs of the tags the object was linked to (`None` if the object did not exist), so you can drop the ones nothing uses anymore:
+
+```rust
+c.write(|tx| {
+    if let Some(tag_ids) = tx.delete_object(&id)? {
+        for tag_id in tag_ids {
+            tx.delete_tag_if_unlinked(&tag_id)?;
+        }
+    }
+    Ok(())
+})?;
+```
+
+Inside `c.write`, `tx.container()` gives read access to the container, and those reads see the transaction's own uncommitted writes.
 
 ---
 
@@ -161,6 +185,8 @@ c.write(|tx| {
     Ok(())
 })?;
 ```
+
+Linking the same `(object, tag, qualifier)` twice is a no-op, so you can link every token of a caption without deduplicating first. Tag text is matched after trimming and lowercasing, so `tx.tag("camera", " fujifilm x-t5")` returns the same tag as above. Other tag and collection operations: `unlink_tags`, `delete_tag_if_unlinked`, `clear_tags`, `remove_from_collection`, `delete_collection` (objects stay), and `insert_tag` / `insert_collection` to keep existing IDs and timestamps when importing.
 
 ---
 
@@ -188,6 +214,12 @@ for (object_id, created_at) in &page.rows {
 
 Use `.all()?` instead of `.page(offset, limit)?` if you want every matching `(object_id, created_at)` without pagination.
 
+How filters combine:
+- `collections_any`, `collections_all`, `in_any_collection` and `in_no_collection` replace each other, so the last call wins. An empty slice matches nothing.
+- Each `within(id)` and `tag(ns, text)` call adds another condition. All filters are ANDed.
+- `created_after(ts)` is inclusive (`created_at >= ts`).
+- With `.text(..)`, every structured match is loaded and filtered in memory before paging.
+
 ### Reading tags & collections via `ReadCache`
 
 Avoid N+1 SQL queries when rendering a list of objects by reading from the in-memory `ReadCache`:
@@ -208,6 +240,8 @@ c.with_cache(|cache| {
     Ok(())
 })?;
 ```
+
+`ReadCache` also offers `tag_counts(visible)` (tag usage across a set of objects), `linked_tags()`, `matches_text()` and `linked_object_count()`. Committed writes keep it current. Call `c.invalidate_cache()` to force a rebuild.
 
 ### Reading streams (full, range, and `Read + Seek`)
 
@@ -235,6 +269,8 @@ c.open_stream(&id, "image")?
 // 5. Inline metadata
 let exif: Option<Vec<u8>> = c.meta(&id, "exif")?;
 ```
+
+Only the full reads (`read_stream`, `read_stream_encoded`) check the stream's SHA-256 digest. Range reads, `open_stream` and `decoded()` authenticate every page they touch but never see the whole stream, so they can't check the digest. `c.stream_info(&id, name)` returns the codec, sizes and digest without reading any data. `c.read_stream_encoded(&id, name)` returns the stored bytes as an `Encoded`, which you can copy into another container without recompressing.
 
 ---
 
@@ -280,8 +316,10 @@ let theme = c.app_setting_str("ui_theme")?;
 ```
 
 **Authorizer rules:**
-- `raw_query` is strictly read-only (`SELECT` only), and may read any table.
+- `raw_query` is strictly read-only (`SELECT` only, no `PRAGMA`), and may read any table.
 - `raw_execute` / `raw_execute_batch` may only write or alter non-`nvlhd_*` tables. Modifying `nvlhd_*` tables, running `BEGIN`/`COMMIT`/`SAVEPOINT`, `ATTACH`/`DETACH`, or setting `PRAGMA`s returns `Error::Denied`.
+
+`migrate_app` runs each step in its own transaction and records the new version with it, so an interrupted migration resumes at the step that failed. It returns `Error::Unsupported` if the container's application schema is newer than `target`. Use `c.app_schema_version()` to read the current version, and `tx.delete_app_setting(key)` to remove a setting.
 
 ---
 
@@ -289,7 +327,7 @@ let theme = c.app_setting_str("ui_theme")?;
 
 ### Change or remove the password
 
-Re-wraps the vault key in the superblock without re-encrypting any data pages:
+Re-wraps the vault key in the superblock without re-encrypting any data pages. Because the vault key itself does not change, an older copy of the file still opens with the old password. Removing the password stores the key in the file in plaintext.
 
 ```rust
 use nvlhd::KdfParams;
@@ -305,21 +343,25 @@ c.set_key(None, KdfParams::default())?;
 
 ```rust
 // Defragment streams, small-object segments, and TOC extents, then truncate the file.
+// `progress` runs after each committed batch.
 let stats = c.compact(|progress| {
     println!("moved {} streams, {} segments", progress.streams_moved, progress.segments_moved);
 })?;
+println!("{} index extents moved, file is now {} bytes", stats.index_extents_moved, stats.file_size);
 
-// Or just truncate trailing free space without moving anything:
-let pages_trimmed = c.trim()?;
+// Or just truncate trailing free space without moving anything (returns the new file size in bytes):
+let file_size = c.trim()?;
 ```
 
 ### Check & repair
 
 ```rust
 // Fast check: SQLite integrity, foreign keys, extent bounds, non-overlapping ranges
+// (including slots inside small-object segments)
 let report = c.check(false)?;
 
-// Deep check: also decrypts and verifies every page and SHA-256 stream digest
+// Deep check: also reads every stream, authenticating its pages and checking its SHA-256 digest
+// (free pages are not read)
 let deep = c.check(true)?;
 if !deep.is_clean() {
     for problem in &deep.problems {
@@ -328,8 +370,11 @@ if !deep.is_clean() {
 }
 
 // Rebuild free lists from live references and trim trailing unused pages
+// and remove tag links stored more than once (fixes lost or doubly-free space, not overlapping data)
 c.repair()?;
 ```
+
+`check` works on read-only containers. `compact`, `trim`, `repair`, `set_key` and `set_incomplete` need a writable one (`Error::ReadOnly` otherwise).
 
 ---
 
@@ -339,16 +384,21 @@ c.repair()?;
 
 | Error | Typical meaning |
 | --- | --- |
-| `Error::NotContainer` | File does not start with the `NVLHD` magic bytes |
+| `Error::NotContainer` | Neither superblock slot starts with the `NVLHD` magic bytes |
+| `Error::Unsupported(&'static str)` | Newer format version, unknown required feature or key slot kind, newer index or application schema, or the index extent map is full |
 | `Error::MissingPassword` | Container is password-protected and `Unlock::Open` was passed |
 | `Error::PasswordNotExpected` | Container is `Open` and `Unlock::Password` was passed |
-| `Error::Crypto` | Wrong password, or a superblock/page failed AES-GCM / HMAC authentication |
-| `Error::Locked` | Container is already open in this or another process |
+| `Error::Crypto` | Wrong password (the key slot failed to unwrap) |
+| `Error::Locked` | Container is already open in this process, or locked by another process |
 | `Error::ReadOnly` | Write attempted on a read-only container |
 | `Error::Incomplete` | Container has `INCOMPLETE` set (e.g. an unfinished conversion) |
-| `Error::NotFound(&'static str)` | Requested stream/object does not exist |
+| `Error::NotFound(&'static str)` | Requested stream does not exist (`read_stream`, `open_stream`, ...) |
+| `Error::Invalid(&'static str)` | Bad argument, e.g. a nested `c.write` or invalid KDF parameters |
 | `Error::Denied(String)` | `raw_execute` / `raw_query` violated authorizer rules |
-| `Error::Corrupt(String)` | Structural corruption or failed decompression / digest check |
+| `Error::Corrupt(String)` | A page or the superblock failed authentication, structural corruption, or a failed decompression / digest check |
+| `Error::Db` / `Error::Io` | Underlying SQLite or file-system error (e.g. a constraint violation in your own SQL) |
+
+Lookups that may legitimately miss return `Option` instead of `NotFound`: `c.object(id)`, `c.meta(..)`, `c.stream_info(..)`, `c.find_tag(..)`, `c.app_setting(..)`.
 
 ### Multi-threaded usage
 

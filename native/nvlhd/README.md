@@ -18,15 +18,16 @@ For detailed documentation, see:
 - [`docs/quickstart.md`](docs/quickstart.md): step-by-step developer guide (setup, batching, streams, querying, custom SQL tables, maintenance, error handling)
 - [`docs/architecture.md`](docs/architecture.md): first-principles walkthrough of how the page layer, SQLite VFS, seeking, crash recovery, and compaction work
 - [`docs/format.md`](docs/format.md): on-disk binary specification, superblock, key derivation, page/journal encryption, schema DDL, and threat model
+- [`examples/`](examples): runnable programs. `basic.rs` covers create, write, query, read, stream, delete and reopen. `app_tables.rs` covers migrations, raw SQL, the authorizer, compaction, checks and password changes.
 
 ## Features
 
 - **Pure userspace, no kernel drivers:** Runs entirely inside your application on macOS, Linux, and Windows with no OS filesystem driver (NTFS/exFAT/APFS), FUSE/WinFsp install, mounting, or admin privileges required. You *can* build a virtual-filesystem driver on top of `nvlhd` if you ever want a mounted folder view, but you don't have to.
 - **Full-container page encryption:** Every page after the superblock (index and payloads alike) is encrypted with AES-256-GCM (`ring`) using a fresh random 12-byte nonce per write and AAD bound to the container UUID, domain, page number, and key epoch.
-- **Dual-slot superblock:** Two alternating plaintext header slots protected by CRC32C and an HMAC-SHA256 tag. Supports password-protected containers (Argon2id-wrapped vault key) and open (unwrapped key) containers.
+- **Dual-slot superblock:** Two alternating plaintext header slots protected by CRC32C and an HMAC-SHA256 tag. Supports password-protected containers (Argon2id-wrapped vault key) and open containers (the key is stored unwrapped in the file, so there is no confidentiality; see [Security notes](#container-layout--security-notes)).
 - **Embedded SQLite index:** Runs bundled SQLite (`rusqlite`, no system SQLite or OpenSSL required) over a custom VFS that maps database pages into the encrypted arena, with an encrypted sidecar rollback journal (`journal_mode=DELETE`, `synchronous=EXTRA`) during write transactions.
-- **Objects, streams, tags, and collections:** Flat object namespace with named streams (extent-allocated, with automatic 1 MiB small-object segment packing for streams under 64 KiB), optional zstd compression (`Codec::None`, `Codec::Zstd`, `Codec::ZstdMax`), inline metadata blobs, collections, namespaced tags, and an in-memory `ReadCache`.
-- **Streaming reads with extent pinning:** `Container::open_stream` returns a `Read + Seek` reader (plus `.decoded()` for transparent decompression) that pins its extents so concurrent writes never overwrite pages still being read.
+- **Objects, streams, tags, and collections:** Flat object namespace with named streams (extent-allocated, with automatic 1 MiB small-object segment packing for streams whose stored size is under 64 KiB), optional zstd compression (`Codec::None`, `Codec::Zstd`, `Codec::ZstdMax`), inline metadata blobs, collections, namespaced tags, and an in-memory `ReadCache`.
+- **Streaming reads with extent pinning:** `Container::open_stream` returns a `Read + Seek` reader (plus `.decoded()` for transparent decompression) that pins its extents so concurrent writes never overwrite pages still being read. Every page is authenticated; only full reads (`read_stream`) also check the whole-stream digest.
 - **Application tables & migrations:** Store your own SQLite tables alongside the container index via `raw_query`, `raw_execute`, `raw_execute_batch`, `app_setting`, and `migrate_app`. A SQLite authorizer prevents application SQL from modifying internal `nvlhd_*` tables.
 - **Crash recovery & maintenance:** Deferred free lists, automatic free-space reconciliation after an unclean close, online compaction (`compact`), tail trimming (`trim`), integrity checking (`check`), and free-list repair (`repair`).
 
@@ -167,9 +168,9 @@ Authorizer rules enforced on `raw_*` methods:
 ## Maintenance and Integrity
 
 - **Compaction:** `c.compact(|stats| { ... })` relocates live streams, small-object segments, and index extents toward the front of the file and truncates trailing free space. `c.trim()` truncates trailing free space without moving extents.
-- **Verification:** `c.check(false)` checks SQLite integrity, foreign keys, extent bounds, and non-overlapping page ranges. `c.check(true)` (deep check) also decrypts every stream, authenticating every page and verifying every stream's SHA-256 digest.
-- **Repair:** `c.repair()` rebuilds the free lists from live index references and trims trailing free pages (the same reconciliation run automatically when opening an uncleanly closed container).
-- **Rekey / password change:** `c.set_key(Some("new-pw"), KdfParams::default())` or `c.set_key(None, KdfParams::default())` re-wraps the vault key in the superblock without rewriting data pages.
+- **Verification:** `c.check(false)` checks SQLite integrity, foreign keys, extent bounds, and non-overlapping page ranges. `c.check(true)` (deep check) also decrypts every stream, authenticating each of its pages and verifying its SHA-256 digest.
+- **Repair:** `c.repair()` rebuilds the free lists from live index references and trims trailing free pages (the same reconciliation run automatically when opening an uncleanly closed container for writing).
+- **Password change:** `c.set_key(Some("new-pw"), KdfParams::default())` or `c.set_key(None, KdfParams::default())` re-wraps the vault key in the superblock without rewriting data pages. This is not a key rotation: the vault key stays the same, so older copies of the file still open with the old password.
 
 ## Container Layout & Security Notes
 
@@ -183,13 +184,16 @@ file.nvlhd  (4 KiB physical pages)
 +-----------------------------------------+
 ```
 
-- **Visible without the password:** format magic (`NVLHD\r\n\x1a`), lock mode, KDF parameters, file size, and approximate index size (from the superblock's `toc_map`). Object metadata, tags, collections, and stream payloads are all encrypted.
+- **Visible without the password:** format magic (`NVLHD\r\n\x1a`), lock mode, KDF parameters, container UUID, clean/incomplete flags, write counters (`generation`, `key_epoch`), file size, approximate index size (from the superblock's `toc_map`), and each page's key epoch (which writable session last wrote it). Object metadata, tags, collections, and stream payloads are all encrypted.
 - **Not prevented by page encryption:** whole-file or per-page rollback to an older valid snapshot (stream digests catch mixed pages within a single stream, but not a full rollback), and the existence/size of the temporary encrypted sidecar journal (`<file>-journal`) during active write transactions.
+- **Open mode is not confidential:** an open container stores its vault key in the superblock. Anyone with the file can read it, and the GCM tags / HMAC only catch accidental corruption, not deliberate tampering.
+
+See [`docs/format.md`](docs/format.md) §6 for the full threat model.
 
 ## Locking and Concurrency
 
-- **Single writer:** Opening a container takes an OS file lock (`flock` on Unix, `LockFileEx` on Windows) plus an in-process registry keyed by `(device, inode)` so the same file cannot be opened twice concurrently. Use `OpenOptions { read_only: true, .. }` for read-only access.
-- **Threading:** `Container` owns a `rusqlite::Connection` and is `!Sync`. Wrap it in a `Mutex` if sharing across threads, and run `Encoded::encode` outside the mutex before calling `Container::write` for best throughput.
+- **Single writer:** Opening a container takes an OS file lock (`flock` on Unix, `LockFileEx` on Windows): exclusive for a writable open, shared for `OpenOptions { read_only: true, .. }`. Several processes can read at once, but not while one is writing. An in-process registry keyed by file identity also allows only one open `Container` per file within a process; a second open returns `Error::Locked`.
+- **Threading:** `Container` owns a `rusqlite::Connection` and is `Send` but `!Sync`. Wrap it in a `Mutex` if sharing across threads, and run `Encoded::encode` outside the mutex before calling `Container::write` for best throughput.
 
 ## Running Tests
 
@@ -197,4 +201,6 @@ From the `native/` workspace directory:
 
 ```bash
 cargo test -p nvlhd
+cargo run -p nvlhd --example basic
+cargo run -p nvlhd --example app_tables
 ```

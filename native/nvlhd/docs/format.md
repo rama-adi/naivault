@@ -18,7 +18,7 @@ All multi-byte integers in binary structures are **little-endian** (`LE`).
 | `PAYLOAD_LEN` | `4064` bytes | Plaintext capacity per physical page (`PAGE_SIZE - TRAILER_LEN`) |
 | `ARENA_START` | `16` | First encrypted page (byte offset `65536`) |
 | `MAX_TOC_EXTENTS` | `128` | Maximum entries in `superblock.toc_map` |
-| `SMALL_LIMIT` | `65536` bytes (64 KiB) | Streams strictly smaller than this are placed in small-object segments |
+| `SMALL_LIMIT` | `65536` bytes (64 KiB) | Non-empty streams whose **stored** (post-compression) size is strictly smaller than this are placed in small-object segments |
 | `SEGMENT_PAGES` | `256` pages (1 MiB) | Size of one small-object segment |
 
 ```text
@@ -57,7 +57,7 @@ Pages 0 and 1 hold two alternating superblock slots. A writer always encodes int
 | `56` | 4 | `key_epoch` | `u32`, starts at `1`, incremented on every writable open |
 | `60` | 1 | `clean` | `u8`, `0` while open for writing, `1` after clean close |
 | `61` | 1 | `key_slot_kind` | `u8`, `0` = Open, `1` = Password |
-| `62` | 2 | `reserved` | `[u8; 2]`, must be `0` |
+| `62` | 2 | `reserved` | `[u8; 2]`, written as `0` (not checked on read) |
 | `64` | 96 | `key_slot` | Key material (see §2.2) |
 | `160` | 4 | `toc_count` | `u32`, active entries in `toc_map` (`0..=128`) |
 | `164` | 1536 | `toc_map` | 128 × `(start_page: u64, page_count: u32)` = 12 bytes each; entries `toc_count..128` are zero |
@@ -80,15 +80,20 @@ Pages 0 and 1 hold two alternating superblock slots. A writer always encodes int
 ### 2.3 Slot Selection & Verification Algorithm
 
 1. Read page 0 and page 1 (4,096 bytes each).
-2. For each slot:
-   - Check `magic`, `format_version == 1`, `superblock_len == 1736`, and `crc32c(slot[0..1732]) == slot[1732..1736]`.
-   - Reject if `toc_count > 128` or any unknown `required_features` bit is set.
-3. Choose the valid slot with the highest `generation`. (If neither slot has `magic`, return `NotContainer`; if a slot had `magic` but failed validation, return `Corrupt`.)
+2. Decode each slot, rejecting it if:
+   - `magic` does not match (`NotContainer`),
+   - `format_version != 1` (`Unsupported`),
+   - `superblock_len != 1736` or `crc32c(slot[0..1732]) != slot[1732..1736]` (`Corrupt`),
+   - any unknown `required_features` bit is set (`Unsupported`),
+   - `key_slot_kind` is not `0` or `1` (`Unsupported`),
+   - `toc_count > 128` (`Corrupt`).
+3. Choose the decoded slot with the highest `generation`. If neither slot decodes, return `NotContainer` when neither has `magic`, otherwise the error of the slot that failed.
 4. If `INCOMPLETE` is set and caller did not set `allow_incomplete`, refuse with `Incomplete`.
 5. Unlock `vault_key`:
-   - If `Open`: read `vault_key` directly (refuse if a password was supplied).
-   - If `Password`: derive `KEK = Argon2id(password, salt, memory_cost_kib, time_cost, parallelism, out_len=32)` and AES-256-GCM unwrap `wrapped` (wrong password fails authentication with `Crypto`).
-6. Derive `sb_hmac_key` (§3.1) and verify `HMAC-SHA256(sb_hmac_key, slot[0..1700]) == slot[1700..1732]` in constant time.
+   - If `Open`: read `vault_key` directly (`PasswordNotExpected` if a password was supplied).
+   - If `Password`: `MissingPassword` if none was supplied; otherwise derive `KEK = Argon2id v0x13(password, salt, memory_cost_kib, time_cost, parallelism, out_len=32)` and AES-256-GCM unwrap `wrapped` (a wrong password fails authentication with `Crypto`).
+6. Derive `sb_hmac_key` (§3.1) and verify `HMAC-SHA256(sb_hmac_key, slot[0..1700]) == slot[1700..1732]` in constant time. A mismatch fails the open with `Corrupt`; there is no fallback to the other slot.
+7. When opening for writing, write a new slot with `key_epoch + 1` and `clean = 0` before any arena page is written.
 
 ---
 
@@ -155,6 +160,10 @@ The embedded index is a standard SQLite database opened through the `"nvlhd"` VF
 
 Logical SQLite page `L` maps to physical arena page `P` by walking `superblock.toc_map` in order. `xFileSize` reports `sum(page_count) * 4096` (mapped capacity); SQLite uses its own in-header page count to ignore spare mapped pages.
 
+**Growing the map:** When SQLite writes past the mapped capacity, `nvlhd` takes `max(pages needed, 256, capacity / 8)` pages at the arena end and zeroes them so they read as blank. If they directly follow the last `toc_map` entry, it extends that entry; otherwise it appends a new one. It then commits the new map to the inactive superblock slot before the write proceeds. If all 128 entries are in use, the write fails with `SQLITE_FULL`.
+
+**Locks and temporary files:** The VFS's `xLock` is a no-op because the container file is locked as a whole when it opens. The VFS refuses temporary files, which is why the connection runs with `temp_store = MEMORY`.
+
 ### 4.2 Sidecar Rollback Journal (`<container>-journal`)
 
 Exists only during active write transactions (and after a crash until the next open replays it).
@@ -165,13 +174,17 @@ Exists only during active write transactions (and after a crash until the next o
 | Page `1` | **Encrypted logical length:** `logical_len: u64 LE` at bytes `0..8` (rest zeroed), sealed with `domain = 1`, `page_number = 0`, `file_id = journal_id` |
 | Page `k + 2` | **Encrypted data chunk `k`:** bytes `[k*4064 .. (k+1)*4064]` of the SQLite rollback journal, sealed with `domain = 1`, `page_number = k + 1`, `file_id = journal_id` |
 
-If the header fails validation, `container_uuid` does not match, or page 1 fails authentication, the journal is treated as empty (0 bytes), which SQLite treats as a cold journal.
+If the header fails validation, `container_uuid` does not match, or page 1 fails authentication, the journal is treated as empty (0 bytes), which SQLite treats as a cold journal. A data chunk that fails authentication reads as zeros; SQLite's own journal header and record checksums then reject the damaged part.
 
 ---
 
 ## 5. Internal Index Schema (`PRAGMA user_version = 1`)
 
-Tables with the `nvlhd_` prefix are owned by `nvlhd` and protected from application writes by a SQLite authorizer callback.
+Tables with the `nvlhd_` prefix (matched case-insensitively) are owned by `nvlhd` and protected from application writes by a SQLite authorizer callback.
+
+`text_norm` and `title_norm` hold the trimmed, lowercased text (`nvlhd::normalize`). Tags are unique per `(namespace, text_norm)`; collection titles are not unique. `nvlhd_settings` holds `nvlhd`'s own flags. The only key in format v1 is `tag_links_unique`, which marks that no `(object_id, tag_id, NULL)` link is stored twice. `nvlhd_tags.parent_id` is reserved and always `NULL`.
+
+SQLite treats NULLs as distinct in a primary key, so `nvlhd_object_tags` itself would accept the same link with a `NULL` `qualifier` twice. Writers must check for an existing link (`qualifier IS ?`) before inserting. Containers written before that check may hold repeats; the first writable open without `tag_links_unique` deletes them and sets the key.
 
 ```sql
 CREATE TABLE nvlhd_settings (key TEXT PRIMARY KEY, value BLOB NOT NULL);
@@ -261,10 +274,14 @@ CREATE INDEX nvlhd_idx_object_tags_tag ON nvlhd_object_tags(tag_id, object_id);
 ## 6. Threat Model & Security Properties
 
 ### What an attacker with a copy of a password-protected `.nvlhd` file **can** see
-- Format signature, version, and feature flags
+- Format signature, version, and feature flags (including `INCOMPLETE`)
 - Lock mode (`Password`) and Argon2id KDF parameters + salt
+- `container_uuid`, which is stable across copies and links copies of the same container
+- `generation` and `key_epoch`: roughly how many superblock updates and writable opens the container has had
+- `clean`: whether the last writer closed cleanly
 - Total file size
-- Approximate index capacity (from `toc_map`, which grows geometrically in ≥ 1 MiB steps)
+- Approximate index capacity (from `toc_map`, which grows by at least 256 pages / 1 MiB or 12.5% of current capacity, whichever is larger)
+- The plaintext `epoch` in each page trailer: which writable session last wrote each page, and which index pages were never written (all-zero trailer)
 - While a write transaction is actively running, the existence and approximate size of `<container>-journal`
 
 ### What an attacker **cannot** see or forge without the password
@@ -274,6 +291,14 @@ CREATE INDEX nvlhd_idx_object_tags_tag ON nvlhd_object_tags(tag_id, object_id);
 - Modifications to the superblock (`toc_map`, `key_slot`, `clean`, feature flags), which are caught by `auth` HMAC-SHA256
 - Modifications, truncation, or swapping of any arena or journal page, which are caught by the AES-256-GCM tag and 45-byte AAD
 
+### Open-mode containers (`KeySlot::Open`)
+The `vault_key` is stored unwrapped in the superblock, so anyone with a copy of the file can read everything: object IDs, metadata, tags, collections, application tables and stream contents.
+
+Pages are still AES-256-GCM encrypted and the superblock is still covered by `auth`. This keeps one code path for both modes and catches accidental corruption (torn writes, bit rot, misplaced pages). Because the key travels with the file, these checks do **not** stop deliberate tampering: an attacker can re-encrypt pages and recompute `auth`. Use a password if you need confidentiality or protection against tampering.
+
+### Password changes do not rotate the vault key
+`Container::set_key` re-wraps the same `vault_key`; no page is re-encrypted. An older copy of the file still opens with the old password, and anyone who learned the `vault_key` (or an open-mode copy of the file) can still decrypt every page of the current file.
+
 ### Explicit Non-Goals (Format v1)
 - **Rollback protection:** An attacker with write access to storage can replace the entire file with an older valid snapshot, or replace a single page with an older valid version of that same page. Full stream reads verify the SHA-256 stream digest (catching mixed old/new pages within a stream), but whole-container rollback protection (e.g. a Merkle root in the superblock) is not part of format v1.
-- **Open mode (`KeySlot::Open`):** Pages are still AES-256-GCM encrypted and integrity-checked, but the `vault_key` is stored unwrapped in the superblock, providing integrity and format uniformity without confidentiality.
+- **Vault-key rotation:** There is no operation that re-encrypts the container under a new `vault_key`.

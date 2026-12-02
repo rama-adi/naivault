@@ -89,7 +89,7 @@ page 16+    Encrypted arena
 If the process crashes halfway through updating a single header page, the container would be unopenable. With two slots:
 1. Every superblock update writes to the **inactive** slot with `generation + 1` and calls `fsync`.
 2. On open, `nvlhd` reads both slots, checks their `CRC32C` checksums (catching torn writes before unlock), and picks the valid slot with the **highest `generation`**.
-3. Once the vault key is unlocked, `nvlhd` verifies the slot's **HMAC-SHA256** tag (`auth`), ensuring nobody without the key tampered with `toc_map`, `key_slot`, `clean`, or feature flags.
+3. Once the vault key is unlocked, `nvlhd` verifies the slot's **HMAC-SHA256** tag (`auth`), ensuring nobody without the key tampered with `toc_map`, `key_slot`, `clean`, or feature flags. (In an open-mode container the key is stored in the file itself, so this only catches accidental damage; see `format.md` §6.)
 
 ### Why the superblock is never written per commit
 The superblock is only updated when opening for writing (`clean = 0`, `key_epoch += 1`), closing cleanly (`clean = 1`), growing/compacting `toc_map`, or changing the password/incomplete flag. Because it is *not* written on normal data commits, it can never fall out of sync with SQLite's rollback journal.
@@ -137,9 +137,10 @@ SQLite thinks its database is one contiguous file starting at byte 0. Underneath
 1. When you call `Container::create`, `arena_end` starts at `16`. Creating the SQLite schema triggers the first write, so `grow_toc` allocates the first extent of **256 pages (1 MiB)** at page `16`:
    - `toc_map = [(16, 256)]` → logical SQLite pages `0..255` live at physical pages `16..271`.
 2. Next, you store images and streams. They get allocated starting at page `272`, pushing `arena_end` to, say, page `5000`.
-3. Later, your index grows past 256 pages and SQLite writes logical page `256`. `grow_toc` allocates a second extent of `max(256, 12.5% of current)` = 256 pages at `arena_end` (`5000`):
+3. Later, your index grows past 256 pages and SQLite writes logical page `256`. `grow_toc` allocates a second extent of `max(pages needed, 256, 12.5% of current)` = 256 pages at `arena_end` (`5000`):
    - `toc_map = [(16, 256), (5000, 256)]`
    - `grow_toc` zeroes pages `5000..5255` and commits the updated `toc_map` to the inactive superblock slot **before** letting SQLite's write proceed.
+   - Had nothing been allocated since the first extent (so `arena_end` was still `272`), `grow_toc` would have extended the existing entry to `(16, 512)` instead of adding a second one. `toc_map` holds at most 128 entries.
 4. Now when SQLite reads logical page `300`:
    - Extent 0 covers `0..256` (256 pages).
    - Extent 1 covers `256..512`, so `300` is offset `300 - 256 = 44` into extent 1.
@@ -156,7 +157,7 @@ SQLite never reads the whole database up front. It only calls `xRead` for the sp
 
 SQLite runs in `journal_mode = DELETE` with `synchronous = EXTRA` and `temp_store = MEMORY`:
 - During a write transaction, SQLite writes original pre-change index pages to `<container>-journal`.
-- The VFS intercepts journal I/O and encrypts it as a stream of `Domain::Journal` pages under a random 16-byte `journal_id` (bound into the AAD so pages from an old journal can never be replayed).
+- The VFS intercepts journal I/O and encrypts it as a stream of `Domain::Journal` pages under a random 16-byte `journal_id` (bound into the AAD so pages from an old journal can never be replayed). The journal is buffered in memory (it is bounded by the index size) and encrypted to disk on SQLite's `xSync` and `xClose`.
 - On `COMMIT`, SQLite unlinks `<container>-journal` and syncs the parent directory (`synchronous = EXTRA`), so a closed container is once again a **single file**.
 - If the process crashes mid-transaction, the encrypted `-journal` remains on disk; on the next open, SQLite detects it and replays it through the VFS, cleanly rolling back the uncommitted index changes.
 
@@ -169,10 +170,12 @@ Inside the container, there are no folders, just a flat namespace of **objects**
 | Data type | Typical size | Where it lives | Why |
 | --- | --- | --- | --- |
 | **Inline metadata** (`put_meta`) | Bytes to a few KiB (e.g. JSON) | `nvlhd_meta` row inside SQLite | Avoids burning a full 4 KiB arena page for tiny blobs |
-| **Small stream** (`put_stream`, `< 64 KiB`) | 4 KiB – 64 KiB (e.g. thumbnails) | Packed into **1 MiB (256-page) segments** (`nvlhd_small_segments`) | Keeps small payloads physically adjacent so gallery/batch reads hit contiguous disk runs |
-| **Regular stream** (`put_stream`, `≥ 64 KiB`) | 64 KiB – GiB (e.g. images, video) | Allocated as **arena extents** (`nvlhd_extents`) | Zero B-tree bloat; supports O(1) range reads and streaming |
+| **Small stream** (`put_stream`, stored size `1 B – < 64 KiB`) | Up to 64 KiB (e.g. thumbnails) | Packed into **1 MiB (256-page) segments** (`nvlhd_small_segments`), lowest free slot first | Keeps small payloads physically adjacent so gallery/batch reads hit contiguous disk runs |
+| **Regular stream** (`put_stream`, stored size `≥ 64 KiB`) | 64 KiB – GiB (e.g. images, video) | Allocated as **arena extents** (`nvlhd_extents`): the smallest free range that fits, else the arena end | Zero B-tree bloat; supports O(1) range reads and streaming |
 
-Every stream has a header in `nvlhd_streams` (codec, `plain_size`, `stored_size`, SHA-256 `digest` of stored bytes) and one or more extent rows in `nvlhd_extents` mapping `(logical_page) → (start_page, page_count)`.
+The 64 KiB threshold applies to the **stored** (post-compression) size. An empty stream gets a header row and no pages.
+
+Every stream has a header in `nvlhd_streams` (codec, `plain_size`, `stored_size`, SHA-256 `digest` of stored bytes) and one or more extent rows in `nvlhd_extents` mapping `(logical_page) → (start_page, page_count)`. A small stream's single extent row points inside its segment.
 
 Compression (`Codec::Zstd` or `Codec::ZstdMax`) runs **above** the page layer (compress first, then encrypt pages) because encrypted bytes are incompressible. `Encoded::encode` can be called on any thread before acquiring a lock or starting `Container::write`, and automatically falls back to `Codec::None` if zstd does not shrink the payload.
 
@@ -203,7 +206,7 @@ Step by step:
    - Physical page `P = 850 + 1 = 851`.
    - `StreamReader` `pread`s up to 64 contiguous pages starting at `851` (capped by extent end: `851..866`), decrypts them in memory, and copies `1024` bytes starting at byte `296` of page `851`.
 
-For compressed streams (`Codec::Zstd` / `Codec::ZstdMax`), `StreamReader` still seeks over stored bytes, while `StreamReader::decoded()` wraps it in a streaming zstd decoder (`Read`, no random `Seek`). Full reads via `Container::read_stream` also verify the stream's SHA-256 `digest` before decompressing.
+For compressed streams (`Codec::Zstd` / `Codec::ZstdMax`), `StreamReader` still seeks over stored bytes, while `StreamReader::decoded()` wraps it in a streaming zstd decoder (`Read`, no random `Seek`). Full reads via `Container::read_stream` / `read_stream_encoded` also verify the stream's SHA-256 `digest` before decompressing. `StreamReader`, `decoded()` and `read_stream_range` do **not** check the digest (they never see the whole stream), but every page they read is still authenticated.
 
 ---
 
@@ -213,8 +216,10 @@ For compressed streams (`Codec::Zstd` / `Codec::ZstdMax`), `StreamReader` still 
 
 1. **Structured queries run purely in SQLite:**
    Filters like `collections_any`, `collections_all`, `within`, `in_any_collection`, `in_no_collection`, exact `tag(namespace, text)`, `created_after`, `kind`, `sort`, and `page(offset, limit)` compile to indexed SQL (`EXISTS`, `ORDER BY`, `LIMIT/OFFSET`). SQLite decrypts only the 4 KiB index pages it visits; `ReadCache` is not loaded at all.
+   - `collections_any`, `collections_all`, `in_any_collection` and `in_no_collection` set one membership filter, so the last call wins. `within` and `tag` add a condition per call, and all conditions are ANDed.
+   - `created_after(ts)` is inclusive (`created_at >= ts`). Passing an empty slice to `collections_any` / `collections_all` matches nothing.
 2. **Substring text search (`.text("blue")`) uses `ReadCache`:**
-   SQL runs the structured filters first, then filters matching IDs against `ReadCache` in memory (matching lowercase substrings over tag text and collection titles). `ReadCache` loads lazily on its first use by scanning the tag and collection tables once, and every `Container::write` patches it incrementally on commit so it stays up to date without re-scanning.
+   SQL runs the structured filters first, then filters the matching IDs against `ReadCache` in memory (matching lowercase substrings over tag text and collection titles). When `.text(..)` is set, `page(offset, limit)` loads every structured match and paginates in memory. `ReadCache` loads lazily on its first use by scanning the tag and collection tables once, and committed `Container::write` calls patch it for the objects they touched. Bulk changes (renaming or deleting a collection, or calling `clear_tags`), failed writes, and `Container::invalidate_cache` drop the cache so the next read rebuilds it.
 
 ---
 
@@ -234,10 +239,12 @@ Imagine a write transaction rewrites stream `"image"` (freeing old pages `300..3
 
 If the process is killed (`SIGKILL` / power cut) while `clean == 0`:
 1. On the next open, SQLite replays any hot encrypted `-journal` through the VFS.
-2. `recover::reconcile` collects every live page range referenced by the superblock (`toc_map`) and the committed index (`nvlhd_extents`, `nvlhd_small_segments`).
-3. It rebuilds `nvlhd_free` and `nvlhd_small_free` as the exact complement of those live pages below the file end, and trims trailing unused pages.
+2. On a **writable** open, `recover::reconcile` collects every live page range referenced by the superblock (`toc_map`) and the committed index (`nvlhd_extents`, `nvlhd_small_segments`).
+3. It rebuilds `nvlhd_free` and `nvlhd_small_free` as the exact complement of those live pages, and truncates the file after the last live page.
 
-You can also invoke this on demand with `Container::repair()`, or verify everything read-only with `Container::check(deep)`.
+After a clean close, a writable open skips the rebuild. It only recomputes `arena_end` from the index and free lists, and truncates anything past it. `close()` leaves the container marked unclean if a `-journal` is still on disk or a rolled-back write could not return its pages, so the next writable open reconciles.
+
+You can also invoke this on demand with `Container::repair()`, or verify everything read-only with `Container::check(deep)`. `repair` fixes lost or doubly-free space and removes tag links stored more than once; it does not fix overlapping data.
 
 ---
 
@@ -252,21 +259,24 @@ Before:  [TOC 0][stream A][  FREE  ][stream B][ FREE ][TOC 1][stream C]
 After:   [TOC 0][stream A][stream B][stream C][TOC 1]  ◄── file truncated here
 ```
 
-1. **Streams:** Walks live streams in ascending `start_page` order and relocates each stream that fits into a lower free range (using lowest-address-first allocation). Moving a page decrypts and re-encrypts it at its new page number (since AAD includes `page_number`).
-2. **Small-object segments:** Relocates whole 1 MiB segments into lower free ranges.
+1. **Streams:** Walks regular (extent-placed) streams in ascending order of their first page, 64 per transaction. A stream only moves if the free space below its first page can hold the whole stream, filling the lowest free ranges first (so it may be split across several extents). Moving a page decrypts and re-encrypts it at its new page number (since AAD includes `page_number`), while the stream digest stays the same.
+2. **Small-object segments:** Relocates each whole 1 MiB segment into a single lower free range big enough to hold it, copying only the slots in use, and repeats until no segment moves.
 3. **TOC extents:** Moves each TOC extent in strict crash-safe order:
-   1. Copy and re-encrypt the extent to lower free pages (`fsync`).
-   2. Update `toc_map` in the inactive superblock slot (`fsync`).
-   3. Free the old TOC pages in a subsequent SQLite transaction.
+   1. Claim a lower free range in a SQLite transaction.
+   2. Copy and re-encrypt the extent into it (`fsync`).
+   3. Update `toc_map` in the inactive superblock slot (`fsync`).
+   4. Free the old TOC pages in a subsequent SQLite transaction.
+
+   A crash between steps leaves pages that the next open's reconcile returns.
 4. **Trim:** Truncates trailing free space after the highest used page, returning space to the OS.
 
-Pinned pages (held by open `StreamReader`s) are skipped. Unlike SQLite's `VACUUM`, compaction needs no extra temporary copy of the file and keeps every committed batch if interrupted.
+Free ranges that overlap pages pinned by open `StreamReader`s are never used as move targets or trimmed. A stream that is being read can still be moved, because its old pages stay pinned until the reader drops. Unlike SQLite's `VACUUM`, compaction needs no extra temporary copy of the file and keeps every committed batch if interrupted.
 
 ---
 
 ## 10. Locking & Application Isolation
 
-- **Single-writer locking (`lock.rs`):** Opening a container acquires an OS lock (`flock` on Unix with a 200 ms retry window for transient fork-inheritance contention; `LockFileEx` on Windows) plus an in-process weak-handle registry keyed by `(device, inode)` to prevent double-opening the same file within one process. Because the container lock serializes access, SQLite's own VFS `xLock` is a no-op.
+- **Single-writer locking (`lock.rs`):** Opening a container acquires an OS lock (`flock` on Unix with a 200 ms retry window for transient fork-inheritance contention; `LockFileEx` on Windows) plus an in-process weak-handle registry keyed by file identity (`(device, inode)` on Unix, volume serial + file index on Windows). A writable open takes an exclusive lock. A read-only open takes a shared lock, so several processes can read at once but not while one is writing. Within one process the registry allows a single open handle per file, read-only or not. Because the container lock serializes access, SQLite's own VFS `xLock` is a no-op.
 - **Application SQL isolation (`raw_sql.rs`):** Applications can create and query their own tables inside the same encrypted SQLite index using `raw_query`, `raw_execute`, `raw_execute_batch`, and `migrate_app`. Before preparing any caller SQL, `nvlhd` installs a SQLite authorizer callback:
-  - Read queries may `SELECT` from any table (including `nvlhd_*`).
-  - Write/DDL statements may only touch non-`nvlhd_*` tables; modifying `nvlhd_*` objects, running explicit `BEGIN`/`COMMIT`/`SAVEPOINT`, `ATTACH`/`DETACH`, or setting `PRAGMA`s is rejected with `Error::Denied`.
+  - `raw_query` only allows read-only queries (`SELECT`, functions, and recursive CTEs) against any table, including `nvlhd_*`. Any `PRAGMA`, or any statement SQLite does not consider read-only, is rejected.
+  - Write/DDL statements may only touch non-`nvlhd_*` tables, indexes, triggers, and views (temporary objects are also allowed). Modifying `nvlhd_*` objects, running explicit `BEGIN`/`COMMIT`/`SAVEPOINT`, `ATTACH`/`DETACH`, or setting `PRAGMA`s is rejected with `Error::Denied`. Reading a `PRAGMA` is allowed.

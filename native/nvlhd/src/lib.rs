@@ -48,7 +48,7 @@ mod toc_vfs;
 
 pub use allocator::{Alloc, SEGMENT_PAGES, SMALL_LIMIT};
 pub use check::CheckReport;
-pub use codec::{Codec, Encoded, ZSTD_LEVEL, ZSTD_MAX_LEVEL};
+pub use codec::{Codec, Encoded, ZSTD_LEVEL, ZSTD_MAX_LEVEL, content_digest};
 pub use compact::{CompactStats, PositionedStream};
 pub use container::{
     APP_SCHEMA_VERSION_KEY, Container, CreateOptions, Header, NewKey, OpenOptions, Tx, Unlock,

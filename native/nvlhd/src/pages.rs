@@ -233,7 +233,7 @@ impl Core {
         start: u64,
         offset: u64,
         out: &mut [u8],
-        mut seal: Option<&mut dyn TagSink>,
+        mut seal: Option<&mut (dyn TagSink + '_)>,
     ) -> Result<()> {
         let mut page = start + offset / PAYLOAD_LEN as u64;
         let skip = (offset % PAYLOAD_LEN as u64) as usize;
@@ -297,7 +297,12 @@ impl Core {
     /// Encrypts `data` into consecutive pages from `start`, the last one
     /// zero padded, [`IO_PAGES`] at a time through one scratch buffer.
     /// `seal` takes each page's tag.
-    pub(crate) fn write_payload(&self, start: u64, data: &[u8], seal: &mut Seal) -> Result<()> {
+    pub(crate) fn write_payload(
+        &self,
+        start: u64,
+        data: &[u8],
+        tags: &mut dyn TagSink,
+    ) -> Result<()> {
         self.mark_data_written();
         let pages = pages_for(data.len()) as usize;
         let mut scratch = vec![0_u8; pages.min(IO_PAGES) * PAGE_SIZE];
@@ -316,7 +321,7 @@ impl Core {
             self.codec
                 .seal_pages(Domain::Arena, first, &ZERO_FILE_ID, raw)?;
             for page in raw.chunks_exact(PAGE_SIZE) {
-                seal.add(trailer_tag(&page[PAYLOAD_LEN..]));
+                tags.add(trailer_tag(&page[PAYLOAD_LEN..]));
             }
             self.pwrite(raw, first * PAGE_SIZE as u64)?;
         }

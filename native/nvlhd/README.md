@@ -168,7 +168,7 @@ Authorizer rules enforced on `raw_*` methods:
 ## Maintenance and Integrity
 
 - **Compaction:** `c.compact(|stats| { ... })` relocates live streams, small-object segments, and index extents toward the front of the file and truncates trailing free space. `c.trim()` truncates trailing free space without moving extents.
-- **Verification:** `c.check(false)` checks SQLite integrity, foreign keys, extent bounds, and non-overlapping page ranges. `c.check(true)` (deep check) also decrypts every stream, authenticating each of its pages and verifying both its seal and the SHA-256 digest of its stored bytes.
+- **Verification:** `c.check(false)` checks SQLite integrity, foreign keys, extent bounds, and non-overlapping page ranges. `c.check(true)` (deep check) also decrypts every stream, authenticating each of its pages and verifying both its seal and the BLAKE3 content digest of its stored bytes.
 - **Repair:** `c.repair()` rebuilds the free lists from live index references and trims trailing free pages (the same reconciliation run automatically when opening an uncleanly closed container for writing).
 - **Password change:** `c.set_key(Some("new-pw"), KdfParams::default())` or `c.set_key(None, KdfParams::default())` re-wraps the vault key in the superblock without rewriting data pages. This is not a key rotation: the vault key stays the same, so older copies of the file still open with the old password.
 

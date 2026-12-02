@@ -270,7 +270,7 @@ c.open_stream(&id, "image")?
 let exif: Option<Vec<u8>> = c.meta(&id, "exif")?;
 ```
 
-Only the full reads (`read_stream`, `read_stream_encoded`) check the stream's seal, a SHA-256 over the authentication tags of its pages, which catches an older page put back in place. Range reads, `open_stream` and `decoded()` authenticate every page they touch but never see the whole stream, so they can't check the seal. `c.stream_info(&id, name)` returns the codec, sizes and the SHA-256 digest of the stored bytes without reading any data. `c.read_stream_encoded(&id, name)` returns the stored bytes as an `Encoded`, which you can copy into another container without recompressing.
+Only the full reads (`read_stream`, `read_stream_encoded`) check the stream's seal, a SHA-256 over the authentication tags of its pages, which catches an older page put back in place. Range reads, `open_stream` and `decoded()` authenticate every page they touch but never see the whole stream, so they can't check the seal. `c.stream_info(&id, name)` returns the codec, sizes and the BLAKE3 digest of the stored bytes (`nvlhd::content_digest`) without reading any data. `c.read_stream_encoded(&id, name)` returns the stored bytes as an `Encoded`, which you can copy into another container without recompressing.
 
 ---
 
@@ -360,7 +360,7 @@ let file_size = c.trim()?;
 // (including slots inside small-object segments)
 let report = c.check(false)?;
 
-// Deep check: also reads every stream, authenticating its pages and checking its seal and SHA-256 digest
+// Deep check: also reads every stream, authenticating its pages and checking its seal and content digest
 // (free pages are not read)
 let deep = c.check(true)?;
 if !deep.is_clean() {

@@ -125,8 +125,9 @@ impl Encoded {
         }
     }
 
+    /// [`content_digest`] of the stored bytes.
     pub fn digest(&self) -> [u8; 32] {
-        sha256(&self.bytes)
+        content_digest(&self.bytes)
     }
 }
 
@@ -134,22 +135,35 @@ pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     digest(&SHA256, bytes).as_ref().try_into().unwrap()
 }
 
-/// Below this many bytes, hashing on a helper thread costs more than it
-/// saves.
-const ALONGSIDE_MIN: usize = 1 << 20;
+/// From this many bytes on, a digest is hashed on every core, and while
+/// the pages are written.
+const PARALLEL_MIN: usize = 1 << 20;
 
-/// SHA-256 of `bytes`, computed while `work` runs: on a helper thread for
-/// large inputs, since SHA-256 is slower than encrypting and writing them.
-pub(crate) fn sha256_alongside<T>(
+/// The content digest of a stream's stored bytes
+/// ([`StreamInfo::digest`](crate::StreamInfo)): BLAKE3-256. Unlike SHA-256,
+/// BLAKE3 is a tree hash, so one large input is hashed on every core.
+pub fn content_digest(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    if bytes.len() >= PARALLEL_MIN {
+        hasher.update_rayon(bytes);
+    } else {
+        hasher.update(bytes);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// [`content_digest`] of `bytes`, computed while `work` runs: alongside it
+/// for large inputs.
+pub(crate) fn digest_alongside<T>(
     bytes: &[u8],
     work: impl FnOnce() -> Result<T>,
 ) -> Result<([u8; 32], T)> {
-    if bytes.len() < ALONGSIDE_MIN {
+    if bytes.len() < PARALLEL_MIN {
         let value = work()?;
-        return Ok((sha256(bytes), value));
+        return Ok((content_digest(bytes), value));
     }
     std::thread::scope(|scope| {
-        let hasher = scope.spawn(|| sha256(bytes));
+        let hasher = scope.spawn(|| content_digest(bytes));
         let value = work();
         let digest = hasher
             .join()

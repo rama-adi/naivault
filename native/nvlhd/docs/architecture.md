@@ -179,7 +179,7 @@ Inside the container, there are no folders, just a flat namespace of **objects**
 
 The 64 KiB threshold applies to the **stored** (post-compression) size. An empty stream gets a header row and no pages.
 
-Every stream has a header in `nvlhd_streams` (codec, `plain_size`, `stored_size`, SHA-256 `digest` of stored bytes, and a `seal`: SHA-256 over the GCM tags of its pages in logical order) and one or more extent rows in `nvlhd_extents` mapping `(logical_page) → (start_page, page_count)`. A small stream's single extent row points inside its segment.
+Every stream has a header in `nvlhd_streams` (codec, `plain_size`, `stored_size`, BLAKE3 `digest` of stored bytes, and a `seal`: SHA-256 over the GCM tags of its pages in logical order) and one or more extent rows in `nvlhd_extents` mapping `(logical_page) → (start_page, page_count)`. A small stream's single extent row points inside its segment. Writing a stream seals its pages in batches of 256 and writes each batch with one call; a stream of several MiB is split over up to 4 threads, each sealing and writing a contiguous run, while its digest is hashed on the other cores (BLAKE3 is a tree hash, so one stream's hash can be split too).
 
 Compression (`Codec::Zstd` or `Codec::ZstdMax`) runs **above** the page layer (compress first, then encrypt pages) because encrypted bytes are incompressible. `Encoded::encode` can be called on any thread before acquiring a lock or starting `Container::write`, and automatically falls back to `Codec::None` if zstd does not shrink the payload.
 
@@ -212,7 +212,7 @@ Step by step:
 
 For compressed streams (`Codec::Zstd` / `Codec::ZstdMax`), `StreamReader` still seeks over stored bytes, while `StreamReader::decoded()` wraps it in a streaming zstd decoder (`Read`, no random `Seek`).
 
-Full reads via `Container::read_stream` / `read_stream_encoded` read the same way, straight into the output buffer, and verify the stream's `seal` before decompressing. The seal hashes only the 16-byte GCM tag of each page, so it costs a 254th of hashing the bytes, while still catching an older but valid page put back in place. Streams of several MiB are read by up to 4 threads, each taking a contiguous run of pages; the main thread feeds their tags into the seal in order. `StreamReader`, `decoded()` and `read_stream_range` do **not** check the seal (they never see the whole stream), but every page they read is still authenticated. `check(true)` checks both the seal and the SHA-256 `digest` of the stored bytes.
+Full reads via `Container::read_stream` / `read_stream_encoded` read the same way, straight into the output buffer, and verify the stream's `seal` before decompressing. The seal hashes only the 16-byte GCM tag of each page, so it costs a 254th of hashing the bytes, while still catching an older but valid page put back in place. Streams of several MiB are read by up to 4 threads, each taking a contiguous run of pages; the main thread feeds their tags into the seal in order. `StreamReader`, `decoded()` and `read_stream_range` do **not** check the seal (they never see the whole stream), but every page they read is still authenticated. `check(true)` checks both the seal and the BLAKE3 `digest` of the stored bytes.
 
 ---
 

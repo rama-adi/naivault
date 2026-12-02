@@ -539,11 +539,10 @@ impl Upgrader {
         if object.kind != image.kind || object.created_at != image.created_at {
             return Err(mismatch("upgrade verification failed: image record"));
         }
-        let digest = |bytes: &[u8]| ring::digest::digest(&ring::digest::SHA256, bytes);
         let stream = c
             .stream_info(id, IMAGE_STREAM)?
             .ok_or_else(|| mismatch("upgrade verification failed: missing image stream"))?;
-        if stream.digest.as_slice() != digest(&image.image.bytes).as_ref()
+        if stream.digest != nvlhd::content_digest(&image.image.bytes)
             || stream.codec.code() != image.image.codec
         {
             return Err(mismatch("upgrade verification failed: image payload"));
@@ -551,7 +550,7 @@ impl Upgrader {
         match (&image.thumbnail, c.stream_info(id, THUMB_STREAM)?) {
             (None, None) => {}
             (Some(legacy_thumb), Some(stream))
-                if stream.digest.as_slice() == digest(&legacy_thumb.bytes).as_ref() => {}
+                if stream.digest == nvlhd::content_digest(&legacy_thumb.bytes) => {}
             _ => return Err(mismatch("upgrade verification failed: thumbnail payload")),
         }
         if vault.load_image_metadata_json(id)? != image.metadata_json {

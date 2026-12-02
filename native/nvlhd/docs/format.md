@@ -206,7 +206,7 @@ Rows refer to each other by integer keys (`oid`, `sid`, `tid`, `cid`). The text 
 A unique index treats NULLs as distinct, so `nvlhd_idx_object_tags` alone would accept a link without a qualifier twice; the partial index `nvlhd_idx_object_tags_plain` makes those unique too.
 
 Each stream row carries two hashes:
-- `digest`: SHA-256 of the stored (encoded) bytes, computed when the stream is written. Applications can compare content with it; `check(deep)` verifies it.
+- `digest`: BLAKE3-256 of the stored (encoded) bytes (`nvlhd::content_digest`), computed when the stream is written, alongside writing it and on every core for large streams. Applications can compare content with it; `check(deep)` verifies it.
 - `seal`: SHA-256 over the 16-byte GCM tags of the stream's pages, in logical page order. A tag authenticates its page's bytes, page number, epoch and container, so the seal pins the exact pages the stream's last write produced. Full reads verify it, which catches an older but valid page put back in place, while hashing 16 bytes per page instead of 4,064. Moving a stream (compaction) reseals its pages and so rewrites `seal`; `digest` does not change.
 
 ```sql

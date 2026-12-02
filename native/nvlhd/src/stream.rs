@@ -4,7 +4,7 @@
 use rusqlite::params;
 
 use crate::allocator::{Alloc, SMALL_LIMIT};
-use crate::codec::{Codec, Encoded, Seal, TagSink, sha256_alongside};
+use crate::codec::{Codec, Encoded, Seal, TagSink, digest_alongside};
 use crate::container::{Container, Tx};
 use crate::error::{Error, Result};
 use crate::page_crypto::PAYLOAD_LEN;
@@ -39,6 +39,7 @@ pub struct StreamInfo {
     pub codec: Codec,
     pub plain_size: u64,
     pub stored_size: u64,
+    /// [`content_digest`](crate::content_digest) of the stored bytes.
     pub digest: [u8; 32],
 }
 
@@ -101,19 +102,11 @@ impl Tx<'_> {
             Placement::Small => vec![(self.alloc_small(pages)?, pages)],
             Placement::Extents => self.alloc(pages, policy)?,
         };
-        let core = &self.c.core;
         let bytes = data.bytes();
+        let layout = extent_list(&extents);
         // The content digest is hashed while the pages are sealed and written.
-        let (digest, seal) = sha256_alongside(bytes, || {
-            let mut seal = Seal::new();
-            let mut from = 0;
-            for &(start, count) in &extents {
-                let to = (from + count as usize * PAYLOAD_LEN).min(bytes.len());
-                core.write_payload(start, &bytes[from..to], &mut seal)?;
-                from = to;
-            }
-            Ok(seal.finish())
-        })?;
+        let (digest, seal) =
+            digest_alongside(bytes, || write_extents(&self.c.core, &layout, bytes))?;
         let conn = self.conn();
         conn.prepare_cached(
             "INSERT INTO nvlhd_streams
@@ -220,10 +213,156 @@ impl Tx<'_> {
     }
 }
 
-/// Reads at least this many bytes per thread when a read is split.
+/// Moves at least this many bytes per thread when a read or write is
+/// split.
 const PARALLEL_SPAN: usize = 2 << 20;
-/// At most this many threads per read.
+/// At most this many threads per read or write.
 const PARALLEL_THREADS: usize = 4;
+
+/// How many threads a read or write of `len` bytes is split over.
+fn threads_for(len: usize) -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(PARALLEL_THREADS)
+        .min(len / PARALLEL_SPAN)
+}
+
+/// Splits `pieces` (`len` bytes in all) into `threads` contiguous runs of
+/// about equal bytes, each with the matching part of `buf`.
+fn share_out<B: Buffer>(pieces: Vec<Piece>, mut buf: B, threads: usize) -> Vec<(Vec<Piece>, B)> {
+    let share = buf.len().div_ceil(threads);
+    let mut groups = Vec::with_capacity(threads);
+    let mut pieces = pieces.into_iter().peekable();
+    while pieces.peek().is_some() {
+        let mut group = Vec::new();
+        let mut bytes = 0;
+        while let Some(piece) = pieces.next_if(|_| bytes < share) {
+            bytes += piece.len;
+            group.push(piece);
+        }
+        let (head, tail) = buf.split(bytes);
+        groups.push((group, head));
+        buf = tail;
+    }
+    groups
+}
+
+/// Runs `work` on each group on its own thread; returns the page tags each
+/// group produced, in order.
+fn on_threads<G: Send>(
+    groups: Vec<G>,
+    work: impl Fn(G, &mut Vec<u8>) -> Result<()> + Sync,
+) -> Result<Vec<Vec<u8>>> {
+    let work = &work;
+    std::thread::scope(|scope| {
+        let workers = groups
+            .into_iter()
+            .map(|group| {
+                scope.spawn(move || {
+                    let mut tags = Vec::new();
+                    work(group, &mut tags).map(|()| tags)
+                })
+            })
+            .collect::<Vec<_>>();
+        workers
+            .into_iter()
+            .map(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    })
+}
+
+/// A byte buffer a read fills or a write takes from, split front to back.
+trait Buffer: Sized {
+    fn len(&self) -> usize;
+    fn split(self, at: usize) -> (Self, Self);
+}
+
+impl Buffer for &[u8] {
+    fn len(&self) -> usize {
+        <[u8]>::len(self)
+    }
+
+    fn split(self, at: usize) -> (Self, Self) {
+        self.split_at(at)
+    }
+}
+
+impl Buffer for &mut [u8] {
+    fn len(&self) -> usize {
+        <[u8]>::len(self)
+    }
+
+    fn split(self, at: usize) -> (Self, Self) {
+        self.split_at_mut(at)
+    }
+}
+
+/// Reads and opens `group`'s pieces into `out`, in order.
+fn read_group(
+    core: &Core,
+    group: Vec<Piece>,
+    mut out: &mut [u8],
+    mut tags: Option<&mut (dyn TagSink + '_)>,
+) -> Result<()> {
+    for piece in group {
+        let (head, tail) = std::mem::take(&mut out).split_at_mut(piece.len);
+        core.read_payload(piece.start_page, piece.offset, head, tags.as_deref_mut())?;
+        out = tail;
+    }
+    Ok(())
+}
+
+/// Allocated `(start, count)` ranges as extents in logical order.
+fn extent_list(ranges: &[(u64, u64)]) -> Vec<Extent> {
+    let mut logical_page = 0;
+    ranges
+        .iter()
+        .map(|&(start_page, page_count)| {
+            let extent = Extent {
+                logical_page,
+                start_page,
+                page_count,
+            };
+            logical_page += page_count;
+            extent
+        })
+        .collect()
+}
+
+/// Seals and writes `bytes` into `extents` (in logical order); returns the
+/// stream's seal. Large writes are split over threads.
+fn write_extents(core: &Core, extents: &[Extent], bytes: &[u8]) -> Result<[u8; 32]> {
+    let pieces = pieces(extents, 0, bytes.len())?;
+    let write_group = |group: Vec<Piece>, mut bytes: &[u8], tags: &mut dyn TagSink| {
+        for piece in group {
+            let (head, tail) = bytes.split_at(piece.len);
+            core.write_payload(
+                piece.start_page + piece.offset / PAYLOAD_LEN as u64,
+                head,
+                tags,
+            )?;
+            bytes = tail;
+        }
+        Ok(())
+    };
+    let mut seal = Seal::new();
+    let threads = threads_for(bytes.len());
+    if threads < 2 {
+        write_group(pieces, bytes, &mut seal)?;
+    } else {
+        let groups = share_out(pieces, bytes, threads);
+        for part in on_threads(groups, |(group, bytes), tags| {
+            write_group(group, bytes, tags)
+        })? {
+            seal.add(&part);
+        }
+    }
+    Ok(seal.finish())
+}
 
 /// A run of stored bytes inside one extent: `len` bytes from `offset`
 /// into the payloads of the pages from `start_page`, split at most every
@@ -353,70 +492,14 @@ impl Container {
         seal: Option<&mut Seal>,
     ) -> Result<()> {
         let pieces = pieces(extents, offset, out.len())?;
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(PARALLEL_THREADS)
-            .min(out.len() / PARALLEL_SPAN);
-        if threads < 2 {
-            let mut seal = seal;
-            let mut rest = out;
-            for piece in pieces {
-                let (head, tail) = std::mem::take(&mut rest).split_at_mut(piece.len);
-                self.core.read_payload(
-                    piece.start_page,
-                    piece.offset,
-                    head,
-                    seal.as_deref_mut().map(|seal| seal as &mut dyn TagSink),
-                )?;
-                rest = tail;
-            }
-            return Ok(());
-        }
-        // Contiguous runs of pieces, about equal in bytes, one per thread.
-        let share = out.len().div_ceil(threads);
-        let mut groups: Vec<(Vec<Piece>, &mut [u8])> = Vec::with_capacity(threads);
-        let mut rest = out;
-        let mut pieces = pieces.into_iter().peekable();
-        while pieces.peek().is_some() {
-            let mut group = Vec::new();
-            let mut bytes = 0;
-            while let Some(piece) = pieces.next_if(|_| bytes < share) {
-                bytes += piece.len;
-                group.push(piece);
-            }
-            let (head, tail) = std::mem::take(&mut rest).split_at_mut(bytes);
-            groups.push((group, head));
-            rest = tail;
-        }
         let core: &Core = &self.core;
-        let tags = std::thread::scope(|scope| {
-            let workers = groups
-                .into_iter()
-                .map(|(group, mut out)| {
-                    scope.spawn(move || -> Result<Vec<u8>> {
-                        let mut tags = Vec::new();
-                        for piece in group {
-                            let (head, tail) = std::mem::take(&mut out).split_at_mut(piece.len);
-                            core.read_payload(
-                                piece.start_page,
-                                piece.offset,
-                                head,
-                                Some(&mut tags),
-                            )?;
-                            out = tail;
-                        }
-                        Ok(tags)
-                    })
-                })
-                .collect::<Vec<_>>();
-            workers
-                .into_iter()
-                .map(|worker| {
-                    worker
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                })
-                .collect::<Result<Vec<_>>>()
+        let threads = threads_for(out.len());
+        if threads < 2 {
+            return read_group(core, pieces, out, seal.map(|seal| seal as &mut dyn TagSink));
+        }
+        let groups = share_out(pieces, out, threads);
+        let tags = on_threads(groups, |(group, out), tags| {
+            read_group(core, group, out, Some(tags))
         })?;
         if let Some(seal) = seal {
             for part in tags {

@@ -159,7 +159,7 @@ impl Container {
                     Err(error) => report.problems.push(format!("{object}/{name}: {error}")),
                     Ok(encoded) => {
                         let recorded = self.stream_info(&object, &name)?.map(|info| info.digest);
-                        if recorded != Some(crate::codec::sha256(encoded.bytes())) {
+                        if recorded != Some(crate::codec::content_digest(encoded.bytes())) {
                             report
                                 .problems
                                 .push(format!("{object}/{name}: digest mismatch"));

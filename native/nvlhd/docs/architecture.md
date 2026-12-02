@@ -1,0 +1,272 @@
+# NVLHD Architecture (From First Principles)
+
+This guide explains how `nvlhd` works from the ground up, starting from the storage problem it solves and building up layer by layer through pages, the superblock, the embedded SQLite VFS, streams, querying, crash safety, and compaction.
+
+For exact byte offsets, cryptographic parameters, and SQL DDL, see [`format.md`](format.md).
+
+---
+
+## 1. The Core Problem & Design Idea
+
+Suppose you want to store thousands of binary files (images, documents, audio, thumbnails) along with rich structured metadata (tags, collections, timestamps, custom tables) inside **one single encrypted file** that users can copy, back up, or sync anywhere.
+
+The two obvious approaches both run into painful limits:
+
+1. **Put encrypted blobs inside a regular SQLite database.**
+   - Large binary blobs share the B-tree with your index, bloating the file and hurting scan speed.
+   - Reclaiming space or changing compression requires `VACUUM`, which rewrites the entire multi-gigabyte file into a temporary copy.
+   - SQL cannot search or index encrypted columns, forcing you to build ad-hoc keyed hashes or decrypt everything into RAM. Even then, row counts, payload sizes, timestamps, and table structure leak in plaintext.
+   - You cannot seek to a byte range inside an encrypted blob without reading and decrypting the whole blob.
+2. **Pack files into a virtual disk image (VHD/VHDX) or OS filesystem (NTFS/exFAT/FAT).**
+   - Requires OS-level mounting, kernel drivers, or admin privileges (macOS can't natively mount VHDX; Windows needs admin rights), and once mounted, decrypted files are exposed to every process on the machine.
+   - Archives (tar/zip) don't support crash-safe random writes or indexed queries.
+
+**NVLHD's solution** is a **pure-userspace** container that needs **no kernel driver, no NTFS/exFAT/FUSE layer, and no OS mounting**. You embed it directly in your application as a normal Rust library. (If you ever *want* a mounted folder view, you can write a FUSE/WinFsp driver on top of `nvlhd`'s API, but nothing requires it.)
+
+It separates *encryption* from *data structures*, the same way full-disk encryption does:
+
+```text
++-------------------------------------------------------------------+
+|  Your Application (objects, streams, tags, collections, raw SQL)  |
++-------------------------------------------------------------------+
+|  Embedded SQLite Index (TOC)    |  Raw Stream Arena               |
+|  (plaintext SQLite B-trees)     |  (extents + 1 MiB segments)     |
++---------------------------------+---------------------------------+
+|  4 KiB Encrypted Page Layer (AES-256-GCM per page, random nonce)  |
++-------------------------------------------------------------------+
+|  Single Host File (.nvlhd)                                        |
++-------------------------------------------------------------------+
+```
+
+Below the page layer, everything after the header is just an array of **4 KiB encrypted pages**. Above the page layer, everything is normal plaintext in memory:
+- **SQLite** stores the index (objects, extent maps, free space, tags, collections, and your own app tables) using ordinary SQL and B-tree indexes.
+- **Large binary payloads** live in raw arena pages outside SQLite, so index queries stay tiny and fast, and streams can be read, compressed, sought, or compacted independently.
+
+---
+
+## 2. Layer 1: Fixed 4 KiB Encrypted Pages
+
+Every physical page from page 16 onward is **4,096 bytes** (`PAGE_SIZE`), split into two parts:
+
+```text
+|<-------------- 4,064 bytes -------------->|<- 12 B ->|<- 16 B ->|<- 4 B ->|
++-------------------------------------------+----------+----------+---------+
+| Ciphertext (4,064 plaintext bytes)        |  Nonce   | GCM Tag  |  Epoch  |
++-------------------------------------------+----------+----------+---------+
+```
+
+Why this layout matters:
+
+1. **O(1) random access:** Because every page is always 4,096 bytes on disk and encrypted independently, physical page `P` is always at exact byte offset `P * 4096`. You never have to decrypt from the start of the file to read page `P`; you seek straight to `P * 4096`, read 4,096 bytes, and decrypt that single page.
+2. **Fresh random nonce on every write:** Unlike read-only disk images that derive an IV from the page number, a mutable container rewrites pages over time. A fresh random 12-byte nonce ensures rewriting the same page never reuses a nonce and produces completely different ciphertext (so diffing two backups doesn't leak plaintext differences).
+3. **Authenticated position (AAD):** Each page's AES-256-GCM Additional Authenticated Data (AAD) binds the ciphertext to:
+   - `container_uuid` (can't transplant a page from another container),
+   - `domain` (arena vs. rollback journal),
+   - `page_number` (can't swap page 100 with page 200),
+   - `epoch` (can't downgrade the epoch field),
+   - `file_id` (prevents replaying pages from an older journal).
+4. **Key epochs:** Every writable open increments `key_epoch` and derives a new `page_key[epoch]` via HKDF from the vault key. New writes use the new epoch; old pages still decrypt because their epoch is recorded in their 4-byte trailer. This keeps the number of encryptions per key far below AES-GCM's random-nonce limits.
+5. **Integrity on every read:** A torn write or bit-flip fails GCM authentication instead of silently returning corrupt bytes.
+
+---
+
+## 3. Layer 2: The Superblock (Bootstrapping Before SQLite)
+
+Before you can open SQLite, you need two things:
+1. The **vault key** (or the Argon2id parameters + wrapped key needed to derive it from a password).
+2. Where the **SQLite database's pages live** inside the arena (`toc_map`).
+
+Those live in the **superblock** at pages 0 and 1:
+
+```text
+page 0      Superblock Slot A (plaintext, CRC32C + HMAC-SHA256)
+page 1      Superblock Slot B (plaintext, CRC32C + HMAC-SHA256)
+pages 2..15 Reserved (zeroed)
+page 16+    Encrypted arena
+```
+
+### Why two slots?
+If the process crashes halfway through updating a single header page, the container would be unopenable. With two slots:
+1. Every superblock update writes to the **inactive** slot with `generation + 1` and calls `fsync`.
+2. On open, `nvlhd` reads both slots, checks their `CRC32C` checksums (catching torn writes before unlock), and picks the valid slot with the **highest `generation`**.
+3. Once the vault key is unlocked, `nvlhd` verifies the slot's **HMAC-SHA256** tag (`auth`), ensuring nobody without the key tampered with `toc_map`, `key_slot`, `clean`, or feature flags.
+
+### Why the superblock is never written per commit
+The superblock is only updated when opening for writing (`clean = 0`, `key_epoch += 1`), closing cleanly (`clean = 1`), growing/compacting `toc_map`, or changing the password/incomplete flag. Because it is *not* written on normal data commits, it can never fall out of sync with SQLite's rollback journal.
+
+---
+
+## 4. Layer 3: Embedding SQLite Inside Encrypted Pages
+
+### Why SQLite for the TOC?
+
+Every container needs a table of contents (TOC) to track which objects exist, which pages hold their streams, and which pages are free. Instead of building a bespoke binary TOC format from scratch, `nvlhd` embeds SQLite, solving three problems at once:
+
+1. **Battle-tested storage & crash safety for free:** SQLite is one of, if not the most widely deployed relational databases in the world, embedded in millions of apps and devices and thoroughly tested across decades of edge cases. Using it gives the TOC ACID transactions, B-tree indexes, foreign keys, and rollback-journal crash recovery out of the box without inventing a custom index format or recovery log.
+2. **Rich built-in indexing becomes trivial:** Once the TOC is a relational database, features like many-to-many collections, namespaced tags, sorting, and filtered pagination are just ordinary indexed SQL queries rather than bespoke on-disk structures.
+3. **An embedded relational DB for your own app:** Think of it this way: you get a random-access encrypted storage container for binary payloads *and* a fast SQL database to store and search your own metadata alongside it, all in one file. That is exactly how NaiVault uses `nvlhd` (and why it originally started on SQLite in the first place): applications aren't boxed into `nvlhd`'s built-in types, and can create their own tables, schemas, and indexes inside the same encrypted container (`migrate_app`, `raw_execute`, `raw_query`).
+
+### The 32-Reserved-Bytes Trick
+
+How do you actually run SQLite inside an array of encrypted 4 KiB pages?
+
+SQLite natively supports reserving a fixed number of bytes at the end of every database page (`SQLITE_FCNTL_RESERVE_BYTES`). `nvlhd` configures the embedded database with:
+- `PRAGMA page_size = 4096`
+- `reserve_bytes = 32`
+
+That leaves SQLite with `4096 - 32 = 4064` usable bytes per page, which is the **exact** `PAYLOAD_LEN` of an encrypted arena page. Every SQLite page therefore maps **1-to-1** to a single physical 4 KiB page:
+
+```text
+What SQLite sees (logical page L, 4096 B):
++-------------------------------------------+----------------------+
+| SQLite B-tree page data (4,064 B)         | 32 reserved bytes (0)|
++-------------------------------------------+----------------------+
+                       │  xWrite seals / xRead opens
+                       ▼
+What is stored on disk (physical page P, 4096 B):
++-------------------------------------------+----------+-----+-----+
+| AES-256-GCM ciphertext (4,064 B)          | Nonce 12 | Tag | Ep4 |
++-------------------------------------------+----------+-----+-----+
+```
+
+### Mapping Logical SQLite Pages to Physical Arena Pages (`toc_map`)
+
+SQLite thinks its database is one contiguous file starting at byte 0. Underneath, our custom VFS (`toc_vfs.rs`) translates SQLite's logical page numbers through `superblock.toc_map`, a list of `(start_page, page_count)` extents.
+
+**Worked example:**
+1. When you call `Container::create`, `arena_end` starts at `16`. Creating the SQLite schema triggers the first write, so `grow_toc` allocates the first extent of **256 pages (1 MiB)** at page `16`:
+   - `toc_map = [(16, 256)]` → logical SQLite pages `0..255` live at physical pages `16..271`.
+2. Next, you store images and streams. They get allocated starting at page `272`, pushing `arena_end` to, say, page `5000`.
+3. Later, your index grows past 256 pages and SQLite writes logical page `256`. `grow_toc` allocates a second extent of `max(256, 12.5% of current)` = 256 pages at `arena_end` (`5000`):
+   - `toc_map = [(16, 256), (5000, 256)]`
+   - `grow_toc` zeroes pages `5000..5255` and commits the updated `toc_map` to the inactive superblock slot **before** letting SQLite's write proceed.
+4. Now when SQLite reads logical page `300`:
+   - Extent 0 covers `0..256` (256 pages).
+   - Extent 1 covers `256..512`, so `300` is offset `300 - 256 = 44` into extent 1.
+   - Physical page `P = 5000 + 44 = 5044`.
+   - The VFS `pread`s 4 KiB at `5044 * 4096`, decrypts it, zeroes the 32 reserved bytes, and hands it to SQLite.
+
+Unwritten pages in a newly mapped extent have an all-zero trailer; `read_toc_page` recognizes blank pages and returns 4,096 zero bytes without failing GCM authentication.
+
+### Lazy Decryption
+
+SQLite never reads the whole database up front. It only calls `xRead` for the specific 4 KiB B-tree pages needed by the current query, and caches decrypted plaintext pages in its in-memory page cache (`PRAGMA cache_size = -16384`, ~16 MiB).
+
+### The Encrypted Sidecar Rollback Journal
+
+SQLite runs in `journal_mode = DELETE` with `synchronous = EXTRA` and `temp_store = MEMORY`:
+- During a write transaction, SQLite writes original pre-change index pages to `<container>-journal`.
+- The VFS intercepts journal I/O and encrypts it as a stream of `Domain::Journal` pages under a random 16-byte `journal_id` (bound into the AAD so pages from an old journal can never be replayed).
+- On `COMMIT`, SQLite unlinks `<container>-journal` and syncs the parent directory (`synchronous = EXTRA`), so a closed container is once again a **single file**.
+- If the process crashes mid-transaction, the encrypted `-journal` remains on disk; on the next open, SQLite detects it and replays it through the VFS, cleanly rolling back the uncommitted index changes.
+
+---
+
+## 5. Layer 4: Objects, Streams, Small Segments & Metadata
+
+Inside the container, there are no folders, just a flat namespace of **objects** (`nvlhd_objects`, keyed by `id`). Depending on size and purpose, data attached to an object goes to one of three places:
+
+| Data type | Typical size | Where it lives | Why |
+| --- | --- | --- | --- |
+| **Inline metadata** (`put_meta`) | Bytes to a few KiB (e.g. JSON) | `nvlhd_meta` row inside SQLite | Avoids burning a full 4 KiB arena page for tiny blobs |
+| **Small stream** (`put_stream`, `< 64 KiB`) | 4 KiB – 64 KiB (e.g. thumbnails) | Packed into **1 MiB (256-page) segments** (`nvlhd_small_segments`) | Keeps small payloads physically adjacent so gallery/batch reads hit contiguous disk runs |
+| **Regular stream** (`put_stream`, `≥ 64 KiB`) | 64 KiB – GiB (e.g. images, video) | Allocated as **arena extents** (`nvlhd_extents`) | Zero B-tree bloat; supports O(1) range reads and streaming |
+
+Every stream has a header in `nvlhd_streams` (codec, `plain_size`, `stored_size`, SHA-256 `digest` of stored bytes) and one or more extent rows in `nvlhd_extents` mapping `(logical_page) → (start_page, page_count)`.
+
+Compression (`Codec::Zstd` or `Codec::ZstdMax`) runs **above** the page layer (compress first, then encrypt pages) because encrypted bytes are incompressible. `Encoded::encode` can be called on any thread before acquiring a lock or starting `Container::write`, and automatically falls back to `Codec::None` if zstd does not shrink the payload.
+
+---
+
+## 6. Worked Walkthrough: Seeking and Reading a File
+
+Suppose you have a 100 KiB uncompressed stream (`Codec::None`) stored across two extents:
+- Extent 0: `logical_page = 0`, `start_page = 300`, `page_count = 10` (covers logical pages `0..9`)
+- Extent 1: `logical_page = 10`, `start_page = 850`, `page_count = 16` (covers logical pages `10..25`)
+
+Now you run:
+```rust
+let mut r = c.open_stream(&id, "video")?;
+r.seek(SeekFrom::Start(45_000))?;
+let mut buf = [0u8; 1024];
+r.read_exact(&mut buf)?;
+```
+
+Step by step:
+1. **`open_stream` queries SQLite:** SQLite walks its encrypted B-trees (decrypting only the few 4 KiB index pages it touches, or hitting its 16 MiB page cache) to fetch the `StreamInfo` and the 2 extent rows above.
+2. **Pinning:** `open_stream` registers a **pin** on physical page ranges `[300..310)` and `[850..866)` in `Core`. Until `r` is dropped, the allocator and compactor will never reuse or overwrite those pages, even if another write deletes or rewrites the stream.
+3. **`seek(45_000)`:** Just sets `r.pos = 45_000` in memory. Zero disk I/O.
+4. **`read_exact(&mut buf)`:**
+   - `logical_page = 45_000 / 4064 = 11`
+   - `offset_in_page = 45_000 % 4064 = 296`
+   - Logical page `11` falls in Extent 1 (`10..26`) at offset `11 - 10 = 1`.
+   - Physical page `P = 850 + 1 = 851`.
+   - `StreamReader` `pread`s up to 64 contiguous pages starting at `851` (capped by extent end: `851..866`), decrypts them in memory, and copies `1024` bytes starting at byte `296` of page `851`.
+
+For compressed streams (`Codec::Zstd` / `Codec::ZstdMax`), `StreamReader` still seeks over stored bytes, while `StreamReader::decoded()` wraps it in a streaming zstd decoder (`Read`, no random `Seek`). Full reads via `Container::read_stream` also verify the stream's SHA-256 `digest` before decompressing.
+
+---
+
+## 7. Querying: SQLite Indexes vs. `ReadCache`
+
+`Container::query()` combines two strategies so both structured queries and substring search are fast:
+
+1. **Structured queries run purely in SQLite:**
+   Filters like `collections_any`, `collections_all`, `within`, `in_any_collection`, `in_no_collection`, exact `tag(namespace, text)`, `created_after`, `kind`, `sort`, and `page(offset, limit)` compile to indexed SQL (`EXISTS`, `ORDER BY`, `LIMIT/OFFSET`). SQLite decrypts only the 4 KiB index pages it visits; `ReadCache` is not loaded at all.
+2. **Substring text search (`.text("blue")`) uses `ReadCache`:**
+   SQL runs the structured filters first, then filters matching IDs against `ReadCache` in memory (matching lowercase substrings over tag text and collection titles). `ReadCache` loads lazily on its first use by scanning the tag and collection tables once, and every `Container::write` patches it incrementally on commit so it stays up to date without re-scanning.
+
+---
+
+## 8. Writes, Crash Safety & Recovery
+
+### Deferred Free (Why Rollbacks Never Corrupt Data)
+
+Imagine a write transaction rewrites stream `"image"` (freeing old pages `300..310`) and then allocates space for another stream in the **same** transaction. If the allocator handed out pages `300..310` immediately, and the transaction later rolled back (or crashed), the index would revert to pointing at `300..310`, whose bytes were already overwritten!
+
+`nvlhd` prevents this with **copy-on-write + deferred free**:
+1. Rewrites always write new encrypted bytes to **different** physical pages and `fsync` them before committing the index.
+2. Pages freed during a `Container::write` transaction are held in an in-memory `freed` list and are **not** inserted into `nvlhd_free` / `nvlhd_small_free` until the very end of the transaction, right before `COMMIT`.
+3. SQLite commits with `synchronous = EXTRA` (syncing the directory after deleting the `-journal`), making the commit point durable before any subsequent transaction can reuse those freed pages.
+4. If a transaction rolls back after extending `arena_end`, `nvlhd` returns the unused tail pages to `nvlhd_free` in a follow-up transaction (or, if that fails, marks the container unclean so the next open reconciles them).
+
+### Unclean-Close Recovery
+
+If the process is killed (`SIGKILL` / power cut) while `clean == 0`:
+1. On the next open, SQLite replays any hot encrypted `-journal` through the VFS.
+2. `recover::reconcile` collects every live page range referenced by the superblock (`toc_map`) and the committed index (`nvlhd_extents`, `nvlhd_small_segments`).
+3. It rebuilds `nvlhd_free` and `nvlhd_small_free` as the exact complement of those live pages below the file end, and trims trailing unused pages.
+
+You can also invoke this on demand with `Container::repair()`, or verify everything read-only with `Container::check(deep)`.
+
+---
+
+## 9. Compaction (Defragmenting Without `VACUUM`)
+
+Deleting or rewriting streams leaves free holes in `nvlhd_free`, so the `.nvlhd` file does not automatically shrink unless freed pages happen to sit at the very end.
+
+`Container::compact` defragments and shrinks the file in place, in crash-safe batches:
+
+```text
+Before:  [TOC 0][stream A][  FREE  ][stream B][ FREE ][TOC 1][stream C]
+After:   [TOC 0][stream A][stream B][stream C][TOC 1]  ◄── file truncated here
+```
+
+1. **Streams:** Walks live streams in ascending `start_page` order and relocates each stream that fits into a lower free range (using lowest-address-first allocation). Moving a page decrypts and re-encrypts it at its new page number (since AAD includes `page_number`).
+2. **Small-object segments:** Relocates whole 1 MiB segments into lower free ranges.
+3. **TOC extents:** Moves each TOC extent in strict crash-safe order:
+   1. Copy and re-encrypt the extent to lower free pages (`fsync`).
+   2. Update `toc_map` in the inactive superblock slot (`fsync`).
+   3. Free the old TOC pages in a subsequent SQLite transaction.
+4. **Trim:** Truncates trailing free space after the highest used page, returning space to the OS.
+
+Pinned pages (held by open `StreamReader`s) are skipped. Unlike SQLite's `VACUUM`, compaction needs no extra temporary copy of the file and keeps every committed batch if interrupted.
+
+---
+
+## 10. Locking & Application Isolation
+
+- **Single-writer locking (`lock.rs`):** Opening a container acquires an OS lock (`flock` on Unix with a 200 ms retry window for transient fork-inheritance contention; `LockFileEx` on Windows) plus an in-process weak-handle registry keyed by `(device, inode)` to prevent double-opening the same file within one process. Because the container lock serializes access, SQLite's own VFS `xLock` is a no-op.
+- **Application SQL isolation (`raw_sql.rs`):** Applications can create and query their own tables inside the same encrypted SQLite index using `raw_query`, `raw_execute`, `raw_execute_batch`, and `migrate_app`. Before preparing any caller SQL, `nvlhd` installs a SQLite authorizer callback:
+  - Read queries may `SELECT` from any table (including `nvlhd_*`).
+  - Write/DDL statements may only touch non-`nvlhd_*` tables; modifying `nvlhd_*` objects, running explicit `BEGIN`/`COMMIT`/`SAVEPOINT`, `ATTACH`/`DETACH`, or setting `PRAGMA`s is rejected with `Error::Denied`.

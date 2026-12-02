@@ -61,7 +61,7 @@ fn main() -> nvlhd::Result<()> {
         let mut ids = Vec::new();
         for (index, ((title, _, tags), (image, thumb))) in PHOTOS.iter().zip(&encoded).enumerate() {
             let id = tx.create_object(NewObject {
-                id: None, // a random UUID
+                id: None, // a time-ordered UUID v7
                 kind: "image/png",
                 created_at: unix_now() + index as i64,
             })?;

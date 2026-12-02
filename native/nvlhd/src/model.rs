@@ -30,7 +30,8 @@ pub struct ObjectInfo {
 
 #[derive(Debug, Clone)]
 pub struct NewObject<'a> {
-    /// Keep an existing id (e.g. carried over); a random UUID otherwise.
+    /// Keep an existing id (e.g. carried over); otherwise a time-ordered
+    /// UUID v7, so new ids append to the index instead of landing at random.
     pub id: Option<&'a str>,
     pub kind: &'a str,
     pub created_at: i64,
@@ -66,7 +67,7 @@ impl Tx<'_> {
         let id = spec
             .id
             .map(str::to_owned)
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
         self.conn()
             .prepare_cached("INSERT INTO nvlhd_objects (id, kind, created_at) VALUES (?1, ?2, ?3)")?
             .execute(params![id, spec.kind, spec.created_at])?;
@@ -154,7 +155,7 @@ impl Tx<'_> {
         if let Some(id) = self.c.find_tag(namespace, text)? {
             return Ok(id);
         }
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = uuid::Uuid::now_v7().to_string();
         self.insert_tag_row(&id, namespace, text, unix_now())?;
         Ok(id)
     }
@@ -244,7 +245,7 @@ impl Tx<'_> {
     }
 
     pub fn create_collection(&mut self, title: &str) -> Result<String> {
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = uuid::Uuid::now_v7().to_string();
         self.insert_collection(&id, title, unix_now())?;
         Ok(id)
     }

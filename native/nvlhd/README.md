@@ -69,7 +69,7 @@ fn main() -> nvlhd::Result<()> {
     let (obj_id, fav_id) = c.write(|tx| {
         let fav = tx.create_collection("Favorites")?;
         let id = tx.create_object(NewObject {
-            id: None, // generates a UUID v4 when None
+            id: None, // generates a time-ordered UUID v7 when None
             kind: "text/plain",
             created_at: unix_now(),
         })?;

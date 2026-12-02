@@ -35,7 +35,7 @@ impl PreparedImage {
             id: input
                 .id
                 .map(str::to_owned)
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                .unwrap_or_else(|| uuid::Uuid::now_v7().to_string()),
             kind: input.image_type.to_owned(),
             created_at: input
                 .created_at

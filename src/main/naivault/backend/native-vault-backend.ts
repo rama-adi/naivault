@@ -21,7 +21,10 @@ import type {
   WorkerCompressionRequest,
   WorkerCompressionBatch,
   WorkerTagRebuildProgressMessage,
-  WorkerTagRebuildRequest
+  WorkerTagRebuildRequest,
+  WorkerUpgradeBatch,
+  WorkerUpgradeProgressMessage,
+  WorkerUpgradeRequest
 } from './types'
 import { NativeStoreWorkerClient } from './native-store-worker-client'
 import { RemoteVaultBackend } from './remote-vault-backend'
@@ -171,6 +174,55 @@ const TAG_REBUILD_BATCH_SIZE = 2048
 // queued row at once. The byte budget is sampled from free memory before every
 // queue fill; this row cap prevents tiny thumbnails from creating huge queries.
 const COMPRESSION_MAX_QUEUE_ROWS = 256
+
+/** What an `.nvlhd` reports as its schema version (`.naivl` schemas were 1-3). */
+const UPGRADED_SCHEMA_VERSION = 4
+const UPGRADE_BATCH_SIZE = 256
+const SAFE_UPGRADE_BATCH_SIZE = 32
+
+function upgradeVaultInWorker(
+  request: WorkerUpgradeRequest,
+  onProgress: (message: WorkerUpgradeProgressMessage) => void
+): Promise<WorkerUpgradeBatch> {
+  return runMaintenanceWorker(upgradeWorkerSource(), request, onProgress)
+}
+
+/** Drives a NativeVaultUpgrader to the end; it resumes where an earlier run stopped. */
+function upgradeWorkerSource(): string {
+  return `
+    const { parentPort, workerData } = require('node:worker_threads')
+    function loadNativeModule(candidates) {
+      const errors = []
+      for (const candidate of candidates) {
+        try {
+          return require(candidate)
+        } catch (error) {
+          errors.push(error && error.message ? error.message : String(error))
+        }
+      }
+      throw new Error('Unable to load NaiVault native module in upgrade worker: ' + errors.join(' | '))
+    }
+    const native = loadNativeModule(workerData.nativeModuleCandidates)
+    const upgrader = native.NativeVaultUpgrader.open(
+      workerData.legacyPath,
+      workerData.password,
+      workerData.targetPath
+    )
+    try {
+      parentPort.postMessage({ kind: 'opened' })
+      let batch
+      do {
+        batch = upgrader.step(workerData.batchSize)
+        parentPort.postMessage({ kind: 'batch', ...batch })
+      } while (!batch.finalized)
+      upgrader.close()
+      parentPort.postMessage({ kind: 'done', result: batch })
+    } catch (error) {
+      try { upgrader.close() } catch {}
+      throw error
+    }
+  `
+}
 
 function migrateVaultInWorker(
   request: WorkerMigrationRequest,
@@ -332,6 +384,11 @@ export class NativeVaultBackend implements VaultBackend {
   private vaultPath: string | null = null
   private lockMode: VaultSession['lockMode'] | null = null
   private password: string | undefined
+  /**
+   * Set while a legacy `.naivl` is "open": nothing is open natively until the
+   * upgrade writes its `.nvlhd`, which the session then switches to.
+   */
+  private legacyUpgrade: { legacyPath: string; targetPath: string } | null = null
   /** Set while compression, migration or a tag rebuild runs. */
   private maintenancePromise: Promise<void> | null = null
   /**
@@ -402,27 +459,51 @@ export class NativeVaultBackend implements VaultBackend {
     await this.closeCurrent()
 
     try {
-      const nativeSession = await this.worker().call(
-        'openVault',
-        request.vaultPath,
-        request.password
-      )
-      this.nativeOpen = true
-      this.vaultPath = request.vaultPath
-      this.lockMode = request.password ? 'password' : 'open'
-      this.password = request.password
-      const session = createSession(request.vaultPath, request.password ? 'password' : 'open')
-      session.schemaVersion = nativeSession.schemaVersion
-      session.backcompatTarget = nativeSession.backcompatTarget
-      session.needsMigration = nativeSession.needsMigration
-      await this.startLocalServer()
-      return session
+      const info = await this.worker().call('inspectVaultFile', request.vaultPath)
+      if (info.format === 'naivl' && info.upgradedPath) {
+        // Upgraded before: the .nvlhd next to it is the vault now.
+        if (info.upgradedExists)
+          return await this.openNative({ ...request, vaultPath: info.upgradedPath })
+        return await this.openLegacy(request, info.upgradedPath)
+      }
+      return await this.openNative(request)
     } catch (error) {
       // SAFETY: errors rejected across the worker RPC are Errors whose vault
       // code travels on `code` or as a `<code>:` message prefix; local guards
       // throw NaiVault envelopes.
       throw mapNativeError(error as NativeStoreError | NaiVaultError)
     }
+  }
+
+  private async openNative(request: OpenVaultRequest): Promise<VaultSession> {
+    const nativeSession = await this.worker().call('openVault', request.vaultPath, request.password)
+    this.nativeOpen = true
+    this.vaultPath = request.vaultPath
+    this.lockMode = request.password ? 'password' : 'open'
+    this.password = request.password
+    const session = createSession(request.vaultPath, request.password ? 'password' : 'open')
+    session.schemaVersion = nativeSession.schemaVersion
+    session.backcompatTarget = nativeSession.backcompatTarget
+    session.needsMigration = nativeSession.needsMigration
+    await this.startLocalServer()
+    return session
+  }
+
+  /**
+   * A legacy `.naivl` opens only to be upgraded: the password is checked now,
+   * and the session asks for the upgrade before anything else.
+   */
+  private async openLegacy(request: OpenVaultRequest, targetPath: string): Promise<VaultSession> {
+    await this.worker().call('checkLegacyUnlock', request.vaultPath, request.password)
+    const lockMode = request.password ? 'password' : 'open'
+    this.legacyUpgrade = { legacyPath: request.vaultPath, targetPath }
+    this.vaultPath = request.vaultPath
+    this.lockMode = lockMode
+    this.password = request.password
+    const session = createSession(request.vaultPath, lockMode)
+    session.needsMigration = true
+    session.upgradeTargetPath = targetPath
+    return session
   }
 
   async closeVault(): Promise<void> {
@@ -578,7 +659,7 @@ export class NativeVaultBackend implements VaultBackend {
                 Math.round(message.queueByteBudget / (1024 * 1024))
               )
               const detail = message.finalBatch
-                ? `Filling the final compression queue (up to ${queueBudgetMiB.toLocaleString()} MB), then compacting SQLite`
+                ? `Filling the final compression queue (up to ${queueBudgetMiB.toLocaleString()} MB), then compacting the vault file`
                 : message.total > 0
                   ? `Filling the next compression queue (up to ${queueBudgetMiB.toLocaleString()} MB) after ${message.processed.toLocaleString()} of ${message.total.toLocaleString()} images`
                   : `Filling the first compression queue using up to ${queueBudgetMiB.toLocaleString()} MB of currently available memory`
@@ -589,7 +670,7 @@ export class NativeVaultBackend implements VaultBackend {
 
             latest = { ...message, currentVaultSize: sizeBefore }
             const detail = message.finalized
-              ? 'SQLite compaction complete; checking the vault size'
+              ? 'Compaction complete; checking the vault size'
               : `Compressed a queue of ${message.queuedItems.toLocaleString()} images (${formatMemoryBytes(message.queuedBytes)}); processed ${message.processed.toLocaleString()} of ${message.total.toLocaleString()}`
             updateHeartbeat(message.finalized ? 'reopening' : 'compressing', detail)
             emit(latest, 'running', heartbeatPhase, heartbeatDetail)
@@ -644,6 +725,7 @@ export class NativeVaultBackend implements VaultBackend {
     request: MigrateVaultSchemaRequest,
     onProgress?: (event: MigrationProgressEvent) => void
   ): Promise<MigrateVaultSchemaResponse> {
+    if (this.legacyUpgrade) return this.performUpgrade(request, onProgress)
     const vaultPath = this.vaultPath
     const lockMode = this.lockMode
     if (!vaultPath || !lockMode) throw createNaiVaultError('closed_session')
@@ -894,6 +976,119 @@ export class NativeVaultBackend implements VaultBackend {
     return this.local((client) => client.assignCategory(request))
   }
 
+  /**
+   * Upgrades the legacy `.naivl` this session holds into its `.nvlhd` in a
+   * worker, then opens the `.nvlhd`. The `.naivl` stays; an interrupted
+   * upgrade resumes from its `.partial` file next time.
+   */
+  private async performUpgrade(
+    request: MigrateVaultSchemaRequest,
+    onProgress?: (event: MigrationProgressEvent) => void
+  ): Promise<MigrateVaultSchemaResponse> {
+    const upgrade = this.legacyUpgrade
+    if (!upgrade || !this.lockMode) throw createNaiVaultError('closed_session')
+    const completedWorkIds = new Set<MigrationWorkId>()
+    const emit = (
+      workId: MigrationWorkId,
+      label: string,
+      progress: number,
+      detail?: string,
+      state: MigrationProgressEvent['state'] = 'running'
+    ): void => {
+      if (state === 'completed') completedWorkIds.add(workId)
+      onProgress?.({
+        sessionId: request.sessionId,
+        state,
+        workId,
+        label,
+        detail,
+        progress,
+        completedWorkIds: [...completedWorkIds]
+      })
+    }
+    const complete = (workId: MigrationWorkId, label: string): void => {
+      if (!completedWorkIds.has(workId)) emit(workId, label, 100, undefined, 'completed')
+    }
+    const handleProgress = (message: WorkerUpgradeProgressMessage): void => {
+      if (message.kind === 'opened') {
+        emit('open_worker', 'Upgrade worker opened the vault', 0, undefined, 'completed')
+        return
+      }
+      const progress =
+        message.total > 0 ? Math.round((message.processed / message.total) * 100) : 100
+      const count = `${message.processed.toLocaleString()} of ${message.total.toLocaleString()} images`
+      switch (message.phase) {
+        case 'migrating':
+          emit('backfill_metadata', 'Updating the old vault data', progress, `${count} updated`)
+          break
+        case 'converting':
+          complete('backfill_metadata', 'Old vault data is up to date')
+          emit('convert_vault', 'Copying images into the new vault', progress, `${count} copied`)
+          break
+        case 'verifying':
+          complete('convert_vault', 'Copied every image')
+          emit('verify_vault', 'Verifying the copy', progress, `${count} verified`)
+          break
+        case 'done':
+          complete('backfill_metadata', 'Old vault data is up to date')
+          complete('convert_vault', 'Copied every image')
+          complete('verify_vault', 'Verified the copy')
+          break
+      }
+    }
+
+    try {
+      emit('prepare', 'Preparing the upgrade', 0)
+      emit('prepare', 'Prepared the upgrade', 0, undefined, 'completed')
+      emit('open_worker', 'Opening the upgrade worker', 0)
+      const workerRequest = {
+        legacyPath: upgrade.legacyPath,
+        targetPath: upgrade.targetPath,
+        password: this.lockMode === 'password' ? this.password : undefined,
+        nativeModuleCandidates: nativeModuleCandidates()
+      }
+      try {
+        await upgradeVaultInWorker(
+          { ...workerRequest, batchSize: UPGRADE_BATCH_SIZE },
+          handleProgress
+        )
+      } catch (firstError) {
+        // A wrong password or a read-only folder does not get better.
+        if (!isTransientUpgradeError(firstError)) throw firstError
+        // The upgrade resumes from what it already wrote; retry once in
+        // smaller steps before giving up.
+        emit(
+          'convert_vault',
+          'Retrying the upgrade in smaller steps',
+          0,
+          'Images already copied are kept.'
+        )
+        // The retry's error keeps its vault code.
+        await upgradeVaultInWorker(
+          { ...workerRequest, batchSize: SAFE_UPGRADE_BATCH_SIZE },
+          handleProgress
+        )
+      }
+
+      emit('reopen_vault', 'Opening the upgraded vault', 100)
+      this.legacyUpgrade = null
+      this.vaultPath = upgrade.targetPath
+      await this.reopenNativeHandle(upgrade.targetPath, this.password)
+      emit('reopen_vault', 'Opened the upgraded vault', 100, undefined, 'completed')
+      return {
+        schemaVersion: UPGRADED_SCHEMA_VERSION,
+        backcompatTarget: null,
+        migrated: true,
+        vaultPath: upgrade.targetPath
+      }
+    } catch (error) {
+      // SAFETY: errors rejected across the worker RPC are Errors whose vault
+      // code travels on `code` or as a `<code>:` message prefix; local guards
+      // throw NaiVault envelopes.
+      throw mapNativeError(error as NativeStoreError | NaiVaultError)
+    }
+  }
+
   async previewImport(): Promise<ImportPreview> {
     throw createNaiVaultError('not_implemented')
   }
@@ -1020,7 +1215,7 @@ export class NativeVaultBackend implements VaultBackend {
 
   private worker(): NativeStoreWorkerClient {
     this.nativeWorker ??= this.createWorkerClient((error) => {
-      // A worker crash invalidates its SQLite handle. Clear the main-side view of
+      // A worker crash invalidates its vault handle. Clear the main-side view of
       // the session so a later open creates a fresh worker instead of issuing RPCs
       // against an empty replacement worker.
       const hadOpenVault = this.nativeOpen
@@ -1062,6 +1257,7 @@ export class NativeVaultBackend implements VaultBackend {
   }
 
   private async closeCurrent(): Promise<void> {
+    this.legacyUpgrade = null
     await this.localVaultClient?.closeVault()
     this.localVaultClient = null
     await this.closeNativeHandle()
@@ -1193,7 +1389,22 @@ function mapNativeError(error: NativeStoreError | NaiVaultError): NaiVaultError 
   if (isNativeCode(error, 'invalid_vault')) return createNaiVaultError('invalid_vault', error)
   if (isNativeCode(error, 'read_only_vault')) return createNaiVaultError('read_only_vault', error)
   if (isNativeCode(error, 'not_implemented')) return createNaiVaultError('not_implemented', error)
+  if (isNativeCode(error, 'legacy_vault')) return createNaiVaultError('legacy_vault', error)
+  if (isNativeCode(error, 'vault_in_use')) return createNaiVaultError('vault_in_use', error)
   return createNaiVaultError('native_failure', error)
+}
+
+/** Whether retrying an upgrade could help: not for a vault or folder problem. */
+function isTransientUpgradeError(error: unknown): boolean {
+  if (!(error instanceof Error)) return true
+  const permanent: NaiVaultErrorCode[] = [
+    'read_only_vault',
+    'wrong_password',
+    'missing_password',
+    'invalid_vault',
+    'vault_in_use'
+  ]
+  return !permanent.some((code) => isNativeCode(error, code))
 }
 
 function isNativeCode(error: NativeStoreError, code: NaiVaultErrorCode): boolean {

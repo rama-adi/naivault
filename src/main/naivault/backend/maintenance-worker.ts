@@ -2,7 +2,8 @@ import { Worker } from 'node:worker_threads'
 import type {
   WorkerCompressionRequest,
   WorkerMigrationRequest,
-  WorkerTagRebuildRequest
+  WorkerTagRebuildRequest,
+  WorkerUpgradeRequest
 } from './types'
 
 /** Run one maintenance job, forwarding progress until its terminal result. */
@@ -11,7 +12,11 @@ export function runMaintenanceWorker<
   Progress extends { kind: 'opened' | 'batch' | 'batch_started' }
 >(
   source: string,
-  request: WorkerCompressionRequest | WorkerMigrationRequest | WorkerTagRebuildRequest,
+  request:
+    | WorkerCompressionRequest
+    | WorkerMigrationRequest
+    | WorkerTagRebuildRequest
+    | WorkerUpgradeRequest,
   onProgress: (message: Progress) => void
 ): Promise<Result> {
   return new Promise((resolve, reject) => {

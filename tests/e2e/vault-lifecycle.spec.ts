@@ -89,7 +89,7 @@ test.describe('vault lifecycle', () => {
 
   test('the harness refuses vault paths outside its sandbox', async ({ naivault }) => {
     const outside = await naivault.page.evaluate(() =>
-      window.naivault.openVault({ vaultPath: '/tmp/definitely-not-in-the-sandbox.naivl' }).then(
+      window.naivault.openVault({ vaultPath: '/tmp/definitely-not-in-the-sandbox.nvlhd' }).then(
         () => 'opened',
         (error: Error) => error.message
       )

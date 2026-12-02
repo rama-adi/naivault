@@ -29,7 +29,7 @@ afterEach(async () => {
 
 describe('Swift-created vault fixture compatibility smoke', () => {
   it.each(swiftFixtureCases)(
-    'opens $sourcePath from a temp copy without mutating source',
+    'upgrades and opens $sourcePath from a temp copy without mutating source',
     async (fixtureCase) => {
       await expect(access(fixtureCase.sourcePath)).resolves.toBeUndefined()
 
@@ -43,6 +43,17 @@ describe('Swift-created vault fixture compatibility smoke', () => {
         vaultPath,
         password: fixtureCase.password
       })
+      // A Swift-made .naivl is a legacy vault: it is upgraded to a .nvlhd
+      // next to it, and the session continues there.
+      expect(session).toMatchObject({
+        needsMigration: true,
+        upgradeTargetPath: vaultPath.replace(/\.naivl$/, '.nvlhd')
+      })
+      const upgrade = await backend.migrateVaultSchema({
+        sessionId: session.id,
+        backcompatTarget: null
+      })
+      expect(upgrade.vaultPath).toBe(session.upgradeTargetPath)
       const categories = await backend.loadCategories(session.id)
       const page = await backend.loadThumbnailPage({ sessionId: session.id, limit: 10 })
       const category = categories.find((item) => item.title === 'category1')

@@ -752,14 +752,14 @@ describe('NaiVault main IPC contract', () => {
 
     expect(electronMocks.showSaveDialog).toHaveBeenCalledWith({
       title: 'Create NaiVault Vault',
-      defaultPath: 'naivault.naivl',
-      filters: [{ name: 'NaiVault vaults', extensions: ['naivl'] }],
+      defaultPath: 'naivault.nvlhd',
+      filters: [{ name: 'NaiVault vaults', extensions: ['nvlhd'] }],
       properties: ['createDirectory', 'showOverwriteConfirmation']
     })
     expect(electronMocks.showOpenDialog).toHaveBeenCalledWith({
       title: 'Open NaiVault Vault',
       properties: ['openFile'],
-      filters: [{ name: 'NaiVault vaults', extensions: ['naivl'] }]
+      filters: [{ name: 'NaiVault vaults', extensions: ['nvlhd', 'naivl'] }]
     })
   })
 

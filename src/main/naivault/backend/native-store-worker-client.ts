@@ -7,7 +7,8 @@ import type {
   NativeHostScanResult,
   NativeServerConfig,
   NativeServerInfo,
-  NativeServerAccessRule
+  NativeServerAccessRule,
+  NativeVaultFileInfo
 } from './types'
 
 export interface NativeStoreSessionInfo {
@@ -31,6 +32,9 @@ export interface NativeStoreWorkerOperations {
   listPairedDevices: [NativePairedDevice[]]
   removePairedDevice: [string, boolean]
   scanLanHosts: [number | undefined, NativeHostScanResult[]]
+  inspectVaultFile: [string, NativeVaultFileInfo]
+  /** Unlocks a legacy vault for its upgrade (checking the password), then lets go. */
+  checkLegacyUnlock: [string, string | undefined, boolean]
 }
 
 export type NativeStoreWorkerOperation = keyof NativeStoreWorkerOperations
@@ -213,7 +217,13 @@ function nativeStoreWorkerSource(): string {
       setPairingRequired(required) { return requireStore().setPairingRequired(required) },
       listPairedDevices() { return requireStore().listPairedDevices() },
       removePairedDevice(deviceId) { return requireStore().removePairedDevice(deviceId) },
-      scanLanHosts(timeoutMs) { return native.scanLanHosts(timeoutMs) }
+      scanLanHosts(timeoutMs) { return native.scanLanHosts(timeoutMs) },
+      inspectVaultFile(vaultPath) { return native.inspectVaultFile(vaultPath) },
+      checkLegacyUnlock(vaultPath, password) {
+        const upgrader = native.NativeVaultUpgrader.open(vaultPath, password)
+        upgrader.close()
+        return true
+      }
     }
 
     parentPort.on('message', ({ id, operation, args }) => {

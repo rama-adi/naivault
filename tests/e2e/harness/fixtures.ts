@@ -109,7 +109,7 @@ export class NaiVaultApp {
   }
 
   vaultPath(name = 'e2e'): string {
-    return join(this.sandbox, 'vaults', `${name}.naivl`)
+    return join(this.sandbox, 'vaults', `${name}.nvlhd`)
   }
 
   async launch(): Promise<void> {

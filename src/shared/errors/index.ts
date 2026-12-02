@@ -10,6 +10,9 @@ export const naivaultErrorMessages = {
     'This vault needs a pairing code. Enter the 6-digit code shown on the host under Server access.',
   rate_limited: 'Too many failed attempts. Wait a moment, then try again.',
   missing_file: 'The vault file no longer exists at that location.',
+  legacy_vault:
+    'This vault was made by an older NaiVault. Open it in NaiVault to upgrade it to the current format.',
+  vault_in_use: 'This vault is already open in another NaiVault window or process.',
   invalid_vault: 'That is not a valid NaiVault vault. Check the file path or server address.',
   read_only_vault:
     'NaiVault cannot write to this vault. Make sure the file and its folder are not read-only, or copy the vault to a writable folder.',

@@ -54,8 +54,20 @@ const WORK_ITEMS: WorkItem[] = [
   { id: 'cache_refill', label: 'Prepare gallery pages for fresh loading' }
 ]
 
+/** Work for a legacy `.naivl`: it is copied into a new `.nvlhd` next to it. */
+const UPGRADE_WORK_ITEMS: WorkItem[] = [
+  { id: 'prepare', label: 'Check the vault and its password' },
+  { id: 'open_worker', label: 'Open the vault in a background upgrade worker' },
+  { id: 'backfill_metadata', label: 'Bring older vault data up to date' },
+  { id: 'convert_vault', label: 'Copy every image into the new vault file' },
+  { id: 'verify_vault', label: 'Verify the copy against the original' },
+  { id: 'reopen_vault', label: 'Open the upgraded vault in the app' },
+  { id: 'cache_cleanup', label: 'Clear stale thumbnail and image caches' },
+  { id: 'cache_refill', label: 'Prepare gallery pages for fresh loading' }
+]
+
 export function MigrationPage(): React.JSX.Element {
-  const { session, migrateVaultSchema } = useVaultSession()
+  const { session, migrateVaultSchema, lockVault } = useVaultSession()
   const navigate = useNavigate()
   const platform = usePlatform()
   const isMac = platform === 'darwin'
@@ -66,6 +78,11 @@ export function MigrationPage(): React.JSX.Element {
   const [progressEvent, setProgressEvent] = useState<MigrationProgressEvent | null>(null)
   const [completedWorkIds, setCompletedWorkIds] = useState<Set<LocalWorkId>>(new Set())
   const [error, setError] = useState<string | null>(null)
+  // A legacy .naivl is copied into a new .nvlhd rather than migrated in place.
+  // The session moves to the .nvlhd when that finishes; the page keeps
+  // describing the upgrade it ran.
+  const [upgradeTarget] = useState(() => session?.upgradeTargetPath)
+  const [title] = useState(() => vaultName(session?.vaultPath))
 
   useEffect(() => {
     if (!session) return undefined
@@ -96,7 +113,8 @@ export function MigrationPage(): React.JSX.Element {
   if (!session.needsMigration && phase === 'idle') return <Navigate to="/items" replace />
 
   const migrating = phase === 'migrating' || phase === 'cache_cleanup' || phase === 'cache_refill'
-  const hasV1Data = vaultHasV1Data(session)
+  const workItems = upgradeTarget ? UPGRADE_WORK_ITEMS : WORK_ITEMS
+  const hasV1Data = !upgradeTarget && vaultHasV1Data(session)
   const activeWorkId = resolveActiveWorkId(phase, progressEvent)
 
   const startMigration = async (): Promise<void> => {
@@ -135,13 +153,16 @@ export function MigrationPage(): React.JSX.Element {
             type="button"
             variant="outline"
             size="sm"
-            aria-label="Back to gallery"
+            aria-label={upgradeTarget && phase !== 'done' ? 'Close vault' : 'Back to gallery'}
             disabled={migrating}
-            onClick={() => navigate('/items')}
+            onClick={() =>
+              // Nothing of a legacy vault opens until it is upgraded.
+              upgradeTarget && phase !== 'done' ? void lockVault() : navigate('/items')
+            }
             className="h-7 gap-1.5 px-2"
           >
             <ArrowLeftIcon className="size-3.5" />
-            <span>Back</span>
+            <span>{upgradeTarget && phase !== 'done' ? 'Close' : 'Back'}</span>
           </Button>
         </div>
         <div className="flex min-w-0 flex-1 items-center">
@@ -153,13 +174,20 @@ export function MigrationPage(): React.JSX.Element {
         <div className="flex min-h-full justify-center px-4 py-6 sm:items-center sm:px-6 sm:py-8">
           <div className="flex w-full max-w-2xl flex-col gap-6">
             <section className="flex flex-col gap-1.5">
-              <h2 className="text-lg font-semibold tracking-tight">
-                Upgrade {vaultName(session.vaultPath)}
-              </h2>
-              <p className="text-sm text-muted-foreground">
-                This vault uses an older storage format. The gallery stays offline during the
-                upgrade, then thumbnails load from the upgraded vault when you return.
-              </p>
+              <h2 className="text-lg font-semibold tracking-tight">Upgrade {title}</h2>
+              {upgradeTarget ? (
+                <p className="text-sm text-muted-foreground">
+                  This vault uses the older <code>.naivl</code> format. NaiVault copies it into a
+                  new single-file vault, <strong>{vaultName(upgradeTarget)}</strong>, in the same
+                  folder, checks the copy, and opens it. The <code>.naivl</code> file stays where it
+                  is until you remove it; older NaiVault versions can still open it.
+                </p>
+              ) : (
+                <p className="text-sm text-muted-foreground">
+                  This vault uses an older storage format. The gallery stays offline during the
+                  upgrade, then thumbnails load from the upgraded vault when you return.
+                </p>
+              )}
             </section>
 
             {hasV1Data && (
@@ -175,8 +203,9 @@ export function MigrationPage(): React.JSX.Element {
                 <AlertTriangleIcon />
                 <AlertTitle>Do not close NaiVault</AlertTitle>
                 <AlertDescription>
-                  The vault file is being rewritten and compacted. Closing the app before migration
-                  finishes can corrupt the vault.
+                  {upgradeTarget
+                    ? 'The vault is being copied into its new file. If NaiVault closes before the upgrade finishes, the upgrade picks up where it stopped the next time you open this vault.'
+                    : 'The vault file is being rewritten and compacted. Closing the app before migration finishes can corrupt the vault.'}
                 </AlertDescription>
               </Alert>
             )}
@@ -220,7 +249,7 @@ export function MigrationPage(): React.JSX.Element {
                 </h2>
               </div>
               <ul className="divide-y">
-                {WORK_ITEMS.map((item) => {
+                {workItems.map((item) => {
                   const complete = completedWorkIds.has(item.id)
                   const active = item.id === activeWorkId && migrating
                   return (
@@ -249,8 +278,9 @@ export function MigrationPage(): React.JSX.Element {
             <AlertDialogHeader>
               <AlertDialogTitle>Start vault migration?</AlertDialogTitle>
               <AlertDialogDescription>
-                NaiVault will upgrade the vault in a background worker, temporarily pause gallery
-                access, and rebuild the thumbnail cache after the upgrade finishes.
+                {upgradeTarget
+                  ? `NaiVault will copy this vault into ${vaultName(upgradeTarget)} in a background worker and open it when the copy checks out. Make sure the folder has room for a second copy of the vault.`
+                  : 'NaiVault will upgrade the vault in a background worker, temporarily pause gallery access, and rebuild the thumbnail cache after the upgrade finishes.'}
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>

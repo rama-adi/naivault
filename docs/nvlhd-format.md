@@ -1,6 +1,7 @@
 # NVLHD — NaiVault Hard Disk
 
-**Status:** design draft (rev 2, after review). Nothing is implemented yet.
+**Status:** implemented (rev 3). Phases 0-4 and the compaction part of 5 are built; §12 lists
+where the code differs from this design and what is still open.
 **Extension:** `.nvlhd`
 **Replaces:** the `.naivl` SQLite vault. The legacy SQLite code stays only as the upgrade path that
 turns a `.naivl` into a `.nvlhd`. The app never loads or browses a `.naivl` again.
@@ -580,3 +581,53 @@ the file extension and the upgrade flow change.
   `bundled-sqlcipher-vendored-openssl` feature set at workspace level. Risk: vendored OpenSSL can clash
   with Electron's BoringSSL symbols on Linux. SQLCipher also leaves the journal header and page
   numbers in plaintext.
+
+## 12. Implementation notes (rev 3)
+
+Built in `native/nvlhd`, `native/naivault-vault` and the app. Where the code differs from the
+sections above:
+
+- **Journal file layout (§5.1).** Physical page 0 is a plaintext header (magic `NVLHDJ\0\x01`,
+  container uuid, random journal id, crc32c). Page 1 holds the journal's logical length, sealed as
+  journal page 0. Data chunk *k* is physical page *k* + 2, sealed as journal page *k* + 1. The
+  AAD of every page carries a 16-byte file id after the epoch: zero for the container, the
+  journal id for the journal. The journal is mirrored in memory and sealed to disk on
+  `xSync`/`xClose`; anything that fails to authenticate reads as empty or zero, which SQLite
+  treats as a cold journal.
+- **Locking.** `xLock` is a no-op and SQLite runs in normal locking mode, so the journal is still
+  deleted per transaction. The whole container is locked on open (`File::try_lock`, plus a
+  process registry of weak handles keyed by device and inode).
+- **`synchronous = EXTRA`, not `FULL`.** With `FULL`, SQLite does not sync the directory after
+  deleting the journal, so a power cut could resurrect it and roll back a commit whose freed pages
+  a later transaction already reused. `EXTRA` makes the commit point durable.
+- **Spare index pages read as zero.** A new index extent is zeroed when it is mapped, and a page
+  with an all-zero trailer reads as zeros, so SQLite never sees stale bytes in spare capacity.
+  An index starts with no extents (`xFileSize` 0), so SQLite creates a fresh database.
+- **Deferred free.** Freed ranges reach `nvlhd_free` / `nvlhd_small_free` only at the end of the
+  transaction that freed them, just before `COMMIT`. A rolled-back transaction returns the pages
+  it took from the arena end in a follow-up transaction (or, failing that, closes unclean so the
+  next open rebuilds the free lists). Reader pins are not needed yet: reads return owned buffers.
+- **Arena end on clean open** is the end of the last index extent, extent, segment or free range;
+  the file is trimmed to it. Close also hands a trailing free range back to the OS.
+- **Schema (§5.3).** `nvlhd_collections.title_norm` is indexed but not `UNIQUE`: `.naivl`
+  allowed two categories with the same title. `nvlhd_meta.value` stores the plain size (u64 LE)
+  before the encoded bytes. There is an index on `nvlhd_extents(start_page)`. The FTS5 table is
+  not created; substring search runs on the in-memory read cache, as before.
+- **Codecs.** `Encoded::encode` keeps `Codec::None` when zstd does not shrink a stream. The vault
+  layer encodes with exactly the configured codec (as `.naivl` did), so a stream's codec always
+  says which algorithm last processed it; compaction does not rely on output being smaller,
+  because a rewrite only takes free space below the old stream or the arena end.
+- **raw_sql.** The authorizer denies writes and DDL on `nvlhd_*` names, transactions, savepoints,
+  `ATTACH` and setting pragmas. `sqlite_*` names are left to SQLite's own guards, since DDL on an
+  application table writes `sqlite_schema` itself.
+- **Upgrade (§9).** `Upgrader` steps through migrate, convert, verify and done; the app's worker
+  and `naivault-headless --upgrade` drive it. The target is `<name>.nvlhd` next to the `.naivl`;
+  opening a `.naivl` whose `.nvlhd` exists opens the `.nvlhd`. A read-only source is migrated from
+  a temporary copy. The free-space preflight is not implemented: a full disk fails the upgrade,
+  which then resumes from its `.partial`.
+- **Read-only vaults** open read-only (every write fails `read_only_vault`), as `.naivl` did.
+
+Still open: range reads are byte-range calls, not `Read + Seek` streams; `nvlhd check` has no
+`--repair` and is not exposed in the CLI yet; `ls`/`export` CLI commands; thumbnail generation and
+PNG import still live in the app and the addon rather than `naivault-vault`; the C ABI.
+

@@ -7,12 +7,20 @@ export interface MigrateVaultSchemaResponse {
   schemaVersion: number
   backcompatTarget: number | null
   migrated: true
+  /** Set when a legacy `.naivl` was upgraded: the `.nvlhd` the session now uses. */
+  vaultPath?: string
 }
 
 export type MigrationProgressState = 'running' | 'completed' | 'error'
 
 export type MigrationWorkId =
-  'prepare' | 'open_worker' | 'backfill_metadata' | 'compatibility' | 'reopen_vault'
+  | 'prepare'
+  | 'open_worker'
+  | 'backfill_metadata'
+  | 'compatibility'
+  | 'convert_vault'
+  | 'verify_vault'
+  | 'reopen_vault'
 
 export interface MigrationProgressEvent {
   sessionId: string

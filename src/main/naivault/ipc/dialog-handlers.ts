@@ -20,8 +20,8 @@ export async function selectCreateVaultPath(
 ): Promise<SelectVaultPathResponse> {
   const result = await dialogApis.dialog.showSaveDialog({
     title: 'Create NaiVault Vault',
-    defaultPath: 'naivault.naivl',
-    filters: [{ name: 'NaiVault vaults', extensions: ['naivl'] }],
+    defaultPath: 'naivault.nvlhd',
+    filters: [{ name: 'NaiVault vaults', extensions: ['nvlhd'] }],
     properties: ['createDirectory', 'showOverwriteConfirmation']
   })
   return { vaultPath: result.canceled ? null : (result.filePath ?? null) }
@@ -33,7 +33,8 @@ export async function selectOpenVaultPath(
   const result = await dialogApis.dialog.showOpenDialog({
     title: 'Open NaiVault Vault',
     properties: ['openFile'],
-    filters: [{ name: 'NaiVault vaults', extensions: ['naivl'] }]
+    // Older .naivl vaults still open: the app upgrades them to .nvlhd.
+    filters: [{ name: 'NaiVault vaults', extensions: ['nvlhd', 'naivl'] }]
   })
   return { vaultPath: result.canceled ? null : (result.filePaths[0] ?? null) }
 }

@@ -131,6 +131,24 @@ export interface NativeTagRebuildBatch {
   finalized: boolean
 }
 
+/** What a file at a vault path is, read without unlocking it. */
+export interface NativeVaultFileInfo {
+  /** `nvlhd`, `naivl` (a legacy vault to upgrade), `empty` or `other`. */
+  format: 'nvlhd' | 'naivl' | 'empty' | 'other'
+  passwordRequired?: boolean | null
+  /** For a legacy vault: where its upgrade goes, and whether it exists already. */
+  upgradedPath?: string | null
+  upgradedExists?: boolean | null
+}
+
+/** One step of a legacy vault upgrade, as the upgrade worker reports it. */
+export interface WorkerUpgradeBatch {
+  phase: 'migrating' | 'converting' | 'verifying' | 'done'
+  processed: number
+  total: number
+  finalized: boolean
+}
+
 export interface NativeCompressionConfig {
   algorithm: CompressionAlgorithm
   originalVaultSize?: number | null
@@ -190,6 +208,17 @@ export interface WorkerMigrationRequest {
   nativeModuleCandidates: string[]
 }
 
+export interface WorkerUpgradeRequest {
+  legacyPath: string
+  targetPath: string
+  password?: string
+  batchSize: number
+  nativeModuleCandidates: string[]
+}
+
+export type WorkerUpgradeProgressMessage =
+  { kind: 'opened' } | ({ kind: 'batch' } & WorkerUpgradeBatch)
+
 export interface WorkerTagRebuildRequest {
   vaultPath: string
   password?: string
@@ -215,7 +244,7 @@ export interface NativeServerConfig {
   defaultAccess?: 'none' | 'read' | 'write'
   itemRules?: NativeServerAccessRule[]
   lanEnabled?: boolean
-  /** Vault file name (e.g. `archive.naivl`) the server's `/v1/info` labels the vault with. */
+  /** Vault file name (e.g. `archive.nvlhd`) the server's `/v1/info` labels the vault with. */
   vaultFileName?: string
   /**
    * Open vaults: require a pairing code for new devices. Omitted keeps the

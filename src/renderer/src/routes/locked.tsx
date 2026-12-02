@@ -50,7 +50,7 @@ const WELCOME_FEATURES: Array<{
     icon: LockKeyholeIcon,
     title: 'Encrypted vaults',
     description:
-      'Local `.naivl` files protected with a master password or kept open for trusted devices.'
+      'Local `.nvlhd` files protected with a master password or kept open for trusted devices.'
   },
   {
     icon: ImagesIcon,
@@ -176,7 +176,7 @@ export function LockedSplash(): React.JSX.Element {
               </span>
               <h1 className="text-4xl font-bold tracking-normal text-secondary">NaiVault</h1>
               <p className="max-w-xl text-sm text-muted-foreground">
-                Open an existing encrypted image vault or create a new `.naivl` vault to start
+                Open an existing encrypted image vault or create a new `.nvlhd` vault to start
                 browsing.
               </p>
             </div>
@@ -184,7 +184,7 @@ export function LockedSplash(): React.JSX.Element {
               <SplashActionCard
                 icon={FolderOpenIcon}
                 title="Open Existing Vault"
-                description="Unlock a `.naivl` file from disk."
+                description="Unlock a `.nvlhd` vault file from disk."
                 onClick={() => setOpenState({ open: true })}
                 disabled={busy}
               />

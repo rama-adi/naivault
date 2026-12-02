@@ -235,7 +235,7 @@ describe('several vaults open at once', () => {
     // Closed, the save dialog's "Replace" yields an empty vault in its place.
     await service.closeVault({ sessionId: old.id })
     const fresh = await service.createVault({ vaultPath, lockMode: 'password', password: 'new' })
-    expect(fresh).toMatchObject({ lockMode: 'password', schemaVersion: 3 })
+    expect(fresh).toMatchObject({ lockMode: 'password', schemaVersion: 4 })
     await expect(
       service.loadThumbnailPage({ sessionId: fresh.id, limit: 10 })
     ).resolves.toMatchObject({ total: 0 })

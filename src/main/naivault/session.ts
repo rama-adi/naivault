@@ -338,7 +338,7 @@ export class NaiVaultSessionService {
     request: CreateVaultRequest,
     identity: string
   ): Promise<VaultSession> {
-    // Creating over a vault that is open here would rewrite a live SQLite file.
+    // Creating over a vault that is open here would replace a live vault file.
     if (this.findByIdentity(identity)) {
       throw createNaiVaultError('invalid_vault', 'That vault is already open in NaiVault.')
     }
@@ -373,19 +373,31 @@ export class NaiVaultSessionService {
     activate: boolean
   ): Promise<OpenOutcome> {
     const existing = this.findByIdentity(identity)
-    // One file, one SQLite handle: reopening an open vault returns its session.
+    // One file, one vault handle: reopening an open vault returns its session.
     if (existing) {
       if (existing.locked) return { kind: 'unlock', entry: existing }
       return { kind: 'opened', session: this.reuse(existing, activate) }
     }
     const backend = this.createLocalBackend()
     const session = await this.openWith(backend, () => backend.openVault(request))
+    let sessionIdentity = identity
+    if (resolve(session.vaultPath) !== resolve(request.vaultPath)) {
+      // A legacy .naivl upgraded before opens as its .nvlhd, which is the
+      // vault's identity from now on.
+      sessionIdentity = await localIdentity(session.vaultPath)
+      const upgraded = this.findByIdentity(sessionIdentity)
+      if (upgraded) {
+        await disposeBackend(backend).catch(() => undefined)
+        if (upgraded.locked) return { kind: 'unlock', entry: upgraded }
+        return { kind: 'opened', session: this.reuse(upgraded, activate) }
+      }
+    }
     return {
       kind: 'opened',
       session: this.register(
         { ...session, displayName: session.displayName ?? basename(session.vaultPath) },
         backend,
-        identity,
+        sessionIdentity,
         activate
       )
     }
@@ -482,7 +494,7 @@ export class NaiVaultSessionService {
 
   /**
    * Shuts a forgotten vault's backend down in the background. A reopen of the
-   * same file or endpoint waits for it (never two SQLite handles on one file);
+   * same file or endpoint waits for it (never two handles on one vault file);
    * nothing else does.
    */
   private trackRelease(entry: SessionEntry): void {
@@ -581,7 +593,17 @@ export class NaiVaultSessionService {
       ...entry.session,
       schemaVersion: response.schemaVersion,
       backcompatTarget: response.backcompatTarget,
-      needsMigration: false
+      needsMigration: false,
+      upgradeTargetPath: undefined
+    }
+    if (response.vaultPath && response.vaultPath !== entry.session.vaultPath) {
+      // A legacy .naivl was upgraded: the session continues on the .nvlhd.
+      entry.session = {
+        ...entry.session,
+        vaultPath: response.vaultPath,
+        displayName: basename(response.vaultPath)
+      }
+      entry.identity = await localIdentity(response.vaultPath)
     }
     if (this.entries.get(entry.session.id) === entry) this.emitOpenVaults()
     return response
@@ -1045,7 +1067,7 @@ function requireVaultPath(vaultPath: string | undefined): string {
 
 /**
  * The key two opens of the same vault file share: its real absolute path, so
- * `./a.naivl`, a symlink and the absolute path all dedupe. A file that does
+ * `./a.nvlhd`, a symlink and the absolute path all dedupe. A file that does
  * not exist yet (create) resolves through its parent directory.
  */
 async function localIdentity(vaultPath: string): Promise<string> {

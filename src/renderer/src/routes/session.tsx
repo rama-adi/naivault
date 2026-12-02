@@ -18,6 +18,7 @@ import {
   errorMessage,
   naivaultErrorCode,
   normalizeVaultPath,
+  vaultName,
   type CaughtError
 } from '../lib/session-utils'
 import { vaultLabel } from '../lib/vault-identity'
@@ -420,16 +421,20 @@ async function migrateVaultSchema(backcompatTarget: number | null): Promise<void
   const state = knownState()
   const migrated = state.sessions.find((candidate) => candidate.id === session.id)
   if (!migrated) return
+  const upgradedPath = response.vaultPath
   mainState = {
     ...state,
     sessions: upsertSession(state.sessions, {
       ...migrated,
       schemaVersion: response.schemaVersion,
       backcompatTarget: response.backcompatTarget,
-      needsMigration: false
+      needsMigration: false,
+      upgradeTargetPath: undefined,
+      ...(upgradedPath ? { vaultPath: upgradedPath, displayName: vaultName(upgradedPath) } : {})
     })
   }
   renderOpenVaults()
+  if (upgradedPath) replaceRecentVault(migrated.vaultPath, upgradedPath, migrated.lockMode)
 }
 
 async function reloadCategories(): Promise<void> {
@@ -649,6 +654,21 @@ function rememberRecentVault(vaultPath: string, lockMode: VaultLockMode): void {
   } catch {
     // ignore storage errors
   }
+}
+
+/** A legacy vault was upgraded: its recent entry now points at the `.nvlhd`, in place. */
+function replaceRecentVault(oldPath: string, newPath: string, lockMode: VaultLockMode): void {
+  if (!('window' in globalThis)) return
+  const existing = loadRecentVaults()
+  const index = existing.findIndex((entry) => entry.vaultPath === oldPath)
+  if (index === -1) {
+    rememberRecentVault(newPath, lockMode)
+    return
+  }
+  const next = existing
+    .map((entry, at) => (at === index ? { ...entry, vaultPath: newPath } : entry))
+    .filter((entry, at) => at === index || entry.vaultPath !== newPath)
+  persistRecentVaults(next)
 }
 
 export function loadRecentVaults(): RecentVault[] {

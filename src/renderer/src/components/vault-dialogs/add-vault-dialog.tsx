@@ -101,7 +101,7 @@ export function AddVaultDialog({
             <AddVaultOption
               icon={FolderOpenIcon}
               title="Open existing vault"
-              description="Unlock a `.naivl` file from disk."
+              description="Unlock a `.nvlhd` vault file from disk."
               disabled={recent.pendingVaultPath !== null}
               onSelect={() => choose(() => setOpenRequest({ open: true }))}
             />

@@ -246,7 +246,7 @@ export function VaultCompressionCard({
                 originalBytes={activeConfig.originalVaultSize}
                 currentBytes={activeConfig.currentVaultSize}
                 progressLabel="Vault file size"
-                savedLabel="saved after SQLite compaction"
+                savedLabel="saved after compaction"
                 unchangedLabel={
                   compressionBusy
                     ? 'The physical file is compacted after all payloads are rewritten.'

@@ -5,7 +5,7 @@ import {
   type VaultLockMode
 } from '../../../shared'
 
-export const defaultVaultPath = '~/Documents/naivault.naivl'
+export const defaultVaultPath = '~/Documents/naivault.nvlhd'
 
 interface LockFormState {
   vaultPath: string

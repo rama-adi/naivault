@@ -51,9 +51,15 @@ export function UnlockedRoute(): React.JSX.Element {
  */
 export function VaultShell(): React.JSX.Element {
   const navigateWindow = useNavigate()
+  const { session } = useVaultSession()
   useVaultSwitchShortcuts()
   useActiveTabHashSync()
   useShellCommands()
+
+  // A legacy .naivl holds nothing the app can read until it is upgraded.
+  if (session?.needsMigration && session.upgradeTargetPath) {
+    return <Navigate to="/migration" replace />
+  }
 
   return (
     <UiSlotsProvider>

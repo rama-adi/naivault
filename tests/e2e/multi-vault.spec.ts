@@ -35,21 +35,21 @@ test.describe('multi-vault', () => {
 
     await gallery.expectItemCount(5)
     await expect(gallery.tile('beta one')).toBeVisible()
-    expect(await openVaultIds(naivault)).toEqual(['alpha.naivl', 'beta.naivl'])
+    expect(await openVaultIds(naivault)).toEqual(['alpha.nvlhd', 'beta.nvlhd'])
     const card = page.getByRole('button', { name: 'Switch vault' })
-    await expect(card).toContainText('beta.naivl')
+    await expect(card).toContainText('beta.nvlhd')
     await expect(card).toContainText('+1 open')
 
     // Switch from the switcher list.
     let menu = await openSwitcher(naivault)
     await menu
-      .getByRole('button', { name: /alpha\.naivl/ })
+      .getByRole('button', { name: /alpha\.nvlhd/ })
       .first()
       .click()
     await gallery.expectItemCount(3)
     await expect(gallery.tile('alpha one')).toBeVisible()
     await expect(gallery.tile('beta one')).toHaveCount(0)
-    await expect(card).toContainText('alpha.naivl')
+    await expect(card).toContainText('alpha.nvlhd')
 
     // ⌘2 / Ctrl+2 goes to the second open vault; its gallery comes back from memory.
     await page.keyboard.press('ControlOrMeta+2')
@@ -67,24 +67,24 @@ test.describe('multi-vault', () => {
 
     // Locking beta from its row closes only beta; alpha stays open and active.
     menu = await openSwitcher(naivault)
-    const betaRow = menu.getByRole('listitem').filter({ hasText: 'beta.naivl' })
+    const betaRow = menu.getByRole('listitem').filter({ hasText: 'beta.nvlhd' })
     await betaRow.hover()
-    await betaRow.getByRole('button', { name: 'Lock beta.naivl' }).click()
-    await expect.poll(() => openVaultIds(naivault)).toEqual(['alpha.naivl'])
+    await betaRow.getByRole('button', { name: 'Lock beta.nvlhd' }).click()
+    await expect.poll(() => openVaultIds(naivault)).toEqual(['alpha.nvlhd'])
     // The list stays open for locking more than one; it now only lists alpha.
     await expect(menu.getByRole('listitem')).toHaveCount(1)
     await page.keyboard.press('Escape')
     await expect(menu).toBeHidden()
     await expect(card).not.toContainText('+1 open')
-    await expect(card).toContainText('alpha.naivl')
+    await expect(card).toContainText('alpha.nvlhd')
     await gallery.expectItemCount(3)
     await expect(locked.heading).toHaveCount(0)
 
     // Locking the last one returns to the splash.
     menu = await openSwitcher(naivault)
-    const alphaRow = menu.getByRole('listitem').filter({ hasText: 'alpha.naivl' })
+    const alphaRow = menu.getByRole('listitem').filter({ hasText: 'alpha.nvlhd' })
     await alphaRow.hover()
-    await alphaRow.getByRole('button', { name: 'Lock alpha.naivl' }).click()
+    await alphaRow.getByRole('button', { name: 'Lock alpha.nvlhd' }).click()
     await locked.expectVisible()
     expect(await openVaultIds(naivault)).toEqual([])
   })
@@ -111,14 +111,14 @@ test.describe('multi-vault', () => {
     await page.keyboard.press('ControlOrMeta+1')
     await expect
       .poll(() => page.evaluate(() => window.naivault.getSession().then((s) => s?.vaultPath)))
-      .toMatch(/alpha\.naivl$/)
+      .toMatch(/alpha\.nvlhd$/)
     expect(await page.evaluate(() => window.location.hash)).toBe('#/novelai')
     await expect(page.locator('webview[data-e2e-warm="1"]')).toHaveCount(1)
 
     await page.keyboard.press('ControlOrMeta+2')
     await expect
       .poll(() => page.evaluate(() => window.naivault.getSession().then((s) => s?.vaultPath)))
-      .toMatch(/beta\.naivl$/)
+      .toMatch(/beta\.nvlhd$/)
     await expect(page.locator('webview[data-e2e-warm="1"]')).toHaveCount(1)
   })
 })

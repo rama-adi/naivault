@@ -13,6 +13,11 @@ export interface VaultSession {
   schemaVersion?: number
   backcompatTarget?: number | null
   needsMigration?: boolean
+  /**
+   * Set for a legacy `.naivl` vault, which must be upgraded before it opens: the `.nvlhd`
+   * file the upgrade writes next to it. The session shows only the upgrade page until then.
+   */
+  upgradeTargetPath?: string
   /** Human name for switchers: the vault file name, or the advertised file name of a remote vault. */
   displayName?: string
   /** Advertised computer name of a remote vault's host, e.g. `Ramas-MacBook`. */

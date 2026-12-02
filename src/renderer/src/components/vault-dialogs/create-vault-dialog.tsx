@@ -99,7 +99,7 @@ export function CreateVaultDialog({
         <DialogHeader>
           <DialogTitle>Create Vault</DialogTitle>
           <DialogDescription>
-            Create an open or password-protected `.naivl` vault.
+            Create an open or password-protected `.nvlhd` vault.
           </DialogDescription>
         </DialogHeader>
         <form className="flex flex-col gap-5" onSubmit={handleSubmit} aria-busy={busy}>
@@ -133,7 +133,7 @@ export function CreateVaultDialog({
                 <FieldDescription>Selected: {selectedFileName}</FieldDescription>
               ) : (
                 <FieldDescription>
-                  Use a `.naivl` path or pick one with the native save dialog.
+                  Use a `.nvlhd` path or pick one with the native save dialog.
                 </FieldDescription>
               )}
             </Field>

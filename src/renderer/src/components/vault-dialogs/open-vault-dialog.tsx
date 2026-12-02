@@ -114,7 +114,8 @@ export function OpenVaultDialog({
         <DialogHeader>
           <DialogTitle>Open Vault</DialogTitle>
           <DialogDescription>
-            Open an explicit `.naivl` file or use the default Documents vault path.
+            Open a `.nvlhd` vault (or an older `.naivl`, which NaiVault upgrades) or use the default
+            Documents vault path.
           </DialogDescription>
         </DialogHeader>
         <form className="flex flex-col gap-5" onSubmit={handleSubmit} aria-busy={busy}>

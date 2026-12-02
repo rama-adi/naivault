@@ -1,8 +1,7 @@
-import { chmod, mkdtemp, rm, stat } from 'node:fs/promises'
+import { access, chmod, copyFile, mkdtemp, readdir, rm, stat } from 'node:fs/promises'
 import { Buffer } from 'node:buffer'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { DatabaseSync } from 'node:sqlite'
 import { deflateSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 import { NativeVaultBackend } from '../../src/main/naivault/backend'
@@ -57,35 +56,19 @@ function v2Metadata(): string {
 async function tempVaultPath(): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), 'naivault-test-'))
   tempDirs.push(dir)
-  return join(dir, 'vault.naivl')
+  return join(dir, 'vault.nvlhd')
 }
 
-/**
- * Rewrites a closed schema 3 vault into the schema 2 layout: thumbnails back
- * in `images.thumbnail`, no `image_thumbnails` table or v3 index, and the
- * indexes v3 dropped recreated (like the engine's `downgrade_to_v2_layout`).
- */
-function downgradeToSchema2(vaultPath: string): void {
-  const db = new DatabaseSync(vaultPath)
-  try {
-    db.exec(`
-      UPDATE images SET
-        thumbnail = (SELECT t.thumbnail FROM image_thumbnails t WHERE t.image_id = images.id),
-        thumbnail_codec = (SELECT t.codec FROM image_thumbnails t WHERE t.image_id = images.id),
-        thumbnail_original_size =
-          (SELECT t.original_size FROM image_thumbnails t WHERE t.image_id = images.id);
-      DROP TABLE image_thumbnails;
-      DROP INDEX idx_images_id_created_at;
-      CREATE INDEX idx_images_created_at ON images(created_at DESC);
-      CREATE INDEX idx_captions_created_at ON captions(created_at DESC);
-      CREATE INDEX idx_v2_captions_created_at ON v2_captions(created_at DESC);
-      CREATE INDEX idx_v2_image_captions_image_id ON v2_image_captions(image_id);
-      CREATE INDEX idx_categories_created_at ON categories(created_at DESC);
-      UPDATE vault_metadata SET value = CAST('2' AS BLOB) WHERE key = 'schema_version';
-    `)
-  } finally {
-    db.close()
-  }
+/** The Swift-made legacy vault fixture (schema 1, password `123456`). */
+const LEGACY_FIXTURE = join(process.cwd(), 'tests/fixtures/swift-vaults/vault-locked.naivl')
+const LEGACY_PASSWORD = '123456'
+
+async function legacyVaultCopy(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'naivault-test-'))
+  tempDirs.push(dir)
+  const vaultPath = join(dir, 'old.naivl')
+  await copyFile(LEGACY_FIXTURE, vaultPath)
+  return vaultPath
 }
 
 afterEach(async () => {
@@ -133,7 +116,7 @@ describe('NativeVaultBackend temp vault slice', () => {
     const vaultPath = await tempVaultPath()
     const backend = new NativeVaultBackend()
     const session = await backend.createVault({ vaultPath, lockMode: 'open' })
-    expect(session).toMatchObject({ schemaVersion: 3, needsMigration: false })
+    expect(session).toMatchObject({ schemaVersion: 4, needsMigration: false })
 
     const inserted = await backend.insertImage({
       sessionId: session.id,
@@ -586,7 +569,7 @@ describe('NativeVaultBackend temp vault slice', () => {
         if (event.detail) progress.push(event.detail)
       })
     ).resolves.toMatchObject({
-      schemaVersion: 3,
+      schemaVersion: 4,
       backcompatTarget: null,
       migrated: true
     })
@@ -597,88 +580,106 @@ describe('NativeVaultBackend temp vault slice', () => {
     ).resolves.toMatchObject({ total: 2 })
   })
 
-  it('migrates a schema 2 vault to schema 3 and keeps its thumbnails', async () => {
-    const vaultPath = await tempVaultPath()
+  it('upgrades a legacy .naivl into a .nvlhd and switches the session to it', async () => {
+    const legacyPath = await legacyVaultCopy()
+    const targetPath = legacyPath.replace(/\.naivl$/, '.nvlhd')
     const backend = new NativeVaultBackend()
-    const created = await backend.createVault({ vaultPath, lockMode: 'open' })
-    const thumbnails = new Map<string, Uint8Array>()
-    for (let index = 0; index < 3; index += 1) {
-      const imageId = `v2-${index}`
-      const thumbnail = new Uint8Array(200 + index).fill(0x40 + index)
-      thumbnails.set(imageId, thumbnail)
-      await backend.insertImage({
-        sessionId: created.id,
-        imageId,
-        metadataCommentJson: metadata(`scene ${index}`, 'subject'),
-        imageType: 'image/png',
-        image: new Uint8Array([index, 1, 2]),
-        thumbnail,
-        createdAt: 10 + index
-      })
-    }
-    await backend.closeVault(created)
-    // A clean close leaves one file, so the downgrade sees every row.
-    downgradeToSchema2(vaultPath)
 
-    const opened = await backend.openVault({ vaultPath })
-    expect(opened).toMatchObject({ schemaVersion: 2, needsMigration: true })
-    const expectThumbnails = async (sessionId: string): Promise<void> => {
-      const page = await backend.loadThumbnailPage({ sessionId, limit: 10 })
-      expect(page.total).toBe(3)
-      const loaded = new Map<string, Uint8Array>()
-      for (const item of page.items) {
-        const { data } = await backend.loadThumbnail({ sessionId, imageId: item.imageId })
-        loaded.set(item.imageId, new Uint8Array(data))
-      }
-      expect(loaded).toEqual(thumbnails)
-    }
-    // Reads fall back to images.thumbnail until the migration moves them.
-    await expectThumbnails(opened.id)
-
+    await expect(backend.openVault({ vaultPath: legacyPath })).rejects.toMatchObject({
+      code: 'missing_password'
+    })
     await expect(
-      backend.migrateVaultSchema({ sessionId: opened.id, backcompatTarget: null })
-    ).resolves.toMatchObject({ schemaVersion: 3, migrated: true })
-    await expectThumbnails(opened.id)
-    await backend.closeVault(opened)
+      backend.openVault({ vaultPath: legacyPath, password: 'wrong' })
+    ).rejects.toMatchObject({ code: 'wrong_password' })
+    const legacy = await backend.openVault({ vaultPath: legacyPath, password: LEGACY_PASSWORD })
+    expect(legacy).toMatchObject({
+      vaultPath: legacyPath,
+      lockMode: 'password',
+      needsMigration: true,
+      upgradeTargetPath: targetPath
+    })
+    // Nothing of a legacy vault opens until it is upgraded.
+    await expect(
+      backend.loadThumbnailPage({ sessionId: legacy.id, limit: 10 })
+    ).rejects.toMatchObject({ code: 'closed_session' })
 
-    const db = new DatabaseSync(vaultPath, { readOnly: true })
-    try {
-      expect(db.prepare('SELECT COUNT(*) AS n FROM image_thumbnails').get()).toEqual({ n: 3 })
-      expect(
-        db.prepare('SELECT COUNT(*) AS n FROM images WHERE length(thumbnail) > 0').get()
-      ).toEqual({ n: 0 })
-    } finally {
-      db.close()
-    }
-    const reopened = await backend.openVault({ vaultPath })
-    expect(reopened).toMatchObject({ schemaVersion: 3, needsMigration: false })
-    await expectThumbnails(reopened.id)
+    const work = new Set<string>()
+    const response = await backend.migrateVaultSchema(
+      { sessionId: legacy.id, backcompatTarget: null },
+      (event) => {
+        for (const id of event.completedWorkIds) work.add(id)
+      }
+    )
+    expect(response).toMatchObject({ schemaVersion: 4, migrated: true, vaultPath: targetPath })
+    expect([...work]).toEqual(
+      expect.arrayContaining([
+        'prepare',
+        'open_worker',
+        'convert_vault',
+        'verify_vault',
+        'reopen_vault'
+      ])
+    )
+    const page = await backend.loadThumbnailPage({ sessionId: legacy.id, limit: 10 })
+    expect(page.total).toBe(2)
+    const categories = await backend.loadCategories(legacy.id)
+    expect(categories.map((category) => category.title)).toContain('category1')
+    // The upgraded vault takes writes; the .naivl stays next to it.
+    await backend.addCategory({ sessionId: legacy.id, title: 'After upgrade' })
+    await backend.closeVault(legacy)
+    await expect(access(legacyPath)).resolves.toBeUndefined()
+    const names = await readdir(dirname(legacyPath))
+    expect(names.sort()).toEqual(['old.naivl', 'old.nvlhd'])
+
+    // Opening the .naivl again opens its upgrade.
+    const reopened = await backend.openVault({ vaultPath: legacyPath, password: LEGACY_PASSWORD })
+    expect(reopened).toMatchObject({ vaultPath: targetPath, needsMigration: false })
+    expect((await backend.loadCategories(reopened.id)).map((c) => c.title)).toContain(
+      'After upgrade'
+    )
     await backend.closeVault(reopened)
   })
 
   it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
-    'reports a read-only schema 2 vault as read_only_vault, not a native failure',
+    'reports read-only vaults as read_only_vault, not a native failure',
     async () => {
+      // A read-only .nvlhd opens for reading and refuses writes.
       const vaultPath = await tempVaultPath()
       const backend = new NativeVaultBackend()
       await backend.closeVault(await backend.createVault({ vaultPath, lockMode: 'open' }))
-      downgradeToSchema2(vaultPath)
       await chmod(vaultPath, 0o444)
-
-      await expect(backend.openVault({ vaultPath })).rejects.toMatchObject({
-        code: 'read_only_vault',
-        message: naivaultErrorMessages.read_only_vault
-      })
+      const session = await backend.openVault({ vaultPath })
+      await expect(
+        backend.addCategory({ sessionId: session.id, title: 'nope' })
+      ).rejects.toMatchObject({ code: 'read_only_vault' })
+      await backend.closeVault(session)
       await chmod(vaultPath, 0o644)
-      await expect(backend.openVault({ vaultPath })).resolves.toMatchObject({
-        schemaVersion: 2,
-        needsMigration: true
-      })
-      await backend.closeVault()
+
+      // A legacy vault in a read-only folder cannot get its .nvlhd written.
+      const legacyPath = await legacyVaultCopy()
+      const folder = dirname(legacyPath)
+      await chmod(legacyPath, 0o444)
+      await chmod(folder, 0o555)
+      try {
+        const legacy = await backend.openVault({
+          vaultPath: legacyPath,
+          password: LEGACY_PASSWORD
+        })
+        await expect(
+          backend.migrateVaultSchema({ sessionId: legacy.id, backcompatTarget: null })
+        ).rejects.toMatchObject({
+          code: 'read_only_vault',
+          message: naivaultErrorMessages.read_only_vault
+        })
+        await backend.closeVault()
+      } finally {
+        await chmod(folder, 0o755)
+        await chmod(legacyPath, 0o644)
+      }
     }
   )
 
-  it('counts commits still in the write-ahead log in the open vault size', async () => {
+  it('reports the vault file as the open vault size, with no sidecar files', async () => {
     const vaultPath = await tempVaultPath()
     const backend = new NativeVaultBackend()
     const session = await backend.createVault({ vaultPath, lockMode: 'open' })
@@ -686,7 +687,7 @@ describe('NativeVaultBackend temp vault slice', () => {
     for (let index = 0; index < 8; index += 1) {
       await backend.insertImage({
         sessionId: session.id,
-        imageId: `wal-${index}`,
+        imageId: `size-${index}`,
         metadataCommentJson: metadata(),
         imageType: 'application/octet-stream',
         image,
@@ -695,19 +696,14 @@ describe('NativeVaultBackend temp vault slice', () => {
       })
     }
 
-    // 2 MiB of commits stay in -wal, below the 32 MiB autocheckpoint.
-    const wal = await stat(`${vaultPath}-wal`)
-    expect(wal.size).toBeGreaterThan(8 * image.byteLength)
     const open = await backend.getVaultCompression({ sessionId: session.id })
-    expect(open.currentVaultSize).toBe((await stat(vaultPath)).size + wal.size)
+    expect(open.currentVaultSize).toBe((await stat(vaultPath)).size)
+    expect(open.currentVaultSize).toBeGreaterThan(8 * image.byteLength)
     expect(open.originalVaultSize).toBe(open.currentVaultSize)
-
-    // The clean close folds the log into the main file, which then holds it all.
+    // Committed writes leave no journal behind, open or closed.
+    await expect(stat(`${vaultPath}-journal`)).rejects.toMatchObject({ code: 'ENOENT' })
     await backend.closeVault(session)
-    await expect(stat(`${vaultPath}-wal`)).rejects.toMatchObject({ code: 'ENOENT' })
-    const closedSize = (await stat(vaultPath)).size
-    expect(closedSize).toBeGreaterThan(8 * image.byteLength)
-    expect(closedSize).toBeLessThanOrEqual(open.currentVaultSize)
+    expect(await readdir(dirname(vaultPath))).toEqual(['vault.nvlhd'])
   })
 
   it('rewrites vault payloads in a background worker and preserves exact bytes', async () => {

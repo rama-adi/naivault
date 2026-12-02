@@ -1,0 +1,52 @@
+//! NVLHD ("NaiVault Hard Disk"): one file holding named object streams and
+//! an embedded SQLite index, encrypted as a whole in 4 KiB AES-256-GCM
+//! pages. See `docs/nvlhd-format.md` for the format.
+//!
+//! ```no_run
+//! use nvlhd::{Codec, Container, CreateOptions, Encoded, NewKey, NewObject};
+//! # fn main() -> nvlhd::Result<()> {
+//! let c = Container::create("x.nvlhd", NewKey::Open, CreateOptions::default())?;
+//! c.write(|tx| {
+//!     let id = tx.create_object(NewObject { id: None, kind: "image/png", created_at: 0 })?;
+//!     tx.put_stream(&id, "image", &Encoded::encode(b"bytes", Codec::Zstd)?)?;
+//!     let tag = tx.tag("generic", "1girl")?;
+//!     tx.link_tag(&id, &tag, None)?;
+//!     Ok(())
+//! })?;
+//! let page = c.query().text("girl").page(0, 100)?;
+//! # Ok(()) }
+//! ```
+
+mod allocator;
+mod check;
+mod codec;
+mod compact;
+mod container;
+mod error;
+mod lock;
+mod model;
+mod page_crypto;
+mod pages;
+mod query;
+mod raw_sql;
+mod recover;
+mod stream;
+mod superblock;
+mod toc;
+mod toc_vfs;
+
+pub use allocator::{Alloc, SEGMENT_PAGES, SMALL_LIMIT};
+pub use check::CheckReport;
+pub use codec::{Codec, Encoded, ZSTD_LEVEL, ZSTD_MAX_LEVEL};
+pub use compact::{CompactStats, PositionedStream};
+pub use container::{
+    APP_SCHEMA_VERSION_KEY, Container, CreateOptions, Header, NewKey, OpenOptions, Tx, Unlock,
+};
+pub use error::{Error, Result};
+pub use model::{CollectionInfo, NewObject, NewTag, ObjectInfo, TagInfo, normalize, unix_now};
+pub use page_crypto::{PAGE_SIZE, PAYLOAD_LEN};
+pub use pages::SyncMode;
+pub use query::{CachedCollection, CachedTag, Query, QueryPage, ReadCache, Sort};
+pub use rusqlite;
+pub use stream::{Extent, Placement, StreamInfo};
+pub use superblock::{KdfParams, KeySlot, SALT_LEN, derive_kek};

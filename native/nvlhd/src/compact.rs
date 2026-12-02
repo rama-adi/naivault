@@ -1,0 +1,253 @@
+//! Compaction (§8, §8.1): slide streams, small-object segments and index
+//! extents toward the front of the file, then give the free tail back to
+//! the OS. Every move goes through the page layer, so pages are re-sealed
+//! under their new position; digests do not change.
+
+use rusqlite::{OptionalExtension, params};
+
+use crate::container::{Container, Tx};
+use crate::error::{Error, Result};
+use crate::recover::trim_tail;
+use crate::stream::StreamInfo;
+
+/// An extent-placed stream and where it starts.
+#[derive(Debug, Clone)]
+pub struct PositionedStream {
+    pub object_id: String,
+    pub name: String,
+    pub first_page: u64,
+    pub info: StreamInfo,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompactStats {
+    pub streams_moved: u64,
+    pub segments_moved: u64,
+    pub index_extents_moved: u64,
+    pub file_size: u64,
+}
+
+impl Container {
+    /// Extent-placed streams whose first page is at or after `from_page`,
+    /// front of the file first.
+    pub fn streams_by_position(
+        &self,
+        from_page: u64,
+        limit: usize,
+    ) -> Result<Vec<PositionedStream>> {
+        let rows: Vec<(String, String, i64)> = {
+            let mut stmt = self.conn().prepare_cached(
+                "SELECT e.object_id, e.stream, e.start_page
+                 FROM nvlhd_extents e JOIN nvlhd_streams s
+                   ON s.object_id = e.object_id AND s.name = e.stream
+                 WHERE s.placement = 0 AND e.logical_page = 0 AND e.start_page >= ?1
+                 ORDER BY e.start_page LIMIT ?2",
+            )?;
+            stmt.query_map(params![from_page as i64, limit as i64], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        rows.into_iter()
+            .map(|(object_id, name, first_page)| {
+                let info = self
+                    .stream_info(&object_id, &name)?
+                    .ok_or_else(|| Error::corrupt("extent without a stream"))?;
+                Ok(PositionedStream {
+                    object_id,
+                    name,
+                    first_page: first_page as u64,
+                    info,
+                })
+            })
+            .collect()
+    }
+
+    /// The lowest free range below `below` with at least `pages` pages.
+    fn lowest_free_fit(&self, pages: u64, below: u64) -> Result<Option<(u64, u64)>> {
+        let row: Option<(i64, i64)> = self
+            .conn()
+            .prepare_cached(
+                "SELECT start_page, page_count FROM nvlhd_free
+                 WHERE page_count >= ?1 AND start_page < ?2 ORDER BY start_page LIMIT 1",
+            )?
+            .query_row(params![pages as i64, below as i64], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        Ok(row.map(|(start, count)| (start as u64, count as u64)))
+    }
+
+    /// Moves each index extent into a lower free range that holds it:
+    /// claim the range, copy, flip the superblock, then free the old pages
+    /// (§5.2). A crash in between leaves pages that the next open's
+    /// reconcile returns.
+    pub fn compact_index(&self) -> Result<u64> {
+        self.require_writable()?;
+        let mut moved = 0;
+        loop {
+            let toc_map = self.core.state()?.sb.toc_map.clone();
+            let Some((index, (start, count), target)) =
+                toc_map
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(index, (start, count))| {
+                        self.lowest_free_fit(u64::from(*count), *start)
+                            .ok()
+                            .flatten()
+                            .map(|target| (index, (*start, u64::from(*count)), target))
+                    })
+            else {
+                return Ok(moved);
+            };
+            // 1. Claim the target range.
+            self.write(|tx| {
+                tx.conn()
+                    .prepare_cached("DELETE FROM nvlhd_free WHERE start_page = ?1")?
+                    .execute(params![target.0 as i64])?;
+                if target.1 > count {
+                    crate::allocator::insert_free(tx.conn(), target.0 + count, target.1 - count)?;
+                }
+                Ok(())
+            })?;
+            // 2. Copy, 3. flip the map. Nothing else writes the index now.
+            {
+                let mut state = self.core.state()?;
+                if state.sb.toc_map.get(index) != Some(&(start, count as u32)) {
+                    return Err(Error::corrupt("index map changed during compaction"));
+                }
+                self.core.move_pages(start, target.0, count)?;
+                self.core.sync()?;
+                let mut sb = state.sb.clone();
+                sb.toc_map[index] = (target.0, count as u32);
+                self.core.commit_superblock(&mut state, sb)?;
+            }
+            // 4. Free the old extent.
+            self.write(|tx| {
+                tx.free(start, count);
+                Ok(())
+            })?;
+            moved += 1;
+        }
+    }
+
+    /// Hands a free range at the end of the file back to the OS. Returns
+    /// the new file size.
+    pub fn trim(&self) -> Result<u64> {
+        self.require_writable()?;
+        trim_tail(&self.core, self.conn())?;
+        self.core.file_len()
+    }
+
+    /// A full compaction: streams front to back, then segments, then index
+    /// extents, then the tail. `progress(done)` is called per batch.
+    pub fn compact(&self, mut progress: impl FnMut(&CompactStats)) -> Result<CompactStats> {
+        self.require_writable()?;
+        let mut stats = CompactStats::default();
+        let mut from = 0;
+        loop {
+            let batch = self.streams_by_position(from, 64)?;
+            if batch.is_empty() {
+                break;
+            }
+            from = batch.last().map_or(from, |stream| stream.first_page + 1);
+            let moved = self.write(|tx| {
+                let mut moved = 0;
+                for stream in &batch {
+                    if tx.relocate_stream(&stream.object_id, &stream.name)? {
+                        moved += 1;
+                    }
+                }
+                Ok(moved)
+            })?;
+            stats.streams_moved += moved;
+            progress(&stats);
+        }
+        loop {
+            let segments: Vec<i64> = {
+                let mut stmt = self.conn().prepare_cached(
+                    "SELECT start_page FROM nvlhd_small_segments ORDER BY start_page",
+                )?;
+                stmt.query_map([], |row| row.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let mut moved_any = false;
+            for start in segments {
+                if self.write(|tx| tx.relocate_segment(start as u64))? {
+                    stats.segments_moved += 1;
+                    moved_any = true;
+                }
+            }
+            if !moved_any {
+                break;
+            }
+            progress(&stats);
+        }
+        stats.index_extents_moved = self.compact_index()?;
+        stats.file_size = self.trim()?;
+        progress(&stats);
+        Ok(stats)
+    }
+}
+
+impl Tx<'_> {
+    /// Moves a whole small-object segment into a lower free range of the
+    /// same size, re-sealing its pages. Returns whether it moved.
+    pub fn relocate_segment(&mut self, start: u64) -> Result<bool> {
+        let count: Option<i64> = self
+            .conn()
+            .prepare_cached("SELECT page_count FROM nvlhd_small_segments WHERE start_page = ?1")?
+            .query_row(params![start as i64], |row| row.get(0))
+            .optional()?;
+        let Some(count) = count.map(|count| count as u64) else {
+            return Ok(false);
+        };
+        let Some((target, available)) = self.c.lowest_free_fit(count, start)? else {
+            return Ok(false);
+        };
+        let conn = self.conn();
+        conn.prepare_cached("DELETE FROM nvlhd_free WHERE start_page = ?1")?
+            .execute(params![target as i64])?;
+        if available > count {
+            crate::allocator::insert_free(conn, target + count, available - count)?;
+        }
+        // Copy only the slots in use; free space inside needs no bytes.
+        let slots: Vec<(i64, i64)> = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT e.start_page, e.page_count FROM nvlhd_extents e
+                 JOIN nvlhd_streams s ON s.object_id = e.object_id AND s.name = e.stream
+                 WHERE s.placement = 1 AND e.start_page >= ?1 AND e.start_page < ?2",
+            )?;
+            stmt.query_map(params![start as i64, (start + count) as i64], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        for (slot, pages) in slots {
+            let offset = slot as u64 - start;
+            self.c
+                .core
+                .move_pages(slot as u64, target + offset, pages as u64)?;
+        }
+        let shift = start as i64 - target as i64;
+        for sql in [
+            "UPDATE nvlhd_extents SET start_page = start_page - ?3
+             WHERE start_page >= ?1 AND start_page < ?2
+               AND EXISTS (SELECT 1 FROM nvlhd_streams s WHERE s.object_id = nvlhd_extents.object_id
+                           AND s.name = nvlhd_extents.stream AND s.placement = 1)",
+            "UPDATE nvlhd_small_free SET start_page = start_page - ?3
+             WHERE start_page >= ?1 AND start_page < ?2",
+            "UPDATE nvlhd_small_segments SET start_page = start_page - ?3
+             WHERE start_page = ?1",
+        ] {
+            conn.prepare_cached(sql)?.execute(params![
+                start as i64,
+                (start + count) as i64,
+                shift
+            ])?;
+        }
+        self.free(start, count);
+        Ok(true)
+    }
+}

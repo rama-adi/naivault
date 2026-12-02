@@ -1,0 +1,8 @@
+[package]
+name = "naivault-vault"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+nvlhd.workspace = true

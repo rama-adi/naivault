@@ -1091,6 +1091,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "naivault-vault"
+version = "0.1.0"
+dependencies = [
+ "nvlhd",
+]
+
+[[package]]
 name = "naivault_node"
 version = "0.1.0"
 dependencies = [
@@ -1174,6 +1181,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "nvlhd"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "hkdf",
+ "hmac",
+ "libc",
+ "rand",
+ "ring",
+ "rusqlite",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "uuid",
+ "windows-sys 0.61.2",
+ "zeroize",
+ "zstd",
 ]
 
 [[package]]

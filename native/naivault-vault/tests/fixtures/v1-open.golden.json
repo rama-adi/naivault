@@ -1,0 +1,1668 @@
+{
+  "categories": [
+    [
+      "b4446ea2-f54d-4e3f-ae5b-472c4a5a1e3a",
+      "Cats",
+      1796178524,
+      0
+    ],
+    [
+      "46efabde-75f8-414c-b0c8-ca16caab3ebf",
+      "Dogs",
+      1796178524,
+      2
+    ],
+    [
+      "33ee1b7a-2263-4057-a49c-fe1bc7dbba50",
+      "Cats",
+      1796178524,
+      3
+    ]
+  ],
+  "compression": [
+    "none",
+    116183,
+    116183
+  ],
+  "devices": [
+    [
+      "dev-1",
+      "Laptop",
+      1796178524,
+      null,
+      "4bb06f8e4e3a7715d201d573d0aa423762e55dabd61a2c02278fa56cc6d294e0"
+    ],
+    [
+      "dev-2",
+      "Phone",
+      1796178524,
+      1796178524,
+      "2578ccf8645b2d1dc10c465eff843585970f3a7e22296a92cad55d489a272072"
+    ]
+  ],
+  "images": {
+    "img-0": {
+      "captions": [
+        [
+          "3e5c4676-13f9-4717-8fd1-f972d962260e",
+          "solo",
+          "chara",
+          1796178524
+        ],
+        [
+          "306152d4-cd20-4857-a4fe-e5fcc48b0709",
+          "tag 0",
+          "chara",
+          1796178524
+        ],
+        [
+          "14b6709f-e297-4f5e-a34f-eeb894ed2f8c",
+          "tag 6",
+          "generic",
+          1796178524
+        ],
+        [
+          "c3e80939-39e0-434a-922f-75eb19e2b55d",
+          "tag 8",
+          "generic",
+          1796178524
+        ],
+        [
+          "ddb4407a-3ac4-435f-9c26-e69868e9a5e3",
+          "tag 12",
+          "generic",
+          1796178524
+        ],
+        [
+          "c7f74dbf-5d3d-4fe6-85a8-538f2998ea4c",
+          "tag 18",
+          "generic",
+          1796178524
+        ],
+        [
+          "c8b500ee-f1d4-4b4b-8be6-27dfa9ff1e29",
+          "tag 3",
+          "generic",
+          1796178524
+        ],
+        [
+          "07aed6c6-a4b6-47f4-9e1a-38b7478cb2a8",
+          "tag 13",
+          "generic",
+          1796178524
+        ],
+        [
+          "ec3637f0-16d3-4850-aa9d-aeb7d8546cd0",
+          "tag 2",
+          "generic",
+          1796178524
+        ],
+        [
+          "1f5b5937-7a6d-4eac-8928-c3182b465aeb",
+          "tag 16",
+          "generic",
+          1796178524
+        ],
+        [
+          "dc9f3257-d755-483c-bcf6-b7f670836223",
+          "tag 9",
+          "generic",
+          1796178524
+        ],
+        [
+          "12494be2-9c64-43ae-8cf3-e4fd93d719df",
+          "tag 4",
+          "generic",
+          1796178524
+        ],
+        [
+          "0edd1fa3-4273-45f4-a58e-0fb3612d52ff",
+          "tag 1",
+          "generic",
+          1796178524
+        ],
+        [
+          "048654d1-fa43-429c-a931-8bd3a0844438",
+          "tag 0",
+          "generic",
+          1796178524
+        ]
+      ],
+      "created_at": 1000,
+      "image_len": 3000,
+      "image_sha256": "5a642fdaddadd00860b4f6aafe9588d4b1d0a732c344510c90c6462b76692828",
+      "kind": "image/png",
+      "metadata": "{\"naivault_backfill\":{\"lossy\":true,\"source_schema_version\":1},\"prompt\":\"Tag 0, Tag 1, Tag 4, Tag 9, Tag 16, Tag 2, Tag 13, Tag 3, Tag 18, Tag 12, Tag 8, Tag 6\",\"v4_negative_prompt\":{\"caption\":{\"base_caption\":\"\",\"char_captions\":[]},\"legacy_uc\":false,\"use_coords\":false,\"use_order\":false},\"v4_prompt\":{\"caption\":{\"base_caption\":\"Tag 0, Tag 1, Tag 4, Tag 9, Tag 16, Tag 2, Tag 13, Tag 3, Tag 18, Tag 12, Tag 8, Tag 6\",\"char_captions\":[{\"centers\":[{\"x\":0.5,\"y\":0.5}],\"char_caption\":\"Tag 0, solo\"},{\"centers\":[{\"x\":0.5,\"y\":0.5}],\"char_caption\":\"Tag 0, solo\"}]},\"legacy_uc\":false,\"use_coords\":false,\"use_order\":true}}",
+      "thumbnail_sha256": "64976ce87f51e1458122c71b9e09cdbea81330cff3f767eda25450a30290ddac"
+    },
+    "img-1": {
+      "captions": [
+        [
+          "9aaf649e-e8c9-46d5-b55b-09cae913f57f",
+          "tag 1",
+          "chara",
+          1796178524
+        ],
+        [
+          "3e5c4676-13f9-4717-8fd1-f972d962260e",
+          "solo",
+          "chara",
+          1796178524
+        ],
+        [
+          "a9606628-ae7a-4cc2-9e26-fc84f1afddbf",
+          "tag 15",
+          "generic",
+          1796178524
+        ],
+        [
+          "fb7f1c31-8e58-4d5f-80d6-47d1cb79ca64",
+          "tag 19",
+          "generic",
+          1796178524
+        ],
+        [
+          "a6fc912f-4d4f-48ce-b4fd-bdf6f229fba9",
+          "tag 10",
+          "generic",
+          1796178524
+        ],
+        [
+          "88fc0e35-617e-4f8a-a5be-623af23e52c5",
+          "tag 20",
+          "generic",
+          1796178524
+        ],
+        [
+          "fbf009eb-b1cc-4dc7-a083-ef1caf09a8fa",
+          "tag 11",
+          "generic",
+          1796178524
+        ],
+        [
+          "b063f01d-a641-4251-bcb5-34e92363e6f0",
+          "tag 7",
+          "generic",
+          1796178524
+        ],
+        [
+          "c3e80939-39e0-434a-922f-75eb19e2b55d",
+          "tag 8",
+          "generic",
+          1796178524
+        ],
+        [
+          "07aed6c6-a4b6-47f4-9e1a-38b7478cb2a8",
+          "tag 13",
+          "generic",
+          1796178524
+        ],
+        [
+          "ec3637f0-16d3-4850-aa9d-aeb7d8546cd0",
+          "tag 2",
+          "generic",
+          1796178524
+        ],
+        [
+          "1f5b5937-7a6d-4eac-8928-c3182b465aeb",
+          "tag 16",
+          "generic",
+          1796178524
+        ],
+        [
+          "dc9f3257-d755-483c-bcf6-b7f670836223",
+          "tag 9",
+          "generic",
+          1796178524
+        ],
+        [
+          "048654d1-fa43-429c-a931-8bd3a0844438",
+          "tag 0",
+          "generic",
+          1796178524
+        ]
+      ],
+      "created_at": 1001,
+      "image_len": 100000,
+      "image_sha256": "6519f26405daae5a666be90fb0a0eb53a7ccac31ef5b459a0b08f0ca4fd9aed2",
+      "kind": "image/png",
+      "metadata": "{\"naivault_backfill\":{\"lossy\":true,\"source_schema_version\":1},\"prompt\":\"Tag 7, Tag 8, Tag 11, Tag 16, Tag 0, Tag 9, Tag 20, Tag 10, Tag 2, Tag 19, Tag 15, Tag 13\",\"v4_negative_prompt\":{\"caption\":{\"base_caption\":\"\",\"char_captions\":[]},\"legacy_uc\":false,\"use_coords\":false,\"use_order\":false},\"v4_prompt\":{\"caption\":{\"base_caption\":\"Tag 7, Tag 8, Tag 11, Tag 16, Tag 0, Tag 9, Tag 20, Tag 10, Tag 2, Tag 19, Tag 15, Tag 13\",\"char_captions\":[{\"centers\":[{\"x\":0.5,\"y\":0.5}],\"char_caption\":\"Tag 1, solo\"},{\"centers\":[{\"x\":0.5,\"y\":0.5}],\"char_caption\":\"Tag 1, solo\"}]},\"legacy_uc\":false,\"use_coords\":false,\"use_order\":true}}",
+      "thumbnail_sha256": "052e2e298359c121b90d1441587634dd6aed3caee4f63072e9b239a671dd2959"
+    },
+    "img-2": {
+      "captions": [
+        [
+          "aabbf17c-db38-434c-85c1-4fb47953253d",
+          "tag 2",
+          "chara",
+          1796178524
+        ],
+        [
+          "3e5c4676-13f9-4717-8fd1-f972d962260e",
+          "solo",
+          "chara",
+          1796178524
+        ],
+        [
+          "b9c18f3e-9028-4350-b835-6574b9733bbc",
+          "tag 22",
+          "generic",
+          1796178524
+        ],
+        [
+          "c093c966-ac62-4a08-b6e5-bdf472df7b71",
+          "tag 17",
+          "generic",
+          1796178524
+        ],
+        [
+          "bff710a6-5cf0-449c-96c8-82a1e759f98c",
+          "tag 14",
+          "generic",
+          1796178524
+        ],
+        [
+          "a9606628-ae7a-4cc2-9e26-fc84f1afddbf",
+          "tag 15",
+          "generic",
+          1796178524
+        ],
+        [
+          "88fc0e35-617e-4f8a-a5be-623af23e52c5",
+          "tag 20",
+          "generic",
+          1796178524
+        ],
+        [
+          "b063f01d-a641-4251-bcb5-34e92363e6f0",
+          "tag 7",
+          "generic",
+          1796178524
+        ],
+        [
+          "c7f74dbf-5d3d-4fe6-85a8-538f2998ea4c",
+          "tag 18",
+          "generic",
+          1796178524
+        ],
+        [
+          "c8b500ee-f1d4-4b4b-8be6-27dfa9ff1e29",
+          "tag 3",
+          "generic",
+          1796178524
+        ],
+        [
+          "1f5b5937-7a6d-4eac-8928-c3182b465aeb",
+          "tag 16",
+          "generic",
+          1796178524
+        ],
+        [
+          "dc9f3257-d755-483c-bcf6-b7f670836223",
+          "tag 9",
+          "generic",
+          1796178524
+        ],
+        [
+          "12494be2-9c64-43ae-8cf3-e4fd93d719df",
+          "tag 4",
+          "generic",
+          1796178524
+        ],
+        [
+          "048654d1-fa43-429c-a931-8bd3a0844438",
+          "tag 0",
+          "generic",
+          1796178524
+        ]
+      ],
+      "created_at": 1002,
+      "image_len": 3194,
+      "image_sha256": "3ccacc27d4c8ce70cbf397b2b1b1a23f8e9cd431d0c837d672043cfe029e38e3",
+      "kind": "image/png",
+      "metadata": "{\"naivault_backfill\":{\"lossy\":true,\"source_schema_version\":1},\"prompt\":\"Tag 14, Tag 15, Tag 18, Tag 0, Tag 7, Tag 16, Tag 4, Tag 17, Tag 9, Tag 3, Tag 22, Tag 20\",\"v4_negative_prompt\":{\"caption\":{\"base_caption\":\"\",\"char_captions\":[]},\"legacy_uc\":false,\"use_coords\":false,\"use_order\":false},\"v4_prompt\":{\"caption\":{\"base_caption\":\"Tag 14, Tag 15, Tag 18, Tag 0, Tag 7, Tag 16, Tag 4, Tag 17, Tag 9, Tag 3, Tag 22, Tag 20\",\"char_captions\":[{\"centers\":[{\"x\":0.5,\"y\":0.5}],\"char_caption\":\"Tag 2, solo\"},{\"centers\":[{\"x\":0.5,\"y\":0.5}],\"char_caption\":\"Tag 2, solo\"}]},\"legacy_uc\":false,\"use_coords\":false,\"use_order\":true}}",
+      "thumbnail_sha256": "369d73d40cbdab12a4ed6f1393489c8951c62d3dbc78d44d3e8abe78ee350d8e"
+    },
+    "img-3": {
+      "captions": [
+        [
+          "c72cb09d-15d0-443b-b47a-cc5944fc1688",
+          "tag 3",
+          "chara",
+          1796178524
+        ],
+        [
+          "3e5c4676-13f9-4717-8fd1-f972d962260e",
+          "solo",
+          "chara",
+          1796178524
+        ],
+        [
+          "306152d4-cd20-4857-a4fe-e5fcc48b0709",
+          "tag 0",
+          "chara",
+          1796178524
+        ],
+        [
+          "e73ae533-143a-49b0-945b-b0eb5b9fca2a",
+          "tag 21",
+          "generic",
+          1796178524
+        ],
+        [
+          "b9c18f3e-9028-4350-b835-6574b9733bbc",
+          "tag 22",
+          "generic",
+          1796178524
+        ],
+        [
+          "bff710a6-5cf0-449c-96c8-82a1e759f98c",
+          "tag 14",
+          "generic",
+          1796178524
+        ],
+        [
+          "a6fc912f-4d4f-48ce-b4fd-bdf6f229fba9",
+          "tag 10",
+          "generic",
+          1796178524
+        ],
+        [
+          "fbf009eb-b1cc-4dc7-a083-ef1caf09a8fa",
+          "tag 11",
+          "generic",
+          1796178524
+        ],
+        [
+          "b063f01d-a641-4251-bcb5-34e92363e6f0",
+          "tag 7",
+          "generic",
+          1796178524
+        ],
+        [
+          "14b6709f-e297-4f5e-a34f-eeb894ed2f8c",
+          "tag 6",
+          "generic",
+          1796178524
+        ],
+        [
+          "ec3637f0-16d3-4850-aa9d-aeb7d8546cd0",
+          "tag 2",
+          "generic",
+          1796178524
+        ],
+        [
+          "1f5b5937-7a6d-4eac-8928-c3182b465aeb",
+          "tag 16",
+          "generic",
+          1796178524
+        ],
+        [
+          "12494be2-9c64-43ae-8cf3-e4fd93d719df",
+          "tag 4",
+          "generic",
+          1796178524
+        ],
+        [
+          "0edd1fa3-4273-45f4-a58e-0fb3612d52ff",
+          "tag 1",
+          "generic",
+          1796178524
+        ],
+        [
+          "048654d1-fa43-429c-a931-8bd3a0844438",
+          "tag 0",
+          "generic",
+          1796178524
+        ]
+      ],
+      "created_at": 1003,
+      "image_len": 3291,
+      "image_sha256": "342797dd46d66dcf934690e6444d7d74ffcac322b8a8f3ce057da96e5d891048",
+      "kind": "image/png",
+      "metadata": "{\"naivault_backfill\":{\"lossy\":true,\"source_schema_version\":1},\"prompt\":\"Tag 21, Tag 22, Tag 2, Tag 7, Tag 14, Tag 0, Tag 11, Tag 1, Tag 16, Tag 10, Tag 6, Tag 4\",\"v4_negative_prompt\":{\"caption\":{\"base_caption\":\"\",\"char_captions\":[]},\"legacy_uc\":false,\"use_coords\":false,\"use_order\":false},\"v4_prompt\":{\"caption\":{\"base_caption\":\"Tag 21, Tag 22, Tag 2, Tag 7, Tag 14, Tag 0, Tag 11, Tag 1, Tag 16, Tag 10, Tag 6, Tag 4\",\"char_captions\":[{\"centers\":[{\"x\":0.5,\"y\":0.5}],\"char_caption\":\"Tag 3, solo\"},{\"centers\":[{\"x\":0.5,\"y\":0.5}],\"char_caption\":\"Tag 0, solo\"}]},\"legacy_uc\":false,\"use_coords\":false,\"use_order\":true}}",
+      "thumbnail_sha256": "363e7fd6649e69140247be971f005048353da07ac32edb3e4bc051299a8755a2"
+    },
+    "img-4": {
+      "captions": [
+        [
+          "e71281a2-bca1-47f1-8985-57205c5b7752",
+          "tag 4",
+          "chara",
+          1796178524
+        ],
+        [
+          "9aaf649e-e8c9-46d5-b55b-09cae913f57f",
+          "tag 1",
+          "chara",
+          1796178524
+        ],
+        [
+          "3e5c4676-13f9-4717-8fd1-f972d962260e",
+          "solo",
+          "chara",
+          1796178524
+        ],
+        [
+          "8683fe8b-1bd3-49de-a956-b7f2c0324ef9",
+          "tag 5",
+          "generic",
+          1796178524
+        ],
+        [
+          "e73ae533-143a-49b0-945b-b0eb5b9fca2a",
+          "tag 21",
+          "generic",
+          1796178524
+        ],
+        [
+          "c093c966-ac62-4a08-b6e5-bdf472df7b71",
+          "tag 17",
+          "generic",
+          1796178524
+        ],
+        [
+          "bff710a6-5cf0-449c-96c8-82a1e759f98c",
+          "tag 14",
+          "generic",
+          1796178524
+        ],
+        [
+          "fbf009eb-b1cc-4dc7-a083-ef1caf09a8fa",
+          "tag 11",
+          "generic",
+          1796178524
+        ],
+        [
+          "b063f01d-a641-4251-bcb5-34e92363e6f0",
+          "tag 7",
+          "generic",
+          1796178524
+        ],
+        [
+          "14b6709f-e297-4f5e-a34f-eeb894ed2f8c",
+          "tag 6",
+          "generic",
+          1796178524
+        ],
+        [
+          "c3e80939-39e0-434a-922f-75eb19e2b55d",
+          "tag 8",
+          "generic",
+          1796178524
+        ],
+        [
+          "c7f74dbf-5d3d-4fe6-85a8-538f2998ea4c",
+          "tag 18",
+          "generic",
+          1796178524
+        ],
+        [
+          "07aed6c6-a4b6-47f4-9e1a-38b7478cb2a8",
+          "tag 13",
+          "generic",
+          1796178524
+        ],
+        [
+          "dc9f3257-d755-483c-bcf6-b7f670836223",
+          "tag 9",
+          "generic",
+          1796178524
+        ],
+        [
+          "048654d1-fa43-429c-a931-8bd3a0844438",
+          "tag 0",
+          "generic",
+          1796178524
+        ]
+      ],
+      "created_at": 1000,
+      "image_len": 3388,
+      "image_sha256": "d59b1c008811d86e2112cb90fa218500d67e7fe2fc094364262fa81962007ae4",
+      "kind": "image/png",
+      "metadata": "{\"naivault_backfill\":{\"lossy\":true,\"source_schema_version\":1},\"prompt\":\"Tag 5, Tag 6, Tag 9, Tag 14, Tag 21, Tag 7, Tag 18, Tag 8, Tag 0, Tag 17, Tag 13, Tag 11\",\"v4_negative_prompt\":{\"caption\":{\"base_caption\":\"\",\"char_captions\":[]},\"legacy_uc\":false,\"use_coords\":false,\"use_order\":false},\"v4_prompt\":{\"caption\":{\"base_caption\":\"Tag 5, Tag 6, Tag 9, Tag 14, Tag 21, Tag 7, Tag 18, Tag 8, Tag 0, Tag 17, Tag 13, Tag 11\",\"char_captions\":[{\"centers\":[{\"x\":0.5,\"y\":0.5}],\"char_caption\":\"Tag 4, solo\"},{\"centers\":[{\"x\":0.5,\"y\":0.5}],\"char_caption\":\"Tag 1, solo\"}]},\"legacy_uc\":false,\"use_coords\":false,\"use_order\":true}}",
+      "thumbnail_sha256": "266da90167084374d206e2928157e3ae21e0f37251a11538142bcbc8513884da"
+    }
+  },
+  "images_with_generic_tag_1": [
+    "img-3",
+    "img-0"
+  ],
+  "lock_mode": "open",
+  "pairing_required": true,
+  "summaries": [
+    {
+      "filter": {
+        "caption_text": null,
+        "caption_type": null,
+        "category_ids": [],
+        "category_mode": "any",
+        "min_created_at": null,
+        "search": null,
+        "sort": "newest"
+      },
+      "limit": 1000,
+      "offset": 0,
+      "rows": [
+        [
+          "img-3",
+          1003,
+          "tag 21",
+          "tag 3\nsolo\ntag 0\ntag 21\ntag 22\ntag 14\ntag 10\ntag 11\ntag 7\ntag 6\ntag 2\ntag 16\ntag 4\ntag 1\ntag 0\ndogs",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf"
+          ]
+        ],
+        [
+          "img-2",
+          1002,
+          "tag 22",
+          "tag 2\nsolo\ntag 22\ntag 17\ntag 14\ntag 15\ntag 20\ntag 7\ntag 18\ntag 3\ntag 16\ntag 9\ntag 4\ntag 0\ncats",
+          [
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ],
+        [
+          "img-1",
+          1001,
+          "tag 15",
+          "tag 1\nsolo\ntag 15\ntag 19\ntag 10\ntag 20\ntag 11\ntag 7\ntag 8\ntag 13\ntag 2\ntag 16\ntag 9\ntag 0",
+          []
+        ],
+        [
+          "img-4",
+          1000,
+          "tag 5",
+          "tag 4\ntag 1\nsolo\ntag 5\ntag 21\ntag 17\ntag 14\ntag 11\ntag 7\ntag 6\ntag 8\ntag 18\ntag 13\ntag 9\ntag 0\ncats",
+          [
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ],
+        [
+          "img-0",
+          1000,
+          "tag 6",
+          "solo\ntag 0\ntag 6\ntag 8\ntag 12\ntag 18\ntag 3\ntag 13\ntag 2\ntag 16\ntag 9\ntag 4\ntag 1\ntag 0\ndogs\ncats",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf",
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ]
+      ],
+      "total": 5
+    },
+    {
+      "filter": {
+        "caption_text": null,
+        "caption_type": null,
+        "category_ids": [],
+        "category_mode": "any",
+        "min_created_at": null,
+        "search": null,
+        "sort": "newest"
+      },
+      "limit": 4,
+      "offset": 3,
+      "rows": [
+        [
+          "img-4",
+          1000,
+          "tag 5",
+          "tag 4\ntag 1\nsolo\ntag 5\ntag 21\ntag 17\ntag 14\ntag 11\ntag 7\ntag 6\ntag 8\ntag 18\ntag 13\ntag 9\ntag 0\ncats",
+          [
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ],
+        [
+          "img-0",
+          1000,
+          "tag 6",
+          "solo\ntag 0\ntag 6\ntag 8\ntag 12\ntag 18\ntag 3\ntag 13\ntag 2\ntag 16\ntag 9\ntag 4\ntag 1\ntag 0\ndogs\ncats",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf",
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ]
+      ],
+      "total": 5
+    },
+    {
+      "filter": {
+        "caption_text": null,
+        "caption_type": null,
+        "category_ids": [],
+        "category_mode": "any",
+        "min_created_at": null,
+        "search": null,
+        "sort": "oldest"
+      },
+      "limit": 1000,
+      "offset": 0,
+      "rows": [
+        [
+          "img-4",
+          1000,
+          "tag 5",
+          "tag 4\ntag 1\nsolo\ntag 5\ntag 21\ntag 17\ntag 14\ntag 11\ntag 7\ntag 6\ntag 8\ntag 18\ntag 13\ntag 9\ntag 0\ncats",
+          [
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ],
+        [
+          "img-0",
+          1000,
+          "tag 6",
+          "solo\ntag 0\ntag 6\ntag 8\ntag 12\ntag 18\ntag 3\ntag 13\ntag 2\ntag 16\ntag 9\ntag 4\ntag 1\ntag 0\ndogs\ncats",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf",
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ],
+        [
+          "img-1",
+          1001,
+          "tag 15",
+          "tag 1\nsolo\ntag 15\ntag 19\ntag 10\ntag 20\ntag 11\ntag 7\ntag 8\ntag 13\ntag 2\ntag 16\ntag 9\ntag 0",
+          []
+        ],
+        [
+          "img-2",
+          1002,
+          "tag 22",
+          "tag 2\nsolo\ntag 22\ntag 17\ntag 14\ntag 15\ntag 20\ntag 7\ntag 18\ntag 3\ntag 16\ntag 9\ntag 4\ntag 0\ncats",
+          [
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ],
+        [
+          "img-3",
+          1003,
+          "tag 21",
+          "tag 3\nsolo\ntag 0\ntag 21\ntag 22\ntag 14\ntag 10\ntag 11\ntag 7\ntag 6\ntag 2\ntag 16\ntag 4\ntag 1\ntag 0\ndogs",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf"
+          ]
+        ]
+      ],
+      "total": 5
+    },
+    {
+      "filter": {
+        "caption_text": null,
+        "caption_type": null,
+        "category_ids": [],
+        "category_mode": "any",
+        "min_created_at": null,
+        "search": null,
+        "sort": "oldest"
+      },
+      "limit": 4,
+      "offset": 3,
+      "rows": [
+        [
+          "img-2",
+          1002,
+          "tag 22",
+          "tag 2\nsolo\ntag 22\ntag 17\ntag 14\ntag 15\ntag 20\ntag 7\ntag 18\ntag 3\ntag 16\ntag 9\ntag 4\ntag 0\ncats",
+          [
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ],
+        [
+          "img-3",
+          1003,
+          "tag 21",
+          "tag 3\nsolo\ntag 0\ntag 21\ntag 22\ntag 14\ntag 10\ntag 11\ntag 7\ntag 6\ntag 2\ntag 16\ntag 4\ntag 1\ntag 0\ndogs",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf"
+          ]
+        ]
+      ],
+      "total": 5
+    },
+    {
+      "filter": {
+        "caption_text": null,
+        "caption_type": null,
+        "category_ids": [],
+        "category_mode": "any",
+        "min_created_at": null,
+        "search": null,
+        "sort": "caption_asc"
+      },
+      "limit": 1000,
+      "offset": 0,
+      "rows": [
+        [
+          "img-1",
+          1001,
+          "tag 15",
+          "tag 1\nsolo\ntag 15\ntag 19\ntag 10\ntag 20\ntag 11\ntag 7\ntag 8\ntag 13\ntag 2\ntag 16\ntag 9\ntag 0",
+          []
+        ],
+        [
+          "img-3",
+          1003,
+          "tag 21",
+          "tag 3\nsolo\ntag 0\ntag 21\ntag 22\ntag 14\ntag 10\ntag 11\ntag 7\ntag 6\ntag 2\ntag 16\ntag 4\ntag 1\ntag 0\ndogs",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf"
+          ]
+        ],
+        [
+          "img-2",
+          1002,
+          "tag 22",
+          "tag 2\nsolo\ntag 22\ntag 17\ntag 14\ntag 15\ntag 20\ntag 7\ntag 18\ntag 3\ntag 16\ntag 9\ntag 4\ntag 0\ncats",
+          [
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ],
+        [
+          "img-4",
+          1000,
+          "tag 5",
+          "tag 4\ntag 1\nsolo\ntag 5\ntag 21\ntag 17\ntag 14\ntag 11\ntag 7\ntag 6\ntag 8\ntag 18\ntag 13\ntag 9\ntag 0\ncats",
+          [
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ],
+        [
+          "img-0",
+          1000,
+          "tag 6",
+          "solo\ntag 0\ntag 6\ntag 8\ntag 12\ntag 18\ntag 3\ntag 13\ntag 2\ntag 16\ntag 9\ntag 4\ntag 1\ntag 0\ndogs\ncats",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf",
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ]
+      ],
+      "total": 5
+    },
+    {
+      "filter": {
+        "caption_text": null,
+        "caption_type": null,
+        "category_ids": [],
+        "category_mode": "any",
+        "min_created_at": null,
+        "search": null,
+        "sort": "caption_asc"
+      },
+      "limit": 4,
+      "offset": 3,
+      "rows": [
+        [
+          "img-4",
+          1000,
+          "tag 5",
+          "tag 4\ntag 1\nsolo\ntag 5\ntag 21\ntag 17\ntag 14\ntag 11\ntag 7\ntag 6\ntag 8\ntag 18\ntag 13\ntag 9\ntag 0\ncats",
+          [
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ],
+        [
+          "img-0",
+          1000,
+          "tag 6",
+          "solo\ntag 0\ntag 6\ntag 8\ntag 12\ntag 18\ntag 3\ntag 13\ntag 2\ntag 16\ntag 9\ntag 4\ntag 1\ntag 0\ndogs\ncats",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf",
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ]
+      ],
+      "total": 5
+    },
+    {
+      "filter": {
+        "caption_text": null,
+        "caption_type": null,
+        "category_ids": [],
+        "category_mode": "any",
+        "min_created_at": null,
+        "search": null,
+        "sort": "caption_desc"
+      },
+      "limit": 1000,
+      "offset": 0,
+      "rows": [
+        [
+          "img-0",
+          1000,
+          "tag 6",
+          "solo\ntag 0\ntag 6\ntag 8\ntag 12\ntag 18\ntag 3\ntag 13\ntag 2\ntag 16\ntag 9\ntag 4\ntag 1\ntag 0\ndogs\ncats",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf",
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ],
+        [
+          "img-4",
+          1000,
+          "tag 5",
+          "tag 4\ntag 1\nsolo\ntag 5\ntag 21\ntag 17\ntag 14\ntag 11\ntag 7\ntag 6\ntag 8\ntag 18\ntag 13\ntag 9\ntag 0\ncats",
+          [
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ],
+        [
+          "img-2",
+          1002,
+          "tag 22",
+          "tag 2\nsolo\ntag 22\ntag 17\ntag 14\ntag 15\ntag 20\ntag 7\ntag 18\ntag 3\ntag 16\ntag 9\ntag 4\ntag 0\ncats",
+          [
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ],
+        [
+          "img-3",
+          1003,
+          "tag 21",
+          "tag 3\nsolo\ntag 0\ntag 21\ntag 22\ntag 14\ntag 10\ntag 11\ntag 7\ntag 6\ntag 2\ntag 16\ntag 4\ntag 1\ntag 0\ndogs",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf"
+          ]
+        ],
+        [
+          "img-1",
+          1001,
+          "tag 15",
+          "tag 1\nsolo\ntag 15\ntag 19\ntag 10\ntag 20\ntag 11\ntag 7\ntag 8\ntag 13\ntag 2\ntag 16\ntag 9\ntag 0",
+          []
+        ]
+      ],
+      "total": 5
+    },
+    {
+      "filter": {
+        "caption_text": null,
+        "caption_type": null,
+        "category_ids": [],
+        "category_mode": "any",
+        "min_created_at": null,
+        "search": null,
+        "sort": "caption_desc"
+      },
+      "limit": 4,
+      "offset": 3,
+      "rows": [
+        [
+          "img-3",
+          1003,
+          "tag 21",
+          "tag 3\nsolo\ntag 0\ntag 21\ntag 22\ntag 14\ntag 10\ntag 11\ntag 7\ntag 6\ntag 2\ntag 16\ntag 4\ntag 1\ntag 0\ndogs",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf"
+          ]
+        ],
+        [
+          "img-1",
+          1001,
+          "tag 15",
+          "tag 1\nsolo\ntag 15\ntag 19\ntag 10\ntag 20\ntag 11\ntag 7\ntag 8\ntag 13\ntag 2\ntag 16\ntag 9\ntag 0",
+          []
+        ]
+      ],
+      "total": 5
+    },
+    {
+      "filter": {
+        "caption_text": null,
+        "caption_type": null,
+        "category_ids": [],
+        "category_mode": "categorized",
+        "min_created_at": null,
+        "search": null,
+        "sort": "newest"
+      },
+      "limit": 1000,
+      "offset": 0,
+      "rows": [
+        [
+          "img-3",
+          1003,
+          "tag 21",
+          "tag 3\nsolo\ntag 0\ntag 21\ntag 22\ntag 14\ntag 10\ntag 11\ntag 7\ntag 6\ntag 2\ntag 16\ntag 4\ntag 1\ntag 0\ndogs",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf"
+          ]
+        ],
+        [
+          "img-2",
+          1002,
+          "tag 22",
+          "tag 2\nsolo\ntag 22\ntag 17\ntag 14\ntag 15\ntag 20\ntag 7\ntag 18\ntag 3\ntag 16\ntag 9\ntag 4\ntag 0\ncats",
+          [
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ],
+        [
+          "img-4",
+          1000,
+          "tag 5",
+          "tag 4\ntag 1\nsolo\ntag 5\ntag 21\ntag 17\ntag 14\ntag 11\ntag 7\ntag 6\ntag 8\ntag 18\ntag 13\ntag 9\ntag 0\ncats",
+          [
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ],
+        [
+          "img-0",
+          1000,
+          "tag 6",
+          "solo\ntag 0\ntag 6\ntag 8\ntag 12\ntag 18\ntag 3\ntag 13\ntag 2\ntag 16\ntag 9\ntag 4\ntag 1\ntag 0\ndogs\ncats",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf",
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ]
+      ],
+      "total": 4
+    },
+    {
+      "filter": {
+        "caption_text": null,
+        "caption_type": null,
+        "category_ids": [],
+        "category_mode": "categorized",
+        "min_created_at": null,
+        "search": null,
+        "sort": "newest"
+      },
+      "limit": 4,
+      "offset": 3,
+      "rows": [
+        [
+          "img-0",
+          1000,
+          "tag 6",
+          "solo\ntag 0\ntag 6\ntag 8\ntag 12\ntag 18\ntag 3\ntag 13\ntag 2\ntag 16\ntag 9\ntag 4\ntag 1\ntag 0\ndogs\ncats",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf",
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ]
+      ],
+      "total": 4
+    },
+    {
+      "filter": {
+        "caption_text": null,
+        "caption_type": null,
+        "category_ids": [],
+        "category_mode": "uncategorized",
+        "min_created_at": null,
+        "search": null,
+        "sort": "newest"
+      },
+      "limit": 1000,
+      "offset": 0,
+      "rows": [
+        [
+          "img-1",
+          1001,
+          "tag 15",
+          "tag 1\nsolo\ntag 15\ntag 19\ntag 10\ntag 20\ntag 11\ntag 7\ntag 8\ntag 13\ntag 2\ntag 16\ntag 9\ntag 0",
+          []
+        ]
+      ],
+      "total": 1
+    },
+    {
+      "filter": {
+        "caption_text": null,
+        "caption_type": null,
+        "category_ids": [],
+        "category_mode": "uncategorized",
+        "min_created_at": null,
+        "search": null,
+        "sort": "newest"
+      },
+      "limit": 4,
+      "offset": 3,
+      "rows": [],
+      "total": 1
+    },
+    {
+      "filter": {
+        "caption_text": null,
+        "caption_type": null,
+        "category_ids": [],
+        "category_mode": "any",
+        "min_created_at": null,
+        "search": "tag 1",
+        "sort": "newest"
+      },
+      "limit": 1000,
+      "offset": 0,
+      "rows": [
+        [
+          "img-3",
+          1003,
+          "tag 21",
+          "tag 3\nsolo\ntag 0\ntag 21\ntag 22\ntag 14\ntag 10\ntag 11\ntag 7\ntag 6\ntag 2\ntag 16\ntag 4\ntag 1\ntag 0\ndogs",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf"
+          ]
+        ],
+        [
+          "img-2",
+          1002,
+          "tag 22",
+          "tag 2\nsolo\ntag 22\ntag 17\ntag 14\ntag 15\ntag 20\ntag 7\ntag 18\ntag 3\ntag 16\ntag 9\ntag 4\ntag 0\ncats",
+          [
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ],
+        [
+          "img-1",
+          1001,
+          "tag 15",
+          "tag 1\nsolo\ntag 15\ntag 19\ntag 10\ntag 20\ntag 11\ntag 7\ntag 8\ntag 13\ntag 2\ntag 16\ntag 9\ntag 0",
+          []
+        ],
+        [
+          "img-4",
+          1000,
+          "tag 5",
+          "tag 4\ntag 1\nsolo\ntag 5\ntag 21\ntag 17\ntag 14\ntag 11\ntag 7\ntag 6\ntag 8\ntag 18\ntag 13\ntag 9\ntag 0\ncats",
+          [
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ],
+        [
+          "img-0",
+          1000,
+          "tag 6",
+          "solo\ntag 0\ntag 6\ntag 8\ntag 12\ntag 18\ntag 3\ntag 13\ntag 2\ntag 16\ntag 9\ntag 4\ntag 1\ntag 0\ndogs\ncats",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf",
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ]
+      ],
+      "total": 5
+    },
+    {
+      "filter": {
+        "caption_text": null,
+        "caption_type": null,
+        "category_ids": [],
+        "category_mode": "any",
+        "min_created_at": null,
+        "search": "tag 1",
+        "sort": "newest"
+      },
+      "limit": 4,
+      "offset": 3,
+      "rows": [
+        [
+          "img-4",
+          1000,
+          "tag 5",
+          "tag 4\ntag 1\nsolo\ntag 5\ntag 21\ntag 17\ntag 14\ntag 11\ntag 7\ntag 6\ntag 8\ntag 18\ntag 13\ntag 9\ntag 0\ncats",
+          [
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ],
+        [
+          "img-0",
+          1000,
+          "tag 6",
+          "solo\ntag 0\ntag 6\ntag 8\ntag 12\ntag 18\ntag 3\ntag 13\ntag 2\ntag 16\ntag 9\ntag 4\ntag 1\ntag 0\ndogs\ncats",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf",
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ]
+      ],
+      "total": 5
+    },
+    {
+      "filter": {
+        "caption_text": null,
+        "caption_type": null,
+        "category_ids": [],
+        "category_mode": "any",
+        "min_created_at": null,
+        "search": "DOG",
+        "sort": "caption_asc"
+      },
+      "limit": 1000,
+      "offset": 0,
+      "rows": [
+        [
+          "img-3",
+          1003,
+          "tag 21",
+          "tag 3\nsolo\ntag 0\ntag 21\ntag 22\ntag 14\ntag 10\ntag 11\ntag 7\ntag 6\ntag 2\ntag 16\ntag 4\ntag 1\ntag 0\ndogs",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf"
+          ]
+        ],
+        [
+          "img-0",
+          1000,
+          "tag 6",
+          "solo\ntag 0\ntag 6\ntag 8\ntag 12\ntag 18\ntag 3\ntag 13\ntag 2\ntag 16\ntag 9\ntag 4\ntag 1\ntag 0\ndogs\ncats",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf",
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ]
+      ],
+      "total": 2
+    },
+    {
+      "filter": {
+        "caption_text": null,
+        "caption_type": null,
+        "category_ids": [],
+        "category_mode": "any",
+        "min_created_at": null,
+        "search": "DOG",
+        "sort": "caption_asc"
+      },
+      "limit": 4,
+      "offset": 3,
+      "rows": [],
+      "total": 2
+    },
+    {
+      "filter": {
+        "caption_text": "solo",
+        "caption_type": "chara",
+        "category_ids": [],
+        "category_mode": "any",
+        "min_created_at": 1002,
+        "search": null,
+        "sort": "newest"
+      },
+      "limit": 1000,
+      "offset": 0,
+      "rows": [
+        [
+          "img-3",
+          1003,
+          "tag 21",
+          "tag 3\nsolo\ntag 0\ntag 21\ntag 22\ntag 14\ntag 10\ntag 11\ntag 7\ntag 6\ntag 2\ntag 16\ntag 4\ntag 1\ntag 0\ndogs",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf"
+          ]
+        ],
+        [
+          "img-2",
+          1002,
+          "tag 22",
+          "tag 2\nsolo\ntag 22\ntag 17\ntag 14\ntag 15\ntag 20\ntag 7\ntag 18\ntag 3\ntag 16\ntag 9\ntag 4\ntag 0\ncats",
+          [
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ]
+      ],
+      "total": 2
+    },
+    {
+      "filter": {
+        "caption_text": "solo",
+        "caption_type": "chara",
+        "category_ids": [],
+        "category_mode": "any",
+        "min_created_at": 1002,
+        "search": null,
+        "sort": "newest"
+      },
+      "limit": 4,
+      "offset": 3,
+      "rows": [],
+      "total": 2
+    },
+    {
+      "filter": {
+        "caption_text": null,
+        "caption_type": null,
+        "category_ids": [
+          "b4446ea2-f54d-4e3f-ae5b-472c4a5a1e3a",
+          "46efabde-75f8-414c-b0c8-ca16caab3ebf",
+          "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+        ],
+        "category_mode": "selected_all",
+        "min_created_at": null,
+        "search": null,
+        "sort": "newest"
+      },
+      "limit": 1000,
+      "offset": 0,
+      "rows": [],
+      "total": 0
+    },
+    {
+      "filter": {
+        "caption_text": null,
+        "caption_type": null,
+        "category_ids": [
+          "b4446ea2-f54d-4e3f-ae5b-472c4a5a1e3a",
+          "46efabde-75f8-414c-b0c8-ca16caab3ebf",
+          "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+        ],
+        "category_mode": "selected_all",
+        "min_created_at": null,
+        "search": null,
+        "sort": "newest"
+      },
+      "limit": 4,
+      "offset": 3,
+      "rows": [],
+      "total": 0
+    },
+    {
+      "filter": {
+        "caption_text": null,
+        "caption_type": null,
+        "category_ids": [
+          "b4446ea2-f54d-4e3f-ae5b-472c4a5a1e3a",
+          "46efabde-75f8-414c-b0c8-ca16caab3ebf",
+          "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+        ],
+        "category_mode": "selected_any",
+        "min_created_at": null,
+        "search": null,
+        "sort": "newest"
+      },
+      "limit": 1000,
+      "offset": 0,
+      "rows": [
+        [
+          "img-3",
+          1003,
+          "tag 21",
+          "tag 3\nsolo\ntag 0\ntag 21\ntag 22\ntag 14\ntag 10\ntag 11\ntag 7\ntag 6\ntag 2\ntag 16\ntag 4\ntag 1\ntag 0\ndogs",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf"
+          ]
+        ],
+        [
+          "img-2",
+          1002,
+          "tag 22",
+          "tag 2\nsolo\ntag 22\ntag 17\ntag 14\ntag 15\ntag 20\ntag 7\ntag 18\ntag 3\ntag 16\ntag 9\ntag 4\ntag 0\ncats",
+          [
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ],
+        [
+          "img-4",
+          1000,
+          "tag 5",
+          "tag 4\ntag 1\nsolo\ntag 5\ntag 21\ntag 17\ntag 14\ntag 11\ntag 7\ntag 6\ntag 8\ntag 18\ntag 13\ntag 9\ntag 0\ncats",
+          [
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ],
+        [
+          "img-0",
+          1000,
+          "tag 6",
+          "solo\ntag 0\ntag 6\ntag 8\ntag 12\ntag 18\ntag 3\ntag 13\ntag 2\ntag 16\ntag 9\ntag 4\ntag 1\ntag 0\ndogs\ncats",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf",
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ]
+      ],
+      "total": 4
+    },
+    {
+      "filter": {
+        "caption_text": null,
+        "caption_type": null,
+        "category_ids": [
+          "b4446ea2-f54d-4e3f-ae5b-472c4a5a1e3a",
+          "46efabde-75f8-414c-b0c8-ca16caab3ebf",
+          "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+        ],
+        "category_mode": "selected_any",
+        "min_created_at": null,
+        "search": null,
+        "sort": "newest"
+      },
+      "limit": 4,
+      "offset": 3,
+      "rows": [
+        [
+          "img-0",
+          1000,
+          "tag 6",
+          "solo\ntag 0\ntag 6\ntag 8\ntag 12\ntag 18\ntag 3\ntag 13\ntag 2\ntag 16\ntag 9\ntag 4\ntag 1\ntag 0\ndogs\ncats",
+          [
+            "46efabde-75f8-414c-b0c8-ca16caab3ebf",
+            "33ee1b7a-2263-4057-a49c-fe1bc7dbba50"
+          ]
+        ]
+      ],
+      "total": 4
+    }
+  ],
+  "tag_counts_ending_in_1": [
+    [
+      "tag 1",
+      "chara",
+      1
+    ],
+    [
+      "solo",
+      "chara",
+      1
+    ],
+    [
+      "tag 15",
+      "generic",
+      1
+    ],
+    [
+      "tag 19",
+      "generic",
+      1
+    ],
+    [
+      "tag 10",
+      "generic",
+      1
+    ],
+    [
+      "tag 20",
+      "generic",
+      1
+    ],
+    [
+      "tag 11",
+      "generic",
+      1
+    ],
+    [
+      "tag 7",
+      "generic",
+      1
+    ],
+    [
+      "tag 8",
+      "generic",
+      1
+    ],
+    [
+      "tag 13",
+      "generic",
+      1
+    ],
+    [
+      "tag 2",
+      "generic",
+      1
+    ],
+    [
+      "tag 16",
+      "generic",
+      1
+    ],
+    [
+      "tag 9",
+      "generic",
+      1
+    ],
+    [
+      "tag 0",
+      "generic",
+      1
+    ]
+  ],
+  "tags": [
+    [
+      "tag 4",
+      "chara",
+      [
+        "img-4"
+      ]
+    ],
+    [
+      "tag 3",
+      "chara",
+      [
+        "img-3"
+      ]
+    ],
+    [
+      "tag 2",
+      "chara",
+      [
+        "img-2"
+      ]
+    ],
+    [
+      "tag 1",
+      "chara",
+      [
+        "img-1",
+        "img-4"
+      ]
+    ],
+    [
+      "solo",
+      "chara",
+      [
+        "img-0",
+        "img-1",
+        "img-2",
+        "img-3",
+        "img-4"
+      ]
+    ],
+    [
+      "tag 0",
+      "chara",
+      [
+        "img-0",
+        "img-3"
+      ]
+    ],
+    [
+      "tag 5",
+      "generic",
+      [
+        "img-4"
+      ]
+    ],
+    [
+      "tag 21",
+      "generic",
+      [
+        "img-3",
+        "img-4"
+      ]
+    ],
+    [
+      "tag 22",
+      "generic",
+      [
+        "img-2",
+        "img-3"
+      ]
+    ],
+    [
+      "tag 17",
+      "generic",
+      [
+        "img-2",
+        "img-4"
+      ]
+    ],
+    [
+      "tag 14",
+      "generic",
+      [
+        "img-2",
+        "img-3",
+        "img-4"
+      ]
+    ],
+    [
+      "tag 15",
+      "generic",
+      [
+        "img-1",
+        "img-2"
+      ]
+    ],
+    [
+      "tag 19",
+      "generic",
+      [
+        "img-1"
+      ]
+    ],
+    [
+      "tag 10",
+      "generic",
+      [
+        "img-1",
+        "img-3"
+      ]
+    ],
+    [
+      "tag 20",
+      "generic",
+      [
+        "img-1",
+        "img-2"
+      ]
+    ],
+    [
+      "tag 11",
+      "generic",
+      [
+        "img-1",
+        "img-3",
+        "img-4"
+      ]
+    ],
+    [
+      "tag 7",
+      "generic",
+      [
+        "img-1",
+        "img-2",
+        "img-3",
+        "img-4"
+      ]
+    ],
+    [
+      "tag 6",
+      "generic",
+      [
+        "img-0",
+        "img-3",
+        "img-4"
+      ]
+    ],
+    [
+      "tag 8",
+      "generic",
+      [
+        "img-0",
+        "img-1",
+        "img-4"
+      ]
+    ],
+    [
+      "tag 12",
+      "generic",
+      [
+        "img-0"
+      ]
+    ],
+    [
+      "tag 18",
+      "generic",
+      [
+        "img-0",
+        "img-2",
+        "img-4"
+      ]
+    ],
+    [
+      "tag 3",
+      "generic",
+      [
+        "img-0",
+        "img-2"
+      ]
+    ],
+    [
+      "tag 13",
+      "generic",
+      [
+        "img-0",
+        "img-1",
+        "img-4"
+      ]
+    ],
+    [
+      "tag 2",
+      "generic",
+      [
+        "img-0",
+        "img-1",
+        "img-3"
+      ]
+    ],
+    [
+      "tag 16",
+      "generic",
+      [
+        "img-0",
+        "img-1",
+        "img-2",
+        "img-3"
+      ]
+    ],
+    [
+      "tag 9",
+      "generic",
+      [
+        "img-0",
+        "img-1",
+        "img-2",
+        "img-4"
+      ]
+    ],
+    [
+      "tag 4",
+      "generic",
+      [
+        "img-0",
+        "img-2",
+        "img-3"
+      ]
+    ],
+    [
+      "tag 1",
+      "generic",
+      [
+        "img-0",
+        "img-3"
+      ]
+    ],
+    [
+      "tag 0",
+      "generic",
+      [
+        "img-0",
+        "img-1",
+        "img-2",
+        "img-3",
+        "img-4"
+      ]
+    ]
+  ],
+  "vault_id": "Zz6_tl4Y6Cl9m_27vOLhtA"
+}

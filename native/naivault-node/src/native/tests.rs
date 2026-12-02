@@ -134,23 +134,14 @@ fn read_only_vaults_open_for_reading_and_refuse_writes() {
 
 #[test]
 fn legacy_vaults_are_refused_then_upgraded() {
-    use naivault_core::vault::legacy::{VaultStore, configure_connection};
     let dir = tempdir().unwrap();
     let legacy = dir.path().join("old.naivl");
-    let conn = rusqlite::Connection::open(&legacy).unwrap();
-    configure_connection(&conn).unwrap();
-    let store = VaultStore::create(conn, core::LockMode::Open, None).unwrap();
-    store
-        .insert_image(core::ImageInput {
-            id: Some("image-1"),
-            metadata_comment_json: &metadata(),
-            image_type: "image/png",
-            image_bytes: &[1, 2, 3, 4],
-            thumbnail_bytes: &[9, 8, 7],
-            created_at: Some(10),
-        })
-        .unwrap();
-    drop(store);
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../naivault-vault/tests/fixtures/v3-open-zstd.naivl"),
+        &legacy,
+    )
+    .unwrap();
     let legacy = legacy.to_string_lossy().to_string();
 
     let info = inspect_vault_file(legacy.clone()).unwrap();
@@ -188,10 +179,8 @@ fn legacy_vaults_are_refused_then_upgraded() {
     let info = inspect_vault_file(target.clone()).unwrap();
     assert_eq!(info.format, "nvlhd");
     let vault = NativeVaultStore::open_vault(target, None).unwrap();
-    assert_eq!(
-        vault.load_tag_summaries().unwrap()[0].image_ids,
-        ["image-1"]
-    );
+    assert_eq!(vault.list_paired_devices().unwrap().len(), 2);
+    assert!(!vault.load_tag_summaries().unwrap().is_empty());
 }
 
 /// Writes go over HTTP now, so the fixture is seeded straight through the

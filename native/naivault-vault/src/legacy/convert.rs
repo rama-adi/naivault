@@ -26,7 +26,8 @@ use zeroize::Zeroizing;
 
 use crate::error::StoreError;
 use crate::legacy::connection::configure_connection;
-use crate::legacy::store::{ExportedImage, StoredPayload, VaultStore};
+use crate::legacy::export::{ExportedImage, StoredPayload};
+use crate::legacy::store::VaultStore;
 use crate::vault::{
     COMPRESSION_KEY, CONVERTED_FROM_KEY, IMAGE_STREAM, METADATA, ORIGINAL_SIZE_KEY,
     PAIRING_REQUIRED_KEY, THUMB_STREAM, Vault,
@@ -266,7 +267,7 @@ impl Upgrader {
         let limit = limit.max(1);
         match self.phase {
             UpgradePhase::Migrating => {
-                let batch = self.legacy()?.migrate_to_v2_batch(Some(1), limit)?;
+                let batch = self.legacy()?.migrate_batch(limit)?;
                 if batch.finalized {
                     self.phase = UpgradePhase::Converting;
                 }
@@ -602,7 +603,7 @@ impl Upgrader {
         }
         self.legacy = None;
         if let Some(copy) = self.temp_copy.take() {
-            let _ = crate::legacy::connection::remove_vault_files(&copy);
+            remove_temp_copy(&copy);
         }
         let _ = &self.legacy_path;
         Ok(())
@@ -615,7 +616,7 @@ impl Drop for Upgrader {
         // resume from it in this process.
         self.legacy = None;
         if let Some(copy) = self.temp_copy.take() {
-            let _ = crate::legacy::connection::remove_vault_files(&copy);
+            remove_temp_copy(&copy);
         }
     }
 }
@@ -666,4 +667,12 @@ pub fn legacy_lock_mode(path: &Path) -> Result<crate::LockMode> {
     crate::LockMode::parse(
         std::str::from_utf8(&raw).map_err(|_| StoreError::InvalidMetadata("lock_mode utf8"))?,
     )
+}
+
+/// Removes a temporary copy and its SQLite sidecars.
+fn remove_temp_copy(copy: &Path) {
+    let _ = std::fs::remove_file(copy);
+    for suffix in crate::legacy::connection::VAULT_SIDECAR_SUFFIXES {
+        let _ = std::fs::remove_file(crate::legacy::connection::vault_sidecar_path(copy, suffix));
+    }
 }

@@ -251,20 +251,6 @@ pub fn write_current_schema_version(conn: &Connection) -> Result<(), StoreError>
     )
 }
 
-pub fn read_backcompat_target(conn: &Connection) -> Result<Option<u32>, StoreError> {
-    let Some(bytes) = get_meta(conn, "backcompat_target")? else {
-        return Ok(None);
-    };
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|_| StoreError::InvalidMetadata("backcompat_target utf8"))?;
-    if text == "null" {
-        return Ok(None);
-    }
-    text.parse::<u32>()
-        .map(Some)
-        .map_err(|_| StoreError::InvalidMetadata("backcompat_target parse"))
-}
-
 pub fn write_backcompat_target(
     conn: &Connection,
     backcompat_target: Option<u32>,

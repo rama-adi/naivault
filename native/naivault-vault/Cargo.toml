@@ -9,7 +9,7 @@ description = "NaiVault's vault model (images, NovelAI metadata, tags, categorie
 default = ["legacy-import"]
 # The `.naivl` SQLite store: unlock, the v1 -> v3 migrations, and the
 # converter that upgrades a `.naivl` into a `.nvlhd`.
-legacy-import = ["dep:aes-gcm", "dep:argon2", "dep:libc", "dep:windows-sys"]
+legacy-import = ["dep:aes-gcm", "dep:argon2"]
 
 [dependencies]
 nvlhd.workspace = true
@@ -28,15 +28,7 @@ zstd.workspace = true
 aes-gcm = { version = "0.10", optional = true }
 argon2 = { version = "0.5", optional = true }
 
-[target.'cfg(unix)'.dependencies]
-libc = { version = "0.2", optional = true }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"], optional = true }
-
 [dev-dependencies]
-# Test-only: lets tests capture the SQL each store method runs.
-rusqlite = { workspace = true, features = ["trace"] }
 tempfile = "3"
 
 [lints.rust]

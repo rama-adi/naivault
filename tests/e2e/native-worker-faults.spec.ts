@@ -10,7 +10,7 @@ test.describe('native store worker faults', () => {
     // The session dies underneath the UI: instead of every later action failing with
     // "session ended", the app says what happened and goes back to the splash.
     expect(await faults.crashWorker()).toBe(true)
-    await expect(toasts.withText('The vault engine stopped unexpectedly')).toBeVisible()
+    await expect(toasts.withText('Vault closed unexpectedly.')).toBeVisible()
     await locked.expectVisible()
     expect(await page.evaluate(() => window.naivault.getSession())).toBeNull()
 
@@ -33,12 +33,10 @@ test.describe('native store worker faults', () => {
 
     await faults.inject({ target: 'worker.openVault', action: 'crash', times: 1 })
     const dialog = await locked.openVault(naivault.vaultPath())
-    await expect(
-      dialog.getByText('The vault engine hit an unexpected error.', { exact: false })
-    ).toBeVisible()
+    await expect(dialog.getByText('Unexpected vault error.', { exact: false })).toBeVisible()
     await expect.poll(() => page.evaluate(() => window.naivault.getSession())).toBeNull()
 
-    await dialog.getByRole('button', { name: 'Unlock Vault' }).click()
+    await dialog.getByRole('button', { name: 'Open' }).click()
     await gallery.expectItemCount(15)
   })
 
@@ -55,9 +53,7 @@ test.describe('native store worker faults', () => {
       times: 1
     })
     const dialog = await locked.openVault(naivault.vaultPath())
-    await expect(
-      dialog.getByText('That is not a valid NaiVault vault. Check the file path or server address.')
-    ).toBeVisible()
+    await expect(dialog.getByText('Not a valid NaiVault vault.')).toBeVisible()
   })
 
   test('locking while a delete is in flight returns to the splash and the late delete is harmless', async ({

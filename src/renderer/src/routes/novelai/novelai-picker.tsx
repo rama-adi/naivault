@@ -47,8 +47,8 @@ export function NovelAiPickerHost(): React.JSX.Element | null {
       categories={categories}
       vaults={sessions}
       multiple={request?.chooser.multiple ?? false}
-      title="Choose from your vault"
-      description="NovelAI asked for an image. Pick one from your vault, or browse your computer."
+      title="Choose from vault"
+      description="Pick from your vault or browse your computer."
       confirmLabel="Use"
       onPick={pick}
       onCancel={cancel}

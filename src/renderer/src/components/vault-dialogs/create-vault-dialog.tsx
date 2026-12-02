@@ -10,14 +10,7 @@ import {
 } from '../../lib/session-utils'
 import { useVaultSession, type CreateVaultFormState } from '../../routes/session'
 import { Button } from '../ui/button'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle
-} from '../ui/dialog'
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '../ui/dialog'
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '../ui/field'
 import { Input } from '../ui/input'
 import { ToggleGroup, ToggleGroupItem } from '../ui/toggle-group'
@@ -95,17 +88,14 @@ export function CreateVaultDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent aria-describedby={undefined} className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle>Create Vault</DialogTitle>
-          <DialogDescription>
-            Create an open or password-protected `.nvlhd` vault.
-          </DialogDescription>
         </DialogHeader>
         <form className="flex flex-col gap-5" onSubmit={handleSubmit} aria-busy={busy}>
           <FieldGroup>
             <Field>
-              <FieldLabel htmlFor="create-vault-path">Vault file path</FieldLabel>
+              <FieldLabel htmlFor="create-vault-path">Vault path</FieldLabel>
               <div className="flex flex-col gap-2 sm:flex-row">
                 <Input
                   className="min-w-0"
@@ -126,15 +116,11 @@ export function CreateVaultDialog({
                   onClick={handleSelectPath}
                 >
                   <SaveIcon data-icon="inline-start" />
-                  {selectingPath ? 'Selecting...' : 'Save As'}
+                  {selectingPath ? 'Selecting…' : 'Save As'}
                 </Button>
               </div>
-              {selectedFileName ? (
+              {selectedFileName && (
                 <FieldDescription>Selected: {selectedFileName}</FieldDescription>
-              ) : (
-                <FieldDescription>
-                  Use a `.nvlhd` path or pick one with the native save dialog.
-                </FieldDescription>
               )}
             </Field>
             <LockModeFields
@@ -161,7 +147,7 @@ export function CreateVaultDialog({
             </Button>
             <Button type="submit" disabled={busy || !canSubmitCreate(formState)}>
               {busy && <Loader2Icon className="animate-spin" data-icon="inline-start" />}
-              {busy ? 'Creating...' : 'Create and Unlock'}
+              {busy ? 'Creating…' : 'Create'}
             </Button>
           </DialogFooter>
         </form>
@@ -187,10 +173,7 @@ function LockModeFields({
   onLockModeChange: (lockMode: VaultLockMode) => void
   onPasswordChange: (password: string) => void
 }): React.JSX.Element {
-  const hint =
-    lockMode === 'open'
-      ? 'No password is required to open this vault.'
-      : 'A master password will be required each time you unlock it.'
+  const hint = lockMode === 'open' ? 'Opens without a password.' : 'Requires a password to open.'
 
   return (
     <>

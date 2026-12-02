@@ -120,7 +120,7 @@ function VaultPickerBody({
               </SelectContent>
             </Select>
             <span className="text-xs text-muted-foreground">
-              Generated images save to the current vault.
+              New downloads save to the active vault.
             </span>
           </div>
         ) : undefined
@@ -162,7 +162,7 @@ function PickerBody({
         if (!cancelled) setSourceCategories(next)
       },
       () => {
-        if (!cancelled) setCategoriesError('Could not load categories for this vault.')
+        if (!cancelled) setCategoriesError('Failed to load categories.')
       }
     )
     return () => {
@@ -240,7 +240,7 @@ function PickerBody({
           ) : scopedItems.length === 0 ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-2 text-muted-foreground">
               <ImageIcon className="size-6" aria-hidden />
-              <p className="text-sm">{error ?? tagImages.error ?? 'No images here yet.'}</p>
+              <p className="text-sm">{error ?? tagImages.error ?? 'No images.'}</p>
             </div>
           ) : (
             <PickerGrid
@@ -434,7 +434,7 @@ function PickerSidebar({
             )}
             {matchingTags.length > MAX_LISTED_TAGS && (
               <EmptyListNote>
-                {`Showing the top ${MAX_LISTED_TAGS} of ${matchingTags.length}. Search to narrow.`}
+                {`Showing top ${MAX_LISTED_TAGS} of ${matchingTags.length}. Search to filter.`}
               </EmptyListNote>
             )}
           </>

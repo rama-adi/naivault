@@ -936,9 +936,9 @@ export function GalleryView({
             <EmptyMedia variant="icon">
               <ImageIcon />
             </EmptyMedia>
-            <EmptyTitle>Unable to load thumbnails</EmptyTitle>
+            <EmptyTitle>Failed to load thumbnails</EmptyTitle>
             <EmptyDescription>
-              {thumbnailCache.error || 'The thumbnail page could not be loaded.'}
+              {thumbnailCache.error || 'Could not load thumbnails.'}
             </EmptyDescription>
           </EmptyHeader>
           <EmptyContent>
@@ -961,10 +961,8 @@ export function GalleryView({
             <EmptyMedia variant="icon">
               <ImageIcon />
             </EmptyMedia>
-            <EmptyTitle>No images yet</EmptyTitle>
-            <EmptyDescription>
-              Imported images will appear here once this vault has items.
-            </EmptyDescription>
+            <EmptyTitle>No images</EmptyTitle>
+            <EmptyDescription>Import images to get started.</EmptyDescription>
           </EmptyHeader>
         </Empty>
       )}
@@ -975,7 +973,7 @@ export function GalleryView({
               <SearchIcon />
             </EmptyMedia>
             <EmptyTitle>No matches</EmptyTitle>
-            <EmptyDescription>No thumbnail matches the current filters.</EmptyDescription>
+            <EmptyDescription>No images match the current filters.</EmptyDescription>
           </EmptyHeader>
           <EmptyContent>
             <Button
@@ -1039,7 +1037,7 @@ export function GalleryView({
           <AlertDialogHeader>
             <AlertDialogTitle>Delete {deleteConfirm?.ids.length} images?</AlertDialogTitle>
             <AlertDialogDescription>
-              This permanently removes the selected images from this vault. This cannot be undone.
+              Permanently deletes the selected images from this vault.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

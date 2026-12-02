@@ -42,9 +42,7 @@ export function PlaceholderPage({
           <Icon />
         </EmptyMedia>
         <EmptyTitle>{page}</EmptyTitle>
-        <EmptyDescription>
-          This route is wired into the unlocked shell. The workflow content lands in later slices.
-        </EmptyDescription>
+        <EmptyDescription>Coming soon.</EmptyDescription>
       </EmptyHeader>
       <EmptyContent>
         <Badge variant="secondary">Route ready</Badge>

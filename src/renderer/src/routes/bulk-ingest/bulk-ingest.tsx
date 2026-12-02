@@ -142,7 +142,11 @@ export function BulkIngestPage(): React.JSX.Element {
           setExcludedPaths(new Set())
           setRowErrors(new Map())
           setPhase('ready')
-          if (!quiet) toast.success(`Found ${response.rows.length} image file(s).`)
+          if (!quiet) {
+            toast.success(
+              `Found ${response.rows.length} ${response.rows.length === 1 ? 'image' : 'images'}.`
+            )
+          }
         } catch (nextError) {
           // SAFETY: IPC rejections are Error instances or structured-clone vault-error envelopes.
           toast.error(errorMessage(nextError as CaughtError))
@@ -400,7 +404,7 @@ export function BulkIngestPage(): React.JSX.Element {
         .map((file) => file.path)
         .filter((path): path is string => Boolean(path))
       if (filePaths.length === 0) {
-        toast.error('Could not read the dropped file paths. Copy them into the folder instead.')
+        toast.error('Could not read dropped paths. Copy files into the folder instead.')
         return
       }
       try {
@@ -408,7 +412,11 @@ export function BulkIngestPage(): React.JSX.Element {
           folderPath: target.folderPath,
           filePaths
         })
-        if (result.skipped > 0) toast.warning(`Skipped ${result.skipped} unsupported file(s).`)
+        if (result.skipped > 0) {
+          toast.warning(
+            `Skipped ${result.skipped} unsupported ${result.skipped === 1 ? 'file' : 'files'}.`
+          )
+        }
         await scanFolder(target, true)
       } catch (dropError) {
         // SAFETY: IPC rejections are Error instances or structured-clone vault-error envelopes.
@@ -539,7 +547,9 @@ export function BulkIngestPage(): React.JSX.Element {
       <AlertDialog open={confirmIngestOpen} onOpenChange={setConfirmIngestOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Ingest {validRows.length} image(s)?</AlertDialogTitle>
+            <AlertDialogTitle>
+              Ingest {validRows.length} {validRows.length === 1 ? 'image' : 'images'}?
+            </AlertDialogTitle>
             <AlertDialogDescription>
               {describeIngest(mode, validRows.length, selectedCategories.length, trashSources)}
             </AlertDialogDescription>
@@ -567,14 +577,14 @@ export function BulkIngestPage(): React.JSX.Element {
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Discard the temp folder?</AlertDialogTitle>
+            <AlertDialogTitle>Discard temp folder?</AlertDialogTitle>
             <AlertDialogDescription>
-              The temp folder still holds {rows.length} file(s) that have not been ingested.
-              Switching modes deletes it and everything in it.
+              {rows.length} unimported {rows.length === 1 ? 'file' : 'files'} in the temp folder
+              will be deleted.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Keep working</AlertDialogCancel>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction
               variant="destructive"
               onClick={() => {
@@ -583,7 +593,7 @@ export function BulkIngestPage(): React.JSX.Element {
                 if (next) enterMode(next)
               }}
             >
-              Discard and switch
+              Discard
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -622,9 +632,7 @@ function SourceBar({
       <div className="flex min-w-0 flex-1 items-center gap-1">
         {mode === 'files' ? (
           <p className="text-sm text-muted-foreground">
-            {rowCount > 0
-              ? `${rowCount} selected image(s)`
-              : 'Pick PNG images to import with their NovelAI metadata.'}
+            {rowCount > 0 ? `${rowCount} selected` : 'Select PNGs with NovelAI metadata.'}
           </p>
         ) : folder ? (
           <>
@@ -663,7 +671,7 @@ function SourceBar({
           </>
         ) : (
           <p className="text-sm text-muted-foreground">
-            {mode === 'temp' ? 'Preparing a temp folder…' : 'No folder selected.'}
+            {mode === 'temp' ? 'Preparing temp folder…' : 'No folder selected.'}
           </p>
         )}
       </div>
@@ -699,7 +707,7 @@ function SourceBar({
                 <RotateCcwIcon />
               </Button>
             </TooltipTrigger>
-            <TooltipContent>Empty and recreate the temp folder</TooltipContent>
+            <TooltipContent>Reset temp folder</TooltipContent>
           </Tooltip>
         )}
       </div>
@@ -737,7 +745,7 @@ function IngestBar({
         <Progress value={percent} aria-label="Bulk import progress" />
         <div className="flex min-w-0 items-center justify-between gap-3 text-xs text-muted-foreground">
           <span className="min-w-0 truncate" title={progress.fileName ?? undefined}>
-            {progress.fileName ? `Importing ${progress.fileName}` : 'Preparing import…'}
+            {progress.fileName ? `Importing ${progress.fileName}` : 'Starting…'}
           </span>
           <div className="flex shrink-0 items-center gap-3">
             <span className="tabular-nums">
@@ -788,11 +796,11 @@ function describeIngest(
       : ''
   const after =
     mode === 'temp'
-      ? 'The temp folder is deleted once every image is in.'
+      ? 'Deletes the temp folder when done.'
       : mode === 'folder' && trashSources
-        ? 'Imported source files are moved to the trash.'
-        : 'Source files are kept.'
-  return `Imports ${count} image(s)${categories}. ${after}`
+        ? 'Moves imported files to trash.'
+        : 'Keeps source files.'
+  return `Imports ${count} ${count === 1 ? 'image' : 'images'}${categories}. ${after}`
 }
 
 function mergeRows(current: BulkIngestScanRow[], added: BulkIngestScanRow[]): BulkIngestScanRow[] {

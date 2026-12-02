@@ -498,12 +498,12 @@ function handleSessionLost(sessionId: string): void {
   if (!lost) return
   const othersOpen = sessions.some((session) => session.id !== sessionId && !session.locked)
   if (othersOpen) {
-    toast.error(`${vaultLabel(lost)} stopped unexpectedly, so it was closed.`, {
-      description: 'Reopen it to continue. Changes that finished saving are kept.'
+    toast.error(`${vaultLabel(lost)} closed unexpectedly.`, {
+      description: 'Reopen to continue.'
     })
   } else {
-    toast.error('The vault engine stopped unexpectedly, so the vault was closed.', {
-      description: 'Reopen it to continue. Changes that finished saving are kept.'
+    toast.error('Vault closed unexpectedly.', {
+      description: 'Reopen to continue.'
     })
   }
 

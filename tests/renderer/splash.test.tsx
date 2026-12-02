@@ -29,13 +29,13 @@ async function openDialog(user: RenderedApp['user'], card: RegExp): Promise<HTML
 describe('splash: create vault', () => {
   it('requires a password for a password vault and sends exactly what was entered', async () => {
     const { user, api } = renderApp('/', { vault: lockedVault() })
-    const dialog = await openDialog(user, /Create New Vault/)
-    const submit = within(dialog).getByRole('button', { name: 'Create and Unlock' })
+    const dialog = await openDialog(user, /Create Vault/)
+    const submit = within(dialog).getByRole('button', { name: 'Create' })
 
     await user.click(within(dialog).getByRole('radio', { name: 'Password' }))
     expect(submit).toBeDisabled()
-    await user.clear(within(dialog).getByLabelText('Vault file path'))
-    await user.type(within(dialog).getByLabelText('Vault file path'), '/vaults/new.naivl')
+    await user.clear(within(dialog).getByLabelText('Vault path'))
+    await user.type(within(dialog).getByLabelText('Vault path'), '/vaults/new.naivl')
     await user.type(within(dialog).getByLabelText('Password'), 'hunter2')
     await user.click(submit)
 
@@ -51,10 +51,10 @@ describe('splash: create vault', () => {
 
   it('creates an open vault at the default path without a password', async () => {
     const { user, api } = renderApp('/', { vault: lockedVault() })
-    const dialog = await openDialog(user, /Create New Vault/)
+    const dialog = await openDialog(user, /Create Vault/)
 
     expect(within(dialog).queryByLabelText('Password')).toBeNull()
-    await user.click(within(dialog).getByRole('button', { name: 'Create and Unlock' }))
+    await user.click(within(dialog).getByRole('button', { name: 'Create' }))
 
     await waitFor(() =>
       expect(api.createVault).toHaveBeenCalledWith({
@@ -69,7 +69,7 @@ describe('splash: create vault', () => {
     const vault = lockedVault()
     vault.dialogs.selectCreateVaultPath.push('/vaults/picked.naivl')
     const { user } = renderApp('/', { vault })
-    const dialog = await openDialog(user, /Create New Vault/)
+    const dialog = await openDialog(user, /Create Vault/)
 
     await user.click(within(dialog).getByRole('button', { name: 'Save As' }))
     expect(await within(dialog).findByDisplayValue('/vaults/picked.naivl')).toBeInTheDocument()
@@ -82,9 +82,9 @@ describe('splash: create vault', () => {
     const vault = lockedVault()
     vault.faults.failTimes('createVault', 1, { code: 'invalid_vault' })
     const { user } = renderApp('/', { vault })
-    const dialog = await openDialog(user, /Create New Vault/)
+    const dialog = await openDialog(user, /Create Vault/)
 
-    await user.click(within(dialog).getByRole('button', { name: 'Create and Unlock' }))
+    await user.click(within(dialog).getByRole('button', { name: 'Create' }))
 
     expect(await within(dialog).findByText(naivaultErrorMessages.invalid_vault)).toBeInTheDocument()
     expect(shellMounted()).toBe(false)
@@ -95,10 +95,10 @@ describe('splash: create vault', () => {
 describe('splash: open vault', () => {
   it('opens a blank path as the default vault', async () => {
     const { user, api } = renderApp('/', { vault: lockedVault() })
-    const dialog = await openDialog(user, /Open Existing Vault/)
+    const dialog = await openDialog(user, /Open Vault/)
 
-    await user.clear(within(dialog).getByLabelText('Vault file path'))
-    const submit = within(dialog).getByRole('button', { name: 'Unlock Vault' })
+    await user.clear(within(dialog).getByLabelText('Vault path'))
+    const submit = within(dialog).getByRole('button', { name: 'Open' })
     expect(submit).toBeEnabled()
     await user.click(submit)
 
@@ -113,10 +113,10 @@ describe('splash: open vault', () => {
 
   it('asks for a password only after the vault reports one, and survives a wrong attempt', async () => {
     const { user, api } = renderApp('/', { vault: lockedVault({ vaultPassword: 'hunter2' }) })
-    const dialog = await openDialog(user, /Open Existing Vault/)
+    const dialog = await openDialog(user, /Open Vault/)
     expect(within(dialog).queryByLabelText('Password')).toBeNull()
 
-    await user.click(within(dialog).getByRole('button', { name: 'Unlock Vault' }))
+    await user.click(within(dialog).getByRole('button', { name: 'Open' }))
     const password = await within(dialog).findByLabelText('Password')
     expect(api.openVault).toHaveBeenNthCalledWith(1, {
       vaultPath: defaultVaultPath,
@@ -124,7 +124,7 @@ describe('splash: open vault', () => {
     })
 
     await user.type(password, 'wrong')
-    await user.click(within(dialog).getByRole('button', { name: 'Unlock Vault' }))
+    await user.click(within(dialog).getByRole('button', { name: 'Open' }))
     expect(
       await within(dialog).findByText(naivaultErrorMessages.wrong_password)
     ).toBeInTheDocument()
@@ -132,7 +132,7 @@ describe('splash: open vault', () => {
 
     await user.clear(password)
     await user.type(password, 'hunter2')
-    await user.click(within(dialog).getByRole('button', { name: 'Unlock Vault' }))
+    await user.click(within(dialog).getByRole('button', { name: 'Open' }))
     await waitFor(() => expect(shellMounted()).toBe(true))
     expect(api.openVault).toHaveBeenLastCalledWith({
       vaultPath: defaultVaultPath,
@@ -144,7 +144,7 @@ describe('splash: open vault', () => {
     const vault = lockedVault()
     vault.dialogs.selectOpenVaultPath.push('/vaults/picked.naivl')
     const { user } = renderApp('/', { vault })
-    const dialog = await openDialog(user, /Open Existing Vault/)
+    const dialog = await openDialog(user, /Open Vault/)
 
     await user.click(within(dialog).getByRole('button', { name: 'Browse' }))
 
@@ -186,7 +186,7 @@ describe('splash: open vault', () => {
 
     await user.click(entry)
     const dialog = await screen.findByRole('dialog', { name: 'Unlock Vault' })
-    expect(dialog).toHaveTextContent('Enter the master password for recent.naivl.')
+    expect(dialog).toHaveTextContent('Enter password for recent.naivl.')
   })
 })
 
@@ -246,7 +246,7 @@ describe('splash: remote and hosted vaults', () => {
     })
 
     let dialog = await openDialog(user, /Unlock Hosted Vault/)
-    await user.type(within(dialog).getByLabelText('Vault password (optional)'), 'wrong')
+    await user.type(within(dialog).getByLabelText('Password (optional)'), 'wrong')
     await user.click(within(dialog).getByRole('button', { name: 'Unlock' }))
     expect(
       await within(dialog).findByText(naivaultErrorMessages.wrong_password)
@@ -255,10 +255,10 @@ describe('splash: remote and hosted vaults', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
 
     dialog = await openDialog(user, /Unlock Hosted Vault/)
-    expect(within(dialog).getByLabelText('Vault password (optional)')).toHaveValue('')
+    expect(within(dialog).getByLabelText('Password (optional)')).toHaveValue('')
     expect(within(dialog).queryByText(naivaultErrorMessages.wrong_password)).toBeNull()
 
-    await user.type(within(dialog).getByLabelText('Vault password (optional)'), 'hunter2')
+    await user.type(within(dialog).getByLabelText('Password (optional)'), 'hunter2')
     await user.click(within(dialog).getByRole('button', { name: 'Unlock' }))
     await waitFor(() => expect(shellMounted()).toBe(true))
     expect(api.unlockVaultServer).toHaveBeenLastCalledWith({ password: 'hunter2' })
@@ -304,7 +304,7 @@ describe('splash: remote and hosted vaults', () => {
 
   it('offers the hosted unlock only while this app hosts a running server', async () => {
     renderApp('/', { vault: lockedVault() })
-    expect(await screen.findByRole('button', { name: /Open Existing Vault/ })).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: /Open Vault/ })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Unlock Hosted Vault/ })).toBeNull()
   })
 })
@@ -313,6 +313,6 @@ describe('splash: session restore', () => {
   it('resumes an already open session without showing the splash', async () => {
     renderApp('/', { seed: { session: activeSession } })
     await waitFor(() => expect(shellMounted()).toBe(true))
-    expect(screen.queryByRole('button', { name: /Open Existing Vault/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Open Vault/ })).toBeNull()
   })
 })

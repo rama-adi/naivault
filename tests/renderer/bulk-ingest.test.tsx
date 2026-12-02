@@ -71,7 +71,9 @@ async function pickCategory(user: RenderedApp['user'], title: string): Promise<v
 
 async function ingestAll(user: RenderedApp['user'], count: number): Promise<void> {
   await user.click(screen.getByRole('button', { name: `Ingest ${count}` }))
-  const dialog = await screen.findByRole('alertdialog', { name: `Ingest ${count} image(s)?` })
+  const dialog = await screen.findByRole('alertdialog', {
+    name: `Ingest ${count} ${count === 1 ? 'image' : 'images'}?`
+  })
   await user.click(within(dialog).getByRole('button', { name: 'Ingest' }))
 }
 
@@ -93,7 +95,7 @@ function dropFiles(paths: string[]): void {
 
 async function startTempBatch(vault: FakeVault, paths: string[]): Promise<RenderedApp> {
   const app = renderApp('/bulk-ingest', { vault })
-  await app.user.click(await screen.findByRole('button', { name: /Import via temp folder/ }))
+  await app.user.click(await screen.findByRole('button', { name: /Temp folder/ }))
   await screen.findByText(TEMP_UPLOAD)
   dropFiles(paths)
   await waitFor(() => expect(rowPaths()).toHaveLength(paths.length))
@@ -186,14 +188,14 @@ describe('bulk ingest: temp folder', () => {
       expect(vault.state.categoryIdsOf(imageId)).toEqual(['favorites'])
     }
     expect(vault.state.cleanedFolders).toEqual([TEMP_FOLDER])
-    expect(await screen.findByText('Batch imported')).toBeInTheDocument()
+    expect(await screen.findByText('Temp folder removed.')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Start another batch' })).toBeInTheDocument()
   })
 
   it('picks up files copied into the folder by hand on rescan', async () => {
     const vault = bulkVault([])
     const { user } = renderApp('/bulk-ingest', { vault })
-    await user.click(await screen.findByRole('button', { name: /Import via temp folder/ }))
+    await user.click(await screen.findByRole('button', { name: /Temp folder/ }))
     await screen.findByText(TEMP_UPLOAD)
 
     vault.external.addFile(dummyFile(`${TEMP_UPLOAD}/nested/copied.png`))
@@ -219,7 +221,7 @@ describe('bulk ingest: temp folder', () => {
     expect(vault.state.imageIds()).toHaveLength(2)
     expect(rowPaths()).toEqual(['a.png'])
     expect(failedRows()).toEqual(['a.png'])
-    expect(screen.getByText('Import finished with issues')).toBeInTheDocument()
+    expect(screen.getByText('Import finished with errors')).toBeInTheDocument()
     expect(vault.state.cleanedFolders).toEqual([])
 
     await ingestAll(user, 1)
@@ -249,7 +251,7 @@ describe('bulk ingest: temp folder', () => {
 
     expect(importedFiles(vault)).toEqual([`${TEMP_UPLOAD}/a.png`])
     expect(rowPaths()).toEqual(['b.png', 'c.png'])
-    expect(screen.getByText('Import finished with issues')).toBeInTheDocument()
+    expect(screen.getByText('Import finished with errors')).toBeInTheDocument()
     expect(vault.state.cleanedFolders).toEqual([])
   })
 
@@ -280,15 +282,15 @@ describe('bulk ingest: temp folder', () => {
     const modes = screen.getByRole('group', { name: 'Import mode' })
 
     await user.click(within(modes).getByRole('radio', { name: 'Scan folder' }))
-    const keep = await screen.findByRole('alertdialog', { name: 'Discard the temp folder?' })
-    await user.click(within(keep).getByRole('button', { name: 'Keep working' }))
+    const keep = await screen.findByRole('alertdialog', { name: 'Discard temp folder?' })
+    await user.click(within(keep).getByRole('button', { name: 'Cancel' }))
     expect(rowPaths()).toEqual(['a.png'])
     expect(vault.api.cleanupBulkIngestFolder).not.toHaveBeenCalled()
     expect(within(modes).getByRole('radio', { name: 'Temp folder' })).toBeChecked()
 
     await user.click(within(modes).getByRole('radio', { name: 'Scan folder' }))
-    const discard = await screen.findByRole('alertdialog', { name: 'Discard the temp folder?' })
-    await user.click(within(discard).getByRole('button', { name: 'Discard and switch' }))
+    const discard = await screen.findByRole('alertdialog', { name: 'Discard temp folder?' })
+    await user.click(within(discard).getByRole('button', { name: 'Discard' }))
 
     await waitFor(() =>
       expect(vault.api.cleanupBulkIngestFolder).toHaveBeenCalledWith({ folderPath: TEMP_FOLDER })
@@ -301,7 +303,7 @@ describe('bulk ingest: temp folder', () => {
     vault.faults.failTimes('createBulkIngestFolder', 1, { code: 'native_failure' })
     const { user } = renderApp('/bulk-ingest', { vault })
 
-    await user.click(await screen.findByRole('button', { name: /Import via temp folder/ }))
+    await user.click(await screen.findByRole('button', { name: /Temp folder/ }))
     expect(await screen.findByText(naivaultErrorMessages.native_failure)).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Retry' }))
 
@@ -322,12 +324,12 @@ describe('bulk ingest: scan folder', () => {
     )
     const { user } = renderApp('/bulk-ingest', { vault })
 
-    await user.click(await screen.findByRole('button', { name: /Scan a folder/ }))
+    await user.click(await screen.findByRole('button', { name: /Scan folder/ }))
     await waitFor(() => expect(rowPaths()).toEqual(['a.png', 'b.png', 'plain.png']))
     expect(screen.getByRole('checkbox', { name: 'plain.png has invalid metadata' })).toBeDisabled()
 
     await user.click(
-      within(options()).getByRole('checkbox', { name: 'Move imported files to the trash' })
+      within(options()).getByRole('checkbox', { name: 'Move imported files to trash' })
     )
     await pickCategory(user, 'Favorites')
     await ingestAll(user, 2)
@@ -353,7 +355,7 @@ describe('bulk ingest: scan folder', () => {
     vault.dialogs.selectBulkIngestFolder.push(PHOTOS)
     const { user } = renderApp('/bulk-ingest', { vault })
 
-    await user.click(await screen.findByRole('button', { name: /Scan a folder/ }))
+    await user.click(await screen.findByRole('button', { name: /Scan folder/ }))
     await waitFor(() => expect(rowPaths()).toEqual(['a.png']))
     await ingestAll(user, 1)
     await waitForIngestToSettle()
@@ -366,7 +368,7 @@ describe('bulk ingest: scan folder', () => {
     const vault = bulkVault(['/photos/a.png'])
     vault.dialogs.selectBulkIngestFolder.push(PHOTOS)
     const { user } = renderApp('/bulk-ingest', { vault })
-    await user.click(await screen.findByRole('button', { name: /Scan a folder/ }))
+    await user.click(await screen.findByRole('button', { name: /Scan folder/ }))
     await waitFor(() => expect(rowPaths()).toEqual(['a.png']))
 
     await user.click(screen.getByRole('button', { name: 'Change folder' }))
@@ -382,7 +384,7 @@ describe('bulk ingest: scan folder', () => {
     vault.faults.failTimes('scanBulkIngestFolder', 1, { code: 'missing_file' })
     const { user } = renderApp('/bulk-ingest', { vault })
 
-    await user.click(await screen.findByRole('button', { name: /Scan a folder/ }))
+    await user.click(await screen.findByRole('button', { name: /Scan folder/ }))
     expect(await screen.findByText(naivaultErrorMessages.missing_file)).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Scan again' }))
 

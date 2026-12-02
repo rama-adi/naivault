@@ -639,10 +639,8 @@ export function FullImageGallery({
               <EmptyMedia variant="icon">
                 <ImageIcon />
               </EmptyMedia>
-              <EmptyTitle>Unable to load full image</EmptyTitle>
-              <EmptyDescription>
-                {error ?? 'The selected image could not be opened.'}
-              </EmptyDescription>
+              <EmptyTitle>Failed to load image</EmptyTitle>
+              <EmptyDescription>{error ?? 'Could not open image.'}</EmptyDescription>
             </EmptyHeader>
           </Empty>
         )}

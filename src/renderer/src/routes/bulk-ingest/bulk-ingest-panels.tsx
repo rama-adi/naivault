@@ -49,21 +49,21 @@ const BULK_MODES: Array<{
     mode: 'files',
     label: 'Select images',
     title: 'Select images',
-    description: 'Pick one or more PNGs and import exactly those.',
+    description: 'Pick PNG files to import.',
     icon: ImagePlusIcon
   },
   {
     mode: 'temp',
     label: 'Temp folder',
-    title: 'Import via temp folder',
-    description: 'Drop images into a temporary folder, scan, ingest. The folder is removed after.',
+    title: 'Temp folder',
+    description: 'Drop PNGs into a temporary folder. Deleted after import.',
     icon: FolderInputIcon
   },
   {
     mode: 'folder',
     label: 'Scan folder',
-    title: 'Scan a folder',
-    description: 'Scan one folder (not its subfolders) and optionally trash what was imported.',
+    title: 'Scan folder',
+    description: 'Scan a single folder (top level only).',
     icon: FolderSearchIcon
   }
 ]
@@ -77,11 +77,7 @@ export function BulkModePicker({
     <div className="flex h-full min-h-0 items-start justify-center overflow-y-auto py-6 md:items-center">
       <section className="flex w-full max-w-2xl flex-col gap-5">
         <div className="flex flex-col gap-2">
-          <h2 className="text-2xl font-bold text-secondary">Bring images into your vault</h2>
-          <p className="text-sm text-muted-foreground">
-            Choose how to pick images. Every mode previews NovelAI metadata first and lets you set
-            categories before anything is imported.
-          </p>
+          <h2 className="text-2xl font-bold text-secondary">Bulk ingest</h2>
         </div>
         <div className="flex flex-col gap-2">
           {BULK_MODES.map(({ mode, title, description, icon: Icon }, index) => (
@@ -199,7 +195,6 @@ export function BulkOptionsPanel({
             </button>
           )}
         </div>
-        <p className="text-xs text-muted-foreground">Applied to every image in this import.</p>
         <div
           role="group"
           aria-label="Assign categories to imported images"
@@ -263,12 +258,12 @@ export function BulkOptionsPanel({
               disabled={disabled}
               onCheckedChange={(value) => onTrashSourcesChange(value === true)}
               className="mt-0.5"
-              aria-label="Move imported files to the trash"
+              aria-label="Move imported files to trash"
             />
             <span className="flex flex-col gap-0.5">
-              <span className="font-semibold">Move imported files to the trash</span>
+              <span className="font-semibold">Move imported files to trash</span>
               <span className="text-xs text-muted-foreground">
-                Only files that imported successfully. Recoverable from the trash.
+                Only successfully imported files.
               </span>
             </span>
           </label>
@@ -285,18 +280,14 @@ export function IngestOutcomeBanner({
   outcome: IngestOutcome
   mode: BulkMode
 }): React.JSX.Element {
-  const parts = [`Imported ${outcome.imported} image(s)`]
-  if (outcome.failed > 0) parts.push(`${outcome.failed} failed and stayed in the list`)
-  if (outcome.cancelled) parts.push('cancelled before the end')
-  if (outcome.assignFailed) {
-    parts.push(`${outcome.assignFailed} imported without all their categories`)
-  }
-  if (outcome.trashed !== undefined) parts.push(`${outcome.trashed} source file(s) moved to trash`)
-  if (outcome.trashFailed) {
-    parts.push(`${outcome.trashFailed} source file(s) could not be moved to trash`)
-  }
+  const parts = [`Imported ${outcome.imported} ${outcome.imported === 1 ? 'image' : 'images'}`]
+  if (outcome.failed > 0) parts.push(`${outcome.failed} failed`)
+  if (outcome.cancelled) parts.push('cancelled')
+  if (outcome.assignFailed) parts.push(`${outcome.assignFailed} missing categories`)
+  if (outcome.trashed !== undefined) parts.push(`${outcome.trashed} moved to trash`)
+  if (outcome.trashFailed) parts.push(`${outcome.trashFailed} failed to trash`)
   if (outcome.folderRemoved) parts.push('temp folder removed')
-  else if (mode === 'temp' && outcome.imported > 0) parts.push('temp folder kept for the rest')
+  else if (mode === 'temp' && outcome.imported > 0) parts.push('temp folder kept')
   const failed =
     outcome.failed > 0 ||
     outcome.cancelled ||
@@ -308,7 +299,7 @@ export function IngestOutcomeBanner({
       className="animate-in fade-in-0 slide-in-from-top-1 duration-300"
     >
       {failed ? <AlertCircleIcon /> : <CheckCircle2Icon />}
-      <AlertTitle>{failed ? 'Import finished with issues' : 'Import complete'}</AlertTitle>
+      <AlertTitle>{failed ? 'Import finished with errors' : 'Import complete'}</AlertTitle>
       <AlertDescription>{parts.join(' · ')}.</AlertDescription>
     </Alert>
   )
@@ -409,40 +400,39 @@ function emptyContent(
   state: { error: string | null; folderReady: boolean; completed: boolean }
 ): EmptyStateCopy {
   if (state.error) {
-    return { icon: <AlertCircleIcon />, title: 'Something went wrong', description: state.error }
+    return { icon: <AlertCircleIcon />, title: 'Error', description: state.error }
   }
   if (mode === 'files') {
     return {
       icon: <ImagesIcon />,
       title: 'No images selected',
-      description: 'Select PNG images with NovelAI metadata. You can add more before ingesting.'
+      description: 'Select PNGs with NovelAI metadata.'
     }
   }
   if (mode === 'folder') {
     return state.folderReady
       ? {
           icon: <FolderSearchIcon />,
-          title: 'No images in this folder',
-          description: 'Only images directly inside the folder are scanned, not subfolders.'
+          title: 'No images found',
+          description: 'Only top-level PNGs are scanned.'
         }
       : {
           icon: <FolderSearchIcon />,
           title: 'Choose a folder',
-          description: 'Images directly inside it are scanned. Subfolders are left alone.'
+          description: 'Scans top-level PNGs only.'
         }
   }
   if (state.completed) {
     return {
       icon: <CheckCircle2Icon />,
-      title: 'Batch imported',
-      description: 'Everything was ingested and the temp folder was removed.'
+      title: 'Import complete',
+      description: 'Temp folder removed.'
     }
   }
   return {
     icon: <UploadIcon />,
     title: 'Drop images here',
-    description:
-      'Drag PNGs onto this area, or copy them into the temp folder and scan. Subfolders are included.'
+    description: 'Drag PNGs here or copy them into the temp folder, then scan.'
   }
 }
 

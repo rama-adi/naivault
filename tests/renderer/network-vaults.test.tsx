@@ -95,7 +95,7 @@ describe('network vaults dialog: scanning', () => {
     const dialog = await openFromSplash(user)
 
     expect(await within(dialog).findByText('No vaults found')).toBeInTheDocument()
-    expect(within(dialog).getByText(/same Wi-Fi/)).toBeInTheDocument()
+    expect(within(dialog).getByText(/same network/)).toBeInTheDocument()
     expect(within(dialog).getByRole('button', { name: 'Open vaults' })).toBeDisabled()
     expect(within(dialog).getByRole('button', { name: 'Enter address' })).toHaveAttribute(
       'aria-expanded',
@@ -133,9 +133,9 @@ describe('network vaults dialog: passwords', () => {
     const password = within(entry).getByLabelText(/Password for/)
 
     await user.type(password, 'wrong{Enter}')
-    expect(await within(entry).findByText('Wrong password')).toBeInTheDocument()
+    expect(await within(entry).findByText('Wrong password.')).toBeInTheDocument()
     expect(password).toHaveAttribute('aria-invalid', 'true')
-    expect(password).toHaveAccessibleDescription('Wrong password')
+    expect(password).toHaveAccessibleDescription('Wrong password.')
     expect(password).toHaveFocus()
     expect(password).toHaveValue('wrong')
     expect(api.connectRemoteVault).not.toHaveBeenCalled()
@@ -210,7 +210,7 @@ describe('network vaults dialog: passwords', () => {
     const entry = row(dialog, 'private.naivl')
 
     await user.type(within(entry).getByLabelText(/Password for/), 'hunter2{Enter}')
-    expect(await within(entry).findByText(/Can't reach this vault/)).toBeInTheDocument()
+    expect(await within(entry).findByText(/Cannot reach vault/)).toBeInTheDocument()
 
     await user.click(within(entry).getByRole('button', { name: 'Retry' }))
     expect(await within(entry).findByText('Password correct')).toBeInTheDocument()
@@ -388,7 +388,7 @@ describe('network vaults dialog: pairing', () => {
     const entry = row(dialog, 'shared.naivl')
     const code = await within(entry).findByLabelText('Pairing code for shared.naivl')
     expect(code).toHaveFocus()
-    expect(code).toHaveAccessibleDescription(/Enter the 6-digit code shown on the host/)
+    expect(code).toHaveAccessibleDescription(/Enter the 6-digit code from the host/)
     expect(screen.getByRole('dialog', { name: 'Network vaults' })).toBeInTheDocument()
     expect(within(dialog).getByRole('button', { name: 'Open vaults' })).toBeDisabled()
 
@@ -398,8 +398,8 @@ describe('network vaults dialog: pairing', () => {
     expect(within(entry).getByRole('button', { name: 'Pair and open' })).toBeDisabled()
     await user.type(code, '456{Enter}')
 
-    expect(await within(entry).findByText(/Wrong code/)).toBeInTheDocument()
-    expect(code).toHaveAccessibleDescription(/enter the one the host shows now/)
+    expect(await within(entry).findByText(/Invalid or expired code/)).toBeInTheDocument()
+    expect(code).toHaveAccessibleDescription(/Invalid or expired code/)
     expect(code).toHaveAttribute('aria-invalid', 'true')
     expect(code).toHaveFocus()
     expect(api.connectRemoteVault).toHaveBeenLastCalledWith({
@@ -467,9 +467,7 @@ describe('network vaults dialog: pairing', () => {
     vault.faults.failTimes('connectRemoteVault', 1, { code: 'rate_limited' })
 
     await user.type(code, '246810{Enter}')
-    expect(
-      await within(entry).findByText('Too many tries. Wait a moment, then try again.')
-    ).toBeInTheDocument()
+    expect(await within(entry).findByText('Too many attempts. Wait a moment.')).toBeInTheDocument()
     expect(code).toHaveValue('246810')
 
     await user.click(within(entry).getByRole('button', { name: 'Pair and open' }))

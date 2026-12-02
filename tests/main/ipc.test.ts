@@ -209,7 +209,7 @@ describe('NaiVault main IPC contract', () => {
       ok: false,
       error: {
         code: 'not_implemented',
-        message: 'This action is not available for remote or read-only vault sessions.'
+        message: 'Not available for remote or read-only vaults.'
       }
     })
   })
@@ -282,7 +282,7 @@ describe('NaiVault main IPC contract', () => {
       ok: false,
       error: {
         code: 'closed_session',
-        message: 'This vault session has ended. Reopen the vault and try again.'
+        message: 'Vault session ended. Reopen the vault.'
       }
     })
   })
@@ -751,13 +751,13 @@ describe('NaiVault main IPC contract', () => {
     })
 
     expect(electronMocks.showSaveDialog).toHaveBeenCalledWith({
-      title: 'Create NaiVault Vault',
+      title: 'Create vault',
       defaultPath: 'naivault.nvlhd',
       filters: [{ name: 'NaiVault vaults', extensions: ['nvlhd'] }],
       properties: ['createDirectory', 'showOverwriteConfirmation']
     })
     expect(electronMocks.showOpenDialog).toHaveBeenCalledWith({
-      title: 'Open NaiVault Vault',
+      title: 'Open vault',
       properties: ['openFile'],
       filters: [{ name: 'NaiVault vaults', extensions: ['nvlhd', 'naivl'] }]
     })

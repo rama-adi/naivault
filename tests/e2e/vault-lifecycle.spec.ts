@@ -9,7 +9,7 @@ test.describe('vault lifecycle', () => {
     const { locked, gallery, page } = naivault
     const vaultPath = naivault.vaultPath('guarded')
     await locked.createVault(vaultPath, 'correct horse battery')
-    await expect(gallery.grid.or(page.getByText('No images yet'))).toBeVisible()
+    await expect(gallery.grid.or(page.getByText('No images', { exact: true }))).toBeVisible()
     await naivault.seedVault({ images: 8 })
     await naivault.settings.lockVault()
     await locked.expectVisible()
@@ -18,9 +18,7 @@ test.describe('vault lifecycle', () => {
     // Without a password the dialog asks for one instead of failing outright.
     await expect(dialog.getByLabel('Password', { exact: true })).toBeVisible()
     await locked.submitOpenPassword('wrong password')
-    await expect(
-      dialog.getByText('That password is incorrect. Check it and try again.')
-    ).toBeVisible()
+    await expect(dialog.getByText('Wrong password.')).toBeVisible()
     await expect(dialog).toBeVisible()
 
     await locked.submitOpenPassword('correct horse battery')
@@ -61,9 +59,7 @@ test.describe('vault lifecycle', () => {
     await expect(locked.recentVault(basename(vaultPath))).toHaveCount(0)
 
     const dialog = await locked.openVault(vaultPath)
-    await expect(
-      dialog.getByText('The vault file no longer exists at that location.')
-    ).toBeVisible()
+    await expect(dialog.getByText('Vault file not found.')).toBeVisible()
   })
 
   test('a vault moved while locked opens from its new location with data intact', async ({
@@ -77,12 +73,10 @@ test.describe('vault lifecycle', () => {
     const movedPath = naivault.vaultPath('moved-elsewhere')
     await rename(naivault.vaultPath(), movedPath)
     const dialog = await locked.openVault(naivault.vaultPath())
-    await expect(
-      dialog.getByText('The vault file no longer exists at that location.')
-    ).toBeVisible()
+    await expect(dialog.getByText('Vault file not found.')).toBeVisible()
 
-    await dialog.getByLabel('Vault file path').fill(movedPath)
-    await dialog.getByRole('button', { name: 'Unlock Vault' }).click()
+    await dialog.getByLabel('Vault path').fill(movedPath)
+    await dialog.getByRole('button', { name: 'Open' }).click()
     await gallery.expectItemCount(25)
     expect(await naivault.backendCategoryCounts()).toEqual({ Moved: 13 })
   })
@@ -94,8 +88,6 @@ test.describe('vault lifecycle', () => {
         (error: Error) => error.message
       )
     )
-    expect(outside).toBe(
-      'That is not a valid NaiVault vault. Check the file path or server address.'
-    )
+    expect(outside).toBe('Not a valid NaiVault vault.')
   })
 })

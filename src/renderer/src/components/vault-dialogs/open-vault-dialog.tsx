@@ -96,7 +96,7 @@ export function OpenVaultDialog({
       if (!requirePassword && isMissingPasswordError(failure)) {
         setRequirePassword(true)
         setPassword('')
-        setError('This vault is password protected. Enter the password below to unlock it.')
+        setError('Password required.')
       } else {
         setError(errorMessage(failure))
       }
@@ -114,14 +114,13 @@ export function OpenVaultDialog({
         <DialogHeader>
           <DialogTitle>Open Vault</DialogTitle>
           <DialogDescription>
-            Open a `.nvlhd` vault (or an older `.naivl`, which NaiVault upgrades) or use the default
-            Documents vault path.
+            Open a <code>.nvlhd</code> file, or a <code>.naivl</code> file to upgrade it.
           </DialogDescription>
         </DialogHeader>
         <form className="flex flex-col gap-5" onSubmit={handleSubmit} aria-busy={busy}>
           <FieldGroup>
             <Field>
-              <FieldLabel htmlFor="open-vault-path">Vault file path</FieldLabel>
+              <FieldLabel htmlFor="open-vault-path">Vault path</FieldLabel>
               <div className="flex flex-col gap-2 sm:flex-row">
                 <Input
                   className="min-w-0"
@@ -139,15 +138,14 @@ export function OpenVaultDialog({
                   onClick={handleSelectPath}
                 >
                   <FolderOpenIcon data-icon="inline-start" />
-                  {selectingPath ? 'Selecting...' : 'Browse'}
+                  {selectingPath ? 'Selecting…' : 'Browse'}
                 </Button>
               </div>
               {selectedFileName ? (
                 <FieldDescription>Selected: {selectedFileName}</FieldDescription>
               ) : (
                 <FieldDescription>
-                  Leave blank to use the default Documents vault path:{' '}
-                  <span className="font-mono">{defaultVaultPath}</span>
+                  Default: <span className="font-mono">{defaultVaultPath}</span>
                 </FieldDescription>
               )}
             </Field>
@@ -179,7 +177,7 @@ export function OpenVaultDialog({
             </Button>
             <Button type="submit" disabled={busy || !canSubmit}>
               {busy && <Loader2Icon className="animate-spin" data-icon="inline-start" />}
-              {busy ? 'Opening...' : 'Unlock Vault'}
+              {busy ? 'Opening…' : 'Open'}
             </Button>
           </DialogFooter>
         </form>

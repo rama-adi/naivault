@@ -35,12 +35,12 @@ describe('settings: tag index rebuild', () => {
     const rebuild = vault.faults.hold('rebuildTags')
     const { user, api } = renderApp('/settings', { vault })
 
-    await user.click(await screen.findByRole('button', { name: 'Rebuild tags from scratch' }))
+    await user.click(await screen.findByRole('button', { name: 'Rebuild tags' }))
     const dialog = await screen.findByRole('alertdialog', {
-      name: 'Rebuild the tag index from scratch?'
+      name: 'Rebuild tag index?'
     })
     expect(api.rebuildTags).not.toHaveBeenCalled()
-    await user.click(within(dialog).getByRole('button', { name: 'Rebuild tags' }))
+    await user.click(within(dialog).getByRole('button', { name: 'Rebuild' }))
 
     const call = await rebuild.next()
     expect(call.args[0]).toEqual({ sessionId: activeSession.id })
@@ -73,9 +73,9 @@ describe('settings: tag index rebuild', () => {
     const vault = createFakeVault()
     const rebuild = vault.faults.hold('rebuildTags')
     const { user } = renderApp('/settings', { vault })
-    await user.click(await screen.findByRole('button', { name: 'Rebuild tags from scratch' }))
+    await user.click(await screen.findByRole('button', { name: 'Rebuild tags' }))
     const dialog = await screen.findByRole('alertdialog')
-    await user.click(within(dialog).getByRole('button', { name: 'Rebuild tags' }))
+    await user.click(within(dialog).getByRole('button', { name: 'Rebuild' }))
     await rebuild.next()
 
     vault.emit.tagRebuildProgress({
@@ -97,16 +97,16 @@ describe('settings: tag index rebuild', () => {
     vault.faults.failTimes('rebuildTags', 1, { code: 'native_failure' })
     const { user } = renderApp('/settings', { vault })
 
-    await user.click(await screen.findByRole('button', { name: 'Rebuild tags from scratch' }))
+    await user.click(await screen.findByRole('button', { name: 'Rebuild tags' }))
     await user.click(
-      within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Rebuild tags' })
+      within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Rebuild' })
     )
 
     expect(await screen.findByText('Tag rebuild failed')).toBeInTheDocument()
     expect(screen.getByText(naivaultErrorMessages.native_failure)).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Rebuild tags from scratch' }))
+    await user.click(screen.getByRole('button', { name: 'Rebuild tags' }))
     await user.click(
-      within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Rebuild tags' })
+      within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Rebuild' })
     )
     expect(await screen.findByText('Tag rebuild complete')).toBeInTheDocument()
   })
@@ -120,19 +120,19 @@ describe('settings: vault compression', () => {
 
     const apply = await screen.findByRole('button', { name: 'Apply compression' })
     await waitFor(() => expect(apply).toBeEnabled())
-    await user.click(screen.getByRole('combobox', { name: 'Compression algorithm' }))
-    await user.click(await screen.findByRole('option', { name: 'Zstandard (byte-exact)' }))
+    await user.click(screen.getByRole('combobox', { name: 'Algorithm' }))
+    await user.click(await screen.findByRole('option', { name: 'Zstandard' }))
     await user.click(apply)
     const dialog = await screen.findByRole('alertdialog', {
-      name: 'Rewrite this vault with compression?'
+      name: 'Apply compression?'
     })
     expect(api.compressVault).not.toHaveBeenCalled()
-    await user.click(within(dialog).getByRole('button', { name: 'Rewrite vault' }))
+    await user.click(within(dialog).getByRole('button', { name: 'Apply' }))
 
     const call = await rewrite.next()
     expect(call.args[0]).toEqual({ sessionId: activeSession.id, algorithm: 'zstd' })
     // A rewrite and a tag rebuild must never run at the same time.
-    expect(screen.getByRole('button', { name: 'Rebuild tags from scratch' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Rebuild tags' })).toBeDisabled()
 
     vault.emit.compressionProgress(progressEvent(4, 10))
     await waitFor(() =>
@@ -142,8 +142,8 @@ describe('settings: vault compression', () => {
     )
 
     call.release()
-    expect(await screen.findByText('Vault rewrite complete')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Rebuild tags from scratch' })).toBeEnabled()
+    expect(await screen.findByText('Compression complete')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Rebuild tags' })).toBeEnabled()
   })
 
   it('reports a failed rewrite without leaving the page busy', async () => {
@@ -155,10 +155,10 @@ describe('settings: vault compression', () => {
     await waitFor(() => expect(apply).toBeEnabled())
     await user.click(apply)
     await user.click(
-      within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Rewrite vault' })
+      within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Apply' })
     )
 
-    expect(await screen.findByText('Vault compression failed')).toBeInTheDocument()
+    expect(await screen.findByText('Compression failed')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Apply compression' })).toBeEnabled()
     expect(screen.getByRole('button', { name: 'Lock Vault' })).toBeEnabled()
   })
@@ -178,16 +178,16 @@ describe('schema migration', () => {
     const migration = vault.faults.hold('migrateVaultSchema')
     const { user, api } = renderApp('/', { vault })
 
-    await user.click(await screen.findByRole('button', { name: /Open Existing Vault/ }))
+    await user.click(await screen.findByRole('button', { name: /Open Vault/ }))
     await user.click(
-      within(await screen.findByRole('dialog')).getByRole('button', { name: 'Unlock Vault' })
+      within(await screen.findByRole('dialog')).getByRole('button', { name: 'Open' })
     )
     await user.click(await screen.findByRole('link', { name: 'Upgrade vault' }))
     expect(screen.getByRole('checkbox', { name: 'Keep v1 compatibility' })).not.toBeChecked()
     await user.click(await screen.findByRole('button', { name: 'Upgrade vault' }))
-    const dialog = await screen.findByRole('alertdialog', { name: 'Start vault migration?' })
+    const dialog = await screen.findByRole('alertdialog', { name: 'Upgrade vault?' })
     expect(api.migrateVaultSchema).not.toHaveBeenCalled()
-    await user.click(within(dialog).getByRole('button', { name: 'Start migration' }))
+    await user.click(within(dialog).getByRole('button', { name: 'Upgrade' }))
 
     const call = await migration.next()
     expect(call.args[0]).toEqual({ sessionId: activeSession.id, backcompatTarget: null })
@@ -195,16 +195,16 @@ describe('schema migration', () => {
       sessionId: activeSession.id,
       state: 'running',
       workId: 'backfill_metadata',
-      label: 'Upgrading vault storage',
-      detail: '128 of 256 images migrated',
+      label: 'Upgrading vault…',
+      detail: '128 of 256',
       progress: 50,
       completedWorkIds: ['prepare', 'open_worker']
     })
-    expect(await screen.findByText('128 of 256 images migrated')).toBeInTheDocument()
+    expect(await screen.findByText('128 of 256')).toBeInTheDocument()
 
     call.release()
     await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Migration complete' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Upgrade complete' })).toBeDisabled()
     )
     expect(screen.queryByRole('link', { name: 'Upgrade vault' })).toBeNull()
   })
@@ -220,16 +220,16 @@ describe('schema migration', () => {
     const migration = vault.faults.hold('migrateVaultSchema')
     const { user } = renderApp('/', { vault })
 
-    await user.click(await screen.findByRole('button', { name: /Open Existing Vault/ }))
+    await user.click(await screen.findByRole('button', { name: /Open Vault/ }))
     await user.click(
-      within(await screen.findByRole('dialog')).getByRole('button', { name: 'Unlock Vault' })
+      within(await screen.findByRole('dialog')).getByRole('button', { name: 'Open' })
     )
     await user.click(await screen.findByRole('link', { name: 'Upgrade vault' }))
     await user.click(await screen.findByRole('button', { name: 'Upgrade vault' }))
     expect(screen.queryByRole('checkbox', { name: 'Keep v1 compatibility' })).toBeNull()
     await user.click(
       within(await screen.findByRole('alertdialog')).getByRole('button', {
-        name: 'Start migration'
+        name: 'Upgrade'
       })
     )
 
@@ -237,7 +237,7 @@ describe('schema migration', () => {
     expect(call.args[0]).toEqual({ sessionId: activeSession.id, backcompatTarget: null })
     call.release()
     await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Migration complete' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Upgrade complete' })).toBeDisabled()
     )
   })
 })
@@ -278,11 +278,7 @@ describe('settings: LAN access security', () => {
 
     await user.click(await screen.findByRole('button', { name: 'Open to LAN' }))
 
-    expect(
-      await screen.findByText(
-        'Encrypted with your vault password. The password never leaves this device.'
-      )
-    ).toBeInTheDocument()
+    expect(await screen.findByText('Encrypted with your vault password.')).toBeInTheDocument()
     expect(screen.queryByRole('checkbox', { name: 'Require pairing code' })).toBeNull()
     expect(screen.queryByText(/HTTP/)).toBeNull()
   })
@@ -292,7 +288,7 @@ describe('settings: LAN access security', () => {
 
     await user.click(await screen.findByRole('button', { name: 'Open to LAN' }))
     const warning = await screen.findByText(
-      'Encrypted, but anyone on your network can connect. Set a vault password or turn on pairing.'
+      'Encrypted, but anyone on your network can connect. Set a password or require pairing.'
     )
     expect(warning.closest('[data-slot=alert]')).toHaveClass('text-amber-700')
     const toggle = screen.getByRole('checkbox', { name: 'Require pairing code' })
@@ -306,12 +302,12 @@ describe('settings: LAN access security', () => {
       required: true
     })
     expect(
-      await screen.findByText('Encrypted. New devices need the pairing code shown here.')
+      await screen.findByText('Encrypted. New devices require a pairing code.')
     ).toBeInTheDocument()
     expect(screen.queryByText(/anyone on your network/)).toBeNull()
     expect(screen.getByLabelText('Pairing code')).toHaveTextContent('482915')
-    expect(screen.getByText('New code in 60 s. Each code works once.')).toBeInTheDocument()
-    expect(screen.getByText('No devices have paired yet.')).toBeInTheDocument()
+    expect(screen.getByText('Rotates in 60s.')).toBeInTheDocument()
+    expect(screen.getByText('No paired devices.')).toBeInTheDocument()
 
     await user.click(screen.getByRole('checkbox', { name: 'Require pairing code' }))
     expect(await screen.findByText(/anyone on your network can connect/)).toBeInTheDocument()
@@ -328,11 +324,11 @@ describe('settings: LAN access security', () => {
       renderApp('/settings', { vault })
 
       expect(await screen.findByLabelText('Pairing code')).toHaveTextContent('135790')
-      expect(screen.getByText('New code in 42 s. Each code works once.')).toBeInTheDocument()
+      expect(screen.getByText('Rotates in 42s.')).toBeInTheDocument()
 
       vault.pairing.setExpiresInMs(41_000)
       await advance(1_000)
-      expect(screen.getByText('New code in 41 s. Each code works once.')).toBeInTheDocument()
+      expect(screen.getByText('Rotates in 41s.')).toBeInTheDocument()
 
       // A device used the code: the server pairs it and shows a fresh code.
       vault.pairing.addDevice(LAPTOP)
@@ -375,7 +371,7 @@ describe('settings: LAN access security', () => {
       `Last seen ${new Date(LAPTOP.lastSeenAt ?? '').toLocaleString()}`
     )
     expect(desk).toHaveTextContent(`Paired ${new Date(DESK_PC.pairedAt).toLocaleString()}`)
-    expect(desk).toHaveTextContent('Not seen since pairing')
+    expect(desk).toHaveTextContent('Never used')
 
     await user.click(within(devices).getByRole('button', { name: 'Remove Desk-PC' }))
 

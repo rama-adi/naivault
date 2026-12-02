@@ -19,7 +19,7 @@ export async function selectCreateVaultPath(
   dialogApis: DialogApis = defaultDialogApis
 ): Promise<SelectVaultPathResponse> {
   const result = await dialogApis.dialog.showSaveDialog({
-    title: 'Create NaiVault Vault',
+    title: 'Create vault',
     defaultPath: 'naivault.nvlhd',
     filters: [{ name: 'NaiVault vaults', extensions: ['nvlhd'] }],
     properties: ['createDirectory', 'showOverwriteConfirmation']
@@ -31,7 +31,7 @@ export async function selectOpenVaultPath(
   dialogApis: DialogApis = defaultDialogApis
 ): Promise<SelectVaultPathResponse> {
   const result = await dialogApis.dialog.showOpenDialog({
-    title: 'Open NaiVault Vault',
+    title: 'Open vault',
     properties: ['openFile'],
     // Older .naivl vaults still open: the app upgrades them to .nvlhd.
     filters: [{ name: 'NaiVault vaults', extensions: ['nvlhd', 'naivl'] }]
@@ -53,7 +53,7 @@ export async function selectImportFile(
 ): Promise<SelectImportFileResponse> {
   const result = await dialogApis.dialog.showOpenDialog({
     properties: ['openFile'],
-    filters: [{ name: 'PNG images with NovelAI metadata', extensions: ['png'] }]
+    filters: [{ name: 'PNG images', extensions: ['png'] }]
   })
   return { filePath: result.canceled ? null : (result.filePaths[0] ?? null) }
 }
@@ -62,9 +62,9 @@ export async function selectImportFiles(
   dialogApis: DialogApis = defaultDialogApis
 ): Promise<SelectImportFilesResponse> {
   const result = await dialogApis.dialog.showOpenDialog({
-    title: 'Select images to import',
+    title: 'Import images',
     properties: ['openFile', 'multiSelections'],
-    filters: [{ name: 'PNG images with NovelAI metadata', extensions: ['png'] }]
+    filters: [{ name: 'PNG images', extensions: ['png'] }]
   })
   return { filePaths: result.canceled ? [] : result.filePaths }
 }

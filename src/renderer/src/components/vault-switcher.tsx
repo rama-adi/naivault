@@ -131,8 +131,7 @@ export function VaultSwitcher(): React.JSX.Element {
           <AlertDialogHeader>
             <AlertDialogTitle>Lock all {sessions.length} vaults?</AlertDialogTitle>
             <AlertDialogDescription>
-              Closes every open vault, including locked hosted ones, and returns to the splash
-              screen. All loaded images and categories will be cleared.
+              Closes every open vault and returns to the start screen.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

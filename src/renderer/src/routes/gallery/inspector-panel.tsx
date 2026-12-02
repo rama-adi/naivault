@@ -123,13 +123,13 @@ export const InspectorPanel = memo(function InspectorPanel({
               <InfoIcon />
             </EmptyMedia>
             <EmptyTitle>No selection</EmptyTitle>
-            <EmptyDescription>Select an image in the gallery to inspect details.</EmptyDescription>
+            <EmptyDescription>Select an image to inspect.</EmptyDescription>
           </EmptyHeader>
         </Empty>
       )}
       {item && privacyMode && (
         <div className="flex flex-1 items-center justify-center px-4 text-center text-sm text-sidebar-foreground/70">
-          Inspector details are hidden.
+          Hidden in privacy mode.
         </div>
       )}
       {item && !privacyMode && (
@@ -152,7 +152,7 @@ export const InspectorPanel = memo(function InspectorPanel({
               {multiSelection ? `Assign ${selectedCount} selected` : 'Assign'}
             </p>
             {availableCategories.length === 0 ? (
-              <p className="text-xs text-sidebar-foreground/70">All categories are assigned.</p>
+              <p className="text-xs text-sidebar-foreground/70">All assigned.</p>
             ) : (
               <div className="flex flex-col gap-1">
                 {availableCategories.map((category) => {
@@ -181,11 +181,9 @@ export const InspectorPanel = memo(function InspectorPanel({
           <InspectorCard title="NovelAI Metadata">
             {showLoadingSkeleton && <Skeleton className="h-20 rounded-md" />}
             {metadataStatus === 'error' && !displayMetadata && (
-              <p className="text-sm text-sidebar-foreground/70">Metadata could not be loaded.</p>
+              <p className="text-sm text-sidebar-foreground/70">Failed to load metadata.</p>
             )}
-            {showEmptyState && (
-              <p className="text-sm text-sidebar-foreground/70">No prompt metadata is available.</p>
-            )}
+            {showEmptyState && <p className="text-sm text-sidebar-foreground/70">No metadata.</p>}
             {displayMetadata && (
               <div className="flex flex-col gap-3">
                 <MetadataBlock label="Prompt" value={displayMetadata.prompt} />

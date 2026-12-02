@@ -237,9 +237,7 @@ describe('multi-vault: closing and losing vaults', () => {
 
     vault.emit.sessionLost('worker exited', IDEAS)
 
-    expect(
-      await screen.findByText('Ideas stopped unexpectedly, so it was closed.')
-    ).toBeInTheDocument()
+    expect(await screen.findByText('Ideas closed unexpectedly.')).toBeInTheDocument()
     expect(shellMounted()).toBe(true)
     expect(tileIds()).toEqual(['image-0', 'image-1', 'image-2'])
     const handle = openVaults()
@@ -254,7 +252,7 @@ describe('multi-vault: closing and losing vaults', () => {
 
     vault.emit.sessionLost('worker exited', MAIN)
 
-    expect(await screen.findByText(/stopped unexpectedly, so it was closed\./)).toBeInTheDocument()
+    expect(await screen.findByText(/closed unexpectedly\./)).toBeInTheDocument()
     await waitFor(() => expect(tileIds()).toEqual(['idea-0', 'idea-1']))
     expect(shellMounted()).toBe(true)
   })

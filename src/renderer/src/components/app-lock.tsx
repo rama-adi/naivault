@@ -94,7 +94,7 @@ function UnlockForm(): React.JSX.Element {
     const matched = await unlockApp(passcode).catch(() => false)
     if (matched) return
     flushSync(() => {
-      setError('That passcode is not right.')
+      setError('Wrong passcode.')
       setBusy(false)
     })
     input.current?.focus()
@@ -123,16 +123,14 @@ function UnlockForm(): React.JSX.Element {
         <h1 id="app-lock-title" className="font-serif text-2xl font-bold">
           NaiVault is locked
         </h1>
-        <p className="text-sm text-muted-foreground">
-          Your vaults are still open. Enter the passcode to continue.
-        </p>
+        <p className="text-sm text-muted-foreground">Enter passcode to unlock.</p>
       </div>
       {forgot ? (
         <div className="flex w-full flex-col gap-3 text-left">
           <p className="text-sm text-muted-foreground">
-            Without the passcode, the app can only be unlocked by closing{' '}
-            {sessions.length === 1 ? 'the open vault' : `all ${sessions.length} open vaults`}.
-            Opening a vault again asks for its own password.
+            Closing{' '}
+            {sessions.length === 1 ? 'the open vault' : `all ${sessions.length} open vaults`} clears
+            the passcode.
           </p>
           {error && <FieldError>{error}</FieldError>}
           <div className="flex justify-end gap-2">
@@ -187,7 +185,7 @@ function UnlockForm(): React.JSX.Element {
               setForgot(true)
             }}
           >
-            Forgot the passcode?
+            Forgot passcode?
           </Button>
         </form>
       )}
@@ -207,10 +205,9 @@ export function AppLockDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-sm">
         <DialogHeader>
-          <DialogTitle>Lock the app</DialogTitle>
+          <DialogTitle>Lock app</DialogTitle>
           <DialogDescription>
-            Hides NaiVault behind a temporary passcode. Your vaults stay open and downloads keep
-            saving. The passcode is forgotten when the app quits.
+            Hide NaiVault behind a temporary passcode until the app quits. Vaults stay open.
           </DialogDescription>
         </DialogHeader>
         {/* Inside the content, so every opening starts empty. */}
@@ -239,11 +236,11 @@ function SetPasscodeForm({
     event.preventDefault()
     if (busy) return
     if (passcode.length < APP_PASSCODE_MIN_LENGTH) {
-      setError(`Use at least ${APP_PASSCODE_MIN_LENGTH} characters.`)
+      setError(`Minimum ${APP_PASSCODE_MIN_LENGTH} characters.`)
       return
     }
     if (passcode !== confirmation) {
-      setError('The passcodes do not match.')
+      setError('Passcodes do not match.')
       return
     }
     setBusy(true)

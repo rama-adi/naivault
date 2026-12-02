@@ -72,8 +72,8 @@ function MissingSession(): React.JSX.Element {
         <EmptyMedia variant="icon">
           <FolderOpenIcon />
         </EmptyMedia>
-        <EmptyTitle>No active vault session</EmptyTitle>
-        <EmptyDescription>Unlock a vault before browsing gallery content.</EmptyDescription>
+        <EmptyTitle>No open vault</EmptyTitle>
+        <EmptyDescription>Open a vault to browse images.</EmptyDescription>
       </EmptyHeader>
     </Empty>
   )

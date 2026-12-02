@@ -574,7 +574,7 @@ describe('NativeVaultBackend temp vault slice', () => {
       migrated: true
     })
 
-    expect(progress).toContain('2 of 2 images migrated')
+    expect(progress).toContain('2 of 2')
     await expect(
       backend.loadThumbnailPage({ sessionId: session.id, limit: 10 })
     ).resolves.toMatchObject({ total: 2 })

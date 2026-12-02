@@ -67,9 +67,7 @@ export function RecentVaultPasswordDialog({
         <DialogHeader>
           <DialogTitle>Unlock Vault</DialogTitle>
           <DialogDescription>
-            {displayName
-              ? `Enter the master password for ${displayName}.`
-              : 'Enter the master password to unlock this vault.'}
+            {displayName ? `Enter password for ${displayName}.` : 'Enter password.'}
           </DialogDescription>
         </DialogHeader>
         <form className="flex flex-col gap-5" onSubmit={handleSubmit} aria-busy={busy}>
@@ -100,7 +98,7 @@ export function RecentVaultPasswordDialog({
             </Button>
             <Button type="submit" disabled={busy || password.length === 0}>
               {busy && <Loader2Icon className="animate-spin" data-icon="inline-start" />}
-              {busy ? 'Unlocking...' : 'Unlock'}
+              {busy ? 'Unlocking…' : 'Unlock'}
             </Button>
           </DialogFooter>
         </form>

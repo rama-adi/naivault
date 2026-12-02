@@ -46,22 +46,22 @@ export class LockedScreen {
   }
 
   async createVault(vaultPath: string, password?: string): Promise<void> {
-    await this.page.getByRole('button', { name: /Create New Vault/ }).click()
+    await this.page.getByRole('button', { name: /Create Vault/ }).click()
     const dialog = this.page.getByRole('dialog', { name: 'Create Vault' })
-    await dialog.getByLabel('Vault file path').fill(vaultPath)
+    await dialog.getByLabel('Vault path').fill(vaultPath)
     if (password) {
       await dialog.getByRole('radio', { name: 'Password' }).click()
       await dialog.getByLabel('Password', { exact: true }).fill(password)
     }
-    await dialog.getByRole('button', { name: 'Create and Unlock' }).click()
+    await dialog.getByRole('button', { name: 'Create' }).click()
   }
 
   /** Opens the "Open Vault" dialog and submits `vaultPath`. Returns the dialog for follow-ups. */
   async openVault(vaultPath: string): Promise<Locator> {
-    await this.page.getByRole('button', { name: /Open Existing Vault/ }).click()
+    await this.page.getByRole('button', { name: /Open Vault/ }).click()
     const dialog = this.openDialog()
-    await dialog.getByLabel('Vault file path').fill(vaultPath)
-    await dialog.getByRole('button', { name: 'Unlock Vault' }).click()
+    await dialog.getByLabel('Vault path').fill(vaultPath)
+    await dialog.getByRole('button', { name: 'Open' }).click()
     return dialog
   }
 
@@ -73,7 +73,7 @@ export class LockedScreen {
   async submitOpenPassword(password: string): Promise<void> {
     const dialog = this.openDialog()
     await dialog.getByLabel('Password', { exact: true }).fill(password)
-    await dialog.getByRole('button', { name: 'Unlock Vault' }).click()
+    await dialog.getByRole('button', { name: 'Open' }).click()
   }
 
   recentVault(fileName: string): Locator {
@@ -91,7 +91,7 @@ export class Gallery {
     this.grid = page.getByRole('grid', { name: 'Virtualized thumbnail grid' })
     this.tiles = page.getByTestId('thumbnail-tile')
     this.loading = page.getByRole('status', { name: 'Loading thumbnail gallery' })
-    this.loadError = page.getByText('Unable to load thumbnails')
+    this.loadError = page.getByText('Failed to load thumbnails')
   }
 
   async open(route: AppRoute = '/items'): Promise<void> {

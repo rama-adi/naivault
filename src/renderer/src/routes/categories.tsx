@@ -22,7 +22,7 @@ import {
   EmptyMedia,
   EmptyTitle
 } from '../components/ui/empty'
-import { Field, FieldDescription, FieldGroup, FieldLabel } from '../components/ui/field'
+import { Field, FieldGroup, FieldLabel } from '../components/ui/field'
 import { Input } from '../components/ui/input'
 import { Skeleton } from '../components/ui/skeleton'
 import { errorMessage, type CaughtError } from '../lib/session-utils'
@@ -58,8 +58,8 @@ export function ManageCategoriesPage(): React.JSX.Element {
           <EmptyMedia variant="icon">
             <BoxesIcon />
           </EmptyMedia>
-          <EmptyTitle>No active vault session</EmptyTitle>
-          <EmptyDescription>Unlock a vault before managing categories.</EmptyDescription>
+          <EmptyTitle>No open vault</EmptyTitle>
+          <EmptyDescription>Open a vault to manage categories.</EmptyDescription>
         </EmptyHeader>
       </Empty>
     )
@@ -112,9 +112,6 @@ export function ManageCategoriesPage(): React.JSX.Element {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
           <SidebarToggleButton className="-ml-1" />
-          <p className="text-sm text-muted-foreground">
-            Deleting a category removes assignments only. Images remain in the vault.
-          </p>
         </div>
         <Badge variant="secondary">{categories.length} categories</Badge>
       </div>
@@ -122,7 +119,7 @@ export function ManageCategoriesPage(): React.JSX.Element {
       <form onSubmit={(event) => void submitCategory(event)} className="max-w-xl">
         <FieldGroup>
           <Field>
-            <FieldLabel htmlFor="category-title">Category title</FieldLabel>
+            <FieldLabel htmlFor="category-title">New category</FieldLabel>
             <div className="flex gap-2">
               <Input
                 ref={inputRef}
@@ -134,10 +131,9 @@ export function ManageCategoriesPage(): React.JSX.Element {
               />
               <Button type="submit" disabled={!title.trim() || addBusy}>
                 {addBusy && <Loader2Icon className="animate-spin" data-icon="inline-start" />}
-                {addBusy ? 'Saving...' : 'Add'}
+                {addBusy ? 'Adding…' : 'Add'}
               </Button>
             </div>
-            <FieldDescription>Press Enter to add quickly.</FieldDescription>
           </Field>
         </FieldGroup>
       </form>
@@ -172,8 +168,8 @@ export function ManageCategoriesPage(): React.JSX.Element {
             <EmptyMedia variant="icon">
               <BoxesIcon />
             </EmptyMedia>
-            <EmptyTitle>No categories yet</EmptyTitle>
-            <EmptyDescription>Add a category to make it available in galleries.</EmptyDescription>
+            <EmptyTitle>No categories</EmptyTitle>
+            <EmptyDescription>Add a category above.</EmptyDescription>
           </EmptyHeader>
         </Empty>
       )}
@@ -227,8 +223,7 @@ export function ManageCategoriesPage(): React.JSX.Element {
           <AlertDialogHeader>
             <AlertDialogTitle>Delete &ldquo;{categoryToDelete?.title}&rdquo;?</AlertDialogTitle>
             <AlertDialogDescription>
-              This removes category assignments for {categoryToDelete?.title}. Images are not
-              deleted. This action cannot be undone.
+              Removes this category from all images. Images are not deleted.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

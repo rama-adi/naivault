@@ -18,9 +18,7 @@ test.describe('gallery under backend faults', () => {
     await page.reload()
     await gallery.open('/items')
     await expect(gallery.loadError).toBeVisible()
-    await expect(
-      page.getByText('The vault engine hit an unexpected error.', { exact: false })
-    ).toBeVisible()
+    await expect(page.getByText('Unexpected vault error.', { exact: false })).toBeVisible()
 
     await faults.clear()
     await gallery.retryButton().click()
@@ -118,7 +116,7 @@ test.describe('gallery under backend faults', () => {
 
     await faults.inject({ target: 'backend.deleteImage', action: 'reject', code: 'native_failure' })
     await gallery.deleteTile(doomed)
-    await expect(toasts.withText('The vault engine hit an unexpected error.')).toBeVisible()
+    await expect(toasts.withText('Unexpected vault error.')).toBeVisible()
     await expect(doomed).toBeVisible()
     await gallery.expectItemCount(12)
     expect(await naivault.backendImageCount()).toBe(12)
@@ -148,7 +146,7 @@ test.describe('gallery under backend faults', () => {
       code: 'native_failure'
     })
     await gallery.assignTile(target, 'Keepers')
-    await expect(toasts.withText('The vault engine hit an unexpected error.')).toBeVisible()
+    await expect(toasts.withText('Unexpected vault error.')).toBeVisible()
     expect(await naivault.backendCategoryCounts()).toEqual({ Keepers: keepers.imageCount })
 
     await faults.clear()

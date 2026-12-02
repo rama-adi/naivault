@@ -101,8 +101,8 @@ export function TagsPage(): React.JSX.Element {
           <EmptyMedia variant="icon">
             <TagsIcon />
           </EmptyMedia>
-          <EmptyTitle>No active vault session</EmptyTitle>
-          <EmptyDescription>Unlock a vault before browsing tags.</EmptyDescription>
+          <EmptyTitle>No open vault</EmptyTitle>
+          <EmptyDescription>Open a vault to browse tags.</EmptyDescription>
         </EmptyHeader>
       </Empty>
     )
@@ -139,11 +139,8 @@ export function TagsPage(): React.JSX.Element {
 
       {capped && (
         <Alert variant="destructive">
-          <AlertTitle>Tag index may be incomplete</AlertTitle>
-          <AlertDescription>
-            This vault is large enough that the renderer-side aggregation hit a safety cap. Some
-            tags may show lower counts than reality.
-          </AlertDescription>
+          <AlertTitle>Tag index incomplete</AlertTitle>
+          <AlertDescription>Some tag counts are partial.</AlertDescription>
         </Alert>
       )}
 
@@ -169,15 +166,15 @@ export function TagsPage(): React.JSX.Element {
               </EmptyMedia>
               <EmptyTitle>
                 {tagImages.error
-                  ? 'Could not load the tag images'
+                  ? 'Failed to load images'
                   : selectedTag
-                    ? 'Loading images'
+                    ? 'Loading images…'
                     : status === 'loading'
-                      ? 'Loading tags'
+                      ? 'Loading tags…'
                       : 'Select a tag'}
               </EmptyTitle>
               <EmptyDescription>
-                {tagImages.error ?? 'Choose a caption tag to open its gallery.'}
+                {tagImages.error ?? 'Select a tag to view its images.'}
               </EmptyDescription>
             </EmptyHeader>
           </Empty>
@@ -301,11 +298,9 @@ function TagListSidebar({
         <Empty className="min-h-40 border-0 p-4">
           <EmptyHeader>
             <EmptyMedia variant="icon">{hasSearch ? <SearchIcon /> : <TagsIcon />}</EmptyMedia>
-            <EmptyTitle>{hasSearch ? 'No tags found' : 'No tags yet'}</EmptyTitle>
+            <EmptyTitle>{hasSearch ? 'No matching tags' : 'No tags'}</EmptyTitle>
             <EmptyDescription>
-              {hasSearch
-                ? 'Try a different search term.'
-                : 'Tags will appear here as you add images.'}
+              {hasSearch ? 'No tags match your search.' : 'Tags appear as images are added.'}
             </EmptyDescription>
           </EmptyHeader>
         </Empty>

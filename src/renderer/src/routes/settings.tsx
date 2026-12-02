@@ -89,14 +89,14 @@ export function SettingsPage(): React.JSX.Element {
     if (!session || busy) return
     setConfirmOpen(false)
     setPhase('rebuilding')
-    setProgress({ current: 0, total: 0, detail: 'Preparing tag rebuild' })
+    setProgress({ current: 0, total: 0, detail: 'Preparing…' })
     setError(null)
     setRebuiltTagCount(null)
 
     try {
       const result = await window.naivault.rebuildTags({ sessionId: session.id })
       setPhase('resyncing')
-      setProgress((current) => ({ ...current, detail: 'Refreshing vault views' }))
+      setProgress((current) => ({ ...current, detail: 'Refreshing views…' }))
       invalidateTagsCache(session.id)
       await Promise.all([
         ensureTagsCache(session.id, true),
@@ -105,7 +105,7 @@ export function SettingsPage(): React.JSX.Element {
       ])
       setRebuiltTagCount(result.rebuiltCount)
       setPhase('done')
-      setProgress((current) => ({ ...current, detail: 'Tags and vault views are up to date' }))
+      setProgress((current) => ({ ...current, detail: 'Tag index rebuilt.' }))
     } catch (caught) {
       // SAFETY: rejections here are Error instances or structured-clone vault-error envelopes; both fit CaughtError.
       setError(errorMessage(caught as CaughtError))
@@ -129,15 +129,11 @@ export function SettingsPage(): React.JSX.Element {
       </UiSlot>
       <div className="flex items-center gap-2">
         <SidebarToggleButton className="-ml-1" />
-        <p className="text-sm text-muted-foreground">
-          Session and lock state for the active vault.
-        </p>
       </div>
       <div id="settings-vault" className="grid scroll-mt-4 gap-4 lg:grid-cols-[1fr_18rem]">
         <Card>
           <CardHeader>
             <CardTitle>Vault</CardTitle>
-            <CardDescription>Active vault session details.</CardDescription>
           </CardHeader>
           <CardContent>
             <dl className="grid grid-cols-[6.5rem_minmax(0,1fr)] items-baseline gap-x-4 gap-y-3 text-sm">
@@ -182,7 +178,6 @@ export function SettingsPage(): React.JSX.Element {
                 </Button>
               }
             />
-            <FieldDescription>You can also lock from the sidebar at any time.</FieldDescription>
           </CardContent>
         </Card>
       </div>
@@ -204,10 +199,7 @@ export function SettingsPage(): React.JSX.Element {
         <Card id="settings-tags" className="scroll-mt-4">
           <CardHeader>
             <CardTitle>Tag index</CardTitle>
-            <CardDescription>
-              Rebuild tag summaries from every image in this vault. Images and their metadata are
-              not changed.
-            </CardDescription>
+            <CardDescription>Rebuild tag counts from all images in this vault.</CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
             {error && (
@@ -223,8 +215,8 @@ export function SettingsPage(): React.JSX.Element {
                 <AlertTitle>Tag rebuild complete</AlertTitle>
                 <AlertDescription>
                   {rebuiltTagCount === null
-                    ? 'The tag index, categories, and gallery are refreshed.'
-                    : `${rebuiltTagCount} tag${rebuiltTagCount === 1 ? '' : 's'} rebuilt and all views are refreshed.`}
+                    ? 'Tag index refreshed.'
+                    : `${rebuiltTagCount} ${rebuiltTagCount === 1 ? 'tag' : 'tags'} indexed.`}
                 </AlertDescription>
               </Alert>
             )}
@@ -237,7 +229,7 @@ export function SettingsPage(): React.JSX.Element {
               >
                 <div className="flex items-center justify-between gap-3 text-sm">
                   <span id="tag-rebuild-progress-title" className="font-medium">
-                    {phase === 'resyncing' ? 'Refreshing views' : 'Rebuilding tags'}
+                    {phase === 'resyncing' ? 'Refreshing views…' : 'Rebuilding tags…'}
                   </span>
                   {progress.total > 0 && (
                     <span className="tabular-nums text-muted-foreground">
@@ -262,11 +254,10 @@ export function SettingsPage(): React.JSX.Element {
                 ) : (
                   <RefreshCwIcon data-icon="inline-start" />
                 )}
-                {tagBusy ? 'Rebuilding tags' : 'Rebuild tags from scratch'}
+                {tagBusy ? 'Rebuilding…' : 'Rebuild tags'}
               </Button>
               <FieldDescription id="tag-rebuild-help">
-                This can take a while for large vaults. Do not navigate away or close NaiVault until
-                it completes.
+                Do not close NaiVault until finished.
               </FieldDescription>
             </div>
           </CardContent>
@@ -276,10 +267,9 @@ export function SettingsPage(): React.JSX.Element {
       <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Rebuild the tag index from scratch?</AlertDialogTitle>
+            <AlertDialogTitle>Rebuild tag index?</AlertDialogTitle>
             <AlertDialogDescription>
-              NaiVault will scan every image in this vault and replace its tag summaries. Images,
-              categories, and their stored metadata will not be changed.
+              Scans every image and replaces tag counts. Images and metadata are not modified.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -288,7 +278,7 @@ export function SettingsPage(): React.JSX.Element {
               disabled={!canRebuildTags || busy}
               onClick={() => void rebuildTags()}
             >
-              Rebuild tags
+              Rebuild
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

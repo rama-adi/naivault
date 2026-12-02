@@ -93,6 +93,6 @@ export function otherVaultsStayOpen(others: number): string {
 /** What locking the active vault does, for the lock buttons' confirmations and cards. */
 export function lockVaultDescription(otherVaultsOpen: number): string {
   return otherVaultsOpen > 0
-    ? `Closes this vault and clears its loaded images and categories. ${otherVaultsStayOpen(otherVaultsOpen)}`
-    : 'Locks the vault and returns to the splash screen. All loaded images and categories will be cleared.'
+    ? `Closes this vault. ${otherVaultsStayOpen(otherVaultsOpen)}`
+    : 'Closes this vault and returns to the start screen.'
 }

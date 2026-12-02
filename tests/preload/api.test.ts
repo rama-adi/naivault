@@ -139,7 +139,7 @@ describe('preload ↔ main contract', () => {
     ).rejects.toMatchObject({
       name: 'NaiVaultApiError',
       code: 'closed_session',
-      message: 'This vault session has ended. Reopen the vault and try again.'
+      message: 'Vault session ended. Reopen the vault.'
     })
     await expect(api.openVault({ vaultPath: '/tmp/x.naivl' })).rejects.toBeInstanceOf(
       NaiVaultApiError

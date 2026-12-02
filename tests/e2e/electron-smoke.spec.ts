@@ -6,7 +6,9 @@ test.describe('core workflow on a seeded vault', () => {
   }) => {
     const { locked, gallery } = naivault
     await locked.createVault(naivault.vaultPath('ui-created'))
-    await expect(gallery.grid.or(naivault.page.getByText('No images yet'))).toBeVisible()
+    await expect(
+      gallery.grid.or(naivault.page.getByText('No images', { exact: true }))
+    ).toBeVisible()
 
     await naivault.seedVault({
       images: 40,

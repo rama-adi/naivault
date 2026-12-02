@@ -255,14 +255,14 @@ describe('shell category list', () => {
     ).toBeInTheDocument()
 
     vault.faults.failTimes('loadCategories', 1, { code: 'native_failure' })
-    await user.type(screen.getByLabelText('Category title'), 'Portraits{Enter}')
+    await user.type(screen.getByLabelText('New category'), 'Portraits{Enter}')
     await waitFor(() => expect(vault.api.loadCategories).toHaveBeenCalledTimes(2))
 
     expect(within(detailSidebar()).getByRole('link', { name: 'Favorites' })).toBeInTheDocument()
     expect(within(detailSidebar()).queryByRole('button', { name: /Couldn.t load/ })).toBeNull()
 
     // The next reload picks up everything, including the category added during the fault.
-    await user.type(screen.getByLabelText('Category title'), 'Sketches{Enter}')
+    await user.type(screen.getByLabelText('New category'), 'Sketches{Enter}')
     expect(
       await within(detailSidebar()).findByRole('link', { name: 'Portraits' })
     ).toBeInTheDocument()
@@ -294,9 +294,7 @@ describe('shell lock flow', () => {
     vault.emit.sessionLost()
 
     expect(await screen.findByRole('heading', { name: 'NaiVault' })).toBeInTheDocument()
-    expect(
-      await screen.findByText('The vault engine stopped unexpectedly, so the vault was closed.')
-    ).toBeInTheDocument()
+    expect(await screen.findByText('Vault closed unexpectedly.')).toBeInTheDocument()
     expect(screen.queryByText('Prompt 0')).toBeNull()
     expect(screen.queryByText('Favorites')).toBeNull()
   })

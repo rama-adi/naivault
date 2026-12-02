@@ -97,7 +97,7 @@ export function RecentVaultsList({
             <AlertDialogHeader>
               <AlertDialogTitle>Clear recent vaults?</AlertDialogTitle>
               <AlertDialogDescription>
-                This only removes the local shortcut list. Your vault files stay on disk.
+                Removes the list only. Vault files are not deleted.
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>

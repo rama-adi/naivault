@@ -142,12 +142,8 @@ describe('vault switcher', () => {
     await user.click(within(hosted).getAllByRole('button')[0])
     const dialog = await screen.findByRole('dialog', { name: 'Unlock Hosted' })
     await user.click(within(dialog).getByRole('button', { name: 'Unlock' }))
-    expect(
-      await within(dialog).findByText(
-        'This vault is password protected. Enter its password to unlock it.'
-      )
-    ).toBeInTheDocument()
-    const password = within(dialog).getByLabelText('Vault password (optional)')
+    expect(await within(dialog).findByText('Password required.')).toBeInTheDocument()
+    const password = within(dialog).getByLabelText('Password (optional)')
     expect(password).toHaveFocus()
 
     await user.type(password, 'hunter2')
@@ -233,7 +229,7 @@ describe('vault switcher: lock from the rail', () => {
 
     await user.click(within(rail()).getByRole('button', { name: 'Lock vault' }))
     const dialog = await screen.findByRole('alertdialog', { name: 'Lock this vault?' })
-    expect(dialog).toHaveTextContent('returns to the splash screen')
+    expect(dialog).toHaveTextContent('returns to the start screen')
     expect(within(dialog).queryByRole('button', { name: 'Lock all' })).toBeNull()
   })
 })
@@ -259,13 +255,13 @@ describe('vault switcher: add a vault', () => {
 
     const menu = await openSwitcher(user)
     await user.click(within(menu).getByRole('button', { name: 'Open or create vault…' }))
-    const add = await screen.findByRole('dialog', { name: 'Add a vault' })
-    await user.click(within(add).getByRole('button', { name: /Open existing vault/ }))
+    const add = await screen.findByRole('dialog', { name: 'Add vault' })
+    await user.click(within(add).getByRole('button', { name: /Open vault/ }))
     const open = await screen.findByRole('dialog', { name: 'Open Vault' })
-    const path = within(open).getByLabelText('Vault file path')
+    const path = within(open).getByLabelText('Vault path')
     await user.clear(path)
     await user.type(path, '/vaults/ideas.naivl')
-    await user.click(within(open).getByRole('button', { name: 'Unlock Vault' }))
+    await user.click(within(open).getByRole('button', { name: 'Open' }))
 
     await waitFor(() => expect(vault.state.activeSessionId).toBe(IDEAS))
     expect(api.openVault).toHaveBeenCalledWith({
@@ -297,7 +293,7 @@ describe('vault switcher: add a vault', () => {
 
     const menu = await openSwitcher(user)
     await user.click(within(menu).getByRole('button', { name: 'Open or create vault…' }))
-    const add = await screen.findByRole('dialog', { name: 'Add a vault' })
+    const add = await screen.findByRole('dialog', { name: 'Add vault' })
     const ideas = within(add).getByRole('button', { name: /ideas\.naivl/ })
     expect(ideas).toHaveTextContent('Open')
     expect(within(add).getByRole('button', { name: /other\.naivl/ })).not.toHaveTextContent(/Open$/)
@@ -305,6 +301,6 @@ describe('vault switcher: add a vault', () => {
     await user.click(ideas)
     await waitFor(() => expect(vault.state.activeSessionId).toBe(IDEAS))
     expect(api.openVault).not.toHaveBeenCalled()
-    expect(screen.queryByRole('dialog', { name: 'Add a vault' })).toBeNull()
+    expect(screen.queryByRole('dialog', { name: 'Add vault' })).toBeNull()
   })
 })

@@ -132,7 +132,7 @@ function DownloadsTray(): React.JSX.Element {
         </div>
         {downloads.length === 0 ? (
           <p className="px-3 py-6 text-center text-sm text-muted-foreground">
-            Images you download from NovelAI are saved straight into your vault.
+            Downloads from NovelAI are saved to your vault.
           </p>
         ) : (
           <ul className="flex max-h-96 flex-col overflow-y-auto py-1" aria-label="Downloads">
@@ -248,7 +248,7 @@ function describeDownload(download: NovelAiDownload): string {
     case 'cancelled':
       return 'Cancelled'
     case 'failed':
-      return download.error ?? 'Could not be imported'
+      return download.error ?? 'Import failed.'
   }
 }
 
@@ -324,10 +324,10 @@ function CaptureSettingsBody(): React.JSX.Element {
   return (
     <>
       <div className="flex flex-col gap-0.5">
-        <p className="font-serif text-sm font-bold">Downloaded images</p>
+        <p className="font-serif text-sm font-bold">Downloads</p>
         <p className="text-xs text-muted-foreground">
-          Saved to {unlocked.length > 1 ? 'the vault below' : 'this vault'} as they download. Bulk
-          ZIPs are unpacked and duplicates skipped.
+          Saved to {unlocked.length > 1 ? 'the selected vault' : 'this vault'}. ZIPs are unpacked
+          automatically.
         </p>
       </div>
       {unlocked.length > 1 && (
@@ -453,7 +453,7 @@ function AutoCategorize({
         <span className="flex flex-col gap-0.5">
           <span className="font-semibold">Auto-categorize</span>
           <span className="text-xs text-muted-foreground">
-            Add every downloaded image to the categories below. Off keeps them uncategorized.
+            Assign downloaded images to the selected categories.
           </span>
         </span>
       </label>
@@ -464,9 +464,7 @@ function AutoCategorize({
           className="flex max-h-56 flex-col gap-0.5 overflow-y-auto animate-in fade-in-0 duration-200"
         >
           {categories.length === 0 && (
-            <p className="px-2 py-1 text-xs text-muted-foreground">
-              Create a category in Manage Categories first.
-            </p>
+            <p className="px-2 py-1 text-xs text-muted-foreground">No categories yet.</p>
           )}
           {categories.map((category) => {
             const isSelected = selected.has(category.id)

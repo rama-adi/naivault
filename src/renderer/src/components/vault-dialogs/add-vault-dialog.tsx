@@ -12,7 +12,7 @@ import { errorMessage, type CaughtError } from '../../lib/session-utils'
 import { vaultKey } from '../../lib/vault-identity'
 import { useOpenVaults } from '../../routes/session'
 import { openNetworkVaultsDialog } from '../../stores/network-vaults-dialog'
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../ui/dialog'
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from '../ui/dialog'
 import { CreateVaultDialog } from './create-vault-dialog'
 import { OpenVaultDialog } from './open-vault-dialog'
 import { RecentVaultPasswordDialog } from './recent-vault-password-dialog'
@@ -89,33 +89,29 @@ export function AddVaultDialog({
   return (
     <>
       <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent className="sm:max-w-md [&>*]:min-w-0">
+        <DialogContent aria-describedby={undefined} className="sm:max-w-md [&>*]:min-w-0">
           <DialogHeader>
-            <DialogTitle>Add a vault</DialogTitle>
-            <DialogDescription>
-              Open another vault alongside the ones already open. Switch between them from the vault
-              card in the sidebar.
-            </DialogDescription>
+            <DialogTitle>Add vault</DialogTitle>
           </DialogHeader>
           <ul className="flex flex-col gap-1.5">
             <AddVaultOption
               icon={FolderOpenIcon}
-              title="Open existing vault"
-              description="Unlock a `.nvlhd` vault file from disk."
+              title="Open vault"
+              description="Open a .nvlhd file from disk."
               disabled={recent.pendingVaultPath !== null}
               onSelect={() => choose(() => setOpenRequest({ open: true }))}
             />
             <AddVaultOption
               icon={PlusIcon}
-              title="Create new vault"
-              description="Set a vault path and choose the lock mode."
+              title="Create vault"
+              description="Create a new .nvlhd vault."
               disabled={recent.pendingVaultPath !== null}
               onSelect={() => choose(() => setCreateOpen(true))}
             />
             <AddVaultOption
               icon={NetworkIcon}
               title="Network vaults"
-              description="Browse vaults shared by other NaiVault apps."
+              description="Open a vault shared on your network."
               disabled={recent.pendingVaultPath !== null}
               onSelect={() => choose(() => openNetworkVaultsDialog())}
             />

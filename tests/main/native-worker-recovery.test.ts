@@ -125,7 +125,7 @@ describe('native store worker crash recovery', () => {
 
     await expect(backend.loadCategories(session.id)).rejects.toMatchObject({
       code: 'closed_session',
-      message: 'This vault session has ended. Reopen the vault and try again.'
+      message: 'Vault session ended. Reopen the vault.'
     })
   })
 })

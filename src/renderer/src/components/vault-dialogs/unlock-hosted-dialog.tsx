@@ -41,10 +41,7 @@ export function UnlockHostedDialog({
           <DialogTitle className="min-w-0 truncate">
             {name ? `Unlock ${name}` : 'Unlock Hosted Vault'}
           </DialogTitle>
-          <DialogDescription>
-            Use this hosted vault in this app again. Its LAN access resumes as it was before you
-            locked it.
-          </DialogDescription>
+          <DialogDescription>Reopens this vault and resumes LAN access.</DialogDescription>
         </DialogHeader>
         {/* Inside the content, so every opening starts with an empty password and no error. */}
         <UnlockHostedForm
@@ -91,7 +88,7 @@ function UnlockHostedForm({
       flushSync(() => {
         setError(
           naivaultErrorCode(failure) === 'missing_password'
-            ? 'This vault is password protected. Enter its password to unlock it.'
+            ? 'Password required.'
             : errorMessage(failure)
         )
         setBusy(false)
@@ -105,7 +102,7 @@ function UnlockHostedForm({
     <form className="flex flex-col gap-5" onSubmit={handleSubmit} aria-busy={busy}>
       <FieldGroup>
         <Field>
-          <FieldLabel htmlFor="hosted-vault-password">Vault password (optional)</FieldLabel>
+          <FieldLabel htmlFor="hosted-vault-password">Password (optional)</FieldLabel>
           <Input
             ref={passwordInput}
             id="hosted-vault-password"
@@ -127,7 +124,7 @@ function UnlockHostedForm({
         </Button>
         <Button type="submit" disabled={busy}>
           {busy && <Loader2Icon className="animate-spin" data-icon="inline-start" />}
-          {busy ? 'Unlocking...' : 'Unlock'}
+          {busy ? 'Unlocking…' : 'Unlock'}
         </Button>
       </DialogFooter>
     </form>

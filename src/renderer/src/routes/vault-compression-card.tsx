@@ -55,9 +55,9 @@ const initialState: CompressionState = {
 }
 
 const compressionLabels = {
-  none: 'None (original bytes)',
-  zstd: 'Zstandard (byte-exact)',
-  'zstd-max': 'Zstandard Maximum (byte-exact)'
+  none: 'None',
+  zstd: 'Zstandard',
+  'zstd-max': 'Zstandard (max)'
 } satisfies Record<CompressionAlgorithm, string>
 
 export function VaultCompressionCard({
@@ -94,7 +94,7 @@ export function VaultCompressionCard({
         algorithm: event.algorithm,
         phase: event.state === 'completed' ? 'done' : event.state === 'error' ? 'error' : 'running',
         progress: event,
-        error: event.state === 'error' ? (event.detail ?? 'Vault rewrite failed') : null
+        error: event.state === 'error' ? (event.detail ?? 'Compression failed.') : null
       }))
     })
 
@@ -182,32 +182,29 @@ export function VaultCompressionCard({
     <>
       <Card>
         <CardHeader>
-          <CardTitle>Vault compression</CardTitle>
-          <CardDescription>
-            Rewrite stored full images and thumbnails with a byte-exact compression algorithm. Image
-            data is decompressed automatically when read or copied.
-          </CardDescription>
+          <CardTitle>Compression</CardTitle>
+          <CardDescription>Compress stored images losslessly.</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
           {state.error && (
             <Alert variant="destructive">
               <AlertTriangleIcon />
-              <AlertTitle>Vault compression failed</AlertTitle>
+              <AlertTitle>Compression failed</AlertTitle>
               <AlertDescription>{state.error}</AlertDescription>
             </Alert>
           )}
           {state.phase === 'done' && (
             <Alert>
               <CheckCircle2Icon />
-              <AlertTitle>Vault rewrite complete</AlertTitle>
+              <AlertTitle>Compression complete</AlertTitle>
               <AlertDescription>
-                New and existing payloads now use {compressionLabels[state.algorithm]}.
+                Vault now uses {compressionLabels[state.algorithm]}.
               </AlertDescription>
             </Alert>
           )}
           <FieldGroup>
             <Field>
-              <FieldLabel htmlFor="vault-compression-algorithm">Compression algorithm</FieldLabel>
+              <FieldLabel htmlFor="vault-compression-algorithm">Algorithm</FieldLabel>
               <Select
                 value={state.algorithm}
                 onValueChange={(value) => {
@@ -231,9 +228,8 @@ export function VaultCompressionCard({
                 </SelectContent>
               </Select>
               <FieldDescription>
-                Zstandard reduces storage without changing the bytes returned by NaiVault. Zstandard
-                Maximum is the slowest option and aims for the most space savings. None restores
-                payloads to their uncompressed representation.
+                Zstandard reduces vault size losslessly. Maximum is slower for slightly better
+                savings.
               </FieldDescription>
             </Field>
           </FieldGroup>
@@ -242,25 +238,21 @@ export function VaultCompressionCard({
             <div className="grid gap-4" aria-live="polite">
               <StorageComparison
                 id="vault-file-size"
-                title="Vault file on disk"
+                title="Vault file"
                 originalBytes={activeConfig.originalVaultSize}
                 currentBytes={activeConfig.currentVaultSize}
                 progressLabel="Vault file size"
-                savedLabel="saved after compaction"
-                unchangedLabel={
-                  compressionBusy
-                    ? 'The physical file is compacted after all payloads are rewritten.'
-                    : 'Physical vault file size is unchanged.'
-                }
+                savedLabel="saved"
+                unchangedLabel={compressionBusy ? 'Compacts after rewrite.' : 'Unchanged.'}
               />
               <StorageComparison
                 id="vault-payload-size"
-                title="Image payloads"
+                title="Image data"
                 originalBytes={activeConfig.originalPayloadBytes}
                 currentBytes={activeConfig.storedPayloadBytes}
-                progressLabel="Stored image payload size"
-                savedLabel="payload bytes saved"
-                unchangedLabel="Stored image payload size is unchanged."
+                progressLabel="Stored image data size"
+                savedLabel="saved"
+                unchangedLabel="Unchanged."
               />
             </div>
           )}
@@ -274,7 +266,7 @@ export function VaultCompressionCard({
             >
               <div className="flex items-center justify-between gap-3 text-sm">
                 <span id="vault-compression-progress-title" className="font-medium">
-                  Rewriting vault in the background
+                  Compressing vault…
                 </span>
                 {Boolean(state.progress?.total) && (
                   <span className="tabular-nums text-muted-foreground">
@@ -283,24 +275,10 @@ export function VaultCompressionCard({
                 )}
               </div>
               <Progress value={workPercent} aria-label="Vault compression progress" />
-              {state.progress?.queueByteBudget && (
-                <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
-                  <span className="font-medium">Dynamic compression queue</span>
-                  <span className="tabular-nums text-muted-foreground">
-                    {state.progress.queuedItems
-                      ? `${state.progress.queuedItems.toLocaleString()} images · ${formatBytes(state.progress.queuedBytes ?? 0)} queued`
-                      : 'Filling queue'}{' '}
-                    / {formatBytes(state.progress.queueByteBudget)} budget
-                    {state.progress.availableMemoryBytes
-                      ? ` · ${formatBytes(state.progress.availableMemoryBytes)} free`
-                      : ''}
-                  </span>
-                </div>
-              )}
               <p className="text-xs text-muted-foreground">
                 {state.progress && 'detail' in state.progress && state.progress.detail
                   ? state.progress.detail
-                  : 'You can keep this window open while NaiVault processes the payloads asynchronously.'}
+                  : 'Compressing…'}
               </p>
             </section>
           )}
@@ -316,11 +294,10 @@ export function VaultCompressionCard({
               ) : (
                 <ArchiveIcon data-icon="inline-start" />
               )}
-              {compressionBusy ? 'Rewriting vault' : 'Apply compression'}
+              {compressionBusy ? 'Compressing…' : 'Apply compression'}
             </Button>
             <FieldDescription id="vault-compression-help">
-              The rewrite runs off the renderer thread. Applying the current option resumes an
-              interrupted rewrite. Do not close NaiVault until it completes.
+              Do not close NaiVault until finished.
             </FieldDescription>
           </div>
         </CardContent>
@@ -332,17 +309,16 @@ export function VaultCompressionCard({
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Rewrite this vault with compression?</AlertDialogTitle>
+            <AlertDialogTitle>Apply compression?</AlertDialogTitle>
             <AlertDialogDescription>
-              Every stored full image and thumbnail will be rewritten using{' '}
-              {compressionLabels[state.algorithm]}. The operation runs in the background, but
-              closing NaiVault before it finishes may interrupt the rewrite.
+              Rewrites all stored images using {compressionLabels[state.algorithm]}. Do not close
+              NaiVault until finished.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={compressionBusy}>Cancel</AlertDialogCancel>
             <AlertDialogAction disabled={!session || busy} onClick={() => void rewriteVault()}>
-              Rewrite vault
+              Apply
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

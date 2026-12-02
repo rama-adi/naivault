@@ -153,14 +153,14 @@ describe('manage categories page', () => {
     const { user, vault } = renderApp('/categories', { seed: { categories } })
     await waitFor(() => expect(sidebarLinks()).toEqual(['Favorites']))
 
-    await user.type(screen.getByLabelText('Category title'), '  Portraits  {Enter}')
+    await user.type(screen.getByLabelText('New category'), '  Portraits  {Enter}')
 
     await waitFor(() => expect(sidebarLinks()).toEqual(['Favorites', 'Portraits']))
     expect(vault.state.categories().map((category) => category.title)).toEqual([
       'Favorites',
       'Portraits'
     ])
-    expect(screen.getByLabelText('Category title')).toHaveValue('')
+    expect(screen.getByLabelText('New category')).toHaveValue('')
   })
 
   it('keeps the typed title after a failed add so it can be retried', async () => {
@@ -169,9 +169,9 @@ describe('manage categories page', () => {
     const { user } = renderApp('/categories', { vault })
     await waitFor(() => expect(sidebarLinks()).toEqual(['Favorites']))
 
-    await user.type(screen.getByLabelText('Category title'), 'Portraits{Enter}')
+    await user.type(screen.getByLabelText('New category'), 'Portraits{Enter}')
     expect(await screen.findByText(naivaultErrorMessages.access_denied)).toBeInTheDocument()
-    expect(screen.getByLabelText('Category title')).toHaveValue('Portraits')
+    expect(screen.getByLabelText('New category')).toHaveValue('Portraits')
 
     await user.click(screen.getByRole('button', { name: 'Add' }))
     await waitFor(() => expect(sidebarLinks()).toEqual(['Favorites', 'Portraits']))

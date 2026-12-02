@@ -90,7 +90,7 @@ describe('gallery background revalidation', () => {
     await waitFor(() => expect(warn).toHaveBeenCalled())
 
     expect(tileIds()).toEqual(['image-0', 'image-1', 'image-2'])
-    expect(screen.queryByText('Unable to load thumbnails')).not.toBeInTheDocument()
+    expect(screen.queryByText('Failed to load thumbnails')).not.toBeInTheDocument()
 
     vault.emit.vaultChanged()
     await waitFor(() => expect(tileIds()).toEqual(['image-0', 'image-2']))
@@ -101,7 +101,7 @@ describe('gallery background revalidation', () => {
     vault.faults.failTimes('loadThumbnailPage', 1, { code: 'native_failure' })
     const { user } = renderApp('/items', { vault })
 
-    expect(await screen.findByText('Unable to load thumbnails')).toBeInTheDocument()
+    expect(await screen.findByText('Failed to load thumbnails')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Retry' }))
 
     await findGrid()

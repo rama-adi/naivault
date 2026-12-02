@@ -261,7 +261,7 @@ describe('NovelAI download capture', () => {
     expect(latest(updates, 'plain.png')).toMatchObject({
       state: 'failed',
       failed: 1,
-      error: 'This PNG has no NovelAI metadata to import.'
+      error: 'PNG has no NovelAI metadata.'
     })
     expect(await readdir(tempRoot)).toEqual([])
   })

@@ -19,7 +19,7 @@ async function lockWith(user: RenderedApp['user'], passcode: string): Promise<vo
   await user.click(await screen.findByRole('button', { name: 'Switch vault' }))
   const menu = await screen.findByRole('dialog', { name: 'Open vaults' })
   await user.click(within(menu).getByRole('button', { name: 'Lock app…' }))
-  const dialog = await screen.findByRole('dialog', { name: 'Lock the app' })
+  const dialog = await screen.findByRole('dialog', { name: 'Lock app' })
   await user.type(within(dialog).getByLabelText('Passcode'), passcode)
   await user.type(within(dialog).getByLabelText('Confirm passcode'), passcode)
   await user.click(within(dialog).getByRole('button', { name: 'Lock app' }))
@@ -41,7 +41,7 @@ describe('app lock', () => {
 
     await user.type(screen.getByLabelText('Passcode'), 'wrong')
     await user.click(screen.getByRole('button', { name: 'Unlock' }))
-    expect(await screen.findByText('That passcode is not right.')).toBeInTheDocument()
+    expect(await screen.findByText('Wrong passcode.')).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: 'NaiVault is locked' })).toBeInTheDocument()
 
     await user.clear(screen.getByLabelText('Passcode'))
@@ -58,16 +58,16 @@ describe('app lock', () => {
     await screen.findByRole('navigation', { name: 'Sections' })
     await user.click(screen.getByRole('button', { name: 'Switch vault' }))
     await user.click(await screen.findByRole('button', { name: 'Lock app…' }))
-    const dialog = await screen.findByRole('dialog', { name: 'Lock the app' })
+    const dialog = await screen.findByRole('dialog', { name: 'Lock app' })
 
     await user.type(within(dialog).getByLabelText('Passcode'), 'abc')
     await user.click(within(dialog).getByRole('button', { name: 'Lock app' }))
-    expect(await within(dialog).findByText('Use at least 4 characters.')).toBeInTheDocument()
+    expect(await within(dialog).findByText('Minimum 4 characters.')).toBeInTheDocument()
 
     await user.type(within(dialog).getByLabelText('Passcode'), 'd')
     await user.type(within(dialog).getByLabelText('Confirm passcode'), 'abce')
     await user.click(within(dialog).getByRole('button', { name: 'Lock app' }))
-    expect(await within(dialog).findByText('The passcodes do not match.')).toBeInTheDocument()
+    expect(await within(dialog).findByText('Passcodes do not match.')).toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: 'NaiVault is locked' })).toBeNull()
   })
 
@@ -90,8 +90,8 @@ describe('app lock', () => {
     const { user, api } = renderApp('/items', { vault })
     await lockWith(user, 'hunter2')
 
-    await user.click(screen.getByRole('button', { name: 'Forgot the passcode?' }))
-    expect(screen.getByText(/closing all 2 open vaults/)).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Forgot passcode?' }))
+    expect(screen.getByText(/Closing all 2 open vaults/)).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Close vaults and unlock' }))
 
     expect(await screen.findByRole('heading', { name: 'NaiVault' })).toBeInTheDocument()

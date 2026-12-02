@@ -22,8 +22,8 @@ test.describe('legacy vault upgrade', () => {
     await expect(page.getByRole('heading', { name: 'Upgrade swift.naivl' })).toBeVisible()
     await expect(page.getByText('swift.nvlhd', { exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Upgrade vault' }).click()
-    await page.getByRole('button', { name: 'Start migration' }).click()
-    await expect(page.getByRole('button', { name: 'Migration complete' })).toBeVisible({
+    await page.getByRole('button', { name: 'Upgrade', exact: true }).click()
+    await expect(page.getByRole('button', { name: 'Upgrade complete' })).toBeVisible({
       timeout: 60_000
     })
     await page.getByRole('button', { name: 'Return to gallery' }).click()

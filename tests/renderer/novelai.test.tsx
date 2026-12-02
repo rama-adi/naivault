@@ -54,7 +54,7 @@ async function openChooser(
 ): Promise<void> {
   await waitFor(() => expect(webviews().length).toBeGreaterThan(0))
   act(() => vault.emit.novelAiFileChooser(chooser))
-  await screen.findByRole('heading', { name: 'Choose from your vault' })
+  await screen.findByRole('heading', { name: 'Choose from vault' })
   await waitFor(() => expect(tiles().length).toBeGreaterThan(0))
 }
 
@@ -575,9 +575,7 @@ describe('NovelAI vault image picker', () => {
     await waitFor(() => expect(webviews()).toHaveLength(1))
 
     act(() => vault.emit.novelAiFileChooser({ id: 'chooser-1', multiple: false }))
-    expect(
-      await screen.findByRole('heading', { name: 'Choose from your vault' })
-    ).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Choose from vault' })).toBeInTheDocument()
     await waitFor(() => expect(tiles()).toHaveLength(4))
     await user.click(within(pickerDialog()).getByRole('option', { name: 'Prompt 1' }))
     await user.click(within(pickerDialog()).getByRole('button', { name: 'Use' }))
@@ -596,7 +594,7 @@ describe('NovelAI vault image picker', () => {
     })
 
     act(() => vault.emit.novelAiFileChooser({ id: 'chooser-3', multiple: false }))
-    await screen.findByRole('heading', { name: 'Choose from your vault' })
+    await screen.findByRole('heading', { name: 'Choose from vault' })
     await user.keyboard('{Escape}')
     await waitFor(() =>
       expect(vault.api.resolveNovelAiFileChooser).toHaveBeenLastCalledWith({
@@ -615,11 +613,9 @@ describe('NovelAI vault image picker', () => {
     await openChooser(vault, { id: 'fails', multiple: false })
     await user.dblClick(within(pickerDialog()).getByRole('option', { name: 'Prompt 0' }))
 
-    expect(await screen.findByText(/more than NovelAI can take at once/)).toBeInTheDocument()
+    expect(await screen.findByText(/Selection is too large for NovelAI/)).toBeInTheDocument()
     await openChooser(vault, { id: 'retry', multiple: false })
-    expect(
-      await screen.findByRole('heading', { name: 'Choose from your vault' })
-    ).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Choose from vault' })).toBeInTheDocument()
   })
 
   it('has no insert button in the top bar; NovelAI opens the picker itself', async () => {

@@ -49,26 +49,22 @@ const WELCOME_FEATURES: Array<{
   {
     icon: LockKeyholeIcon,
     title: 'Encrypted vaults',
-    description:
-      'Local `.nvlhd` files protected with a master password or kept open for trusted devices.'
+    description: 'Local .nvlhd files, password-protected or open.'
   },
   {
     icon: ImagesIcon,
     title: 'Fast browsing',
-    description:
-      'Virtualized thumbnails keep large collections smooth, with full NovelAI metadata on tap.'
+    description: 'Thumbnail grids with full NovelAI metadata.'
   },
   {
     icon: UploadIcon,
     title: 'Bulk ingest',
-    description:
-      'Drop a folder of PNGs, preview metadata, and import in one batch with category assignment.'
+    description: 'Import folders of PNGs in batches with categories.'
   },
   {
     icon: TagsIcon,
-    title: 'Caption tags',
-    description:
-      'Browse by NovelAI caption tags or your own categories without leaving the gallery.'
+    title: 'Tags & categories',
+    description: 'Filter by NovelAI caption tags or custom categories.'
   }
 ]
 
@@ -176,29 +172,28 @@ export function LockedSplash(): React.JSX.Element {
               </span>
               <h1 className="text-4xl font-bold tracking-normal text-secondary">NaiVault</h1>
               <p className="max-w-xl text-sm text-muted-foreground">
-                Open an existing encrypted image vault or create a new `.nvlhd` vault to start
-                browsing.
+                Open a vault or create a new one.
               </p>
             </div>
             <div className="grid gap-3 md:grid-cols-2">
               <SplashActionCard
                 icon={FolderOpenIcon}
-                title="Open Existing Vault"
-                description="Unlock a `.nvlhd` vault file from disk."
+                title="Open Vault"
+                description="Open a .nvlhd file from disk."
                 onClick={() => setOpenState({ open: true })}
                 disabled={busy}
               />
               <SplashActionCard
                 icon={PlusIcon}
-                title="Create New Vault"
-                description="Set a vault path and choose the lock mode."
+                title="Create Vault"
+                description="Create a new .nvlhd vault."
                 onClick={() => setCreateOpen(true)}
                 disabled={busy}
               />
               <SplashActionCard
                 icon={NetworkIcon}
                 title="Connect to Server"
-                description="Browse vaults shared by other NaiVault apps on your network."
+                description="Open a vault shared on your network."
                 onClick={() => openNetworkVaultsDialog()}
                 disabled={busy}
               />
@@ -217,10 +212,10 @@ export function LockedSplash(): React.JSX.Element {
                         >
                           {vaultLabel(session)}
                         </span>{' '}
-                        is locked in this app. Unlock it to use it again.
+                        is locked in this app.
                       </>
                     ) : (
-                      "Unlock this app's hosted vault without stopping the server."
+                      'Unlock the hosted vault.'
                     )
                   }
                   onClick={() => setHostedUnlock({ open: true, session })}
@@ -412,9 +407,7 @@ function WelcomeDialog({
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>Welcome to NaiVault</DialogTitle>
-          <DialogDescription>
-            A private, local-first vault for your NovelAI generations.
-          </DialogDescription>
+          <DialogDescription>Private, local-first vault for NovelAI images.</DialogDescription>
         </DialogHeader>
         <ul className="flex flex-col gap-3 pt-1">
           {WELCOME_FEATURES.map((feature) => (

@@ -143,10 +143,7 @@ export function ServerAccessCard({
         <CardTitle className="flex items-center gap-2">
           <NetworkIcon className="size-5" /> LAN Access
         </CardTitle>
-        <CardDescription>
-          This vault is already available locally on this device. Open it to your LAN to let trusted
-          devices read it; no cloud service is involved.
-        </CardDescription>
+        <CardDescription>Share this vault with devices on your local network.</CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         {error && (
@@ -194,9 +191,6 @@ export function ServerAccessCard({
                   <p className="select-text font-mono text-xs">
                     {server.discoverableAs ?? 'Unavailable'}
                   </p>
-                  <FieldDescription>
-                    The name other devices see when they scan the local network for vaults.
-                  </FieldDescription>
                 </FieldContent>
               </Field>
               <Field orientation="horizontal">
@@ -216,13 +210,9 @@ export function ServerAccessCard({
                     <SelectContent>
                       <SelectItem value="none">No access</SelectItem>
                       <SelectItem value="read">Read only</SelectItem>
-                      <SelectItem value="write">Read/write policy</SelectItem>
+                      <SelectItem value="write">Read/write</SelectItem>
                     </SelectContent>
                   </Select>
-                  <FieldDescription>
-                    Read/write lets other devices add or remove images on this vault over the
-                    network. Keep Read only if other devices should just browse.
-                  </FieldDescription>
                 </FieldContent>
               </Field>
               {pairing?.available && (
@@ -245,8 +235,8 @@ export function ServerAccessCard({
                   title="Lock this app?"
                   description={
                     others > 0
-                      ? `Locks this vault in this app and closes its access for other devices until you unlock it again. ${otherVaultsStayOpen(others)}`
-                      : 'Locks this app and closes vault access for other devices until you unlock it again.'
+                      ? `Locks this vault and closes remote access. ${otherVaultsStayOpen(others)}`
+                      : 'Locks this vault and closes remote access.'
                   }
                   confirmLabel="Lock this app"
                   onConfirm={onLock}
@@ -257,11 +247,6 @@ export function ServerAccessCard({
                     </Button>
                   }
                 />
-                <FieldDescription>
-                  {others > 0
-                    ? 'Locks this vault here and closes its access for other devices until you unlock it. Your other open vaults stay open.'
-                    : 'Locks this app and closes vault access for other devices until you unlock.'}
-                </FieldDescription>
               </div>
             </FieldGroup>
           </div>
@@ -327,8 +312,7 @@ function TransportNotice({ mode }: { mode: ServerAuthMode }): React.JSX.Element 
       <Alert variant="warning">
         <AlertTriangleIcon />
         <AlertDescription>
-          Encrypted, but anyone on your network can connect. Set a vault password or turn on
-          pairing.
+          Encrypted, but anyone on your network can connect. Set a password or require pairing.
         </AlertDescription>
       </Alert>
     )
@@ -338,8 +322,8 @@ function TransportNotice({ mode }: { mode: ServerAuthMode }): React.JSX.Element 
       <ShieldCheckIcon />
       <AlertDescription>
         {mode === 'password'
-          ? 'Encrypted with your vault password. The password never leaves this device.'
-          : 'Encrypted. New devices need the pairing code shown here.'}
+          ? 'Encrypted with your vault password.'
+          : 'Encrypted. New devices require a pairing code.'}
       </AlertDescription>
     </Alert>
   )
@@ -368,8 +352,8 @@ function PairingFields({
         <FieldContent>
           <FieldLabel htmlFor={toggleId}>Require pairing code</FieldLabel>
           <FieldDescription>
-            New devices enter a code shown here once; after that they connect on their own. Turning
-            this on disconnects the devices connected now.
+            New devices enter a one-time code to connect. Enabling this disconnects current
+            sessions.
           </FieldDescription>
         </FieldContent>
       </Field>
@@ -392,9 +376,9 @@ function PairingFields({
 }
 
 function codeLifetime(expiresInMs: number | undefined): string {
-  if (expiresInMs === undefined) return 'Each code works once.'
+  if (expiresInMs === undefined) return 'Single-use code.'
   const seconds = Math.max(0, Math.ceil(expiresInMs / 1000))
-  return `New code in ${seconds} s. Each code works once.`
+  return `Rotates in ${seconds}s.`
 }
 
 /**
@@ -464,7 +448,7 @@ function PairedDevices({
       <FieldLabel>Paired devices</FieldLabel>
       <FieldContent>
         {devices.length === 0 ? (
-          <FieldDescription>No devices have paired yet.</FieldDescription>
+          <FieldDescription>No paired devices.</FieldDescription>
         ) : (
           <ul aria-label="Paired devices" className="flex flex-col gap-1.5">
             {devices.map((device) => (
@@ -480,7 +464,7 @@ function PairedDevices({
                     Paired {formatDate(device.pairedAt)} ·{' '}
                     {device.lastSeenAt
                       ? `Last seen ${formatDate(device.lastSeenAt)}`
-                      : 'Not seen since pairing'}
+                      : 'Never used'}
                   </p>
                 </div>
                 <Button
@@ -500,9 +484,7 @@ function PairedDevices({
             ))}
           </ul>
         )}
-        <FieldDescription>
-          Remove signs a device out. While pairing is on, it needs a new code to connect again.
-        </FieldDescription>
+        <FieldDescription>Removing a device signs it out immediately.</FieldDescription>
         {error && <FieldError>{error}</FieldError>}
       </FieldContent>
     </Field>

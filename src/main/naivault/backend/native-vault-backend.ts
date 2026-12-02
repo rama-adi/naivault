@@ -607,11 +607,11 @@ export class NativeVaultBackend implements VaultBackend {
         total: 0,
         finalized: false
       }
-      emit(latest, 'running', 'preparing', 'Preparing vault compression')
+      emit(latest, 'running', 'preparing', 'Preparing…')
       await this.closeNativeHandle()
 
       let heartbeatPhase: CompressionProgressPhase = 'compressing'
-      let heartbeatDetail = 'Opening the compression worker'
+      let heartbeatDetail = 'Starting…'
       let heartbeatStartedAt = Date.now()
       const updateHeartbeat = (phase: CompressionProgressPhase, detail: string): void => {
         heartbeatPhase = phase
@@ -621,12 +621,7 @@ export class NativeVaultBackend implements VaultBackend {
       const heartbeat = setInterval(() => {
         if (!latest) return
         const elapsedSeconds = Math.max(1, Math.round((Date.now() - heartbeatStartedAt) / 1000))
-        emit(
-          latest,
-          'running',
-          heartbeatPhase,
-          `${heartbeatDetail} · ${elapsedSeconds}s in this step`
-        )
+        emit(latest, 'running', heartbeatPhase, `${heartbeatDetail} (${elapsedSeconds}s)`)
       }, 2000)
 
       let lastBatch: WorkerCompressionBatch
@@ -642,7 +637,7 @@ export class NativeVaultBackend implements VaultBackend {
           },
           (message) => {
             if (message.kind === 'opened') {
-              updateHeartbeat('compressing', 'Compression worker opened the vault')
+              updateHeartbeat('compressing', 'Compressing…')
               if (latest) emit(latest, 'running', heartbeatPhase, heartbeatDetail)
               return
             }
@@ -654,15 +649,11 @@ export class NativeVaultBackend implements VaultBackend {
                   availableMemoryBytes: message.availableMemoryBytes
                 }
               }
-              const queueBudgetMiB = Math.max(
-                1,
-                Math.round(message.queueByteBudget / (1024 * 1024))
-              )
               const detail = message.finalBatch
-                ? `Filling the final compression queue (up to ${queueBudgetMiB.toLocaleString()} MB), then compacting the vault file`
+                ? 'Compacting vault…'
                 : message.total > 0
-                  ? `Filling the next compression queue (up to ${queueBudgetMiB.toLocaleString()} MB) after ${message.processed.toLocaleString()} of ${message.total.toLocaleString()} images`
-                  : `Filling the first compression queue using up to ${queueBudgetMiB.toLocaleString()} MB of currently available memory`
+                  ? `Compressing… ${message.processed.toLocaleString()} of ${message.total.toLocaleString()}`
+                  : 'Compressing…'
               updateHeartbeat(message.finalBatch ? 'finalizing' : 'compressing', detail)
               if (latest) emit(latest, 'running', heartbeatPhase, heartbeatDetail)
               return
@@ -670,8 +661,8 @@ export class NativeVaultBackend implements VaultBackend {
 
             latest = { ...message, currentVaultSize: sizeBefore }
             const detail = message.finalized
-              ? 'Compaction complete; checking the vault size'
-              : `Compressed a queue of ${message.queuedItems.toLocaleString()} images (${formatMemoryBytes(message.queuedBytes)}); processed ${message.processed.toLocaleString()} of ${message.total.toLocaleString()}`
+              ? 'Finishing…'
+              : `Compressing… ${message.processed.toLocaleString()} of ${message.total.toLocaleString()}`
             updateHeartbeat(message.finalized ? 'reopening' : 'compressing', detail)
             emit(latest, 'running', heartbeatPhase, heartbeatDetail)
           }
@@ -687,11 +678,11 @@ export class NativeVaultBackend implements VaultBackend {
       }
       latest = response
 
-      emit(response, 'running', 'reopening', 'Reopening the compacted vault')
+      emit(response, 'running', 'reopening', 'Reopening vault…')
       await this.reopenNativeHandle(vaultPath, this.password)
       this.vaultPath = vaultPath
       this.lockMode = lockMode
-      emit(response, 'completed', 'completed', 'Vault compression complete')
+      emit(response, 'completed', 'completed', 'Compression complete')
       return response
     } catch (error) {
       const summary = error instanceof Error ? error.message : String(error)
@@ -752,10 +743,10 @@ export class NativeVaultBackend implements VaultBackend {
         })
       }
 
-      emit('prepare', 'Preparing vault for migration', 0)
+      emit('prepare', 'Preparing…', 0)
       await this.closeNativeHandle()
-      emit('prepare', 'Prepared vault for migration', 0, undefined, 'completed')
-      emit('open_worker', 'Opening migration worker', 0)
+      emit('prepare', 'Prepared', 0, undefined, 'completed')
+      emit('open_worker', 'Starting…', 0)
 
       let latestMigrationProgress = 0
       const workerRequest = {
@@ -766,7 +757,7 @@ export class NativeVaultBackend implements VaultBackend {
       }
       const handleWorkerProgress = (message: WorkerProgressMessage): void => {
         if (message.kind === 'opened') {
-          emit('open_worker', 'Migration worker opened vault', 0, undefined, 'completed')
+          emit('open_worker', 'Started', 0, undefined, 'completed')
         }
         if (message.kind === 'batch') {
           const progress =
@@ -774,19 +765,17 @@ export class NativeVaultBackend implements VaultBackend {
           latestMigrationProgress = progress
           emit(
             'backfill_metadata',
-            'Upgrading vault storage',
+            'Upgrading vault…',
             progress,
-            `${message.processed.toLocaleString()} of ${message.total.toLocaleString()} images migrated`,
+            `${message.processed.toLocaleString()} of ${message.total.toLocaleString()}`,
             message.finalized ? 'completed' : 'running'
           )
           if (message.finalized) {
             emit(
               'compatibility',
-              backcompatTarget === null ? 'Compacted the vault' : 'Kept v1 compatibility data',
+              backcompatTarget === null ? 'Vault compacted' : 'v1 compatibility kept',
               100,
-              backcompatTarget === null
-                ? 'No legacy v1 caption data is kept, and the vault was compacted.'
-                : 'Legacy v1 caption data is still maintained for older builds.',
+              undefined,
               'completed'
             )
           }
@@ -802,9 +791,9 @@ export class NativeVaultBackend implements VaultBackend {
       } catch (fastError) {
         emit(
           'backfill_metadata',
-          'Retrying migration with smaller batches',
+          'Retrying…',
           latestMigrationProgress,
-          'The fast migration worker stopped before completion. Already migrated images will be skipped.',
+          'Resuming from last completed batch.',
           'running'
         )
         try {
@@ -821,11 +810,11 @@ export class NativeVaultBackend implements VaultBackend {
         }
       }
 
-      emit('reopen_vault', 'Reopening migrated vault', 100)
+      emit('reopen_vault', 'Reopening vault…', 100)
       await this.reopenNativeHandle(vaultPath, this.password)
       this.vaultPath = vaultPath
       this.lockMode = lockMode
-      emit('reopen_vault', 'Reopened migrated vault', 100, undefined, 'completed')
+      emit('reopen_vault', 'Vault reopened', 100, undefined, 'completed')
       return { schemaVersion, backcompatTarget, migrated: true }
     } catch (error) {
       if (!this.nativeOpen && vaultPath) {
@@ -869,7 +858,7 @@ export class NativeVaultBackend implements VaultBackend {
     ): void => onProgress?.({ sessionId: request.sessionId, phase, current, total, message })
 
     try {
-      emit('scanning', 0, 0, 'Preparing the tag index rebuild')
+      emit('scanning', 0, 0, 'Preparing…')
       await this.closeNativeHandle()
       const response = await rebuildTagsInWorker(
         {
@@ -880,7 +869,7 @@ export class NativeVaultBackend implements VaultBackend {
         },
         (message) => {
           if (message.kind === 'opened') {
-            emit('scanning', 0, 0, 'Scanning images for tag data')
+            emit('scanning', 0, 0, 'Scanning images…')
             return
           }
           emit(
@@ -888,8 +877,8 @@ export class NativeVaultBackend implements VaultBackend {
             message.processed,
             message.total,
             message.finalized
-              ? 'Finalizing the rebuilt tag index'
-              : `Rebuilt tags for ${message.processed.toLocaleString()} of ${message.total.toLocaleString()} images`
+              ? 'Finalizing…'
+              : `Rebuilding tags… ${message.processed.toLocaleString()} of ${message.total.toLocaleString()}`
           )
         }
       )
@@ -1011,36 +1000,36 @@ export class NativeVaultBackend implements VaultBackend {
     }
     const handleProgress = (message: WorkerUpgradeProgressMessage): void => {
       if (message.kind === 'opened') {
-        emit('open_worker', 'Upgrade worker opened the vault', 0, undefined, 'completed')
+        emit('open_worker', 'Started', 0, undefined, 'completed')
         return
       }
       const progress =
         message.total > 0 ? Math.round((message.processed / message.total) * 100) : 100
-      const count = `${message.processed.toLocaleString()} of ${message.total.toLocaleString()} images`
+      const count = `${message.processed.toLocaleString()} of ${message.total.toLocaleString()}`
       switch (message.phase) {
         case 'migrating':
-          emit('backfill_metadata', 'Updating the old vault data', progress, `${count} updated`)
+          emit('backfill_metadata', 'Updating metadata…', progress, count)
           break
         case 'converting':
-          complete('backfill_metadata', 'Old vault data is up to date')
-          emit('convert_vault', 'Copying images into the new vault', progress, `${count} copied`)
+          complete('backfill_metadata', 'Metadata updated')
+          emit('convert_vault', 'Copying images…', progress, count)
           break
         case 'verifying':
-          complete('convert_vault', 'Copied every image')
-          emit('verify_vault', 'Verifying the copy', progress, `${count} verified`)
+          complete('convert_vault', 'Images copied')
+          emit('verify_vault', 'Verifying…', progress, count)
           break
         case 'done':
-          complete('backfill_metadata', 'Old vault data is up to date')
-          complete('convert_vault', 'Copied every image')
-          complete('verify_vault', 'Verified the copy')
+          complete('backfill_metadata', 'Metadata updated')
+          complete('convert_vault', 'Images copied')
+          complete('verify_vault', 'Verified')
           break
       }
     }
 
     try {
-      emit('prepare', 'Preparing the upgrade', 0)
-      emit('prepare', 'Prepared the upgrade', 0, undefined, 'completed')
-      emit('open_worker', 'Opening the upgrade worker', 0)
+      emit('prepare', 'Preparing…', 0)
+      emit('prepare', 'Prepared', 0, undefined, 'completed')
+      emit('open_worker', 'Starting…', 0)
       const workerRequest = {
         legacyPath: upgrade.legacyPath,
         targetPath: upgrade.targetPath,
@@ -1057,12 +1046,7 @@ export class NativeVaultBackend implements VaultBackend {
         if (!isTransientUpgradeError(firstError)) throw firstError
         // The upgrade resumes from what it already wrote; retry once in
         // smaller steps before giving up.
-        emit(
-          'convert_vault',
-          'Retrying the upgrade in smaller steps',
-          0,
-          'Images already copied are kept.'
-        )
+        emit('convert_vault', 'Retrying…', 0, 'Resuming from last copied image.')
         // The retry's error keeps its vault code.
         await upgradeVaultInWorker(
           { ...workerRequest, batchSize: SAFE_UPGRADE_BATCH_SIZE },
@@ -1070,11 +1054,11 @@ export class NativeVaultBackend implements VaultBackend {
         )
       }
 
-      emit('reopen_vault', 'Opening the upgraded vault', 100)
+      emit('reopen_vault', 'Opening vault…', 100)
       this.legacyUpgrade = null
       this.vaultPath = upgrade.targetPath
       await this.reopenNativeHandle(upgrade.targetPath, this.password)
-      emit('reopen_vault', 'Opened the upgraded vault', 100, undefined, 'completed')
+      emit('reopen_vault', 'Vault opened', 100, undefined, 'completed')
       return {
         schemaVersion: UPGRADED_SCHEMA_VERSION,
         backcompatTarget: null,
@@ -1348,11 +1332,6 @@ async function vaultFileSize(vaultPath: string): Promise<number> {
     stat(`${vaultPath}-wal`).catch(() => null)
   ])
   return main.size + (wal?.size ?? 0)
-}
-
-function formatMemoryBytes(bytes: number): string {
-  if (bytes < 1024 * 1024) return `${Math.max(0, Math.round(bytes / 1024)).toLocaleString()} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} MB`
 }
 
 function createSession(vaultPath: string, lockMode: VaultSession['lockMode']): VaultSession {

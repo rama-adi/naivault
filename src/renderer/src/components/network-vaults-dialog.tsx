@@ -123,9 +123,7 @@ export function NetworkVaultsDialog({
             <NetworkIcon className="size-5" />
             Network vaults
           </DialogTitle>
-          <DialogDescription>
-            Open vaults shared by other NaiVault apps on your network. Pick as many as you like.
-          </DialogDescription>
+          <DialogDescription>Open vaults shared on your local network.</DialogDescription>
         </DialogHeader>
         {/* Inside the content, so every opening scans afresh and forgets typed passwords. */}
         <NetworkVaultsPanel
@@ -441,7 +439,7 @@ function EmptyNetworkList({ scanning }: { scanning: boolean }): React.JSX.Elemen
     return (
       <div className="flex flex-col items-center gap-2 rounded-panel border border-dashed px-4 py-8 text-center text-sm text-muted-foreground">
         <Loader2Icon aria-hidden className="size-5 animate-spin" />
-        Looking for vaults on this network…
+        Scanning network…
       </div>
     )
   }
@@ -452,8 +450,8 @@ function EmptyNetworkList({ scanning }: { scanning: boolean }): React.JSX.Elemen
       </span>
       <p className="text-sm font-medium">No vaults found</p>
       <p className="max-w-xs text-xs text-muted-foreground">
-        Make sure both devices are on the same Wi-Fi and the other app shares a vault with LAN
-        access on. You can also enter its address below.
+        Check that both devices are on the same network with LAN access enabled, or enter an address
+        below.
       </p>
     </div>
   )
@@ -775,21 +773,19 @@ function LoginHelper({
     case 'wrong':
       return (
         <p id={id} className="text-xs text-destructive">
-          {pairing
-            ? 'Wrong code. It changes every minute and after each use, so enter the one the host shows now.'
-            : 'Wrong password'}
+          {pairing ? 'Invalid or expired code.' : 'Wrong password.'}
         </p>
       )
     case 'rate-limited':
       return (
         <p id={id} className="text-xs text-destructive">
-          Too many tries. Wait a moment, then try again.
+          Too many attempts. Wait a moment.
         </p>
       )
     case 'unreachable':
       return (
         <p id={id} className="flex items-center gap-1 text-xs text-destructive">
-          Can&apos;t reach this vault.
+          Cannot reach vault.
           <Button type="button" variant="link" size="xs" className="h-auto p-0" onClick={onRetry}>
             Retry
           </Button>
@@ -810,8 +806,7 @@ function LoginHelper({
     default:
       return pairing ? (
         <p id={id} className="text-xs text-muted-foreground">
-          This vault needs pairing. Enter the 6-digit code shown on the host under Settings → LAN
-          Access.
+          Enter the 6-digit code from the host&apos;s LAN Access settings.
         </p>
       ) : null
   }
@@ -842,7 +837,7 @@ function ManualAddressSection({
     try {
       const found = await window.naivault.listRemoteVaults({ host: trimmed })
       if (found.vaults.length === 0) {
-        setError('This computer shares no vaults with this device.')
+        setError('No vaults shared at this address.')
         return
       }
       onAdd(found)
@@ -1010,9 +1005,8 @@ function normalizedEndpoints(addresses: readonly string[]): Set<string> {
 
 function connectFailureMessage(error: CaughtError): string {
   const code = naivaultErrorCode(error)
-  if (code === 'unreachable_host') return "Can't reach this vault. Check that it is still running."
-  if (code === 'wrong_password' || code === 'missing_password')
-    return 'The password no longer matches. Check it and try again.'
+  if (code === 'unreachable_host') return 'Cannot reach vault.'
+  if (code === 'wrong_password' || code === 'missing_password') return 'Wrong password.'
   return errorMessage(error)
 }
 

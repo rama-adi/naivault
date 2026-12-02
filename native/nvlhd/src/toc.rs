@@ -8,6 +8,9 @@ use crate::error::{Error, Result};
 
 pub const TOC_SCHEMA_VERSION: i64 = 2;
 
+/// Index pages logged between checkpoints.
+const LOG_PAGES: i64 = 4096;
+
 /// Connection settings for the index. `temp_store=MEMORY` keeps every
 /// temporary file off disk (the VFS refuses them); the index is megabytes.
 pub(crate) fn configure(conn: &Connection, writable: bool) -> Result<()> {
@@ -25,7 +28,13 @@ pub(crate) fn configure(conn: &Connection, writable: bool) -> Result<()> {
         // FULL: every commit syncs the log before `commit` returns, so a
         // committed free can never be undone after its pages are reused.
         conn.pragma_update(None, "synchronous", "FULL")?;
-        // A log that a big transaction grew is cut back after it.
+        // Checkpoint about every 16 MiB of log: a page that many commits
+        // change is written home once per checkpoint, and each checkpoint
+        // costs a sync of the container. The log is mirrored in memory
+        // (`toc_vfs::Sidecar`), so this also bounds its memory.
+        conn.pragma_update(None, "wal_autocheckpoint", LOG_PAGES)?;
+        // After a checkpoint the log file is cut back to 4 MiB (measured to
+        // write less than keeping all of it).
         conn.pragma_update(None, "journal_size_limit", 4 << 20)?;
         let pages: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
         // A new index switches once its layout is fixed (`create`): the

@@ -163,6 +163,7 @@ pub(crate) fn sha256_alongside<T>(
 /// bytes and position, so the seal pins the exact pages the index
 /// committed, catching an older page put back in place, at a 254th of
 /// the cost of hashing the bytes.
+#[derive(Clone)]
 pub(crate) struct Seal(Context);
 
 /// Where page tags go as pages are read: straight into a [`Seal`], or kept

@@ -139,7 +139,7 @@ struct NvFile {
 
 enum FileKind {
     Main(Arc<Core>),
-    Sidecar(Sidecar),
+    Sidecar(Box<Sidecar>),
 }
 
 static IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
@@ -226,7 +226,7 @@ unsafe extern "C" fn x_open(
         let read_only = flags & ffi::SQLITE_OPEN_READONLY != 0 || !core.writable;
         let path = role.sidecar(&core).unwrap().to_path_buf();
         match Sidecar::open_at(core, &path, create, read_only) {
-            Ok(sidecar) => FileKind::Sidecar(sidecar),
+            Ok(sidecar) => FileKind::Sidecar(Box::new(sidecar)),
             Err(_) => return ffi::SQLITE_CANTOPEN,
         }
     } else {
@@ -563,7 +563,7 @@ impl Record {
 /// journal-domain pages (`docs/format.md` §4.2).
 ///
 /// The whole file is mirrored in memory (a log is checkpointed at about
-/// 4 MiB; a journal holds original copies of index pages). Writes land in
+/// 16 MiB; a journal holds original copies of index pages). Writes land in
 /// memory and are encrypted to disk on `xSync` and `xClose`.
 ///
 /// Crash safety rests on one rule: nothing the last synced commit record
@@ -584,6 +584,9 @@ struct Sidecar {
     data: Vec<u8>,
     /// GCM tag of each full chunk as written to disk.
     tags: Vec<[u8; 16]>,
+    /// A seal over `tags[..n]` that none of them changed since: a log only
+    /// grows between restarts, so each flush hashes just the new tags.
+    prefix: (usize, Seal),
     /// Chunks changed in memory since the last flush.
     dirty: BTreeSet<u64>,
     /// Whether `data` differs from the newest record written.
@@ -621,6 +624,7 @@ impl Sidecar {
             read_only,
             data: Vec::new(),
             tags: Vec::new(),
+            prefix: (0, Seal::new()),
             dirty: BTreeSet::new(),
             changed: true,
             header_dirty: true,
@@ -710,9 +714,14 @@ impl Sidecar {
             else {
                 continue;
             };
-            if seal_of(&tags) != head.seal {
+            let mut seal = Seal::new();
+            for tag in &tags {
+                seal.add(tag);
+            }
+            if seal.clone().finish() != head.seal {
                 continue;
             }
+            self.prefix = (tags.len(), seal);
             let mut data = Vec::with_capacity(len);
             for chunk in raw.chunks_exact(PAGE_SIZE).take(full) {
                 data.extend_from_slice(&chunk[..CHUNK]);
@@ -759,6 +768,9 @@ impl Sidecar {
         if size < self.data.len() {
             self.data.truncate(size);
             self.tags.truncate(size / CHUNK);
+            if self.prefix.0 > self.tags.len() {
+                self.prefix = (0, Seal::new());
+            }
             self.changed = true;
         }
     }
@@ -793,6 +805,12 @@ impl Sidecar {
             .filter(|chunk| *chunk < written)
             .chain(written..full)
             .peekable();
+        if chunks
+            .peek()
+            .is_some_and(|first| (*first as usize) < self.prefix.0)
+        {
+            self.prefix = (0, Seal::new());
+        }
         self.tags.resize(full as usize, [0; 16]);
         let mut run = Vec::new();
         while let Some(first) = chunks.next() {
@@ -817,11 +835,16 @@ impl Sidecar {
             )?;
             self.disk_chunks = self.disk_chunks.max(last + 1);
         }
+        let (sealed, seal) = &mut self.prefix;
+        for tag in &self.tags[*sealed..] {
+            seal.add(tag);
+        }
+        *sealed = self.tags.len();
         let record = self.durable.next();
         let head = RecordHead {
             seq: record.seq.into(),
             len: (self.data.len() as u64).into(),
-            seal: seal_of(&self.tags),
+            seal: seal.clone().finish(),
         };
         let mut page = [0_u8; PAGE_SIZE];
         let tail = &self.data[full as usize * CHUNK..];
@@ -853,14 +876,6 @@ impl Sidecar {
         }
         Ok(())
     }
-}
-
-fn seal_of(tags: &[[u8; 16]]) -> [u8; 32] {
-    let mut seal = Seal::new();
-    for tag in tags {
-        seal.add(tag);
-    }
-    seal.finish()
 }
 
 // ---- connection-level file controls ------------------------------------

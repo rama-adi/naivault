@@ -155,7 +155,7 @@ The embedded index is a standard SQLite database opened through the `"nvlhd"` VF
 - `PRAGMA foreign_keys = ON`
 - `PRAGMA temp_store = MEMORY`
 - `PRAGMA cache_size = -16384` (~16 MiB)
-- When writable: `PRAGMA synchronous = FULL`, `PRAGMA journal_size_limit = 4194304` and `PRAGMA journal_mode = WAL`
+- When writable: `PRAGMA synchronous = FULL`, `PRAGMA wal_autocheckpoint = 4096`, `PRAGMA journal_size_limit = 4194304` and `PRAGMA journal_mode = WAL`
 - At creation: `PRAGMA page_size = 4096` and `SQLITE_FCNTL_RESERVE_BYTES = 32`, then the schema, then `journal_mode = WAL`
 - The VFS reports `SQLITE_IOCAP_SAFE_APPEND` and `SQLITE_IOCAP_POWERSAFE_OVERWRITE` (see §4.2)
 
@@ -170,7 +170,7 @@ Logical SQLite page `L` maps to physical arena page `P` through `superblock.toc_
 ### 4.2 Sidecar Files (`<container>-wal`, `<container>-journal`)
 
 Two sidecar files can exist next to the container, both in the format below:
-- **`<container>-wal`**, SQLite's write-ahead log: exists while the container is open for writing. Commits append to it; a checkpoint (automatic at about 1,000 pages, and on compaction, trimming and close) copies the logged pages into the index and syncs the container, after which SQLite reuses the log from the start. Closing deletes it. After a crash, the next open replays it.
+- **`<container>-wal`**, SQLite's write-ahead log: exists while the container is open for writing. Commits append to it; a checkpoint (automatic at 4,096 pages, and on compaction, trimming and close) copies the logged pages into the index and syncs the container, after which SQLite reuses the log from the start. Closing deletes it. After a crash, the next open replays it.
 - **`<container>-journal`**, a rollback journal: exists only while the index is out of log mode (while a container is created, and for the free-space trim at close). Closing deletes it.
 
 | Physical Page | Contents |
@@ -306,7 +306,7 @@ CREATE INDEX nvlhd_idx_object_tags_tag ON nvlhd_object_tags(tid, oid);
 - Total file size
 - Approximate index capacity (from `toc_map`, which grows by at least 256 pages / 1 MiB or 12.5% of current capacity, whichever is larger)
 - The plaintext `epoch` in each page trailer: which writable session last wrote each page, and which index pages were never written (all-zero trailer)
-- While the container is open for writing, the existence and size of `<container>-wal` (its size follows recent commits since the last checkpoint, cut back to 4 MiB after a large one)
+- While the container is open for writing, the existence and size of `<container>-wal` (its size follows the commits since the last checkpoint, up to about 16 MiB, cut back to 4 MiB after each checkpoint)
 
 ### What an attacker **cannot** see or forge without the password
 - Object IDs, counts, kinds, timestamps, or individual payload sizes

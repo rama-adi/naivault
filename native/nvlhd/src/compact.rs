@@ -65,17 +65,18 @@ impl Container {
 
     /// The lowest free range below `below` with at least `pages` pages.
     fn lowest_free_fit(&self, pages: u64, below: u64) -> Result<Option<(u64, u64)>> {
-        let row: Option<(i64, i64)> = self
-            .conn()
-            .prepare_cached(
-                "SELECT start_page, page_count FROM nvlhd_free
-                 WHERE page_count >= ?1 AND start_page < ?2 ORDER BY start_page LIMIT 1",
-            )?
-            .query_row(params![pages as i64, below as i64], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .optional()?;
-        Ok(row.map(|(start, count)| (start as u64, count as u64)))
+        let mut stmt = self.conn().prepare_cached(
+            "SELECT start_page, page_count FROM nvlhd_free
+             WHERE page_count >= ?1 AND start_page < ?2 ORDER BY start_page LIMIT 64",
+        )?;
+        let mut rows = stmt.query(params![pages as i64, below as i64])?;
+        while let Some(row) = rows.next()? {
+            let (start, count) = (row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64);
+            if !self.core.is_pinned(start, count) {
+                return Ok(Some((start, count)));
+            }
+        }
+        Ok(None)
     }
 
     /// Moves each index extent into a lower free range that holds it:

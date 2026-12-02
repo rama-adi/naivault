@@ -114,16 +114,14 @@ impl Tx<'_> {
         let conn = self.conn();
         match policy {
             Alloc::BestFit => {
-                let fit: Option<(i64, i64)> = conn
-                    .prepare_cached(
-                        "SELECT start_page, page_count FROM nvlhd_free
-                         WHERE page_count >= ?1 ORDER BY page_count, start_page LIMIT 1",
-                    )?
-                    .query_row(params![pages as i64], |row| Ok((row.get(0)?, row.get(1)?)))
-                    .optional()?;
+                let fit = self.first_unpinned(
+                    "SELECT start_page, page_count FROM nvlhd_free
+                     WHERE page_count >= ?1 ORDER BY page_count, start_page LIMIT 64",
+                    params![pages as i64],
+                )?;
                 if let Some((start, count)) = fit {
-                    take_front(conn, "nvlhd_free", start as u64, count as u64, pages)?;
-                    return Ok(vec![(start as u64, pages)]);
+                    take_front(conn, "nvlhd_free", start, count, pages)?;
+                    return Ok(vec![(start, pages)]);
                 }
                 Ok(vec![(self.take_arena_end(pages)?, pages)])
             }
@@ -131,17 +129,14 @@ impl Tx<'_> {
                 let mut extents = Vec::new();
                 let mut needed = pages;
                 while needed > 0 {
-                    let lowest: Option<(i64, i64)> = conn
-                        .prepare_cached(
-                            "SELECT start_page, page_count FROM nvlhd_free
-                             WHERE start_page < ?1 ORDER BY start_page LIMIT 1",
-                        )?
-                        .query_row(params![below as i64], |row| Ok((row.get(0)?, row.get(1)?)))
-                        .optional()?;
+                    let lowest = self.first_unpinned(
+                        "SELECT start_page, page_count FROM nvlhd_free
+                         WHERE start_page < ?1 ORDER BY start_page LIMIT 256",
+                        params![below as i64],
+                    )?;
                     let Some((start, count)) = lowest else {
                         break;
                     };
-                    let (start, count) = (start as u64, count as u64);
                     let take = count.min(needed);
                     take_front(conn, "nvlhd_free", start, count, take)?;
                     push_extent(&mut extents, start, take);
@@ -156,6 +151,23 @@ impl Tx<'_> {
         }
     }
 
+    /// The first range `sql` yields that no reader has pinned.
+    fn first_unpinned(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Option<(u64, u64)>> {
+        let mut stmt = self.conn().prepare_cached(sql)?;
+        let mut rows = stmt.query(params)?;
+        while let Some(row) = rows.next()? {
+            let (start, count) = (row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64);
+            if !self.c.core.is_pinned(start, count) {
+                return Ok(Some((start, count)));
+            }
+        }
+        Ok(None)
+    }
+
     fn take_arena_end(&mut self, pages: u64) -> Result<u64> {
         let start = self.c.core.take_arena_end(pages)?;
         self.arena_taken.push((start, pages));
@@ -166,16 +178,14 @@ impl Tx<'_> {
     /// lowest address first so thumbnails stay in insertion order.
     pub(crate) fn alloc_small(&mut self, pages: u64) -> Result<u64> {
         let conn = self.conn();
-        let fit: Option<(i64, i64)> = conn
-            .prepare_cached(
-                "SELECT start_page, page_count FROM nvlhd_small_free
-                 WHERE page_count >= ?1 ORDER BY start_page LIMIT 1",
-            )?
-            .query_row(params![pages as i64], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?;
+        let fit = self.first_unpinned(
+            "SELECT start_page, page_count FROM nvlhd_small_free
+             WHERE page_count >= ?1 ORDER BY start_page LIMIT 64",
+            params![pages as i64],
+        )?;
         if let Some((start, count)) = fit {
-            take_front(conn, "nvlhd_small_free", start as u64, count as u64, pages)?;
-            return Ok(start as u64);
+            take_front(conn, "nvlhd_small_free", start, count, pages)?;
+            return Ok(start);
         }
         let segment = SEGMENT_PAGES.max(pages);
         let (start, _) = self.alloc(segment, Alloc::BestFit)?[0];

@@ -606,7 +606,11 @@ sections above:
 - **Deferred free.** Freed ranges reach `nvlhd_free` / `nvlhd_small_free` only at the end of the
   transaction that freed them, just before `COMMIT`. A rolled-back transaction returns the pages
   it took from the arena end in a follow-up transaction (or, failing that, closes unclean so the
-  next open rebuilds the free lists). Reader pins are not needed yet: reads return owned buffers.
+  next open rebuilds the free lists).
+- **Reader pins.** `Container::open_stream` returns a `Read + Seek` reader over a stream's stored
+  bytes (`decoded()` for plain bytes). It pins the stream's pages for its lifetime; the allocator,
+  segment and index compaction, and the tail trim all skip pinned pages, so a reader keeps
+  reading what it opened even after a write deletes or rewrites the stream.
 - **Arena end on clean open** is the end of the last index extent, extent, segment or free range;
   the file is trimmed to it. Close also hands a trailing free range back to the OS.
 - **Schema (§5.3).** `nvlhd_collections.title_norm` is indexed but not `UNIQUE`: `.naivl`
@@ -621,13 +625,25 @@ sections above:
   `ATTACH` and setting pragmas. `sqlite_*` names are left to SQLite's own guards, since DDL on an
   application table writes `sqlite_schema` itself.
 - **Upgrade (§9).** `Upgrader` steps through migrate, convert, verify and done; the app's worker
-  and `naivault-headless --upgrade` drive it. The target is `<name>.nvlhd` next to the `.naivl`;
-  opening a `.naivl` whose `.nvlhd` exists opens the `.nvlhd`. A read-only source is migrated from
-  a temporary copy. The free-space preflight is not implemented: a full disk fails the upgrade,
-  which then resumes from its `.partial`.
+  and `naivault-headless upgrade` (or `--upgrade` when serving) drive it. The target is
+  `<name>.nvlhd` next to the `.naivl`; opening a `.naivl` whose `.nvlhd` exists opens the `.nvlhd`.
+  A read-only source is migrated from a temporary copy. The free-space preflight is not
+  implemented: a full disk fails the upgrade, which then resumes from its `.partial`.
+- **The legacy store is only the upgrade path.** `naivault-vault::legacy` keeps unlock (it leaves
+  WAL mode first), the v1 -> v3 migration with back-compat 1, a schema 3 reader and the
+  converter. Its tests are frozen fixtures: the full SQLite store wrote schema 1, 2, 3 (zstd) and
+  password vaults and recorded every read the app made of each as JSON
+  (`naivault-vault/tests/fixtures`); `tests/upgrade.rs` converts each and compares.
+- **NovelAI images** live in `naivault-vault`: `png` (text chunks, metadata detection, strip and
+  attach), `thumbnail` (shared with the addon), `Vault::import_png`, `prepare_png`,
+  `export_image(id, WithMetadata)` and `metadata(id)`. Export detects PNGs and their metadata
+  from the bytes (older vaults record the type as `png`).
+- **CLI.** `naivault-headless check [--deep] [--repair]`, `ls [--categories] [--category]
+  [--search] [--limit]`, `export <dir> [--strip-metadata]` (one folder per category, an image in
+  each of its categories, plus `Uncategorized`) and `upgrade [--target]`. `Container::repair`
+  rebuilds the free lists, as an unclean open does.
+- **Locking** retries a contended `flock` for up to 200 ms: a child forked elsewhere in the
+  process holds every open file description until it execs.
 - **Read-only vaults** open read-only (every write fails `read_only_vault`), as `.naivl` did.
 
-Still open: range reads are byte-range calls, not `Read + Seek` streams; `nvlhd check` has no
-`--repair` and is not exposed in the CLI yet; `ls`/`export` CLI commands; thumbnail generation and
-PNG import still live in the app and the addon rather than `naivault-vault`; the C ABI.
-
+Still open: the C ABI (deferred until the format is frozen), and the parts of §11.

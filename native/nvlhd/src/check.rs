@@ -19,6 +19,14 @@ impl CheckReport {
 }
 
 impl Container {
+    /// Rebuilds both free lists from what the index references, and trims
+    /// the file after the last used page: the recovery an unclean open
+    /// runs. It repairs lost or doubly free space, not overlapping data.
+    pub fn repair(&self) -> Result<()> {
+        self.require_writable()?;
+        crate::recover::reconcile(self)
+    }
+
     /// Checks the index (`integrity_check`), that every extent lies inside
     /// the file, and that index, data, segment and free ranges never
     /// overlap. `deep` also reads every stream, authenticating its pages and

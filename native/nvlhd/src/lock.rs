@@ -47,15 +47,25 @@ pub(crate) fn acquire(file: &File, exclusive: bool) -> Result<Arc<LockToken>> {
     {
         return Err(Error::Locked);
     }
-    let locked = if exclusive {
-        file.try_lock()
-    } else {
-        file.try_lock_shared()
-    };
-    match locked {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Err(Error::Locked),
-        Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+    // A process forked elsewhere in this process holds a copy of every open
+    // file description until it execs, so a lock released a moment ago can
+    // still look held. Retry briefly before calling it taken.
+    let mut attempts = 0;
+    loop {
+        let locked = if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
+        match locked {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if attempts < 20 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => return Err(Error::Locked),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
     }
     let token = Arc::new(LockToken { identity });
     open.insert(identity, Arc::downgrade(&token));

@@ -29,6 +29,7 @@ mod page_crypto;
 mod pages;
 mod query;
 mod raw_sql;
+mod reader;
 mod recover;
 mod stream;
 mod superblock;
@@ -47,6 +48,7 @@ pub use model::{CollectionInfo, NewObject, NewTag, ObjectInfo, TagInfo, normaliz
 pub use page_crypto::{PAGE_SIZE, PAYLOAD_LEN};
 pub use pages::SyncMode;
 pub use query::{CachedCollection, CachedTag, Query, QueryPage, ReadCache, Sort};
+pub use reader::StreamReader;
 pub use rusqlite;
 pub use stream::{Extent, Placement, StreamInfo};
 pub use superblock::{KdfParams, KeySlot, MAGIC, SALT_LEN, derive_kek};

@@ -33,6 +33,10 @@ pub(crate) struct Core {
     pub(crate) writable: bool,
     pub(crate) sync_mode: SyncMode,
     state: Mutex<CoreState>,
+    /// Page ranges open stream readers still read (§7 reader pins): the
+    /// allocator never hands them out, even once they are freed.
+    pins: Mutex<Vec<(u64, u64, u64)>>,
+    next_pin: std::sync::atomic::AtomicU64,
 }
 
 pub(crate) struct CoreState {
@@ -73,12 +77,39 @@ impl Core {
             codec,
             writable,
             sync_mode,
+            pins: Mutex::new(Vec::new()),
+            next_pin: std::sync::atomic::AtomicU64::new(1),
             state: Mutex::new(CoreState {
                 sb,
                 slot,
                 arena_end,
             }),
         }
+    }
+
+    /// Pins page ranges; returns the id that unpins them.
+    pub(crate) fn pin(&self, ranges: &[(u64, u64)]) -> u64 {
+        let id = self
+            .next_pin
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut pins) = self.pins.lock() {
+            pins.extend(ranges.iter().map(|(start, count)| (id, *start, *count)));
+        }
+        id
+    }
+
+    pub(crate) fn unpin(&self, id: u64) {
+        if let Ok(mut pins) = self.pins.lock() {
+            pins.retain(|(pin, _, _)| *pin != id);
+        }
+    }
+
+    /// Whether any page of `[start, start + count)` is pinned.
+    pub(crate) fn is_pinned(&self, start: u64, count: u64) -> bool {
+        self.pins.lock().map_or(true, |pins| {
+            pins.iter()
+                .any(|(_, pinned, length)| *pinned < start + count && start < pinned + length)
+        })
     }
 
     pub(crate) fn state(&self) -> Result<MutexGuard<'_, CoreState>> {

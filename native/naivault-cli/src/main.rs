@@ -10,6 +10,7 @@
 mod args;
 mod logging;
 mod prompt;
+mod tools;
 mod tui;
 
 use std::path::{Path, PathBuf};
@@ -29,16 +30,23 @@ pub(crate) struct Served {
 }
 
 fn main() {
-    let options = match args::parse() {
-        Ok(options) => options,
+    let invocation = match args::parse() {
+        Ok(invocation) => invocation,
         Err(error) => {
             eprintln!("{error}");
             std::process::exit(2);
         }
     };
-    if let Err(error) = run(options) {
-        eprintln!("error: {error}");
-        std::process::exit(1);
+    let code = match invocation {
+        args::Invocation::Serve(options) => run(options).map(|()| 0),
+        args::Invocation::Tool(tool) => tools::run(tool),
+    };
+    match code {
+        Ok(code) => std::process::exit(code),
+        Err(error) => {
+            eprintln!("error: {error}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -143,7 +151,7 @@ fn open_vault(
 }
 
 /// Runs `attempt` without a password, then with each given password.
-fn with_passwords<T>(
+pub(crate) fn with_passwords<T>(
     vault_path: &Path,
     passwords: &[String],
     mut attempt: impl FnMut(Option<&str>) -> Result<T, core::StoreError>,
@@ -193,23 +201,11 @@ fn upgrade_legacy(path: &Path, options: &args::Options) -> Result<PathBuf, Strin
             target.display()
         ));
     }
-    println!("Upgrading {} to {} ...", path.display(), target.display());
-    let (upgrader, _) = with_passwords(path, &options.passwords, |password| {
-        core::vault::legacy::Upgrader::open(path, password, &target)
-    })?;
-    upgrader
-        .run(256, |batch| {
-            println!(
-                "  {}: {} of {}",
-                batch.phase.as_str(),
-                batch.processed,
-                batch.total
-            );
-        })
-        .map_err(|error| format!("upgrading {}: {error}", path.display()))
+    tools::upgrade(path, &target, &options.passwords)?;
+    Ok(target)
 }
 
-fn expand_home(path: &str) -> PathBuf {
+pub(crate) fn expand_home(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/")
         && let Some(home) = std::env::var_os("HOME")
     {

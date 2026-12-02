@@ -14,6 +14,8 @@ legacy-import = ["dep:aes-gcm", "dep:argon2"]
 [dependencies]
 nvlhd.workspace = true
 base64.workspace = true
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
 rand.workspace = true
 rayon = "1.10"
 ring = "0.17"

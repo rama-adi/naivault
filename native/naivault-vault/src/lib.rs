@@ -9,9 +9,12 @@ pub mod error;
 pub mod files;
 mod gallery;
 mod images;
+mod import;
 pub mod metadata;
+pub mod png;
 mod records;
 mod tags;
+pub mod thumbnail;
 mod vault;
 
 #[cfg(feature = "legacy-import")]
@@ -22,6 +25,7 @@ pub use error::StoreError;
 pub use files::{VaultFileKind, inspect, remove_vault_files};
 pub use gallery::MAX_THUMBNAIL_PAGE_SIZE;
 pub use images::PreparedImage;
+pub use import::WithMetadata;
 pub use metadata::ImageInput;
 pub use nvlhd;
 pub use nvlhd::KdfParams;

@@ -725,3 +725,99 @@ fn compaction_shrinks_the_file_and_keeps_every_byte() {
     assert_clean(&c);
     assert!(c.file_size().unwrap() <= stats.file_size);
 }
+
+#[test]
+fn stream_readers_seek_decode_and_pin_their_pages() {
+    use std::io::{Read, Seek, SeekFrom};
+    let dir = tempfile::tempdir().unwrap();
+    let c = create(&dir.path().join("r.nvlhd"));
+    let big = bytes(11, 900_000);
+    let text = b"the quick brown fox ".repeat(20_000);
+    c.write(|tx| {
+        tx.create_object(NewObject {
+            id: Some("a"),
+            kind: "x",
+            created_at: 1,
+        })?;
+        tx.put_stream("a", "big", &Encoded::raw(big.clone()))?;
+        tx.put_stream("a", "text", &Encoded::encode(&text, Codec::Zstd)?)?;
+        Ok(())
+    })
+    .unwrap();
+
+    let mut reader = c.open_stream("a", "big").unwrap();
+    assert_eq!(reader.len(), big.len() as u64);
+    let mut all = Vec::new();
+    reader.read_to_end(&mut all).unwrap();
+    assert_eq!(all, big);
+    for offset in [0_u64, 4063, 4064, 500_000, 899_990] {
+        reader.seek(SeekFrom::Start(offset)).unwrap();
+        let mut chunk = vec![0; 100];
+        let read = reader.read(&mut chunk).unwrap();
+        assert!(read > 0);
+        assert_eq!(chunk[..read], big[offset as usize..offset as usize + read]);
+    }
+    reader.seek(SeekFrom::End(-5)).unwrap();
+    let mut tail = Vec::new();
+    reader.read_to_end(&mut tail).unwrap();
+    assert_eq!(tail, big[big.len() - 5..]);
+
+    let mut decoded = Vec::new();
+    c.open_stream("a", "text")
+        .unwrap()
+        .decoded()
+        .unwrap()
+        .read_to_end(&mut decoded)
+        .unwrap();
+    assert_eq!(decoded, text);
+
+    // Delete the stream under an open reader, then write enough to reuse
+    // every free page: the reader still reads what it opened.
+    reader.seek(SeekFrom::Start(0)).unwrap();
+    let pinned = c.stream_extents("a", "big").unwrap();
+    c.write(|tx| tx.delete_stream("a", "big").map(|_| ()))
+        .unwrap();
+    c.write(|tx| tx.put_stream("a", "other", &Encoded::raw(bytes(12, 900_000))))
+        .unwrap();
+    let other = c.stream_extents("a", "other").unwrap();
+    for (o, p) in other
+        .iter()
+        .flat_map(|o| pinned.iter().map(move |p| (o, p)))
+    {
+        assert!(
+            o.start_page + o.page_count <= p.start_page
+                || p.start_page + p.page_count <= o.start_page,
+            "a pinned page was reallocated"
+        );
+    }
+    let mut again = Vec::new();
+    reader.read_to_end(&mut again).unwrap();
+    assert_eq!(again, big);
+    drop(reader);
+    // Unpinned, the space is reused.
+    c.write(|tx| tx.put_stream("a", "third", &Encoded::raw(bytes(13, 800_000))))
+        .unwrap();
+    let third = c.stream_extents("a", "third").unwrap();
+    assert!(third[0].start_page < other[0].start_page);
+    assert_clean(&c);
+}
+
+#[test]
+fn repair_rebuilds_lost_free_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fix.nvlhd");
+    let c = create(&path);
+    for index in 0..4 {
+        add_object(&c, &format!("o{index}"), 200_000);
+    }
+    c.write(|tx| tx.delete_object("o1").map(|_| ())).unwrap();
+    c.write(|tx| tx.raw_execute_batch("CREATE TABLE junk (x)"))
+        .unwrap();
+    let before = c.file_size().unwrap();
+    c.repair().unwrap();
+    assert_clean(&c);
+    assert!(c.file_size().unwrap() <= before);
+    add_object(&c, "after", 200_000);
+    assert!(c.file_size().unwrap() <= before);
+    assert_clean(&c);
+}

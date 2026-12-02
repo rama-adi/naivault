@@ -1093,6 +1093,8 @@ dependencies = [
  "aes-gcm",
  "argon2",
  "base64",
+ "flate2",
+ "image",
  "nvlhd",
  "rand",
  "rayon",
@@ -1112,7 +1114,6 @@ dependencies = [
 name = "naivault_node"
 version = "0.1.0"
 dependencies = [
- "image",
  "naivault-core",
  "napi",
  "napi-derive",

@@ -204,6 +204,8 @@ pub(crate) fn trim_tail(core: &Core, conn: &Connection) -> Result<()> {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .ok();
+    // A range an open reader still reads stays allocated to the file.
+    let tail = tail.filter(|(start, count)| !core.is_pinned(*start as u64, *count as u64));
     let Some((start, _)) = tail else {
         if core.file_len()? > end * crate::page_crypto::PAGE_SIZE as u64 {
             core.set_len_pages(end)?;

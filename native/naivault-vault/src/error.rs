@@ -20,6 +20,9 @@ pub enum StoreError {
     PasswordNotExpected,
     #[error("invalid metadata: {0}")]
     InvalidMetadata(&'static str),
+    /// An image to import is not a PNG NaiVault can read.
+    #[error("invalid image: {0}")]
+    InvalidImage(String),
     #[error("internal error: {0}")]
     Internal(&'static str),
     #[error("remote write access denied by the vault access policy")]

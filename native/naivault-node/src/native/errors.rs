@@ -40,6 +40,7 @@ pub(crate) fn map_store_error(error: core::StoreError) -> Error {
             "that password did not unlock this vault. Check it and try again",
         ),
         core::StoreError::InvalidMetadata(message) => code_error("invalid_vault", message),
+        core::StoreError::InvalidImage(message) => code_error("invalid_import", message),
         core::StoreError::Internal(message) => code_error("native_failure", message),
         core::StoreError::WriteDenied => code_error(
             "access_denied",

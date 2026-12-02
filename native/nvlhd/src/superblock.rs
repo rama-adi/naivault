@@ -229,8 +229,84 @@ pub fn derive_kek(
     Ok(out)
 }
 
+/// The index's extents in logical order, `(start_page, page_count)`: at
+/// most [`MAX_TOC_EXTENTS`], which is all a superblock slot holds. Keeps
+/// each extent's logical end, so finding a page is a binary search.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct TocMap {
+    extents: Vec<(u64, u32)>,
+    /// Logical page after extent `i`: a running sum of the counts.
+    ends: Vec<u64>,
+}
+
+impl TocMap {
+    pub(crate) fn new(extents: Vec<(u64, u32)>) -> Result<Self> {
+        if extents.len() > MAX_TOC_EXTENTS {
+            return Err(Error::Invalid("too many index extents"));
+        }
+        let ends = extents
+            .iter()
+            .scan(0_u64, |end, (_, count)| {
+                *end += u64::from(*count);
+                Some(*end)
+            })
+            .collect();
+        Ok(Self { extents, ends })
+    }
+
+    pub(crate) fn extents(&self) -> &[(u64, u32)] {
+        &self.extents
+    }
+
+    pub(crate) fn capacity_pages(&self) -> u64 {
+        self.ends.last().copied().unwrap_or(0)
+    }
+
+    /// The first page after every extent.
+    pub(crate) fn end_page(&self) -> u64 {
+        self.extents
+            .iter()
+            .map(|(start, count)| start + u64::from(*count))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Where logical index page `logical` lives.
+    pub(crate) fn physical(&self, logical: u64) -> Option<u64> {
+        let index = self.ends.partition_point(|end| *end <= logical);
+        let (start, count) = self.extents.get(index)?;
+        let base = self.ends[index] - u64::from(*count);
+        Some(start + (logical - base))
+    }
+
+    /// Appends `pages` pages at `start`, extending the last extent when
+    /// they follow it.
+    pub(crate) fn grow(&self, start: u64, pages: u32) -> Result<Self> {
+        let mut extents = self.extents.clone();
+        let full = extents.len() >= MAX_TOC_EXTENTS;
+        match extents.last_mut() {
+            Some((last_start, last_count))
+                if *last_start + u64::from(*last_count) == start
+                    && last_count.checked_add(pages).is_some() =>
+            {
+                *last_count += pages;
+            }
+            _ if full => return Err(Error::Unsupported("index extent map is full")),
+            _ => extents.push((start, pages)),
+        }
+        Self::new(extents)
+    }
+
+    /// The same map with extent `index` moved to `start`.
+    pub(crate) fn moved(&self, index: usize, start: u64) -> Self {
+        let mut map = self.clone();
+        map.extents[index].0 = start;
+        map
+    }
+}
+
 #[derive(Debug, Clone)]
-pub struct Superblock {
+pub(crate) struct Superblock {
     pub required_features: u64,
     pub compat_features: u64,
     pub container_uuid: [u8; 16],
@@ -238,23 +314,12 @@ pub struct Superblock {
     pub key_epoch: u32,
     pub clean: bool,
     pub key_slot: KeySlot,
-    /// The index's extents in logical order: `(start_page, page_count)`.
-    pub toc_map: Vec<(u64, u32)>,
+    pub(crate) toc_map: TocMap,
 }
 
 impl Superblock {
-    pub(crate) fn toc_capacity_pages(&self) -> u64 {
-        self.toc_map
-            .iter()
-            .map(|(_, count)| u64::from(*count))
-            .sum()
-    }
-
     /// Serializes the slot, authenticated under `vault_key`.
     pub(crate) fn encode(&self, vault_key: &[u8; KEY_LEN]) -> Result<Vec<u8>> {
-        if self.toc_map.len() > MAX_TOC_EXTENTS {
-            return Err(Error::Invalid("too many index extents"));
-        }
         let mut raw = RawSuperblock::new_zeroed();
         raw.magic = MAGIC;
         raw.format_version = FORMAT_VERSION.into();
@@ -281,8 +346,8 @@ impl Superblock {
                 (KIND_PASSWORD, transmute!(slot))
             }
         };
-        raw.toc_count = (self.toc_map.len() as u32).into();
-        for (entry, (start, count)) in raw.toc_map.iter_mut().zip(&self.toc_map) {
+        raw.toc_count = (self.toc_map.extents().len() as u32).into();
+        for (entry, (start, count)) in raw.toc_map.iter_mut().zip(self.toc_map.extents()) {
             entry.start_page = (*start).into();
             entry.page_count = (*count).into();
         }
@@ -340,10 +405,12 @@ impl Superblock {
         if toc_count > MAX_TOC_EXTENTS {
             return Err(Error::corrupt("index extent count"));
         }
-        let toc_map = sb.toc_map[..toc_count]
-            .iter()
-            .map(|entry| (entry.start_page.get(), entry.page_count.get()))
-            .collect();
+        let toc_map = TocMap::new(
+            sb.toc_map[..toc_count]
+                .iter()
+                .map(|entry| (entry.start_page.get(), entry.page_count.get()))
+                .collect(),
+        )?;
         Ok(Self {
             required_features,
             compat_features: sb.compat_features.get(),
@@ -422,13 +489,16 @@ mod tests {
             key_slot: KeySlot::Open {
                 vault_key: Zeroizing::new(key),
             },
-            toc_map: vec![(16, 256), (0x1_0000_0000, 7), (900, u32::MAX)],
+            toc_map: TocMap::new(vec![(16, 256), (0x1_0000_0000, 7), (900, u32::MAX)]).unwrap(),
         };
         let mut password = base.clone();
         password.clean = false;
-        password.toc_map = (0..MAX_TOC_EXTENTS as u64)
-            .map(|i| (i * 3, i as u32))
-            .collect();
+        password.toc_map = TocMap::new(
+            (0..MAX_TOC_EXTENTS as u64)
+                .map(|i| (i * 3, i as u32))
+                .collect(),
+        )
+        .unwrap();
         password.key_slot = KeySlot::Password {
             kdf: KdfParams {
                 memory_cost_kib: 65536,
@@ -487,7 +557,7 @@ mod tests {
                 },
             )
             .unwrap(),
-            toc_map: vec![(16, 256), (900, 32)],
+            toc_map: TocMap::new(vec![(16, 256), (900, 32)]).unwrap(),
         };
         let raw = block.encode(&key).unwrap();
         let back = Superblock::decode(&raw).unwrap();

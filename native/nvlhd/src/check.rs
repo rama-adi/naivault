@@ -23,16 +23,9 @@ impl Container {
     /// Rebuilds both free lists from what the index references, and trims
     /// the file after the last used page: the recovery an unclean open
     /// runs. It repairs lost or doubly free space, not overlapping data.
-    /// It also removes tag links stored more than once.
     pub fn repair(&self) -> Result<()> {
         self.require_writable()?;
-        crate::recover::reconcile(self)?;
-        self.write(|tx| {
-            crate::recover::dedupe_tag_links(tx.conn())?;
-            crate::toc::mark_tag_links_unique(tx.conn())
-        })?;
-        self.invalidate_cache();
-        Ok(())
+        crate::recover::reconcile(self)
     }
 
     /// Checks the index (`integrity_check`), that every extent lies inside
@@ -63,12 +56,6 @@ impl Container {
         }
         drop(rows);
         drop(stmt);
-        let duplicates = crate::recover::count_duplicate_tag_links(conn)?;
-        if duplicates > 0 {
-            report.problems.push(format!(
-                "{duplicates} tag links are stored more than once (repair removes them)"
-            ));
-        }
 
         let file_pages = self
             .core
@@ -156,7 +143,9 @@ impl Container {
         }
 
         if deep {
-            let mut stmt = conn.prepare("SELECT object_id, name FROM nvlhd_streams")?;
+            let mut stmt = conn.prepare(
+                "SELECT o.id, s.name FROM nvlhd_streams s JOIN nvlhd_objects o ON o.oid = s.oid",
+            )?;
             let streams = stmt
                 .query_map([], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -165,8 +154,17 @@ impl Container {
             drop(stmt);
             for (object, name) in streams {
                 report.streams_checked += 1;
-                if let Err(error) = self.read_stream_encoded(&object, &name) {
-                    report.problems.push(format!("{object}/{name}: {error}"));
+                // Reads check the seal; the content digest is checked here.
+                match self.read_stream_encoded(&object, &name) {
+                    Err(error) => report.problems.push(format!("{object}/{name}: {error}")),
+                    Ok(encoded) => {
+                        let recorded = self.stream_info(&object, &name)?.map(|info| info.digest);
+                        if recorded != Some(crate::codec::sha256(encoded.bytes())) {
+                            report
+                                .problems
+                                .push(format!("{object}/{name}: digest mismatch"));
+                        }
+                    }
                 }
             }
         }

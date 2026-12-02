@@ -5,10 +5,11 @@
 
 use rusqlite::{OptionalExtension, params};
 
+use crate::codec::Seal;
 use crate::container::{Container, Tx};
 use crate::error::{Error, Result};
 use crate::recover::trim_tail;
-use crate::stream::StreamInfo;
+use crate::stream::{StreamInfo, info_from_row};
 
 /// How moving an index extent failed.
 enum Flip {
@@ -43,32 +44,26 @@ impl Container {
         from_page: u64,
         limit: usize,
     ) -> Result<Vec<PositionedStream>> {
-        let rows: Vec<(String, String, i64)> = {
-            let mut stmt = self.conn().prepare_cached(
-                "SELECT e.object_id, e.stream, e.start_page
-                 FROM nvlhd_extents e JOIN nvlhd_streams s
-                   ON s.object_id = e.object_id AND s.name = e.stream
-                 WHERE s.placement = 0 AND e.logical_page = 0 AND e.start_page >= ?1
-                 ORDER BY e.start_page LIMIT ?2",
-            )?;
-            stmt.query_map(params![from_page as i64, limit as i64], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?
-        };
-        rows.into_iter()
-            .map(|(object_id, name, first_page)| {
-                let info = self
-                    .stream_info(&object_id, &name)?
-                    .ok_or_else(|| Error::corrupt("extent without a stream"))?;
-                Ok(PositionedStream {
-                    object_id,
-                    name,
-                    first_page: first_page as u64,
-                    info,
-                })
-            })
-            .collect()
+        let mut stmt = self.conn().prepare_cached(
+            "SELECT o.id, s.name, e.start_page,
+                    s.placement, s.codec, s.plain_size, s.stored_size, s.digest
+             FROM nvlhd_extents e
+             JOIN nvlhd_streams s ON s.sid = e.sid
+             JOIN nvlhd_objects o ON o.oid = s.oid
+             WHERE s.placement = 0 AND e.logical_page = 0 AND e.start_page >= ?1
+             ORDER BY e.start_page LIMIT ?2",
+        )?;
+        let mut rows = stmt.query(params![from_page as i64, limit as i64])?;
+        let mut streams = Vec::new();
+        while let Some(row) = rows.next()? {
+            streams.push(PositionedStream {
+                object_id: row.get(0)?,
+                name: row.get(1)?,
+                first_page: row.get::<_, i64>(2)? as u64,
+                info: info_from_row(row, 3)?,
+            });
+        }
+        Ok(streams)
     }
 
     /// The lowest free range below `below` with at least `pages` pages.
@@ -96,17 +91,17 @@ impl Container {
         let mut moved = 0;
         loop {
             let toc_map = self.core.state()?.sb.toc_map.clone();
-            let Some((index, (start, count), target)) =
-                toc_map
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find_map(|(index, (start, count))| {
-                        self.lowest_free_fit(u64::from(*count), *start)
-                            .ok()
-                            .flatten()
-                            .map(|target| (index, (*start, u64::from(*count)), target))
-                    })
+            let Some((index, (start, count), target)) = toc_map
+                .extents()
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(index, (start, count))| {
+                    self.lowest_free_fit(u64::from(*count), *start)
+                        .ok()
+                        .flatten()
+                        .map(|target| (index, (*start, u64::from(*count)), target))
+                })
             else {
                 return Ok(moved);
             };
@@ -125,17 +120,17 @@ impl Container {
             // writes the index and so needs it.
             let flipped = (|| {
                 let mut state = self.core.state().map_err(Flip::Unused)?;
-                if state.sb.toc_map.get(index) != Some(&(start, count as u32)) {
+                if state.sb.toc_map.extents().get(index) != Some(&(start, count as u32)) {
                     return Err(Flip::Unused(Error::corrupt(
                         "index map changed during compaction",
                     )));
                 }
                 self.core
-                    .move_pages(start, target.0, count)
+                    .move_pages(start, target.0, count, None)
                     .and_then(|()| self.core.sync())
                     .map_err(Flip::Unused)?;
                 let mut sb = state.sb.clone();
-                sb.toc_map[index] = (target.0, count as u32);
+                sb.toc_map = sb.toc_map.moved(index, target.0);
                 self.core
                     .commit_superblock(&mut state, sb)
                     .map_err(Flip::Unknown)
@@ -252,29 +247,33 @@ impl Tx<'_> {
             crate::allocator::insert_free(conn, target + count, available - count)?;
         }
         // Copy only the slots in use; free space inside needs no bytes.
-        let slots: Vec<(i64, i64)> = {
+        // A small stream is one slot, so each move reseals one stream.
+        let slots: Vec<(i64, i64, i64)> = {
             let mut stmt = conn.prepare_cached(
-                "SELECT e.start_page, e.page_count FROM nvlhd_extents e
-                 JOIN nvlhd_streams s ON s.object_id = e.object_id AND s.name = e.stream
+                "SELECT e.sid, e.start_page, e.page_count FROM nvlhd_extents e
+                 JOIN nvlhd_streams s ON s.sid = e.sid
                  WHERE s.placement = 1 AND e.start_page >= ?1 AND e.start_page < ?2",
             )?;
             stmt.query_map(params![start as i64, (start + count) as i64], |row| {
-                Ok((row.get(0)?, row.get(1)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?
             .collect::<Result<Vec<_>, _>>()?
         };
-        for (slot, pages) in slots {
+        let mut reseal =
+            conn.prepare_cached("UPDATE nvlhd_streams SET seal = ?2 WHERE sid = ?1")?;
+        for (sid, slot, pages) in slots {
             let offset = slot as u64 - start;
+            let mut seal = Seal::new();
             self.c
                 .core
-                .move_pages(slot as u64, target + offset, pages as u64)?;
+                .move_pages(slot as u64, target + offset, pages as u64, Some(&mut seal))?;
+            reseal.execute(params![sid, seal.finish().as_slice()])?;
         }
         let shift = start as i64 - target as i64;
         for sql in [
             "UPDATE nvlhd_extents SET start_page = start_page - ?3
              WHERE start_page >= ?1 AND start_page < ?2
-               AND EXISTS (SELECT 1 FROM nvlhd_streams s WHERE s.object_id = nvlhd_extents.object_id
-                           AND s.name = nvlhd_extents.stream AND s.placement = 1)",
+               AND sid IN (SELECT sid FROM nvlhd_streams WHERE placement = 1)",
             "UPDATE nvlhd_small_free SET start_page = start_page - ?3
              WHERE start_page >= ?1 AND start_page < ?2",
             "UPDATE nvlhd_small_segments SET start_page = start_page - ?3

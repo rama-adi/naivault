@@ -139,7 +139,7 @@ let id = c.write(|tx| {
 
 ### Batch your imports
 
-Because the embedded index runs with `journal_mode = DELETE` and `synchronous = EXTRA`, each `c.write(...)` commit performs multiple fsyncs. When importing many files, encode them first (e.g. across worker threads) and commit them in batches of 50–500 objects inside a single `c.write(|tx| { ... })`.
+Because the embedded index runs with `synchronous = FULL`, each `c.write(...)` commit performs three fsyncs (data pages, journal, index). When importing many files, encode them first (e.g. across worker threads) and commit them in batches of 50–500 objects inside a single `c.write(|tx| { ... })`.
 
 ### Updating & deleting
 
@@ -248,7 +248,7 @@ c.with_cache(|cache| {
 ```rust
 use std::io::{Read, Seek, SeekFrom};
 
-// 1. Full read (decompresses and verifies SHA-256 digest of stored bytes)
+// 1. Full read (verifies the stream's seal, then decompresses)
 let full_png = c.read_stream(&id, "image")?;
 
 // 2. Direct byte-range read over stored bytes (only decrypts touched pages)
@@ -270,7 +270,7 @@ c.open_stream(&id, "image")?
 let exif: Option<Vec<u8>> = c.meta(&id, "exif")?;
 ```
 
-Only the full reads (`read_stream`, `read_stream_encoded`) check the stream's SHA-256 digest. Range reads, `open_stream` and `decoded()` authenticate every page they touch but never see the whole stream, so they can't check the digest. `c.stream_info(&id, name)` returns the codec, sizes and digest without reading any data. `c.read_stream_encoded(&id, name)` returns the stored bytes as an `Encoded`, which you can copy into another container without recompressing.
+Only the full reads (`read_stream`, `read_stream_encoded`) check the stream's seal, a SHA-256 over the authentication tags of its pages, which catches an older page put back in place. Range reads, `open_stream` and `decoded()` authenticate every page they touch but never see the whole stream, so they can't check the seal. `c.stream_info(&id, name)` returns the codec, sizes and the SHA-256 digest of the stored bytes without reading any data. `c.read_stream_encoded(&id, name)` returns the stored bytes as an `Encoded`, which you can copy into another container without recompressing.
 
 ---
 
@@ -360,7 +360,7 @@ let file_size = c.trim()?;
 // (including slots inside small-object segments)
 let report = c.check(false)?;
 
-// Deep check: also reads every stream, authenticating its pages and checking its SHA-256 digest
+// Deep check: also reads every stream, authenticating its pages and checking its seal and SHA-256 digest
 // (free pages are not read)
 let deep = c.check(true)?;
 if !deep.is_clean() {
@@ -370,7 +370,7 @@ if !deep.is_clean() {
 }
 
 // Rebuild free lists from live references and trim trailing unused pages
-// and remove tag links stored more than once (fixes lost or doubly-free space, not overlapping data)
+// (fixes lost or doubly-free space, not overlapping data)
 c.repair()?;
 ```
 
@@ -395,7 +395,7 @@ c.repair()?;
 | `Error::NotFound(&'static str)` | Requested stream does not exist (`read_stream`, `open_stream`, ...) |
 | `Error::Invalid(&'static str)` | Bad argument, e.g. a nested `c.write` or invalid KDF parameters |
 | `Error::Denied(String)` | `raw_execute` / `raw_query` violated authorizer rules |
-| `Error::Corrupt(String)` | A page or the superblock failed authentication, structural corruption, or a failed decompression / digest check |
+| `Error::Corrupt(String)` | A page or the superblock failed authentication, structural corruption, or a failed decompression / seal check |
 | `Error::Db` / `Error::Io` | Underlying SQLite or file-system error (e.g. a constraint violation in your own SQL) |
 
 Lookups that may legitimately miss return `Option` instead of `NotFound`: `c.object(id)`, `c.meta(..)`, `c.stream_info(..)`, `c.find_tag(..)`, `c.app_setting(..)`.

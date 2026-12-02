@@ -6,20 +6,7 @@ use rusqlite::Connection;
 
 use crate::error::{Error, Result};
 
-pub const TOC_SCHEMA_VERSION: i64 = 1;
-
-/// `nvlhd_settings` key, set once no tag link is stored twice (see
-/// [`crate::recover::dedupe_tag_links_once`]). New containers start with it.
-pub(crate) const TAG_LINKS_UNIQUE_KEY: &str = "tag_links_unique";
-
-pub(crate) fn mark_tag_links_unique(conn: &Connection) -> Result<()> {
-    conn.prepare_cached(
-        "INSERT INTO nvlhd_settings (key, value) VALUES (?1, X'01')
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-    )?
-    .execute([TAG_LINKS_UNIQUE_KEY])?;
-    Ok(())
-}
+pub const TOC_SCHEMA_VERSION: i64 = 2;
 
 /// Connection settings for the index. `temp_store=MEMORY` keeps every
 /// temporary file off disk (the VFS refuses them); the index is megabytes.
@@ -27,12 +14,20 @@ pub(crate) fn configure(conn: &Connection, writable: bool) -> Result<()> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "cache_size", -16384)?;
+    // The container is locked as a whole while open (`lock.rs`), so
+    // SQLite may hold its locks for the connection's life. With that it
+    // keeps the journal file between transactions, invalidating its header
+    // at commit instead of creating and deleting a file (and syncing the
+    // directory) every time, and skips re-reading the header per read.
+    conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
     if writable {
         conn.pragma_update(None, "journal_mode", "DELETE")?;
-        // EXTRA: the journal delete (the commit point) is made durable with a
-        // directory sync, so a committed free can never be undone after its
-        // pages were reused.
-        conn.pragma_update(None, "synchronous", "EXTRA")?;
+        // FULL: the commit point (the synced header invalidation) is
+        // durable before `commit` returns, so a committed free can never be
+        // undone after its pages are reused.
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        // A journal that a big transaction grew is cut back after it.
+        conn.pragma_update(None, "journal_size_limit", 4 << 20)?;
     }
     conn.set_prepared_statement_cache_capacity(64);
     Ok(())
@@ -44,7 +39,6 @@ pub(crate) fn create(conn: &Connection) -> Result<()> {
     conn.pragma_update(None, "page_size", 4096)?;
     crate::toc_vfs::set_reserve_bytes(conn, crate::page_crypto::TRAILER_LEN as i32)?;
     conn.execute_batch(SCHEMA)?;
-    mark_tag_links_unique(conn)?;
     conn.pragma_update(None, "user_version", TOC_SCHEMA_VERSION)?;
     if crate::toc_vfs::reserve_bytes(conn)? != crate::page_crypto::TRAILER_LEN as i32 {
         return Err(Error::corrupt("index reserved bytes"));
@@ -60,45 +54,51 @@ pub(crate) fn check_version(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Rows refer to each other by small integer keys (`oid`, `sid`, `tid`,
+/// `cid`); the text ids applications use are looked up once, through their
+/// unique index. Integer keys keep every index small, and rows created
+/// together sit together, so a transaction rewrites few index pages.
 pub(crate) const SCHEMA: &str = "
-CREATE TABLE nvlhd_settings (key TEXT PRIMARY KEY, value BLOB NOT NULL);
-CREATE TABLE nvlhd_app_settings (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+CREATE TABLE nvlhd_settings (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE nvlhd_app_settings (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
 
 CREATE TABLE nvlhd_objects (
-    id         TEXT PRIMARY KEY,
+    oid        INTEGER PRIMARY KEY,
+    id         TEXT NOT NULL UNIQUE,
     kind       TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
 CREATE INDEX nvlhd_idx_objects_created ON nvlhd_objects(created_at DESC, id DESC);
 
 CREATE TABLE nvlhd_meta (
-    object_id TEXT NOT NULL REFERENCES nvlhd_objects(id) ON DELETE CASCADE,
-    name      TEXT NOT NULL,
-    codec     INTEGER NOT NULL,
-    value     BLOB NOT NULL,
-    PRIMARY KEY (object_id, name)
+    oid        INTEGER NOT NULL REFERENCES nvlhd_objects(oid) ON DELETE CASCADE,
+    name       TEXT NOT NULL,
+    codec      INTEGER NOT NULL,
+    plain_size INTEGER NOT NULL,
+    value      BLOB NOT NULL,
+    PRIMARY KEY (oid, name)
 );
 
 CREATE TABLE nvlhd_streams (
-    object_id   TEXT NOT NULL REFERENCES nvlhd_objects(id) ON DELETE CASCADE,
+    sid         INTEGER PRIMARY KEY,
+    oid         INTEGER NOT NULL REFERENCES nvlhd_objects(oid) ON DELETE CASCADE,
     name        TEXT NOT NULL,
     placement   INTEGER NOT NULL,
     codec       INTEGER NOT NULL,
     plain_size  INTEGER NOT NULL,
     stored_size INTEGER NOT NULL,
     digest      BLOB NOT NULL,
-    PRIMARY KEY (object_id, name)
+    seal        BLOB NOT NULL,
+    UNIQUE (oid, name)
 );
 
 CREATE TABLE nvlhd_extents (
-    object_id    TEXT NOT NULL,
-    stream       TEXT NOT NULL,
+    sid          INTEGER NOT NULL REFERENCES nvlhd_streams(sid) ON DELETE CASCADE,
     logical_page INTEGER NOT NULL,
     start_page   INTEGER NOT NULL,
     page_count   INTEGER NOT NULL CHECK (page_count > 0),
-    PRIMARY KEY (object_id, stream, logical_page),
-    FOREIGN KEY (object_id, stream) REFERENCES nvlhd_streams(object_id, name) ON DELETE CASCADE
-);
+    PRIMARY KEY (sid, logical_page)
+) WITHOUT ROWID;
 CREATE INDEX nvlhd_idx_extents_start ON nvlhd_extents(start_page);
 
 CREATE TABLE nvlhd_free (start_page INTEGER PRIMARY KEY, page_count INTEGER NOT NULL);
@@ -108,35 +108,36 @@ CREATE TABLE nvlhd_small_segments (start_page INTEGER PRIMARY KEY, page_count IN
 CREATE TABLE nvlhd_small_free (start_page INTEGER PRIMARY KEY, page_count INTEGER NOT NULL);
 
 CREATE TABLE nvlhd_collections (
-    id         TEXT PRIMARY KEY,
+    cid        INTEGER PRIMARY KEY,
+    id         TEXT NOT NULL UNIQUE,
     title      TEXT NOT NULL,
-    title_norm TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
-CREATE INDEX nvlhd_idx_collections_title ON nvlhd_collections(title_norm);
 CREATE TABLE nvlhd_collection_objects (
-    collection_id TEXT NOT NULL REFERENCES nvlhd_collections(id) ON DELETE CASCADE,
-    object_id     TEXT NOT NULL REFERENCES nvlhd_objects(id) ON DELETE CASCADE,
-    PRIMARY KEY (collection_id, object_id)
-);
-CREATE INDEX nvlhd_idx_collection_objects_obj
-    ON nvlhd_collection_objects(object_id, collection_id);
+    cid INTEGER NOT NULL REFERENCES nvlhd_collections(cid) ON DELETE CASCADE,
+    oid INTEGER NOT NULL REFERENCES nvlhd_objects(oid) ON DELETE CASCADE,
+    PRIMARY KEY (cid, oid)
+) WITHOUT ROWID;
+CREATE INDEX nvlhd_idx_collection_objects_obj ON nvlhd_collection_objects(oid, cid);
 
 CREATE TABLE nvlhd_tags (
-    rowid      INTEGER PRIMARY KEY,
+    tid        INTEGER PRIMARY KEY,
     id         TEXT NOT NULL UNIQUE,
     namespace  TEXT NOT NULL,
     text       TEXT NOT NULL,
     text_norm  TEXT NOT NULL,
-    parent_id  TEXT NULL REFERENCES nvlhd_tags(id) ON DELETE SET NULL,
     created_at INTEGER NOT NULL,
     UNIQUE (namespace, text_norm)
 );
 CREATE TABLE nvlhd_object_tags (
-    object_id TEXT NOT NULL REFERENCES nvlhd_objects(id) ON DELETE CASCADE,
-    tag_id    TEXT NOT NULL REFERENCES nvlhd_tags(id) ON DELETE CASCADE,
-    qualifier INTEGER NULL,
-    PRIMARY KEY (object_id, tag_id, qualifier)
+    oid       INTEGER NOT NULL REFERENCES nvlhd_objects(oid) ON DELETE CASCADE,
+    tid       INTEGER NOT NULL REFERENCES nvlhd_tags(tid) ON DELETE CASCADE,
+    qualifier INTEGER NULL
 );
-CREATE INDEX nvlhd_idx_object_tags_tag ON nvlhd_object_tags(tag_id, object_id);
+CREATE UNIQUE INDEX nvlhd_idx_object_tags ON nvlhd_object_tags(oid, tid, qualifier);
+-- A unique index treats NULLs as distinct: this one makes a link without a
+-- qualifier unique as well.
+CREATE UNIQUE INDEX nvlhd_idx_object_tags_plain
+    ON nvlhd_object_tags(oid, tid) WHERE qualifier IS NULL;
+CREATE INDEX nvlhd_idx_object_tags_tag ON nvlhd_object_tags(tid, oid);
 ";

@@ -1,6 +1,7 @@
 //! SQLite VFS that stores the embedded index inside the container
 //! (`docs/format.md` §4, `docs/architecture.md` §4).
-//! Every `unsafe` block of the crate lives in this file.
+//! Most of the crate's `unsafe` lives here; the rest is raw file I/O in
+//! `sys.rs` and a Windows file-identity call in `lock.rs`.
 //!
 //! - **Main database:** logical pages map through the superblock's index
 //!   extent map to arena pages, sealed with the page codec. SQLite runs with
@@ -17,7 +18,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fs::{File, OpenOptions};
-use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use rusqlite::ffi;
@@ -26,8 +26,9 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::error::{Error, Result};
 use crate::page_crypto::{Domain, PAGE_SIZE, PAYLOAD_LEN};
-use crate::pages::{Core, pread, pwrite, sync_dir, sync_file};
+use crate::pages::Core;
 use crate::superblock::crc32c;
+use crate::sys::{pread, pwrite, sync_dir, sync_file};
 
 pub(crate) const VFS_NAME: &str = "nvlhd";
 const VFS_NAME_C: &CStr = c"nvlhd";
@@ -237,7 +238,7 @@ unsafe extern "C" fn x_delete(
         }
         Err(_) => return ffi::SQLITE_IOERR_DELETE,
     }
-    if sync_dir_flag != 0 && sync_dir(&core.journal_path).is_err() {
+    if sync_dir_flag != 0 && sync_dir(&core.journal_path, core.sync_mode).is_err() {
         return ffi::SQLITE_IOERR_DIR_FSYNC;
     }
     ffi::SQLITE_OK
@@ -449,8 +450,13 @@ unsafe extern "C" fn x_sector_size(_file: *mut ffi::sqlite3_file) -> c_int {
     PAGE_SIZE as c_int
 }
 
+/// `SAFE_APPEND`: a journal that grew but was torn by a crash never shows
+/// garbage. Each journal chunk is sealed, and one that did not reach the
+/// disk fails to authenticate and reads as zeros, where SQLite's playback
+/// stops. SQLite then trusts the journal's size instead of writing and
+/// syncing a record count, one fsync less per commit.
 unsafe extern "C" fn x_device_characteristics(_file: *mut ffi::sqlite3_file) -> c_int {
-    0
+    ffi::SQLITE_IOCAP_SAFE_APPEND
 }
 
 // ---- the encrypted sidecar journal --------------------------------------
@@ -487,7 +493,6 @@ const JOURNAL_DATA_AT: u64 = 2;
 struct JournalFile {
     core: Arc<Core>,
     file: File,
-    path: PathBuf,
     id: [u8; 16],
     read_only: bool,
     data: Vec<u8>,
@@ -499,21 +504,20 @@ struct JournalFile {
 
 impl JournalFile {
     fn open(core: Arc<Core>, create: bool, read_only: bool) -> Result<Self> {
-        let path = core.journal_path.clone();
+        let path = &core.journal_path;
         let file = if read_only {
-            File::open(&path)?
+            File::open(path)?
         } else {
             OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(create)
                 .truncate(false)
-                .open(&path)?
+                .open(path)?
         };
         let mut journal = Self {
             core,
             file,
-            path,
             id: rand::random(),
             read_only,
             data: Vec::new(),
@@ -638,22 +642,32 @@ impl JournalFile {
             pwrite(&self.file, &page, 0)?;
             self.header_dirty = false;
         }
-        let mut page = [0_u8; PAGE_SIZE];
-        for chunk in std::mem::take(&mut self.dirty) {
-            let from = chunk as usize * PAYLOAD_LEN;
-            if from >= self.data.len() {
-                continue;
+        // Consecutive dirty chunks are sealed side by side and written with
+        // one call.
+        let dirty = std::mem::take(&mut self.dirty);
+        let live = self.data.len().div_ceil(PAYLOAD_LEN) as u64;
+        let mut chunks = dirty.into_iter().filter(|chunk| *chunk < live).peekable();
+        let mut run = Vec::new();
+        while let Some(first) = chunks.next() {
+            let mut last = first;
+            while chunks.next_if_eq(&(last + 1)).is_some() {
+                last += 1;
             }
-            let to = (from + PAYLOAD_LEN).min(self.data.len());
-            page.fill(0);
-            page[..to - from].copy_from_slice(&self.data[from..to]);
-            codec.seal(Domain::Journal, chunk + 1, &self.id, &mut page)?;
+            run.clear();
+            run.resize((last - first + 1) as usize * PAGE_SIZE, 0);
+            for (page, chunk) in run.chunks_exact_mut(PAGE_SIZE).zip(first..) {
+                let from = chunk as usize * PAYLOAD_LEN;
+                let to = (from + PAYLOAD_LEN).min(self.data.len());
+                page[..to - from].copy_from_slice(&self.data[from..to]);
+            }
+            codec.seal_pages(Domain::Journal, first + 1, &self.id, &mut run)?;
             pwrite(
                 &self.file,
-                &page,
-                (JOURNAL_DATA_AT + chunk) * PAGE_SIZE as u64,
+                &run,
+                (JOURNAL_DATA_AT + first) * PAGE_SIZE as u64,
             )?;
         }
+        let mut page = [0_u8; PAGE_SIZE];
         if self.meta_dirty {
             page.fill(0);
             page[..8].copy_from_slice(&(self.data.len() as u64).to_le_bytes());
@@ -675,9 +689,7 @@ impl JournalFile {
         if self.read_only {
             return Ok(());
         }
-        sync_file(&self.file, self.core.sync_mode)?;
-        let _ = &self.path;
-        Ok(())
+        sync_file(&self.file, self.core.sync_mode)
     }
 }
 

@@ -12,9 +12,10 @@ use zeroize::Zeroizing;
 use crate::error::{Error, Result};
 use crate::lock::{self, LockToken};
 use crate::page_crypto::{KEY_LEN, PAGE_SIZE, PageCodec};
-use crate::pages::{ARENA_START, Core, SyncMode, sync_dir};
+use crate::pages::{ARENA_START, Core, Slot, SyncMode};
 use crate::query::ReadCache;
-use crate::superblock::{FEATURE_INCOMPLETE, KdfParams, KeySlot, Superblock};
+use crate::superblock::{FEATURE_INCOMPLETE, KdfParams, KeySlot, Superblock, TocMap};
+use crate::sys::sync_dir;
 use crate::{recover, toc, toc_vfs};
 
 /// How to unlock an existing container.
@@ -44,6 +45,8 @@ pub enum NewKey<'a> {
     /// A fresh vault key wrapped under the password.
     Password { password: &'a str, kdf: KdfParams },
     /// An existing vault key and slot, e.g. carried over from another store.
+    /// An open slot must hold `vault_key`; a password slot must wrap it
+    /// (which only the password can show).
     Existing {
         vault_key: Zeroizing<[u8; KEY_LEN]>,
         slot: KeySlot,
@@ -89,12 +92,12 @@ pub struct Container {
     pub(crate) leaked_pages: Cell<bool>,
 }
 
-fn read_superblocks(file: &File) -> Result<(Superblock, u64, Vec<u8>)> {
-    let mut best: Option<(Superblock, u64, Vec<u8>)> = None;
+fn read_superblocks(file: &File) -> Result<(Superblock, Slot, Vec<u8>)> {
+    let mut best: Option<(Superblock, Slot, Vec<u8>)> = None;
     let mut corrupt = None;
-    for slot in 0..2_u64 {
+    for slot in Slot::BOTH {
         let mut raw = vec![0_u8; PAGE_SIZE];
-        crate::pages::pread(file, &mut raw, slot * PAGE_SIZE as u64)?;
+        crate::sys::pread(file, &mut raw, slot.offset())?;
         match Superblock::decode(&raw) {
             Ok(sb) => {
                 if best
@@ -156,7 +159,15 @@ impl Container {
                 let slot = KeySlot::wrap(&key, password, kdf)?;
                 (key, slot)
             }
-            NewKey::Existing { vault_key, slot } => (vault_key, slot),
+            NewKey::Existing { vault_key, slot } => {
+                // An open slot stores the key itself: it must be this one.
+                if let KeySlot::Open { vault_key: stored } = &slot
+                    && **stored != *vault_key
+                {
+                    return Err(Error::Invalid("the open key slot holds another key"));
+                }
+                (vault_key, slot)
+            }
         };
         let file = FsOpenOptions::new()
             .read(true)
@@ -176,15 +187,15 @@ impl Container {
             key_epoch: 1,
             clean: false,
             key_slot,
-            toc_map: Vec::new(),
+            toc_map: TocMap::default(),
         };
         let created = (|| {
             let raw = sb.encode(&vault_key)?;
-            crate::pages::pwrite(&file, &raw, 0)?;
-            crate::pages::pwrite(&file, &vec![0_u8; PAGE_SIZE], PAGE_SIZE as u64)?;
+            crate::sys::pwrite(&file, &raw, 0)?;
+            crate::sys::pwrite(&file, &vec![0_u8; PAGE_SIZE], PAGE_SIZE as u64)?;
             file.set_len(ARENA_START * PAGE_SIZE as u64)?;
-            crate::pages::sync_file(&file, options.sync)?;
-            sync_dir(&path)?;
+            crate::sys::sync_file(&file, options.sync)?;
+            sync_dir(&path, options.sync)?;
             let codec = PageCodec::new(sb.container_uuid, &vault_key, sb.key_epoch)?;
             let core = Arc::new(Core::new(
                 file,
@@ -193,7 +204,7 @@ impl Container {
                 true,
                 options.sync,
                 sb,
-                0,
+                Slot::First,
                 ARENA_START,
             ));
             let container = Self::attach(core, lock, true)?;
@@ -223,12 +234,7 @@ impl Container {
         let lock = lock::acquire(&file, writable)?;
         let was_clean = sb.clean;
         let file_pages = file.metadata()?.len().div_ceil(PAGE_SIZE as u64);
-        let toc_end = sb
-            .toc_map
-            .iter()
-            .map(|(start, count)| start + u64::from(*count))
-            .max()
-            .unwrap_or(0);
+        let toc_end = sb.toc_map.end_page();
         let write_epoch = if writable {
             sb.key_epoch
                 .checked_add(1)
@@ -262,7 +268,6 @@ impl Container {
             } else {
                 recover::reconcile(&container)?;
             }
-            recover::dedupe_tag_links_once(&container)?;
         }
         Ok(container)
     }
@@ -463,7 +468,14 @@ impl Container {
         toc_vfs::unregister(&self.db_name);
         closed?;
         trimmed?;
-        if writable && !self.leaked_pages.get() && !self.core.journal_path.exists() {
+        // With exclusive locking SQLite keeps its journal between
+        // transactions and only invalidates the header. Every transaction
+        // has ended once the connection closed, so the file is spent.
+        let journal_gone = match std::fs::remove_file(&self.core.journal_path) {
+            Ok(()) => true,
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        if writable && journal_gone && !self.leaked_pages.get() {
             let mut state = self.core.state()?;
             let mut sb = state.sb.clone();
             sb.clean = true;
@@ -540,10 +552,21 @@ pub struct Tx<'c> {
     pub(crate) small_freed: Vec<(u64, u64)>,
     /// Pages taken from the arena end, returned if the transaction fails.
     pub(crate) arena_taken: Vec<(u64, u64)>,
-    pub(crate) touched: HashSet<String>,
-    pub(crate) forgotten: HashSet<String>,
-    pub(crate) collections_changed: bool,
-    pub(crate) cache_stale: bool,
+    pub(crate) cache_patch: CachePatch,
+}
+
+/// How the read cache catches up with a committed transaction.
+pub(crate) enum CachePatch {
+    /// Re-read the links of these objects (a deleted one drops out).
+    Objects(HashSet<String>),
+    /// Too much changed (a collection renamed, every tag cleared): reload.
+    Reload,
+}
+
+impl CachePatch {
+    pub(crate) fn reload(&mut self) {
+        *self = Self::Reload;
+    }
 }
 
 impl<'c> Tx<'c> {
@@ -553,10 +576,7 @@ impl<'c> Tx<'c> {
             freed: Vec::new(),
             small_freed: Vec::new(),
             arena_taken: Vec::new(),
-            touched: HashSet::new(),
-            forgotten: HashSet::new(),
-            collections_changed: false,
-            cache_stale: false,
+            cache_patch: CachePatch::Objects(HashSet::new()),
         }
     }
 
@@ -567,6 +587,15 @@ impl<'c> Tx<'c> {
 
     pub(crate) fn conn(&self) -> &'c Connection {
         self.c.conn()
+    }
+
+    /// Notes that an object's links changed.
+    pub(crate) fn touched(&mut self, object_id: &str) {
+        if let CachePatch::Objects(ids) = &mut self.cache_patch
+            && !ids.contains(object_id)
+        {
+            ids.insert(object_id.to_owned());
+        }
     }
 
     pub fn set_app_setting(&mut self, key: &str, value: &[u8]) -> Result<()> {
@@ -591,17 +620,11 @@ impl<'c> Tx<'c> {
         let Some(cache) = slot.as_mut() else {
             return;
         };
-        if self.cache_stale || self.collections_changed {
+        let CachePatch::Objects(ids) = &self.cache_patch else {
             *slot = None;
             return;
-        }
-        for id in &self.forgotten {
-            cache.forget_object(id);
-        }
-        for id in &self.touched {
-            if self.forgotten.contains(id) {
-                continue;
-            }
+        };
+        for id in ids {
             if cache.refresh_object(self.c.conn(), id).is_err() {
                 *slot = None;
                 return;

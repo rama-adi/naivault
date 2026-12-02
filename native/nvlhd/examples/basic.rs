@@ -117,7 +117,7 @@ fn main() -> nvlhd::Result<()> {
     // ---- read ---------------------------------------------------------------------
     let id = &ids[0];
 
-    // Full read: authenticates every page, checks the SHA-256 digest and
+    // Full read: authenticates every page, checks the stream's seal and
     // decompresses.
     let image = c.read_stream(id, "image")?;
     assert_eq!(image, fake_image("sunset", 200_000));

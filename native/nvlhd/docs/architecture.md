@@ -155,10 +155,12 @@ SQLite never reads the whole database up front. It only calls `xRead` for the sp
 
 ### The Encrypted Sidecar Rollback Journal
 
-SQLite runs in `journal_mode = DELETE` with `synchronous = EXTRA` and `temp_store = MEMORY`:
+SQLite runs in `journal_mode = DELETE` with `locking_mode = EXCLUSIVE`, `synchronous = FULL` and `temp_store = MEMORY`:
 - During a write transaction, SQLite writes original pre-change index pages to `<container>-journal`.
 - The VFS intercepts journal I/O and encrypts it as a stream of `Domain::Journal` pages under a random 16-byte `journal_id` (bound into the AAD so pages from an old journal can never be replayed). The journal is buffered in memory (it is bounded by the index size) and encrypted to disk on SQLite's `xSync` and `xClose`.
-- On `COMMIT`, SQLite unlinks `<container>-journal` and syncs the parent directory (`synchronous = EXTRA`), so a closed container is once again a **single file**.
+- On `COMMIT`, exclusive locking lets SQLite keep the file and zero (and sync) its header instead of unlinking it and syncing the directory. A reused journal costs no file creation or directory sync per transaction. SQLite trims it back to 4 MiB (`journal_size_limit`) after a large transaction.
+- The VFS reports `SQLITE_IOCAP_SAFE_APPEND`: a torn journal tail fails authentication and reads as zeros, never garbage, so SQLite syncs the journal once per commit instead of twice.
+- `close()` deletes the journal, so a closed container is once again a **single file**.
 - If the process crashes mid-transaction, the encrypted `-journal` remains on disk; on the next open, SQLite detects it and replays it through the VFS, cleanly rolling back the uncommitted index changes.
 
 ---
@@ -175,7 +177,7 @@ Inside the container, there are no folders, just a flat namespace of **objects**
 
 The 64 KiB threshold applies to the **stored** (post-compression) size. An empty stream gets a header row and no pages.
 
-Every stream has a header in `nvlhd_streams` (codec, `plain_size`, `stored_size`, SHA-256 `digest` of stored bytes) and one or more extent rows in `nvlhd_extents` mapping `(logical_page) → (start_page, page_count)`. A small stream's single extent row points inside its segment.
+Every stream has a header in `nvlhd_streams` (codec, `plain_size`, `stored_size`, SHA-256 `digest` of stored bytes, and a `seal`: SHA-256 over the GCM tags of its pages in logical order) and one or more extent rows in `nvlhd_extents` mapping `(logical_page) → (start_page, page_count)`. A small stream's single extent row points inside its segment.
 
 Compression (`Codec::Zstd` or `Codec::ZstdMax`) runs **above** the page layer (compress first, then encrypt pages) because encrypted bytes are incompressible. `Encoded::encode` can be called on any thread before acquiring a lock or starting `Container::write`, and automatically falls back to `Codec::None` if zstd does not shrink the payload.
 
@@ -204,9 +206,11 @@ Step by step:
    - `offset_in_page = 45_000 % 4064 = 296`
    - Logical page `11` falls in Extent 1 (`10..26`) at offset `11 - 10 = 1`.
    - Physical page `P = 850 + 1 = 851`.
-   - `StreamReader` `pread`s up to 64 contiguous pages starting at `851` (capped by extent end: `851..866`), decrypts them in memory, and copies `1024` bytes starting at byte `296` of page `851`.
+   - `StreamReader` reads up to 64 contiguous pages starting at `851` (capped by extent end: `851..866`) with one vectored `preadv`, which puts each page's payload straight into its buffer and the 32-byte trailers into a side array, decrypts the payloads in place, and copies `1024` bytes starting at byte `296` of page `851`.
 
-For compressed streams (`Codec::Zstd` / `Codec::ZstdMax`), `StreamReader` still seeks over stored bytes, while `StreamReader::decoded()` wraps it in a streaming zstd decoder (`Read`, no random `Seek`). Full reads via `Container::read_stream` / `read_stream_encoded` also verify the stream's SHA-256 `digest` before decompressing. `StreamReader`, `decoded()` and `read_stream_range` do **not** check the digest (they never see the whole stream), but every page they read is still authenticated.
+For compressed streams (`Codec::Zstd` / `Codec::ZstdMax`), `StreamReader` still seeks over stored bytes, while `StreamReader::decoded()` wraps it in a streaming zstd decoder (`Read`, no random `Seek`).
+
+Full reads via `Container::read_stream` / `read_stream_encoded` read the same way, straight into the output buffer, and verify the stream's `seal` before decompressing. The seal hashes only the 16-byte GCM tag of each page, so it costs a 254th of hashing the bytes, while still catching an older but valid page put back in place. Streams of several MiB are read by up to 4 threads, each taking a contiguous run of pages; the main thread feeds their tags into the seal in order. `StreamReader`, `decoded()` and `read_stream_range` do **not** check the seal (they never see the whole stream), but every page they read is still authenticated. `check(true)` checks both the seal and the SHA-256 `digest` of the stored bytes.
 
 ---
 
@@ -232,7 +236,7 @@ Imagine a write transaction rewrites stream `"image"` (freeing old pages `300..3
 `nvlhd` prevents this with **copy-on-write + deferred free**:
 1. Rewrites always write new encrypted bytes to **different** physical pages and `fsync` them before committing the index.
 2. Pages freed during a `Container::write` transaction are held in an in-memory `freed` list and are **not** inserted into `nvlhd_free` / `nvlhd_small_free` until the very end of the transaction, right before `COMMIT`.
-3. SQLite commits with `synchronous = EXTRA` (syncing the directory after deleting the `-journal`), making the commit point durable before any subsequent transaction can reuse those freed pages.
+3. SQLite commits with `synchronous = FULL` (syncing the zeroed journal header and the index), making the commit point durable before any subsequent transaction can reuse those freed pages.
 4. If a transaction rolls back after extending `arena_end`, `nvlhd` returns the unused tail pages to `nvlhd_free` in a follow-up transaction (or, if that fails, marks the container unclean so the next open reconciles them).
 
 ### Unclean-Close Recovery
@@ -259,7 +263,7 @@ Before:  [TOC 0][stream A][  FREE  ][stream B][ FREE ][TOC 1][stream C]
 After:   [TOC 0][stream A][stream B][stream C][TOC 1]  ◄── file truncated here
 ```
 
-1. **Streams:** Walks regular (extent-placed) streams in ascending order of their first page, 64 per transaction. A stream only moves if the free space below its first page can hold the whole stream, filling the lowest free ranges first (so it may be split across several extents). Moving a page decrypts and re-encrypts it at its new page number (since AAD includes `page_number`), while the stream digest stays the same.
+1. **Streams:** Walks regular (extent-placed) streams in ascending order of their first page, 64 per transaction. A stream only moves if the free space below its first page can hold the whole stream, filling the lowest free ranges first (so it may be split across several extents). Moving a page decrypts and re-encrypts it at its new page number (since AAD includes `page_number`), straight from the old pages to the new ones. The stream's `seal` is rewritten from the new tags; its `digest` stays the same.
 2. **Small-object segments:** Relocates each whole 1 MiB segment into a single lower free range big enough to hold it, copying only the slots in use, and repeats until no segment moves.
 3. **TOC extents:** Moves each TOC extent in strict crash-safe order:
    1. Claim a lower free range in a SQLite transaction.

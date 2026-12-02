@@ -7,6 +7,7 @@ use rusqlite::{OptionalExtension, params};
 use crate::codec::{Codec, Encoded};
 use crate::container::{Container, Tx};
 use crate::error::{Error, Result};
+use crate::stream::Placement;
 
 pub fn unix_now() -> i64 {
     SystemTime::now()
@@ -69,7 +70,6 @@ impl Tx<'_> {
         self.conn()
             .prepare_cached("INSERT INTO nvlhd_objects (id, kind, created_at) VALUES (?1, ?2, ?3)")?
             .execute(params![id, spec.kind, spec.created_at])?;
-        self.touched.insert(id.clone());
         Ok(id)
     }
 
@@ -77,28 +77,33 @@ impl Tx<'_> {
     /// links. Returns the ids of the tags it was linked to, so the caller
     /// can drop the ones nothing uses any more; `None` if it did not exist.
     pub fn delete_object(&mut self, id: &str) -> Result<Option<Vec<String>>> {
-        if self.c.object(id)?.is_none() {
+        let Some(oid) = self.c.object_key(id)? else {
             return Ok(None);
-        }
-        let streams = {
-            let mut stmt = self
-                .conn()
-                .prepare_cached("SELECT name FROM nvlhd_streams WHERE object_id = ?1")?;
-            stmt.query_map(params![id], |row| row.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?
         };
-        for name in streams {
-            self.delete_stream(id, &name)?;
+        let extents = {
+            let mut stmt = self.conn().prepare_cached(
+                "SELECT s.placement, e.start_page, e.page_count
+                 FROM nvlhd_streams s JOIN nvlhd_extents e ON e.sid = s.sid
+                 WHERE s.oid = ?1",
+            )?;
+            stmt.query_map(params![oid], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        for (placement, start, count) in extents {
+            self.free_stream_pages(Placement::from_code(placement)?, start as u64, count as u64);
         }
-        let tags = self.c.object_tag_ids(id)?;
+        let tags = self.c.linked_tag_ids(oid)?;
         self.conn()
-            .prepare_cached("DELETE FROM nvlhd_objects WHERE id = ?1")?
-            .execute(params![id])?;
-        self.forgotten.insert(id.to_owned());
-        let mut ids = tags.into_iter().map(|(tag, _)| tag).collect::<Vec<_>>();
-        ids.sort();
-        ids.dedup();
-        Ok(Some(ids))
+            .prepare_cached("DELETE FROM nvlhd_objects WHERE oid = ?1")?
+            .execute(params![oid])?;
+        self.touched(id);
+        Ok(Some(tags))
     }
 
     /// Stores a small named blob in the index itself, encoding it.
@@ -113,24 +118,33 @@ impl Tx<'_> {
     }
 
     pub fn put_meta_encoded(&mut self, object_id: &str, name: &str, value: &Encoded) -> Result<()> {
-        // The plain size rides along so decoding can size its buffer.
-        let mut stored = Vec::with_capacity(8 + value.bytes.len());
-        stored.extend_from_slice(&value.plain_size.to_le_bytes());
-        stored.extend_from_slice(&value.bytes);
+        let oid = self.c.require_object(object_id)?;
         self.conn()
             .prepare_cached(
-                "INSERT INTO nvlhd_meta (object_id, name, codec, value) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(object_id, name) DO UPDATE SET
-                    codec = excluded.codec, value = excluded.value",
+                "INSERT INTO nvlhd_meta (oid, name, codec, plain_size, value)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(oid, name) DO UPDATE SET
+                    codec = excluded.codec,
+                    plain_size = excluded.plain_size,
+                    value = excluded.value",
             )?
-            .execute(params![object_id, name, value.codec.code(), stored])?;
+            .execute(params![
+                oid,
+                name,
+                value.codec().code(),
+                value.plain_size() as i64,
+                value.bytes()
+            ])?;
         Ok(())
     }
 
     pub fn delete_meta(&mut self, object_id: &str, name: &str) -> Result<bool> {
         Ok(self
             .conn()
-            .prepare_cached("DELETE FROM nvlhd_meta WHERE object_id = ?1 AND name = ?2")?
+            .prepare_cached(
+                "DELETE FROM nvlhd_meta
+                 WHERE oid = (SELECT oid FROM nvlhd_objects WHERE id = ?1) AND name = ?2",
+            )?
             .execute(params![object_id, name])?
             > 0)
     }
@@ -164,50 +178,48 @@ impl Tx<'_> {
     ) -> Result<()> {
         self.conn()
             .prepare_cached(
-                "INSERT INTO nvlhd_tags (id, namespace, text, text_norm, parent_id, created_at)
-                 VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+                "INSERT INTO nvlhd_tags (id, namespace, text, text_norm, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
             )?
             .execute(params![id, namespace, text, normalize(text), created_at])?;
         Ok(())
     }
 
-    /// Links a tag to an object. Linking the same `(object, tag, qualifier)`
-    /// again is a no-op, including with `qualifier: None`.
+    /// Links a tag to an object; both must exist. Linking the same
+    /// `(object, tag, qualifier)` again is a no-op, including with
+    /// `qualifier: None`.
     pub fn link_tag(
         &mut self,
         object_id: &str,
         tag_id: &str,
         qualifier: Option<i64>,
     ) -> Result<()> {
-        // Not `INSERT OR IGNORE`: SQLite treats NULLs as distinct in the
-        // primary key, so a `None` qualifier would be stored again. `IS`
-        // compares NULL as equal.
-        self.conn()
+        let oid = self.c.require_object(object_id)?;
+        let tid = self.c.require_key("nvlhd_tags", "tid", tag_id, "tag")?;
+        // The unique indexes (one for links without a qualifier) make a
+        // repeat an ignored conflict.
+        let added = self
+            .conn()
             .prepare_cached(
-                "INSERT INTO nvlhd_object_tags (object_id, tag_id, qualifier)
-                 SELECT ?1, ?2, ?3 WHERE NOT EXISTS (
-                     SELECT 1 FROM nvlhd_object_tags
-                     WHERE object_id = ?1 AND tag_id = ?2 AND qualifier IS ?3)",
+                "INSERT OR IGNORE INTO nvlhd_object_tags (oid, tid, qualifier) VALUES (?1, ?2, ?3)",
             )?
-            .execute(params![object_id, tag_id, qualifier])?;
-        self.touched.insert(object_id.to_owned());
+            .execute(params![oid, tid, qualifier])?;
+        if added > 0 {
+            self.touched(object_id);
+        }
         Ok(())
     }
 
     /// Removes every tag link of an object; returns the tag ids it had.
     pub fn unlink_tags(&mut self, object_id: &str) -> Result<Vec<String>> {
-        let mut ids = self
-            .c
-            .object_tag_ids(object_id)?
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect::<Vec<_>>();
-        ids.sort();
-        ids.dedup();
+        let Some(oid) = self.c.object_key(object_id)? else {
+            return Ok(Vec::new());
+        };
+        let ids = self.c.linked_tag_ids(oid)?;
         self.conn()
-            .prepare_cached("DELETE FROM nvlhd_object_tags WHERE object_id = ?1")?
-            .execute(params![object_id])?;
-        self.touched.insert(object_id.to_owned());
+            .prepare_cached("DELETE FROM nvlhd_object_tags WHERE oid = ?1")?
+            .execute(params![oid])?;
+        self.touched(object_id);
         Ok(ids)
     }
 
@@ -216,8 +228,8 @@ impl Tx<'_> {
         Ok(self
             .conn()
             .prepare_cached(
-                "DELETE FROM nvlhd_tags WHERE id = ?1
-                 AND NOT EXISTS (SELECT 1 FROM nvlhd_object_tags WHERE tag_id = ?1)",
+                "DELETE FROM nvlhd_tags AS t WHERE t.id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM nvlhd_object_tags ot WHERE ot.tid = t.tid)",
             )?
             .execute(params![tag_id])?
             > 0)
@@ -227,7 +239,7 @@ impl Tx<'_> {
     pub fn clear_tags(&mut self) -> Result<()> {
         self.conn()
             .execute_batch("DELETE FROM nvlhd_object_tags; DELETE FROM nvlhd_tags;")?;
-        self.cache_stale = true;
+        self.cache_patch.reload();
         Ok(())
     }
 
@@ -240,22 +252,21 @@ impl Tx<'_> {
     pub fn insert_collection(&mut self, id: &str, title: &str, created_at: i64) -> Result<()> {
         self.conn()
             .prepare_cached(
-                "INSERT INTO nvlhd_collections (id, title, title_norm, created_at)
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO nvlhd_collections (id, title, created_at) VALUES (?1, ?2, ?3)",
             )?
-            .execute(params![id, title, normalize(title), created_at])?;
+            .execute(params![id, title, created_at])?;
         Ok(())
     }
 
     pub fn rename_collection(&mut self, id: &str, title: &str) -> Result<bool> {
         let changed = self
             .conn()
-            .prepare_cached(
-                "UPDATE nvlhd_collections SET title = ?2, title_norm = ?3 WHERE id = ?1",
-            )?
-            .execute(params![id, title, normalize(title)])?
+            .prepare_cached("UPDATE nvlhd_collections SET title = ?2 WHERE id = ?1")?
+            .execute(params![id, title])?
             > 0;
-        self.collections_changed |= changed;
+        if changed {
+            self.cache_patch.reload();
+        }
         Ok(changed)
     }
 
@@ -266,22 +277,29 @@ impl Tx<'_> {
             .prepare_cached("DELETE FROM nvlhd_collections WHERE id = ?1")?
             .execute(params![id])?
             > 0;
-        self.collections_changed |= deleted;
+        if deleted {
+            self.cache_patch.reload();
+        }
         Ok(deleted)
     }
 
     /// Adds an object to a collection; both must exist. Returns whether
     /// it was not a member yet.
     pub fn add_to_collection(&mut self, object_id: &str, collection_id: &str) -> Result<bool> {
+        let oid = self.c.require_object(object_id)?;
+        let cid = self
+            .c
+            .require_key("nvlhd_collections", "cid", collection_id, "collection")?;
         let added = self
             .conn()
             .prepare_cached(
-                "INSERT OR IGNORE INTO nvlhd_collection_objects (collection_id, object_id)
-                 VALUES (?1, ?2)",
+                "INSERT OR IGNORE INTO nvlhd_collection_objects (cid, oid) VALUES (?1, ?2)",
             )?
-            .execute(params![collection_id, object_id])?
+            .execute(params![cid, oid])?
             > 0;
-        self.touched.insert(object_id.to_owned());
+        if added {
+            self.touched(object_id);
+        }
         Ok(added)
     }
 
@@ -289,16 +307,59 @@ impl Tx<'_> {
         let removed = self
             .conn()
             .prepare_cached(
-                "DELETE FROM nvlhd_collection_objects WHERE collection_id = ?1 AND object_id = ?2",
+                "DELETE FROM nvlhd_collection_objects
+                 WHERE cid = (SELECT cid FROM nvlhd_collections WHERE id = ?1)
+                   AND oid = (SELECT oid FROM nvlhd_objects WHERE id = ?2)",
             )?
             .execute(params![collection_id, object_id])?
             > 0;
-        self.touched.insert(object_id.to_owned());
+        if removed {
+            self.touched(object_id);
+        }
         Ok(removed)
     }
 }
 
 impl Container {
+    /// The integer key of the row whose text `id` is `id`.
+    fn key(&self, table: &str, key: &str, id: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn()
+            .prepare_cached(&format!("SELECT {key} FROM {table} WHERE id = ?1"))?
+            .query_row(params![id], |row| row.get(0))
+            .optional()?)
+    }
+
+    pub(crate) fn require_key(
+        &self,
+        table: &str,
+        key: &str,
+        id: &str,
+        what: &'static str,
+    ) -> Result<i64> {
+        self.key(table, key, id)?.ok_or(Error::NotFound(what))
+    }
+
+    pub(crate) fn object_key(&self, id: &str) -> Result<Option<i64>> {
+        self.key("nvlhd_objects", "oid", id)
+    }
+
+    pub(crate) fn require_object(&self, id: &str) -> Result<i64> {
+        self.require_key("nvlhd_objects", "oid", id, "object")
+    }
+
+    /// Distinct ids of the tags an object links to, sorted.
+    fn linked_tag_ids(&self, oid: i64) -> Result<Vec<String>> {
+        let mut stmt = self.conn().prepare_cached(
+            "SELECT DISTINCT t.id FROM nvlhd_object_tags ot JOIN nvlhd_tags t ON t.tid = ot.tid
+             WHERE ot.oid = ?1 ORDER BY t.id",
+        )?;
+        let ids = stmt
+            .query_map(params![oid], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
     pub fn object(&self, id: &str) -> Result<Option<ObjectInfo>> {
         Ok(self
             .conn()
@@ -333,25 +394,19 @@ impl Container {
     }
 
     pub fn meta_encoded(&self, object_id: &str, name: &str) -> Result<Option<Encoded>> {
-        let row: Option<(i64, Vec<u8>)> = self
+        let row: Option<(i64, i64, Vec<u8>)> = self
             .conn()
             .prepare_cached(
-                "SELECT codec, value FROM nvlhd_meta WHERE object_id = ?1 AND name = ?2",
+                "SELECT m.codec, m.plain_size, m.value
+                 FROM nvlhd_objects o JOIN nvlhd_meta m ON m.oid = o.oid
+                 WHERE o.id = ?1 AND m.name = ?2",
             )?
             .query_row(params![object_id, name], |row| {
-                Ok((row.get(0)?, row.get(1)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })
             .optional()?;
-        row.map(|(codec, stored)| {
-            if stored.len() < 8 {
-                return Err(Error::corrupt("metadata row"));
-            }
-            let plain_size = u64::from_le_bytes(stored[..8].try_into().unwrap());
-            Ok(Encoded::stored(
-                stored[8..].to_vec(),
-                Codec::from_code(codec)?,
-                plain_size,
-            ))
+        row.map(|(codec, plain_size, value)| {
+            Encoded::stored(value, Codec::from_code(codec)?, plain_size as u64)
         })
         .transpose()
     }
@@ -388,7 +443,11 @@ impl Container {
     /// `(tag id, qualifier)` links of one object.
     pub fn object_tag_ids(&self, object_id: &str) -> Result<Vec<(String, Option<i64>)>> {
         let mut stmt = self.conn().prepare_cached(
-            "SELECT tag_id, qualifier FROM nvlhd_object_tags WHERE object_id = ?1",
+            "SELECT t.id, ot.qualifier
+             FROM nvlhd_objects o
+             JOIN nvlhd_object_tags ot ON ot.oid = o.oid
+             JOIN nvlhd_tags t ON t.tid = ot.tid
+             WHERE o.id = ?1",
         )?;
         let rows = stmt
             .query_map(params![object_id], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -400,9 +459,9 @@ impl Container {
     pub fn collections(&self) -> Result<Vec<CollectionInfo>> {
         let mut stmt = self.conn().prepare_cached(
             "SELECT c.id, c.title, c.created_at,
-                    (SELECT COUNT(*) FROM nvlhd_collection_objects co WHERE co.collection_id = c.id)
+                    (SELECT COUNT(*) FROM nvlhd_collection_objects co WHERE co.cid = c.cid)
              FROM nvlhd_collections c
-             ORDER BY c.created_at DESC, c.rowid DESC",
+             ORDER BY c.created_at DESC, c.cid DESC",
         )?;
         let rows = stmt
             .query_map([], |row| {
@@ -420,7 +479,11 @@ impl Container {
     /// Collection ids an object belongs to.
     pub fn object_collection_ids(&self, object_id: &str) -> Result<Vec<String>> {
         let mut stmt = self.conn().prepare_cached(
-            "SELECT collection_id FROM nvlhd_collection_objects WHERE object_id = ?1",
+            "SELECT c.id
+             FROM nvlhd_objects o
+             JOIN nvlhd_collection_objects co ON co.oid = o.oid
+             JOIN nvlhd_collections c ON c.cid = co.cid
+             WHERE o.id = ?1",
         )?;
         let rows = stmt
             .query_map(params![object_id], |row| row.get(0))?

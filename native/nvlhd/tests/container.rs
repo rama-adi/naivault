@@ -176,7 +176,7 @@ fn streams_roundtrip_ranges_and_codecs() {
     }
     // Incompressible data stays uncompressed.
     let noise = Encoded::encode(&bytes(3, 10_000), Codec::ZstdMax).unwrap();
-    assert_eq!(noise.codec, Codec::None);
+    assert_eq!(noise.codec(), Codec::None);
     assert_clean(&c);
 }
 
@@ -896,9 +896,10 @@ fn reads_across_extent_boundaries() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("split.nvlhd");
     let c = create(&path);
-    // Leave two holes, then fill them (and the arena end) with one stream.
+    // Leave two holes, then fill them (and the arena end) with one stream,
+    // big enough that full reads split it across threads.
     for n in 0..5 {
-        add_object(&c, &format!("x{n}"), 100_000);
+        add_object(&c, &format!("x{n}"), 3_000_000);
     }
     c.write(|tx| {
         tx.delete_object("x1")?;
@@ -906,7 +907,7 @@ fn reads_across_extent_boundaries() {
         Ok(())
     })
     .unwrap();
-    let data = bytes(9, 400_000);
+    let data = bytes(9, 10_000_000);
     c.write(|tx| {
         tx.create_object(NewObject {
             id: Some("s"),
@@ -926,7 +927,7 @@ fn reads_across_extent_boundaries() {
 
     assert_eq!(c.read_stream("s", "data").unwrap(), data);
     let payload = nvlhd::PAYLOAD_LEN as u64;
-    let mut offsets = vec![0, 1, payload - 1, payload, 399_999];
+    let mut offsets = vec![0, 1, payload - 1, payload, 9_999_999];
     for extent in &extents[1..] {
         let boundary = extent.logical_page * payload;
         offsets.extend([boundary - 7, boundary - 1, boundary, boundary + 1]);
@@ -948,4 +949,51 @@ fn reads_across_extent_boundaries() {
         }
     }
     assert_clean(&c);
+}
+
+/// A page that authenticates but is older than what the index committed (an
+/// earlier write put back at the same place) is caught by the stream's seal.
+#[cfg(unix)]
+#[test]
+fn full_reads_refuse_an_older_page_put_back() {
+    use std::os::unix::fs::FileExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rollback.nvlhd");
+    let c = create(&path);
+    let put = |seed: u64| {
+        c.write(|tx| {
+            if c.object("a")?.is_none() {
+                tx.create_object(NewObject {
+                    id: Some("a"),
+                    kind: "k",
+                    created_at: 1,
+                })?;
+            }
+            tx.put_stream("a", "s", &Encoded::raw(bytes(seed, 10_000)))
+        })
+        .unwrap();
+        c.stream_extents("a", "s").unwrap()[0]
+    };
+    let first = put(1);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let mut old = vec![0_u8; PAGE_SIZE];
+    file.read_exact_at(&mut old, first.start_page * PAGE_SIZE as u64)
+        .unwrap();
+    c.write(|tx| tx.delete_stream("a", "s").map(drop)).unwrap();
+    let second = put(2);
+    // The freed slot is reused, so the old page sits at the same number.
+    assert_eq!(second.start_page, first.start_page);
+    file.write_all_at(&old, first.start_page * PAGE_SIZE as u64)
+        .unwrap();
+    assert!(matches!(c.read_stream("a", "s"), Err(Error::Corrupt(_))));
+    // Range reads authenticate pages only, as documented.
+    assert_eq!(
+        c.read_stream_range("a", "s", 0, 100).unwrap(),
+        bytes(1, 10_000)[..100]
+    );
+    assert!(!c.check(true).unwrap().is_clean());
 }

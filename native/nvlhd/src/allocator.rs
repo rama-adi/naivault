@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::container::Tx;
 use crate::error::{Error, Result};
+use crate::stream::Placement;
 
 /// Streams below this size go into small-object segments.
 pub const SMALL_LIMIT: usize = 64 * 1024;
@@ -202,6 +203,14 @@ impl Tx<'_> {
             .execute(params![(start + pages) as i64, (segment - pages) as i64])?;
         }
         Ok(start)
+    }
+
+    /// Frees a stream's extent, by where it was placed.
+    pub(crate) fn free_stream_pages(&mut self, placement: Placement, start: u64, count: u64) {
+        match placement {
+            Placement::Small => self.free_small(start, count),
+            Placement::Extents => self.free(start, count),
+        }
     }
 
     pub(crate) fn free(&mut self, start: u64, count: u64) {

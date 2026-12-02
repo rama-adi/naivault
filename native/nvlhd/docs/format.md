@@ -12,7 +12,7 @@ All multi-byte integers in binary structures are **little-endian** (`LE`).
 | --- | --- | --- |
 | `MAGIC` | `4E 56 4C 48 44 0D 0A 1A` | `"NVLHD\r\n\x1a"` (CRLF detects text corruption; `\x1a` stops DOS text dumps) |
 | `FORMAT_VERSION` | `1` | Container binary format version |
-| `TOC_SCHEMA_VERSION` | `1` | Internal `nvlhd_*` SQLite schema version (`PRAGMA user_version`) |
+| `TOC_SCHEMA_VERSION` | `2` | Internal `nvlhd_*` SQLite schema version (`PRAGMA user_version`) |
 | `PAGE_SIZE` | `4096` bytes | Physical page size |
 | `TRAILER_LEN` | `32` bytes | Per-page AES-256-GCM trailer (`12` nonce + `16` tag + `4` epoch) |
 | `PAYLOAD_LEN` | `4064` bytes | Plaintext capacity per physical page (`PAGE_SIZE - TRAILER_LEN`) |
@@ -156,17 +156,19 @@ The embedded index is a standard SQLite database opened through the `"nvlhd"` VF
 - `PRAGMA foreign_keys = ON`
 - `PRAGMA temp_store = MEMORY`
 - `PRAGMA cache_size = -16384` (~16 MiB)
-- When writable: `PRAGMA journal_mode = DELETE` and `PRAGMA synchronous = EXTRA`
+- `PRAGMA locking_mode = EXCLUSIVE`
+- When writable: `PRAGMA journal_mode = DELETE`, `PRAGMA synchronous = FULL` and `PRAGMA journal_size_limit = 4194304`
+- The VFS reports `SQLITE_IOCAP_SAFE_APPEND` (see §4.2)
 
-Logical SQLite page `L` maps to physical arena page `P` by walking `superblock.toc_map` in order. `xFileSize` reports `sum(page_count) * 4096` (mapped capacity); SQLite uses its own in-header page count to ignore spare mapped pages.
+Logical SQLite page `L` maps to physical arena page `P` through `superblock.toc_map` in order (a binary search over the running page counts). `xFileSize` reports `sum(page_count) * 4096` (mapped capacity); SQLite uses its own in-header page count to ignore spare mapped pages.
 
 **Growing the map:** When SQLite writes past the mapped capacity, `nvlhd` takes `max(pages needed, 256, capacity / 8)` pages at the arena end and zeroes them so they read as blank. If they directly follow the last `toc_map` entry, it extends that entry; otherwise it appends a new one. It then commits the new map to the inactive superblock slot before the write proceeds. If all 128 entries are in use, the write fails with `SQLITE_FULL`.
 
-**Locks and temporary files:** The VFS's `xLock` is a no-op because the container file is locked as a whole when it opens. The VFS refuses temporary files, which is why the connection runs with `temp_store = MEMORY`.
+**Locks and temporary files:** The VFS's `xLock` is a no-op because the container file is locked as a whole when it opens; `locking_mode = EXCLUSIVE` tells SQLite it may keep its locks for the connection's life. The VFS refuses temporary files, which is why the connection runs with `temp_store = MEMORY`.
 
 ### 4.2 Sidecar Rollback Journal (`<container>-journal`)
 
-Exists only during active write transactions (and after a crash until the next open replays it).
+Exists while a writable container is open. With exclusive locking, SQLite keeps the file between transactions and ends each one by zeroing the rollback journal's header (and syncing it) instead of deleting the file. A clean close deletes it. After a crash, the next open replays it if its header is still valid.
 
 | Physical Page | Contents |
 | --- | --- |
@@ -176,55 +178,65 @@ Exists only during active write transactions (and after a crash until the next o
 
 If the header fails validation, `container_uuid` does not match, or page 1 fails authentication, the journal is treated as empty (0 bytes), which SQLite treats as a cold journal. A data chunk that fails authentication reads as zeros; SQLite's own journal header and record checksums then reject the damaged part.
 
+This is why the VFS can report `SQLITE_IOCAP_SAFE_APPEND`: a journal that grew but was torn by a crash never shows garbage, only zeros where playback stops. SQLite then takes the record count from the journal's size and syncs the journal once before writing index pages, instead of twice.
+
 ---
 
-## 5. Internal Index Schema (`PRAGMA user_version = 1`)
+## 5. Internal Index Schema (`PRAGMA user_version = 2`)
 
 Tables with the `nvlhd_` prefix (matched case-insensitively) are owned by `nvlhd` and protected from application writes by a SQLite authorizer callback.
 
-`text_norm` and `title_norm` hold the trimmed, lowercased text (`nvlhd::normalize`). Tags are unique per `(namespace, text_norm)`; collection titles are not unique. `nvlhd_settings` holds `nvlhd`'s own flags. The only key in format v1 is `tag_links_unique`, which marks that no `(object_id, tag_id, NULL)` link is stored twice. `nvlhd_tags.parent_id` is reserved and always `NULL`.
+Rows refer to each other by integer keys (`oid`, `sid`, `tid`, `cid`). The text `id`s applications use appear once, in their table's unique index. Integer keys keep every index small, and rows created together sit together in each B-tree, so a transaction rewrites few index pages.
 
-SQLite treats NULLs as distinct in a primary key, so `nvlhd_object_tags` itself would accept the same link with a `NULL` `qualifier` twice. Writers must check for an existing link (`qualifier IS ?`) before inserting. Containers written before that check may hold repeats; the first writable open without `tag_links_unique` deletes them and sets the key.
+`text_norm` holds the trimmed, lowercased tag text (`nvlhd::normalize`). Tags are unique per `(namespace, text_norm)`; collection titles are not unique. `nvlhd_settings` holds `nvlhd`'s own settings (none in this version).
+
+A unique index treats NULLs as distinct, so `nvlhd_idx_object_tags` alone would accept a link without a qualifier twice; the partial index `nvlhd_idx_object_tags_plain` makes those unique too.
+
+Each stream row carries two hashes:
+- `digest`: SHA-256 of the stored (encoded) bytes, computed when the stream is written. Applications can compare content with it; `check(deep)` verifies it.
+- `seal`: SHA-256 over the 16-byte GCM tags of the stream's pages, in logical page order. A tag authenticates its page's bytes, page number, epoch and container, so the seal pins the exact pages the stream's last write produced. Full reads verify it, which catches an older but valid page put back in place, while hashing 16 bytes per page instead of 4,064. Moving a stream (compaction) reseals its pages and so rewrites `seal`; `digest` does not change.
 
 ```sql
-CREATE TABLE nvlhd_settings (key TEXT PRIMARY KEY, value BLOB NOT NULL);
-CREATE TABLE nvlhd_app_settings (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+CREATE TABLE nvlhd_settings (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE nvlhd_app_settings (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
 
 CREATE TABLE nvlhd_objects (
-    id         TEXT PRIMARY KEY,
+    oid        INTEGER PRIMARY KEY,
+    id         TEXT NOT NULL UNIQUE,
     kind       TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
 CREATE INDEX nvlhd_idx_objects_created ON nvlhd_objects(created_at DESC, id DESC);
 
 CREATE TABLE nvlhd_meta (
-    object_id TEXT NOT NULL REFERENCES nvlhd_objects(id) ON DELETE CASCADE,
-    name      TEXT NOT NULL,
-    codec     INTEGER NOT NULL,
-    value     BLOB NOT NULL,       -- u64 plain_size (LE) || encoded bytes
-    PRIMARY KEY (object_id, name)
+    oid        INTEGER NOT NULL REFERENCES nvlhd_objects(oid) ON DELETE CASCADE,
+    name       TEXT NOT NULL,
+    codec      INTEGER NOT NULL,
+    plain_size INTEGER NOT NULL,
+    value      BLOB NOT NULL,
+    PRIMARY KEY (oid, name)
 );
 
 CREATE TABLE nvlhd_streams (
-    object_id   TEXT NOT NULL REFERENCES nvlhd_objects(id) ON DELETE CASCADE,
+    sid         INTEGER PRIMARY KEY,
+    oid         INTEGER NOT NULL REFERENCES nvlhd_objects(oid) ON DELETE CASCADE,
     name        TEXT NOT NULL,
-    placement   INTEGER NOT NULL,  -- 0 = extents, 1 = small-object segment
-    codec       INTEGER NOT NULL,  -- 0 = none, 1 = zstd (lvl 3), 2 = zstd-max (lvl 19)
+    placement   INTEGER NOT NULL,
+    codec       INTEGER NOT NULL,
     plain_size  INTEGER NOT NULL,
     stored_size INTEGER NOT NULL,
-    digest      BLOB NOT NULL,     -- 32-byte SHA-256 of stored bytes
-    PRIMARY KEY (object_id, name)
+    digest      BLOB NOT NULL,
+    seal        BLOB NOT NULL,
+    UNIQUE (oid, name)
 );
 
 CREATE TABLE nvlhd_extents (
-    object_id    TEXT NOT NULL,
-    stream       TEXT NOT NULL,
+    sid          INTEGER NOT NULL REFERENCES nvlhd_streams(sid) ON DELETE CASCADE,
     logical_page INTEGER NOT NULL,
     start_page   INTEGER NOT NULL,
     page_count   INTEGER NOT NULL CHECK (page_count > 0),
-    PRIMARY KEY (object_id, stream, logical_page),
-    FOREIGN KEY (object_id, stream) REFERENCES nvlhd_streams(object_id, name) ON DELETE CASCADE
-);
+    PRIMARY KEY (sid, logical_page)
+) WITHOUT ROWID;
 CREATE INDEX nvlhd_idx_extents_start ON nvlhd_extents(start_page);
 
 CREATE TABLE nvlhd_free (start_page INTEGER PRIMARY KEY, page_count INTEGER NOT NULL);
@@ -234,39 +246,38 @@ CREATE TABLE nvlhd_small_segments (start_page INTEGER PRIMARY KEY, page_count IN
 CREATE TABLE nvlhd_small_free (start_page INTEGER PRIMARY KEY, page_count INTEGER NOT NULL);
 
 CREATE TABLE nvlhd_collections (
-    id         TEXT PRIMARY KEY,
+    cid        INTEGER PRIMARY KEY,
+    id         TEXT NOT NULL UNIQUE,
     title      TEXT NOT NULL,
-    title_norm TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
-CREATE INDEX nvlhd_idx_collections_title ON nvlhd_collections(title_norm);
-
 CREATE TABLE nvlhd_collection_objects (
-    collection_id TEXT NOT NULL REFERENCES nvlhd_collections(id) ON DELETE CASCADE,
-    object_id     TEXT NOT NULL REFERENCES nvlhd_objects(id) ON DELETE CASCADE,
-    PRIMARY KEY (collection_id, object_id)
-);
-CREATE INDEX nvlhd_idx_collection_objects_obj
-    ON nvlhd_collection_objects(object_id, collection_id);
+    cid INTEGER NOT NULL REFERENCES nvlhd_collections(cid) ON DELETE CASCADE,
+    oid INTEGER NOT NULL REFERENCES nvlhd_objects(oid) ON DELETE CASCADE,
+    PRIMARY KEY (cid, oid)
+) WITHOUT ROWID;
+CREATE INDEX nvlhd_idx_collection_objects_obj ON nvlhd_collection_objects(oid, cid);
 
 CREATE TABLE nvlhd_tags (
-    rowid      INTEGER PRIMARY KEY,
+    tid        INTEGER PRIMARY KEY,
     id         TEXT NOT NULL UNIQUE,
     namespace  TEXT NOT NULL,
     text       TEXT NOT NULL,
     text_norm  TEXT NOT NULL,
-    parent_id  TEXT NULL REFERENCES nvlhd_tags(id) ON DELETE SET NULL,
     created_at INTEGER NOT NULL,
     UNIQUE (namespace, text_norm)
 );
-
 CREATE TABLE nvlhd_object_tags (
-    object_id TEXT NOT NULL REFERENCES nvlhd_objects(id) ON DELETE CASCADE,
-    tag_id    TEXT NOT NULL REFERENCES nvlhd_tags(id) ON DELETE CASCADE,
-    qualifier INTEGER NULL,
-    PRIMARY KEY (object_id, tag_id, qualifier)
+    oid       INTEGER NOT NULL REFERENCES nvlhd_objects(oid) ON DELETE CASCADE,
+    tid       INTEGER NOT NULL REFERENCES nvlhd_tags(tid) ON DELETE CASCADE,
+    qualifier INTEGER NULL
 );
-CREATE INDEX nvlhd_idx_object_tags_tag ON nvlhd_object_tags(tag_id, object_id);
+CREATE UNIQUE INDEX nvlhd_idx_object_tags ON nvlhd_object_tags(oid, tid, qualifier);
+-- A unique index treats NULLs as distinct: this one makes a link without a
+-- qualifier unique as well.
+CREATE UNIQUE INDEX nvlhd_idx_object_tags_plain
+    ON nvlhd_object_tags(oid, tid) WHERE qualifier IS NULL;
+CREATE INDEX nvlhd_idx_object_tags_tag ON nvlhd_object_tags(tid, oid);
 ```
 
 ---
@@ -282,7 +293,7 @@ CREATE INDEX nvlhd_idx_object_tags_tag ON nvlhd_object_tags(tag_id, object_id);
 - Total file size
 - Approximate index capacity (from `toc_map`, which grows by at least 256 pages / 1 MiB or 12.5% of current capacity, whichever is larger)
 - The plaintext `epoch` in each page trailer: which writable session last wrote each page, and which index pages were never written (all-zero trailer)
-- While a write transaction is actively running, the existence and approximate size of `<container>-journal`
+- While the container is open for writing, the existence and size of `<container>-journal` (its size follows the largest recent transaction, up to 4 MiB once trimmed)
 
 ### What an attacker **cannot** see or forge without the password
 - Object IDs, counts, kinds, timestamps, or individual payload sizes
@@ -300,5 +311,5 @@ Pages are still AES-256-GCM encrypted and the superblock is still covered by `au
 `Container::set_key` re-wraps the same `vault_key`; no page is re-encrypted. An older copy of the file still opens with the old password, and anyone who learned the `vault_key` (or an open-mode copy of the file) can still decrypt every page of the current file.
 
 ### Explicit Non-Goals (Format v1)
-- **Rollback protection:** An attacker with write access to storage can replace the entire file with an older valid snapshot, or replace a single page with an older valid version of that same page. Full stream reads verify the SHA-256 stream digest (catching mixed old/new pages within a stream), but whole-container rollback protection (e.g. a Merkle root in the superblock) is not part of format v1.
+- **Rollback protection:** An attacker with write access to storage can replace the entire file with an older valid snapshot, or replace a single page with an older valid version of that same page. Full stream reads verify the stream's seal (§5), catching mixed old/new pages within a stream; range reads and `open_stream` do not. Whole-container rollback protection (e.g. a Merkle root in the superblock) is not part of format v1.
 - **Vault-key rotation:** There is no operation that re-encrypts the container under a new `vault_key`.

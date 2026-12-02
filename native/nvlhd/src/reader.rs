@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::codec::Codec;
 use crate::container::Container;
 use crate::error::{Error, Result};
-use crate::page_crypto::{PAGE_SIZE, PAYLOAD_LEN};
+use crate::page_crypto::PAYLOAD_LEN;
 use crate::pages::Core;
 use crate::stream::{Extent, StreamInfo};
 
@@ -34,12 +34,10 @@ pub struct StreamReader<'c> {
     info: StreamInfo,
     extents: Vec<Extent>,
     pos: u64,
-    /// Consecutive pages from logical page `first`, decrypted in place and
-    /// still in page layout (payload, then the spent trailer). `pages` is
-    /// 0 when nothing is buffered; `raw` keeps its allocation either way.
-    first: u64,
-    pages: u64,
-    raw: Vec<u8>,
+    /// Stored bytes `window..window + buf.len()`, decrypted. `buf` keeps
+    /// its allocation between refills.
+    window: u64,
+    buf: Vec<u8>,
     _pin: Pin,
 }
 
@@ -66,9 +64,8 @@ impl Container {
             info,
             extents,
             pos: 0,
-            first: 0,
-            pages: 0,
-            raw: Vec::new(),
+            window: 0,
+            buf: Vec::new(),
             _pin: pin,
         })
     }
@@ -99,27 +96,30 @@ impl<'c> StreamReader<'c> {
         })
     }
 
-    /// Makes sure the page holding `logical` is buffered, and returns its
-    /// payload.
-    fn page(&mut self, logical: u64) -> Result<&[u8]> {
-        if !(self.first..self.first + self.pages).contains(&logical) {
-            let extent = self
-                .extents
-                .iter()
-                .find(|e| logical >= e.logical_page && logical < e.logical_page + e.page_count)
-                .ok_or_else(|| Error::corrupt("stream position outside its extents"))?;
-            let offset = logical - extent.logical_page;
-            let pages = (extent.page_count - offset).min(READ_AHEAD_PAGES);
-            // Decrypt into the same allocation every time; nothing is
-            // copied until `read` hands bytes to the caller.
-            self.pages = 0;
-            self.c
-                .core
-                .read_pages_into(extent.start_page + offset, pages, &mut self.raw)?;
-            (self.first, self.pages) = (logical, pages);
+    /// Loads the window holding `pos`: up to [`READ_AHEAD_PAGES`] pages of
+    /// its extent from the page `pos` is on.
+    fn refill(&mut self) -> Result<()> {
+        let logical = self.pos / PAYLOAD_LEN as u64;
+        let extent = self
+            .extents
+            .iter()
+            .find(|e| logical >= e.logical_page && logical < e.logical_page + e.page_count)
+            .ok_or_else(|| Error::corrupt("stream position outside its extents"))?;
+        let offset = logical - extent.logical_page;
+        let pages = (extent.page_count - offset).min(READ_AHEAD_PAGES);
+        let window = logical * PAYLOAD_LEN as u64;
+        let len = (pages * PAYLOAD_LEN as u64).min(self.info.stored_size - window);
+        // Whatever `buf` held is overwritten; only new room is zeroed.
+        self.buf.resize(len as usize, 0);
+        let read = self
+            .c
+            .core
+            .read_payload(extent.start_page + offset, 0, &mut self.buf, None);
+        if read.is_err() {
+            self.buf.clear();
         }
-        let at = (logical - self.first) as usize * PAGE_SIZE;
-        Ok(&self.raw[at..at + PAYLOAD_LEN])
+        self.window = window;
+        read
     }
 }
 
@@ -127,19 +127,18 @@ impl Read for StreamReader<'_> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         let mut done = 0;
         while done < out.len() && self.pos < self.info.stored_size {
-            let logical = self.pos / PAYLOAD_LEN as u64;
-            let within = (self.pos % PAYLOAD_LEN as u64) as usize;
-            let left = self.info.stored_size - self.pos;
-            let page = match self.page(logical) {
-                Ok(page) => page,
-                // Hand over what was read; the next call reports the error.
-                Err(_) if done > 0 => break,
-                Err(error) => return Err(std::io::Error::other(error)),
-            };
-            let take = (PAYLOAD_LEN - within)
-                .min(out.len() - done)
-                .min(usize::try_from(left).unwrap_or(usize::MAX));
-            out[done..done + take].copy_from_slice(&page[within..within + take]);
+            let buffered = self.window..self.window + self.buf.len() as u64;
+            if !buffered.contains(&self.pos) {
+                match self.refill() {
+                    Ok(()) => {}
+                    // Hand over what was read; the next call reports the error.
+                    Err(_) if done > 0 => break,
+                    Err(error) => return Err(std::io::Error::other(error)),
+                }
+            }
+            let at = (self.pos - self.window) as usize;
+            let take = (self.buf.len() - at).min(out.len() - done);
+            out[done..done + take].copy_from_slice(&self.buf[at..at + take]);
             done += take;
             self.pos += take as u64;
         }

@@ -25,9 +25,9 @@ For detailed documentation, see:
 - **Pure userspace, no kernel drivers:** Runs entirely inside your application on macOS, Linux, and Windows with no OS filesystem driver (NTFS/exFAT/APFS), FUSE/WinFsp install, mounting, or admin privileges required. You *can* build a virtual-filesystem driver on top of `nvlhd` if you ever want a mounted folder view, but you don't have to.
 - **Full-container page encryption:** Every page after the superblock (index and payloads alike) is encrypted with AES-256-GCM (`ring`) using a fresh random 12-byte nonce per write and AAD bound to the container UUID, domain, page number, and key epoch.
 - **Dual-slot superblock:** Two alternating plaintext header slots protected by CRC32C and an HMAC-SHA256 tag. Supports password-protected containers (Argon2id-wrapped vault key) and open containers (the key is stored unwrapped in the file, so there is no confidentiality; see [Security notes](#container-layout--security-notes)).
-- **Embedded SQLite index:** Runs bundled SQLite (`rusqlite`, no system SQLite or OpenSSL required) over a custom VFS that maps database pages into the encrypted arena, with an encrypted sidecar rollback journal (`journal_mode=DELETE`, `synchronous=EXTRA`) during write transactions.
+- **Embedded SQLite index:** Runs bundled SQLite (`rusqlite`, no system SQLite or OpenSSL required) over a custom VFS that maps database pages into the encrypted arena, with an encrypted sidecar rollback journal (`journal_mode=DELETE`, `locking_mode=EXCLUSIVE`, `synchronous=FULL`) while the container is open for writing.
 - **Objects, streams, tags, and collections:** Flat object namespace with named streams (extent-allocated, with automatic 1 MiB small-object segment packing for streams whose stored size is under 64 KiB), optional zstd compression (`Codec::None`, `Codec::Zstd`, `Codec::ZstdMax`), inline metadata blobs, collections, namespaced tags, and an in-memory `ReadCache`.
-- **Streaming reads with extent pinning:** `Container::open_stream` returns a `Read + Seek` reader (plus `.decoded()` for transparent decompression) that pins its extents so concurrent writes never overwrite pages still being read. Every page is authenticated; only full reads (`read_stream`) also check the whole-stream digest.
+- **Streaming reads with extent pinning:** `Container::open_stream` returns a `Read + Seek` reader (plus `.decoded()` for transparent decompression) that pins its extents so concurrent writes never overwrite pages still being read. Every page is authenticated; only full reads (`read_stream`) also check the stream's seal, a hash over its pages' authentication tags.
 - **Application tables & migrations:** Store your own SQLite tables alongside the container index via `raw_query`, `raw_execute`, `raw_execute_batch`, `app_setting`, and `migrate_app`. A SQLite authorizer prevents application SQL from modifying internal `nvlhd_*` tables.
 - **Crash recovery & maintenance:** Deferred free lists, automatic free-space reconciliation after an unclean close, online compaction (`compact`), tail trimming (`trim`), integrity checking (`check`), and free-list repair (`repair`).
 
@@ -94,7 +94,7 @@ fn main() -> nvlhd::Result<()> {
         .page(0, 50)?;
     assert_eq!(page.total, 1);
 
-    // Read a stream in full (verifies SHA-256 digest)...
+    // Read a stream in full (verifies the stream's seal)...
     let plain = c.read_stream(&obj_id, "body")?;
     assert_eq!(plain, b"hello world");
 
@@ -168,7 +168,7 @@ Authorizer rules enforced on `raw_*` methods:
 ## Maintenance and Integrity
 
 - **Compaction:** `c.compact(|stats| { ... })` relocates live streams, small-object segments, and index extents toward the front of the file and truncates trailing free space. `c.trim()` truncates trailing free space without moving extents.
-- **Verification:** `c.check(false)` checks SQLite integrity, foreign keys, extent bounds, and non-overlapping page ranges. `c.check(true)` (deep check) also decrypts every stream, authenticating each of its pages and verifying its SHA-256 digest.
+- **Verification:** `c.check(false)` checks SQLite integrity, foreign keys, extent bounds, and non-overlapping page ranges. `c.check(true)` (deep check) also decrypts every stream, authenticating each of its pages and verifying both its seal and the SHA-256 digest of its stored bytes.
 - **Repair:** `c.repair()` rebuilds the free lists from live index references and trims trailing free pages (the same reconciliation run automatically when opening an uncleanly closed container for writing).
 - **Password change:** `c.set_key(Some("new-pw"), KdfParams::default())` or `c.set_key(None, KdfParams::default())` re-wraps the vault key in the superblock without rewriting data pages. This is not a key rotation: the vault key stays the same, so older copies of the file still open with the old password.
 
@@ -185,7 +185,7 @@ file.nvlhd  (4 KiB physical pages)
 ```
 
 - **Visible without the password:** format magic (`NVLHD\r\n\x1a`), lock mode, KDF parameters, container UUID, clean/incomplete flags, write counters (`generation`, `key_epoch`), file size, approximate index size (from the superblock's `toc_map`), and each page's key epoch (which writable session last wrote it). Object metadata, tags, collections, and stream payloads are all encrypted.
-- **Not prevented by page encryption:** whole-file or per-page rollback to an older valid snapshot (stream digests catch mixed pages within a single stream, but not a full rollback), and the existence/size of the temporary encrypted sidecar journal (`<file>-journal`) during active write transactions.
+- **Not prevented by page encryption:** whole-file or per-page rollback to an older valid snapshot (stream seals catch mixed pages within a single stream, but not a full rollback), and the existence/size of the encrypted sidecar journal (`<file>-journal`) while the container is open for writing.
 - **Open mode is not confidential:** an open container stores its vault key in the superblock. Anyone with the file can read it, and the GCM tags / HMAC only catch accidental corruption, not deliberate tampering.
 
 See [`docs/format.md`](docs/format.md) §6 for the full threat model.

@@ -39,6 +39,12 @@ pub enum Error {
     Denied(String),
 }
 
+impl From<crate::page_crypto::PageFailed> for Error {
+    fn from(failed: crate::page_crypto::PageFailed) -> Self {
+        Self::corrupt(format!("page {} failed to authenticate", failed.0))
+    }
+}
+
 impl Error {
     pub(crate) fn corrupt(message: impl Into<String>) -> Self {
         Self::Corrupt(message.into())

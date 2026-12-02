@@ -42,6 +42,7 @@ mod reader;
 mod recover;
 mod stream;
 mod superblock;
+mod sys;
 mod toc;
 mod toc_vfs;
 

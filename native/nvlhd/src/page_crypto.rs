@@ -29,9 +29,6 @@ pub const PAYLOAD_LEN: usize = PAGE_SIZE - TRAILER_LEN;
 pub const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
-const NONCE_AT: usize = PAYLOAD_LEN;
-const TAG_AT: usize = NONCE_AT + NONCE_LEN;
-const EPOCH_AT: usize = TAG_AT + TAG_LEN;
 
 pub(crate) const ZERO_FILE_ID: [u8; 16] = [0; 16];
 
@@ -93,7 +90,7 @@ impl PageCodec {
         aad
     }
 
-    /// Encrypts `page[..PAYLOAD_LEN]` in place and fills the trailer.
+    /// Encrypts one page in place: `page[..PAYLOAD_LEN]`, filling the trailer.
     pub(crate) fn seal(
         &self,
         domain: Domain,
@@ -101,26 +98,42 @@ impl PageCodec {
         file_id: &[u8; 16],
         page: &mut [u8],
     ) -> Result<()> {
-        debug_assert_eq!(page.len(), PAGE_SIZE);
-        let mut nonce = [0_u8; NONCE_LEN];
-        rand::thread_rng().fill_bytes(&mut nonce);
+        self.seal_pages(domain, page_no, file_id, page)
+    }
+
+    /// Encrypts consecutive whole pages in place: page `i` of `raw` is
+    /// page number `first + i`.
+    pub(crate) fn seal_pages(
+        &self,
+        domain: Domain,
+        first: u64,
+        file_id: &[u8; 16],
+        raw: &mut [u8],
+    ) -> Result<()> {
+        debug_assert_eq!(raw.len() % PAGE_SIZE, 0);
+        let mut rng = rand::thread_rng();
         let epoch = self.write_epoch;
-        let aad = self.aad(domain, page_no, epoch, file_id);
-        let tag = self
-            .current
-            .seal_in_place_separate_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(&aad),
-                &mut page[..PAYLOAD_LEN],
-            )
-            .map_err(|_| Error::Crypto)?;
-        page[NONCE_AT..TAG_AT].copy_from_slice(&nonce);
-        page[TAG_AT..EPOCH_AT].copy_from_slice(tag.as_ref());
-        page[EPOCH_AT..PAGE_SIZE].copy_from_slice(&epoch.to_le_bytes());
+        for (page_no, page) in (first..).zip(raw.chunks_exact_mut(PAGE_SIZE)) {
+            let mut nonce = [0_u8; NONCE_LEN];
+            rng.fill_bytes(&mut nonce);
+            let aad = self.aad(domain, page_no, epoch, file_id);
+            let (payload, trailer) = page.split_at_mut(PAYLOAD_LEN);
+            let tag = self
+                .current
+                .seal_in_place_separate_tag(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::from(&aad),
+                    payload,
+                )
+                .map_err(|_| Error::Crypto)?;
+            trailer[..NONCE_LEN].copy_from_slice(&nonce);
+            trailer[NONCE_LEN..NONCE_LEN + TAG_LEN].copy_from_slice(tag.as_ref());
+            trailer[NONCE_LEN + TAG_LEN..].copy_from_slice(&epoch.to_le_bytes());
+        }
         Ok(())
     }
 
-    /// Authenticates and decrypts `page[..PAYLOAD_LEN]` in place.
+    /// Authenticates and decrypts one page in place.
     pub(crate) fn open(
         &self,
         domain: Domain,
@@ -128,23 +141,102 @@ impl PageCodec {
         file_id: &[u8; 16],
         page: &mut [u8],
     ) -> Result<()> {
+        self.opener().open(domain, page_no, file_id, page)
+    }
+
+    /// Authenticates and decrypts consecutive whole pages in place (see
+    /// [`Self::seal_pages`]). The error names the first page that failed.
+    pub(crate) fn open_pages(
+        &self,
+        domain: Domain,
+        first: u64,
+        file_id: &[u8; 16],
+        raw: &mut [u8],
+    ) -> Result<(), PageFailed> {
+        debug_assert_eq!(raw.len() % PAGE_SIZE, 0);
+        let mut opener = self.opener();
+        for (page_no, page) in (first..).zip(raw.chunks_exact_mut(PAGE_SIZE)) {
+            opener
+                .open(domain, page_no, file_id, page)
+                .map_err(|_| PageFailed(page_no))?;
+        }
+        Ok(())
+    }
+
+    /// Opens pages one at a time, remembering the last epoch's key: the
+    /// pages of a run almost always share one.
+    pub(crate) fn opener(&self) -> Opener<'_> {
+        Opener {
+            codec: self,
+            last: None,
+        }
+    }
+}
+
+/// A page that failed to authenticate.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PageFailed(pub u64);
+
+pub(crate) struct Opener<'c> {
+    codec: &'c PageCodec,
+    last: Option<(u32, Arc<LessSafeKey>)>,
+}
+
+impl Opener<'_> {
+    /// Authenticates and decrypts one page in place.
+    pub(crate) fn open(
+        &mut self,
+        domain: Domain,
+        page_no: u64,
+        file_id: &[u8; 16],
+        page: &mut [u8],
+    ) -> Result<()> {
         debug_assert_eq!(page.len(), PAGE_SIZE);
-        let epoch = u32::from_le_bytes(page[EPOCH_AT..PAGE_SIZE].try_into().unwrap());
-        let nonce =
-            Nonce::try_assume_unique_for_key(&page[NONCE_AT..TAG_AT]).map_err(|_| Error::Crypto)?;
-        let tag = Tag::try_from(&page[TAG_AT..EPOCH_AT]).map_err(|_| Error::Crypto)?;
-        let aad = self.aad(domain, page_no, epoch, file_id);
-        self.key_for(epoch)?
-            .open_in_place_separate_tag(nonce, Aad::from(&aad), tag, &mut page[..PAYLOAD_LEN], 0..)
+        let (payload, trailer) = page.split_at_mut(PAYLOAD_LEN);
+        self.open_split(
+            domain,
+            page_no,
+            file_id,
+            payload,
+            (&*trailer).try_into().unwrap(),
+        )
+    }
+
+    /// The same for a page read apart: its payload and its trailer.
+    pub(crate) fn open_split(
+        &mut self,
+        domain: Domain,
+        page_no: u64,
+        file_id: &[u8; 16],
+        payload: &mut [u8],
+        trailer: &[u8; TRAILER_LEN],
+    ) -> Result<()> {
+        debug_assert_eq!(payload.len(), PAYLOAD_LEN);
+        let (nonce, rest) = trailer.split_at(NONCE_LEN);
+        let (tag, epoch) = rest.split_at(TAG_LEN);
+        let epoch = u32::from_le_bytes(epoch.try_into().unwrap());
+        let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| Error::Crypto)?;
+        let tag = Tag::try_from(tag).map_err(|_| Error::Crypto)?;
+        let key = match &self.last {
+            Some((last, key)) if *last == epoch => key,
+            _ => &self.last.insert((epoch, self.codec.key_for(epoch)?)).1,
+        };
+        let aad = self.codec.aad(domain, page_no, epoch, file_id);
+        key.open_in_place_separate_tag(nonce, Aad::from(&aad), tag, payload, 0..)
             .map_err(|_| Error::Crypto)?;
         Ok(())
     }
 }
 
+/// The GCM tag in a page's trailer.
+pub(crate) fn trailer_tag(trailer: &[u8]) -> &[u8] {
+    &trailer[NONCE_LEN..NONCE_LEN + TAG_LEN]
+}
+
 /// Whether a physical page was never written: its trailer is all zero. A
 /// sealed page always has a non-zero tag with overwhelming probability.
 pub(crate) fn is_blank(page: &[u8]) -> bool {
-    page[NONCE_AT..PAGE_SIZE].iter().all(|byte| *byte == 0)
+    page[PAYLOAD_LEN..PAGE_SIZE].iter().all(|byte| *byte == 0)
 }
 
 fn page_key(vault_key: &[u8; KEY_LEN], epoch: u32) -> Result<LessSafeKey> {
@@ -243,7 +335,15 @@ mod tests {
         );
 
         // A flipped bit anywhere fails.
-        for at in [0, 100, PAYLOAD_LEN - 1, NONCE_AT, TAG_AT + 3, EPOCH_AT] {
+        // Payload, nonce, tag and epoch.
+        for at in [
+            0,
+            100,
+            PAYLOAD_LEN - 1,
+            PAYLOAD_LEN,
+            PAYLOAD_LEN + 15,
+            PAGE_SIZE - 4,
+        ] {
             let mut copy = sealed.clone();
             copy[at] ^= 1;
             assert!(

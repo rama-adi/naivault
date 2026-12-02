@@ -51,7 +51,7 @@ impl Algorithm {
         };
         let bytes = zstd::bulk::compress(plain, level)
             .map_err(|_| StoreError::InvalidMetadata("compression failed"))?;
-        Ok(Encoded::stored(bytes, self.codec(), plain.len() as u64))
+        Ok(Encoded::stored(bytes, self.codec(), plain.len() as u64)?)
     }
 }
 
@@ -111,7 +111,7 @@ impl Vault {
     ) -> Result<(u32, Vec<(Pending, i64)>)> {
         let remaining = self.c.raw_query(
             &format!(
-                "SELECT COUNT(DISTINCT object_id) FROM nvlhd_streams
+                "SELECT COUNT(DISTINCT oid) FROM nvlhd_streams
                  WHERE name IN {STREAMS} AND codec != ?1"
             ),
             [codec.code()],
@@ -119,14 +119,15 @@ impl Vault {
         )?;
         let rows = self.c.raw_query(
             &format!(
-                "SELECT p.object_id,
-                        (SELECT e.start_page FROM nvlhd_extents e
-                         WHERE e.object_id = p.object_id AND e.stream = 'image'
-                           AND e.logical_page = 0),
+                "SELECT o.id,
+                        (SELECT e.start_page FROM nvlhd_streams i
+                         JOIN nvlhd_extents e ON e.sid = i.sid
+                         WHERE i.oid = p.oid AND i.name = 'image' AND e.logical_page = 0),
                         (SELECT SUM(s.stored_size) FROM nvlhd_streams s
-                         WHERE s.object_id = p.object_id AND s.name IN {STREAMS})
-                 FROM (SELECT DISTINCT object_id FROM nvlhd_streams
+                         WHERE s.oid = p.oid AND s.name IN {STREAMS})
+                 FROM (SELECT DISTINCT oid FROM nvlhd_streams
                        WHERE name IN {STREAMS} AND codec != ?1) p
+                 JOIN nvlhd_objects o ON o.oid = p.oid
                  ORDER BY 2 IS NULL, 2, 1
                  LIMIT ?2"
             ),

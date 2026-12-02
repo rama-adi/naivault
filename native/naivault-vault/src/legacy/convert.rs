@@ -164,7 +164,7 @@ fn encoded(payload: StoredPayload) -> Result<Encoded> {
         payload.bytes,
         Codec::from_code(payload.codec)?,
         size,
-    ))
+    )?)
 }
 
 /// Upgrades a `.naivl` step by step; see the module docs.

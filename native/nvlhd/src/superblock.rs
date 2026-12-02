@@ -22,8 +22,12 @@
 //! 1732  crc32c           u32   over 0..1732
 //! ```
 
+use std::mem::{offset_of, size_of};
+
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+use zerocopy::little_endian::{U32, U64};
+use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned, transmute};
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
@@ -36,14 +40,90 @@ pub const MAX_TOC_EXTENTS: usize = 128;
 pub const FEATURE_INCOMPLETE: u64 = 1;
 const KNOWN_REQUIRED: u64 = FEATURE_INCOMPLETE;
 
-const KEY_SLOT_AT: usize = 64;
-const TOC_COUNT_AT: usize = 160;
-const TOC_MAP_AT: usize = 164;
-const AUTH_AT: usize = TOC_MAP_AT + MAX_TOC_EXTENTS * 12;
-const CRC_AT: usize = AUTH_AT + 32;
-pub(crate) const SUPERBLOCK_LEN: usize = CRC_AT + 4;
 const WRAPPED_LEN: usize = 60;
 pub const SALT_LEN: usize = 16;
+const KEY_SLOT_LEN: usize = 96;
+
+/// One `toc_map` entry: `page_count` index pages from `start_page`.
+#[derive(Clone, Copy, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+struct RawTocEntry {
+    start_page: U64,
+    page_count: U32,
+}
+
+/// A superblock slot as stored, in the layout of the table above. Every
+/// field is unaligned and little-endian, so any byte string of the right
+/// length parses; validating it is [`Superblock::decode`]'s job.
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+struct RawSuperblock {
+    magic: [u8; 8],
+    format_version: U32,
+    superblock_len: U32,
+    required_features: U64,
+    compat_features: U64,
+    container_uuid: [u8; 16],
+    generation: U64,
+    key_epoch: U32,
+    clean: u8,
+    key_slot_kind: u8,
+    reserved: [u8; 2],
+    /// An [`RawOpenSlot`] or [`RawPasswordSlot`], by `key_slot_kind`.
+    key_slot: [u8; KEY_SLOT_LEN],
+    toc_count: U32,
+    toc_map: [RawTocEntry; MAX_TOC_EXTENTS],
+    auth: [u8; 32],
+    crc32c: U32,
+}
+
+/// Key slot kind `0`.
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+struct RawOpenSlot {
+    vault_key: [u8; KEY_LEN],
+    reserved: [u8; KEY_SLOT_LEN - KEY_LEN],
+}
+
+/// Key slot kind `1`.
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+struct RawPasswordSlot {
+    memory_cost_kib: U32,
+    time_cost: U32,
+    parallelism: U32,
+    salt: [u8; SALT_LEN],
+    wrapped: [u8; WRAPPED_LEN],
+    reserved: [u8; 8],
+}
+
+const KIND_OPEN: u8 = 0;
+const KIND_PASSWORD: u8 = 1;
+
+const AUTH_AT: usize = offset_of!(RawSuperblock, auth);
+const CRC_AT: usize = offset_of!(RawSuperblock, crc32c);
+pub(crate) const SUPERBLOCK_LEN: usize = size_of::<RawSuperblock>();
+
+// The layout is the on-disk format (`docs/format.md` §2.1).
+const _: () = {
+    assert!(size_of::<RawTocEntry>() == 12);
+    assert!(offset_of!(RawSuperblock, required_features) == 16);
+    assert!(offset_of!(RawSuperblock, container_uuid) == 32);
+    assert!(offset_of!(RawSuperblock, generation) == 48);
+    assert!(offset_of!(RawSuperblock, key_epoch) == 56);
+    assert!(offset_of!(RawSuperblock, clean) == 60);
+    assert!(offset_of!(RawSuperblock, key_slot_kind) == 61);
+    assert!(offset_of!(RawSuperblock, key_slot) == 64);
+    assert!(offset_of!(RawSuperblock, toc_count) == 160);
+    assert!(offset_of!(RawSuperblock, toc_map) == 164);
+    assert!(AUTH_AT == 1700);
+    assert!(CRC_AT == 1732);
+    assert!(SUPERBLOCK_LEN == 1736);
+    assert!(size_of::<RawOpenSlot>() == KEY_SLOT_LEN);
+    assert!(size_of::<RawPasswordSlot>() == KEY_SLOT_LEN);
+    assert!(offset_of!(RawPasswordSlot, salt) == 12);
+    assert!(offset_of!(RawPasswordSlot, wrapped) == 28);
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KdfParams {
@@ -175,99 +255,102 @@ impl Superblock {
         if self.toc_map.len() > MAX_TOC_EXTENTS {
             return Err(Error::Invalid("too many index extents"));
         }
-        let mut out = vec![0_u8; PAGE_SIZE];
-        out[..8].copy_from_slice(&MAGIC);
-        out[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-        out[12..16].copy_from_slice(&(SUPERBLOCK_LEN as u32).to_le_bytes());
-        out[16..24].copy_from_slice(&self.required_features.to_le_bytes());
-        out[24..32].copy_from_slice(&self.compat_features.to_le_bytes());
-        out[32..48].copy_from_slice(&self.container_uuid);
-        out[48..56].copy_from_slice(&self.generation.to_le_bytes());
-        out[56..60].copy_from_slice(&self.key_epoch.to_le_bytes());
-        out[60] = u8::from(self.clean);
-        let slot = &mut out[KEY_SLOT_AT..KEY_SLOT_AT + 96];
-        match &self.key_slot {
+        let mut raw = RawSuperblock::new_zeroed();
+        raw.magic = MAGIC;
+        raw.format_version = FORMAT_VERSION.into();
+        raw.superblock_len = (SUPERBLOCK_LEN as u32).into();
+        raw.required_features = self.required_features.into();
+        raw.compat_features = self.compat_features.into();
+        raw.container_uuid = self.container_uuid;
+        raw.generation = self.generation.into();
+        raw.key_epoch = self.key_epoch.into();
+        raw.clean = u8::from(self.clean);
+        (raw.key_slot_kind, raw.key_slot) = match &self.key_slot {
             KeySlot::Open { vault_key } => {
-                out[61] = 0;
-                out[KEY_SLOT_AT..KEY_SLOT_AT + KEY_LEN].copy_from_slice(vault_key.as_ref());
+                let mut slot = RawOpenSlot::new_zeroed();
+                slot.vault_key = **vault_key;
+                (KIND_OPEN, transmute!(slot))
             }
             KeySlot::Password { kdf, salt, wrapped } => {
-                slot[0..4].copy_from_slice(&kdf.memory_cost_kib.to_le_bytes());
-                slot[4..8].copy_from_slice(&kdf.time_cost.to_le_bytes());
-                slot[8..12].copy_from_slice(&kdf.parallelism.to_le_bytes());
-                slot[12..28].copy_from_slice(salt);
-                slot[28..88].copy_from_slice(wrapped);
-                out[61] = 1;
+                let mut slot = RawPasswordSlot::new_zeroed();
+                slot.memory_cost_kib = kdf.memory_cost_kib.into();
+                slot.time_cost = kdf.time_cost.into();
+                slot.parallelism = kdf.parallelism.into();
+                slot.salt = *salt;
+                slot.wrapped = *wrapped;
+                (KIND_PASSWORD, transmute!(slot))
             }
+        };
+        raw.toc_count = (self.toc_map.len() as u32).into();
+        for (entry, (start, count)) in raw.toc_map.iter_mut().zip(&self.toc_map) {
+            entry.start_page = (*start).into();
+            entry.page_count = (*count).into();
         }
-        out[TOC_COUNT_AT..TOC_COUNT_AT + 4]
-            .copy_from_slice(&(self.toc_map.len() as u32).to_le_bytes());
-        for (index, (start, count)) in self.toc_map.iter().enumerate() {
-            let at = TOC_MAP_AT + index * 12;
-            out[at..at + 8].copy_from_slice(&start.to_le_bytes());
-            out[at + 8..at + 12].copy_from_slice(&count.to_le_bytes());
-        }
-        let auth = auth_tag(vault_key, &out[..AUTH_AT])?;
-        out[AUTH_AT..CRC_AT].copy_from_slice(&auth);
-        let crc = crc32c(&out[..CRC_AT]);
-        out[CRC_AT..SUPERBLOCK_LEN].copy_from_slice(&crc.to_le_bytes());
+        raw.auth = auth_tag(vault_key, &raw.as_bytes()[..AUTH_AT])?;
+        raw.crc32c = crc32c(&raw.as_bytes()[..CRC_AT]).into();
+        let mut out = vec![0_u8; PAGE_SIZE];
+        out[..SUPERBLOCK_LEN].copy_from_slice(raw.as_bytes());
         Ok(out)
     }
 
     /// Parses a slot and checks its crc. Authentication needs the vault key
     /// and happens later, in [`Self::verify`].
     pub(crate) fn decode(raw: &[u8]) -> Result<Self> {
-        if raw.len() < SUPERBLOCK_LEN || raw[..8] != MAGIC {
+        let Ok((sb, _)) = RawSuperblock::ref_from_prefix(raw) else {
+            return Err(Error::NotContainer);
+        };
+        if sb.magic != MAGIC {
             return Err(Error::NotContainer);
         }
-        let u32_at = |at: usize| u32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
-        let u64_at = |at: usize| u64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
-        if u32_at(8) != FORMAT_VERSION {
+        if sb.format_version.get() != FORMAT_VERSION {
             return Err(Error::Unsupported("format version"));
         }
-        if u32_at(12) as usize != SUPERBLOCK_LEN {
+        if sb.superblock_len.get() as usize != SUPERBLOCK_LEN {
             return Err(Error::corrupt("superblock length"));
         }
-        if crc32c(&raw[..CRC_AT]) != u32_at(CRC_AT) {
+        if crc32c(&raw[..CRC_AT]) != sb.crc32c.get() {
             return Err(Error::corrupt("superblock checksum"));
         }
-        let required_features = u64_at(16);
+        let required_features = sb.required_features.get();
         if required_features & !KNOWN_REQUIRED != 0 {
             return Err(Error::Unsupported("required feature"));
         }
-        let slot = &raw[KEY_SLOT_AT..KEY_SLOT_AT + 96];
-        let key_slot = match raw[61] {
-            0 => KeySlot::Open {
-                vault_key: Zeroizing::new(slot[..KEY_LEN].try_into().unwrap()),
-            },
-            1 => KeySlot::Password {
-                kdf: KdfParams {
-                    memory_cost_kib: u32::from_le_bytes(slot[0..4].try_into().unwrap()),
-                    time_cost: u32::from_le_bytes(slot[4..8].try_into().unwrap()),
-                    parallelism: u32::from_le_bytes(slot[8..12].try_into().unwrap()),
-                },
-                salt: slot[12..28].try_into().unwrap(),
-                wrapped: slot[28..88].try_into().unwrap(),
-            },
+        let key_slot = match sb.key_slot_kind {
+            KIND_OPEN => {
+                let slot: RawOpenSlot = transmute!(sb.key_slot);
+                KeySlot::Open {
+                    vault_key: Zeroizing::new(slot.vault_key),
+                }
+            }
+            KIND_PASSWORD => {
+                let slot: RawPasswordSlot = transmute!(sb.key_slot);
+                KeySlot::Password {
+                    kdf: KdfParams {
+                        memory_cost_kib: slot.memory_cost_kib.get(),
+                        time_cost: slot.time_cost.get(),
+                        parallelism: slot.parallelism.get(),
+                    },
+                    salt: slot.salt,
+                    wrapped: slot.wrapped,
+                }
+            }
             _ => return Err(Error::Unsupported("key slot kind")),
         };
-        let toc_count = u32_at(TOC_COUNT_AT) as usize;
+        let toc_count = sb.toc_count.get() as usize;
         if toc_count > MAX_TOC_EXTENTS {
             return Err(Error::corrupt("index extent count"));
         }
-        let toc_map = (0..toc_count)
-            .map(|index| {
-                let at = TOC_MAP_AT + index * 12;
-                (u64_at(at), u32_at(at + 8))
-            })
+        let toc_map = sb.toc_map[..toc_count]
+            .iter()
+            .map(|entry| (entry.start_page.get(), entry.page_count.get()))
             .collect();
         Ok(Self {
             required_features,
-            compat_features: u64_at(24),
-            container_uuid: raw[32..48].try_into().unwrap(),
-            generation: u64_at(48),
-            key_epoch: u32_at(56),
-            clean: raw[60] != 0,
+            compat_features: sb.compat_features.get(),
+            container_uuid: sb.container_uuid,
+            generation: sb.generation.get(),
+            key_epoch: sb.key_epoch.get(),
+            clean: sb.clean != 0,
             key_slot,
             toc_map,
         })
@@ -324,6 +407,60 @@ pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fixed superblocks of both key slot kinds. Their encoding is the
+    /// on-disk format: it must never change within format v1.
+    fn golden_blocks() -> Vec<(Superblock, [u8; KEY_LEN])> {
+        let key = [0x42_u8; KEY_LEN];
+        let base = Superblock {
+            required_features: FEATURE_INCOMPLETE,
+            compat_features: 0,
+            container_uuid: *b"0123456789abcdef",
+            generation: 0x0102_0304_0506_0708,
+            key_epoch: 0x0a0b_0c0d,
+            clean: true,
+            key_slot: KeySlot::Open {
+                vault_key: Zeroizing::new(key),
+            },
+            toc_map: vec![(16, 256), (0x1_0000_0000, 7), (900, u32::MAX)],
+        };
+        let mut password = base.clone();
+        password.clean = false;
+        password.toc_map = (0..MAX_TOC_EXTENTS as u64)
+            .map(|i| (i * 3, i as u32))
+            .collect();
+        password.key_slot = KeySlot::Password {
+            kdf: KdfParams {
+                memory_cost_kib: 65536,
+                time_cost: 3,
+                parallelism: 4,
+            },
+            salt: [0x5a; SALT_LEN],
+            wrapped: std::array::from_fn(|i| i as u8),
+        };
+        vec![(base, key), (password, key)]
+    }
+
+    #[test]
+    fn encoding_matches_golden_bytes() {
+        let expected = [GOLDEN_OPEN, GOLDEN_PASSWORD];
+        for ((block, key), expected) in golden_blocks().into_iter().zip(expected) {
+            let raw = block.encode(&key).unwrap();
+            assert_eq!(raw.len(), PAGE_SIZE);
+            let digest = crate::codec::sha256(&raw)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            assert_eq!(digest, expected);
+            let back = Superblock::decode(&raw).unwrap();
+            Superblock::verify(&raw, &key).unwrap();
+            assert_eq!(back.encode(&key).unwrap(), raw);
+        }
+    }
+
+    const GOLDEN_OPEN: &str = "e01b204cc647231be9eb63dfee06881304c4e7b755e929cab2e33c5d596b6e25";
+    const GOLDEN_PASSWORD: &str =
+        "9be501bb9ae3f2751e4cc6fc7f6d03f56d31001b19f2e35d41e78e73dc1ea1b5";
 
     #[test]
     fn crc32c_known_value() {

@@ -21,6 +21,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use rusqlite::ffi;
+use zerocopy::little_endian::U32;
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::error::{Error, Result};
 use crate::page_crypto::{Domain, PAGE_SIZE, PAYLOAD_LEN};
@@ -454,6 +456,24 @@ unsafe extern "C" fn x_device_characteristics(_file: *mut ffi::sqlite3_file) -> 
 // ---- the encrypted sidecar journal --------------------------------------
 
 const JOURNAL_MAGIC: [u8; 8] = *b"NVLHDJ\0\x01";
+
+/// The journal's plaintext header, at the start of physical page 0
+/// (`docs/format.md` §4.2).
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+struct JournalHeader {
+    magic: [u8; 8],
+    container_uuid: [u8; 16],
+    journal_id: [u8; 16],
+    /// CRC32C over the fields above.
+    crc32c: U32,
+}
+
+const JOURNAL_CRC_AT: usize = std::mem::offset_of!(JournalHeader, crc32c);
+const _: () = {
+    assert!(JOURNAL_CRC_AT == 40);
+    assert!(std::mem::size_of::<JournalHeader>() == 44);
+};
 /// Physical page 0 is a plaintext header; page 1 holds the logical length
 /// (encrypted, journal page number 0); data chunk `k` is physical page
 /// `k + 2`, journal page number `k + 1`.
@@ -511,18 +531,20 @@ impl JournalFile {
     /// never had database pages written after it, and SQLite rejects a
     /// journal whose header or records do not check out.
     fn load(&mut self) {
-        let mut header = [0_u8; PAGE_SIZE];
-        let Ok(read) = pread(&self.file, &mut header, 0) else {
+        let mut page = [0_u8; PAGE_SIZE];
+        let Ok(read) = pread(&self.file, &mut page, 0) else {
             return;
         };
-        if read < 44
-            || header[..8] != JOURNAL_MAGIC
-            || header[8..24] != *self.core.codec.uuid()
-            || crc32c(&header[..40]) != u32::from_le_bytes(header[40..44].try_into().unwrap())
+        let Ok((header, _)) = JournalHeader::ref_from_prefix(&page[..read]) else {
+            return;
+        };
+        if header.magic != JOURNAL_MAGIC
+            || header.container_uuid != *self.core.codec.uuid()
+            || crc32c(&header.as_bytes()[..JOURNAL_CRC_AT]) != header.crc32c.get()
         {
             return;
         }
-        let id: [u8; 16] = header[24..40].try_into().unwrap();
+        let id = header.journal_id;
         let mut meta = [0_u8; PAGE_SIZE];
         if pread(&self.file, &mut meta, PAGE_SIZE as u64).is_err()
             || self
@@ -604,13 +626,16 @@ impl JournalFile {
         }
         let codec = &self.core.codec;
         if self.header_dirty {
-            let mut header = [0_u8; PAGE_SIZE];
-            header[..8].copy_from_slice(&JOURNAL_MAGIC);
-            header[8..24].copy_from_slice(codec.uuid());
-            header[24..40].copy_from_slice(&self.id);
-            let crc = crc32c(&header[..40]);
-            header[40..44].copy_from_slice(&crc.to_le_bytes());
-            pwrite(&self.file, &header, 0)?;
+            let mut header = JournalHeader {
+                magic: JOURNAL_MAGIC,
+                container_uuid: *codec.uuid(),
+                journal_id: self.id,
+                crc32c: 0.into(),
+            };
+            header.crc32c = crc32c(&header.as_bytes()[..JOURNAL_CRC_AT]).into();
+            let mut page = [0_u8; PAGE_SIZE];
+            page[..size_of_val(&header)].copy_from_slice(header.as_bytes());
+            pwrite(&self.file, &page, 0)?;
             self.header_dirty = false;
         }
         let mut page = [0_u8; PAGE_SIZE];

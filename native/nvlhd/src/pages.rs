@@ -48,7 +48,7 @@ pub(crate) struct Core {
     /// allocator never hands them out, even once they are freed.
     pins: Mutex<Vec<(u64, u64, u64)>>,
     next_pin: std::sync::atomic::AtomicU64,
-    /// Stream pages were written since the last sync.
+    /// Stream pages were written since the last commit ordered them.
     data_unsynced: std::sync::atomic::AtomicBool,
 }
 
@@ -173,15 +173,14 @@ impl Core {
         pwrite(&self.file, buf, offset)
     }
 
-    /// Syncs the file if stream pages were written since the last sync.
-    pub(crate) fn sync_data(&self) -> Result<()> {
-        if self
-            .data_unsynced
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
-            && let Err(error) = self.sync()
+    /// Before a commit: if stream pages were written since, makes them
+    /// reach storage before the commit's log writes. The commit's own sync
+    /// then makes both durable (`sys::order_file`).
+    pub(crate) fn order_data(&self) -> Result<()> {
+        if self.data_unsynced.swap(false, std::sync::atomic::Ordering::AcqRel)
+            && let Err(error) = crate::sys::order_file(&self.file, self.sync_mode)
         {
-            self.data_unsynced
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.data_unsynced.store(true, std::sync::atomic::Ordering::Release);
             return Err(error);
         }
         Ok(())

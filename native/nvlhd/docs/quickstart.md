@@ -139,7 +139,7 @@ let id = c.write(|tx| {
 
 ### Batch your imports
 
-Each `c.write(...)` commit performs one fsync (the index's write-ahead log), plus one more if it wrote streams (their pages must be durable first). When importing many files, encode them first (e.g. across worker threads) and commit them in batches of 50–500 objects inside a single `c.write(|tx| { ... })`.
+Each `c.write(...)` commit performs one fsync (the index's write-ahead log), plus one more if it wrote streams (their pages must reach storage first; with `SyncMode::Full` on Apple platforms that one is a cheaper write barrier). When importing many files, encode them first (e.g. across worker threads) and commit them in batches of 50–500 objects inside a single `c.write(|tx| { ... })`.
 
 ### Updating & deleting
 

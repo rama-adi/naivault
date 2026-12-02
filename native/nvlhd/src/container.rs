@@ -404,11 +404,11 @@ impl Container {
             Ok(value)
         });
         let outcome = match outcome {
-            // Stream pages must be durable before the commit that
+            // Stream pages must reach storage before the commit that
             // references them: the commit syncs only the log.
             Ok(value) => self
                 .reserve_index()
-                .and_then(|()| self.core.sync_data())
+                .and_then(|()| self.core.order_data())
                 .and_then(|()| Ok(self.conn().execute_batch("COMMIT")?))
                 .map(|()| value),
             Err(error) => Err(error),

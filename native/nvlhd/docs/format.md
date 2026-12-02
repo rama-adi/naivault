@@ -191,7 +191,7 @@ That guarantee is why the VFS reports:
 
 ### 4.3 Commit Order
 
-A write transaction that wrote stream pages syncs the container before `COMMIT`. The commit itself appends the changed index pages to the log and syncs the log: that sync is the commit point. So a commit costs one fsync, plus one more if it wrote stream data. Index pages reach the container only at a checkpoint, which syncs the container before the log is reused.
+A write transaction that wrote stream pages syncs the container before `COMMIT`, so they reach storage before the log entry that references them. The commit itself appends the changed index pages to the log and syncs the log: that sync is the commit point. So a commit costs one fsync, plus one more if it wrote stream data. With `SyncMode::Full` on Apple platforms, the data sync is `F_BARRIERFSYNC` (a write barrier) rather than `F_FULLFSYNC`: the log's `F_FULLFSYNC` that follows flushes the drive's cache, data included. Index pages reach the container only at a checkpoint, which syncs the container before the log is reused.
 
 ---
 

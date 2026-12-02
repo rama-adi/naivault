@@ -152,6 +152,23 @@ pub(crate) fn sync_file(file: &File, mode: SyncMode) -> Result<()> {
     Ok(())
 }
 
+/// Makes every write to `file` so far reach storage before any write that
+/// follows, for a later sync in `mode` to make durable. In `Full` mode on
+/// Apple platforms that is `F_BARRIERFSYNC`: a write barrier at the drive,
+/// without the cache flush of `F_FULLFSYNC`. Elsewhere it is a sync.
+pub(crate) fn order_file(file: &File, mode: SyncMode) -> Result<()> {
+    #[cfg(target_vendor = "apple")]
+    if mode == SyncMode::Full {
+        use std::os::fd::AsRawFd;
+        // SAFETY: fcntl on a descriptor this File owns, no argument.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        return Ok(());
+    }
+    sync_file(file, mode)
+}
+
 /// Makes a directory entry change (create, delete, rename) durable.
 pub(crate) fn sync_dir(path: &Path, mode: SyncMode) -> Result<()> {
     #[cfg(unix)]

@@ -156,7 +156,7 @@ SQLite never reads the whole database up front. It only calls `xRead` for the sp
 ### The Encrypted Write-Ahead Log
 
 While the container is open for writing, SQLite runs in `journal_mode = WAL` with `locking_mode = EXCLUSIVE`, `synchronous = FULL` and `temp_store = MEMORY`:
-- A commit appends the changed index pages to `<container>-wal` and syncs it, one fsync. A transaction that wrote stream pages syncs the container first, so the log never commits references to data that is not on disk.
+- A commit appends the changed index pages to `<container>-wal` and syncs it, one fsync. A transaction that wrote stream pages syncs the container first, so the log never commits references to data that is not on disk. With `SyncMode::Full` on Apple platforms that first sync is `F_BARRIERFSYNC`, a write barrier without a drive cache flush; the log's `F_FULLFSYNC` flushes the cache for both.
 - Exclusive locking lets SQLite keep the log's index in its own memory, so there is no `-shm` file. It has to be set before the first read.
 - Reads check the log first. A **checkpoint** (automatic at 4,096 logged pages, 16 MiB, and before compaction, trimming and close) copies the logged pages into their index extents, syncs the container, and lets SQLite reuse the log from the start. A page that many commits change is written home once per checkpoint. SQLite then cuts the log file back to 4 MiB (`journal_size_limit`).
 - Index pages reach the container only at a checkpoint, so the index's extent map grows at commit time instead: `Container::write` reserves the room for the index's new page count before `COMMIT`.

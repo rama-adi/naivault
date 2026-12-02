@@ -171,16 +171,23 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Links a tag to an object. Linking the same `(object, tag, qualifier)`
+    /// again is a no-op, including with `qualifier: None`.
     pub fn link_tag(
         &mut self,
         object_id: &str,
         tag_id: &str,
         qualifier: Option<i64>,
     ) -> Result<()> {
+        // Not `INSERT OR IGNORE`: SQLite treats NULLs as distinct in the
+        // primary key, so a `None` qualifier would be stored again. `IS`
+        // compares NULL as equal.
         self.conn()
             .prepare_cached(
-                "INSERT OR IGNORE INTO nvlhd_object_tags (object_id, tag_id, qualifier)
-                 VALUES (?1, ?2, ?3)",
+                "INSERT INTO nvlhd_object_tags (object_id, tag_id, qualifier)
+                 SELECT ?1, ?2, ?3 WHERE NOT EXISTS (
+                     SELECT 1 FROM nvlhd_object_tags
+                     WHERE object_id = ?1 AND tag_id = ?2 AND qualifier IS ?3)",
             )?
             .execute(params![object_id, tag_id, qualifier])?;
         self.touched.insert(object_id.to_owned());

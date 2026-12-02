@@ -1,4 +1,5 @@
-//! `nvlhd check`: read-only consistency checks (§8).
+//! [`Container::check`] (read-only consistency checks) and
+//! [`Container::repair`] (`docs/architecture.md` §8).
 
 use crate::container::Container;
 use crate::error::Result;
@@ -22,9 +23,16 @@ impl Container {
     /// Rebuilds both free lists from what the index references, and trims
     /// the file after the last used page: the recovery an unclean open
     /// runs. It repairs lost or doubly free space, not overlapping data.
+    /// It also removes tag links stored more than once.
     pub fn repair(&self) -> Result<()> {
         self.require_writable()?;
-        crate::recover::reconcile(self)
+        crate::recover::reconcile(self)?;
+        self.write(|tx| {
+            crate::recover::dedupe_tag_links(tx.conn())?;
+            crate::toc::mark_tag_links_unique(tx.conn())
+        })?;
+        self.invalidate_cache();
+        Ok(())
     }
 
     /// Checks the index (`integrity_check`), that every extent lies inside
@@ -55,6 +63,12 @@ impl Container {
         }
         drop(rows);
         drop(stmt);
+        let duplicates = crate::recover::count_duplicate_tag_links(conn)?;
+        if duplicates > 0 {
+            report.problems.push(format!(
+                "{duplicates} tag links are stored more than once (repair removes them)"
+            ));
+        }
 
         let file_pages = self
             .core

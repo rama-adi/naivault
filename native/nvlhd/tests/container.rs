@@ -439,6 +439,36 @@ fn tags_collections_and_queries() {
 }
 
 #[test]
+fn linking_a_tag_twice_stores_one_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("links.nvlhd");
+    let c = create(&path);
+    c.write(|tx| {
+        tx.create_object(NewObject {
+            id: Some("a"),
+            kind: "image/png",
+            created_at: 1,
+        })?;
+        // A caption that repeats a token, or two tokens that normalize alike.
+        let tag = tx.tag("generic", "blue hair")?;
+        assert_eq!(tx.tag("generic", " Blue Hair ")?, tag);
+        for qualifier in [None, None, Some(1), Some(1), None] {
+            tx.link_tag("a", &tag, qualifier)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let mut links = c.object_tag_ids("a").unwrap();
+    links.sort();
+    assert_eq!(links.len(), 2, "{links:?}");
+    assert_eq!(links[0].1, None);
+    assert_eq!(links[1].1, Some(1));
+    assert_clean(&c);
+    c.repair().unwrap();
+    assert_eq!(c.object_tag_ids("a").unwrap().len(), 2);
+}
+
+#[test]
 fn raw_sql_cannot_touch_container_tables() {
     let dir = tempfile::tempdir().unwrap();
     let c = create(&dir.path().join("raw.nvlhd"));

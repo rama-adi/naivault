@@ -262,6 +262,7 @@ impl Container {
             } else {
                 recover::reconcile(&container)?;
             }
+            recover::dedupe_tag_links_once(&container)?;
         }
         Ok(container)
     }
@@ -310,7 +311,8 @@ impl Container {
     }
 
     /// SHA-256 of `prefix || vault key`: a stable, non-secret identifier
-    /// for applications (NaiVault's vault id), the same for every copy.
+    /// for applications (e.g. an id for the vault), the same for every copy
+    /// and unchanged by [`Container::set_key`].
     pub fn key_fingerprint(&self, prefix: &[u8]) -> [u8; 32] {
         let mut bytes = Zeroizing::new(Vec::with_capacity(prefix.len() + KEY_LEN));
         bytes.extend_from_slice(prefix);

@@ -1,4 +1,4 @@
-//! The `nvlhd_*` tables of the embedded index (§5.3). Their layout is the
+//! The `nvlhd_*` tables of the embedded index (`docs/format.md` §5). Their layout is the
 //! crate's own and may change between versions; `PRAGMA user_version`
 //! carries it.
 
@@ -7,6 +7,19 @@ use rusqlite::Connection;
 use crate::error::{Error, Result};
 
 pub const TOC_SCHEMA_VERSION: i64 = 1;
+
+/// `nvlhd_settings` key, set once no tag link is stored twice (see
+/// [`crate::recover::dedupe_tag_links_once`]). New containers start with it.
+pub(crate) const TAG_LINKS_UNIQUE_KEY: &str = "tag_links_unique";
+
+pub(crate) fn mark_tag_links_unique(conn: &Connection) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO nvlhd_settings (key, value) VALUES (?1, X'01')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )?
+    .execute([TAG_LINKS_UNIQUE_KEY])?;
+    Ok(())
+}
 
 /// Connection settings for the index. `temp_store=MEMORY` keeps every
 /// temporary file off disk (the VFS refuses them); the index is megabytes.
@@ -31,6 +44,7 @@ pub(crate) fn create(conn: &Connection) -> Result<()> {
     conn.pragma_update(None, "page_size", 4096)?;
     crate::toc_vfs::set_reserve_bytes(conn, crate::page_crypto::TRAILER_LEN as i32)?;
     conn.execute_batch(SCHEMA)?;
+    mark_tag_links_unique(conn)?;
     conn.pragma_update(None, "user_version", TOC_SCHEMA_VERSION)?;
     if crate::toc_vfs::reserve_bytes(conn)? != crate::page_crypto::TRAILER_LEN as i32 {
         return Err(Error::corrupt("index reserved bytes"));
@@ -46,7 +60,7 @@ pub(crate) fn check_version(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-const SCHEMA: &str = "
+pub(crate) const SCHEMA: &str = "
 CREATE TABLE nvlhd_settings (key TEXT PRIMARY KEY, value BLOB NOT NULL);
 CREATE TABLE nvlhd_app_settings (key TEXT PRIMARY KEY, value BLOB NOT NULL);
 

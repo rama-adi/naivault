@@ -1549,7 +1549,6 @@ fn route(request: Request, state: &ServerState, caller: Caller) -> Response {
         // actionable messages instead of a generic server error.
         Err(StoreError::WriteDenied) => error_response(403, "forbidden"),
         Err(StoreError::InvalidMetadata(_)) => error_response(400, "bad_request"),
-        Err(StoreError::NotFound(_)) => error_response(404, "not_found"),
         Err(error) if error.is_read_only() => error_response(409, "read_only_vault"),
         Err(_) => error_response(500, "server_error"),
     }

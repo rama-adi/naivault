@@ -665,9 +665,11 @@ function replaceRecentVault(oldPath: string, newPath: string, lockMode: VaultLoc
     rememberRecentVault(newPath, lockMode)
     return
   }
-  const next = existing
-    .map((entry, at) => (at === index ? { ...entry, vaultPath: newPath } : entry))
-    .filter((entry, at) => at === index || entry.vaultPath !== newPath)
+  const next: RecentVault[] = []
+  for (const [at, entry] of existing.entries()) {
+    if (at === index) next.push({ ...entry, vaultPath: newPath })
+    else if (entry.vaultPath !== newPath) next.push(entry)
+  }
   persistRecentVaults(next)
 }
 

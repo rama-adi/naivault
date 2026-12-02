@@ -159,7 +159,8 @@ SQLite runs in `journal_mode = DELETE` with `locking_mode = EXCLUSIVE`, `synchro
 - During a write transaction, SQLite writes original pre-change index pages to `<container>-journal`.
 - The VFS intercepts journal I/O and encrypts it as a stream of `Domain::Journal` pages under a random 16-byte `journal_id` (bound into the AAD so pages from an old journal can never be replayed). The journal is buffered in memory (it is bounded by the index size) and encrypted to disk on SQLite's `xSync` and `xClose`.
 - On `COMMIT`, exclusive locking lets SQLite keep the file and zero (and sync) its header instead of unlinking it and syncing the directory. A reused journal costs no file creation or directory sync per transaction. SQLite trims it back to 4 MiB (`journal_size_limit`) after a large transaction.
-- The VFS reports `SQLITE_IOCAP_SAFE_APPEND`: a torn journal tail fails authentication and reads as zeros, never garbage, so SQLite syncs the journal once per commit instead of twice.
+- Each journal sync writes the changed full chunks, then a commit record (length, partial last chunk, and a seal over the chunks' tags) into whichever of two record slots the previous sync did not make durable. Nothing the durable record covers is overwritten, so a crash mid-flush, even one that tears a page, leaves either the last synced journal or the new one (`format.md` §4.2).
+- Because a torn append can never show up, the VFS reports `SQLITE_IOCAP_SAFE_APPEND`, and SQLite syncs the journal once per commit instead of twice.
 - `close()` deletes the journal, so a closed container is once again a **single file**.
 - If the process crashes mid-transaction, the encrypted `-journal` remains on disk; on the next open, SQLite detects it and replays it through the VFS, cleanly rolling back the uncommitted index changes.
 

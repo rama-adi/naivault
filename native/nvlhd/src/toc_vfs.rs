@@ -10,7 +10,7 @@
 //!   reports the mapped capacity; SQLite trusts the in-header size.
 //! - **Rollback journal:** the sidecar `<container>-journal`, encrypted as a
 //!   journal-domain page stream under a random per-file id (see
-//!   [`JournalFile`]). Created and deleted per transaction.
+//!   [`JournalFile`]). Kept between transactions; deleted on close.
 //! - Locks are no-ops: the container is locked as a whole when it opens
 //!   (`lock.rs`), and only this process's one connection uses it.
 //! - Temporary files are refused: the connection runs `temp_store=MEMORY`.
@@ -21,12 +21,13 @@ use std::fs::{File, OpenOptions};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use rusqlite::ffi;
-use zerocopy::little_endian::U32;
+use zerocopy::little_endian::{U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
+use crate::codec::{Seal, TagSink};
 use crate::error::{Error, Result};
-use crate::page_crypto::{Domain, PAGE_SIZE, PAYLOAD_LEN};
-use crate::pages::Core;
+use crate::page_crypto::{Domain, PAGE_SIZE, PAYLOAD_LEN, trailer_tag};
+use crate::pages::{Core, Slot};
 use crate::superblock::crc32c;
 use crate::sys::{pread, pwrite, sync_dir, sync_file};
 
@@ -461,7 +462,7 @@ unsafe extern "C" fn x_device_characteristics(_file: *mut ffi::sqlite3_file) -> 
 
 // ---- the encrypted sidecar journal --------------------------------------
 
-const JOURNAL_MAGIC: [u8; 8] = *b"NVLHDJ\0\x01";
+const JOURNAL_MAGIC: [u8; 8] = *b"NVLHDJ\0\x02";
 
 /// The journal's plaintext header, at the start of physical page 0
 /// (`docs/format.md` §4.2).
@@ -480,31 +481,99 @@ const _: () = {
     assert!(JOURNAL_CRC_AT == 40);
     assert!(std::mem::size_of::<JournalHeader>() == 44);
 };
-/// Physical page 0 is a plaintext header; page 1 holds the logical length
-/// (encrypted, journal page number 0); data chunk `k` is physical page
-/// `k + 2`, journal page number `k + 1`.
-const JOURNAL_DATA_AT: u64 = 2;
 
-/// The rollback journal as a byte stream over journal-domain pages.
+/// The start of a commit record: which journal state it describes.
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+struct RecordHead {
+    /// Higher is newer.
+    seq: U64,
+    /// The journal's length in bytes.
+    len: U64,
+    /// SHA-256 over the GCM tags of the full chunks, in order.
+    seal: [u8; 32],
+}
+
+/// Journal bytes per data chunk. Smaller than a page's payload so that a
+/// commit record holds its head and the partial last chunk in one page.
+const CHUNK: usize = 4000;
+/// Commit records are physical pages 1 and 2; data chunk `k` is page
+/// `k + 3`. Every page is sealed with its physical page number.
+const JOURNAL_DATA_AT: u64 = 3;
+const _: () = assert!(size_of::<RecordHead>() + CHUNK - 1 <= PAYLOAD_LEN);
+
+fn record_page(slot: Slot) -> u64 {
+    match slot {
+        Slot::First => 1,
+        Slot::Second => 2,
+    }
+}
+
+/// A commit record on disk: its slot and sequence number.
+#[derive(Debug, Clone, Copy)]
+struct Record {
+    slot: Slot,
+    seq: u64,
+}
+
+impl Record {
+    /// The record that replaces this one, in the other slot.
+    fn next(self) -> Self {
+        Self {
+            slot: self.slot.other(),
+            seq: self.seq + 1,
+        }
+    }
+}
+
+/// The rollback journal as a byte stream over journal-domain pages
+/// (`docs/format.md` §4.2).
 ///
 /// The whole journal is mirrored in memory (it holds original copies of
 /// index pages, so it is bounded by the index size). Writes land in memory
 /// and are encrypted to disk on `xSync` and `xClose`.
+///
+/// Crash safety rests on one rule: nothing the last synced commit record
+/// covers is overwritten until the next sync completes. The full chunks it
+/// covers are never rewritten while the journal is live (SQLite only
+/// appends to a live journal; it rewrites its header only once the journal
+/// is no longer needed), its partial last chunk lives inside the record,
+/// and new records go to the other slot. A record counts only if every
+/// chunk it covers matches its seal, so a torn flush leaves the last
+/// synced state or the new one, never a mix.
 struct JournalFile {
     core: Arc<Core>,
     file: File,
     id: [u8; 16],
     read_only: bool,
     data: Vec<u8>,
+    /// GCM tag of each full chunk as written to disk.
+    tags: Vec<[u8; 16]>,
+    /// Chunks changed in memory since the last flush.
     dirty: BTreeSet<u64>,
+    /// Whether `data` differs from the newest record written.
+    changed: bool,
     header_dirty: bool,
-    meta_dirty: bool,
+    /// The newest record the last sync made durable.
+    durable: Record,
+    /// A record written since then, durable at the next sync.
+    unsynced: Option<Record>,
+    /// Chunk pages the file holds.
     disk_chunks: u64,
 }
 
 impl JournalFile {
     fn open(core: Arc<Core>, create: bool, read_only: bool) -> Result<Self> {
-        let path = &core.journal_path;
+        let path = core.journal_path.clone();
+        Self::open_at(core, &path, create, read_only)
+    }
+
+    fn open_at(
+        core: Arc<Core>,
+        path: &std::path::Path,
+        create: bool,
+        read_only: bool,
+    ) -> Result<Self> {
         let file = if read_only {
             File::open(path)?
         } else {
@@ -521,20 +590,29 @@ impl JournalFile {
             id: rand::random(),
             read_only,
             data: Vec::new(),
+            tags: Vec::new(),
             dirty: BTreeSet::new(),
+            changed: true,
             header_dirty: true,
-            meta_dirty: true,
+            durable: Record {
+                slot: Slot::Second,
+                seq: 0,
+            },
+            unsynced: None,
             disk_chunks: 0,
         };
         journal.load();
         Ok(journal)
     }
 
-    /// Reads an existing journal into memory. Anything that does not
-    /// authenticate reads as empty or zero: a journal torn before its sync
-    /// never had database pages written after it, and SQLite rejects a
-    /// journal whose header or records do not check out.
+    /// Reads an existing journal into memory: the newest commit record
+    /// whose chunks all match its seal. Without one the journal is empty,
+    /// and the next flush starts over under a new id, so nothing old can
+    /// authenticate again.
     fn load(&mut self) {
+        let Ok(file_len) = self.file.metadata().map(|meta| meta.len()) else {
+            return;
+        };
         let mut page = [0_u8; PAGE_SIZE];
         let Ok(read) = pread(&self.file, &mut page, 0) else {
             return;
@@ -549,39 +627,76 @@ impl JournalFile {
             return;
         }
         let id = header.journal_id;
-        let mut meta = [0_u8; PAGE_SIZE];
-        if pread(&self.file, &mut meta, PAGE_SIZE as u64).is_err()
-            || self
-                .core
-                .codec
-                .open(Domain::Journal, 0, &id, &mut meta)
-                .is_err()
-        {
-            return;
-        }
-        let len = u64::from_le_bytes(meta[..8].try_into().unwrap()) as usize;
-        let chunks = len.div_ceil(PAYLOAD_LEN);
-        let mut data = vec![0_u8; chunks * PAYLOAD_LEN];
-        let mut page = [0_u8; PAGE_SIZE];
-        for chunk in 0..chunks {
-            let physical = JOURNAL_DATA_AT + chunk as u64;
-            if pread(&self.file, &mut page, physical * PAGE_SIZE as u64).is_ok()
-                && self
-                    .core
-                    .codec
-                    .open(Domain::Journal, chunk as u64 + 1, &id, &mut page)
-                    .is_ok()
+        let codec = &self.core.codec;
+        let mut records = Vec::new();
+        for slot in Slot::BOTH {
+            let mut page = [0_u8; PAGE_SIZE];
+            let at = record_page(slot);
+            if pread(&self.file, &mut page, at * PAGE_SIZE as u64).is_ok()
+                && codec.open(Domain::Journal, at, &id, &mut page).is_ok()
             {
-                data[chunk * PAYLOAD_LEN..(chunk + 1) * PAYLOAD_LEN]
-                    .copy_from_slice(&page[..PAYLOAD_LEN]);
+                let (head, rest) = RecordHead::read_from_prefix(&page[..PAYLOAD_LEN]).unwrap();
+                records.push((
+                    Record {
+                        slot,
+                        seq: head.seq.get(),
+                    },
+                    head,
+                    rest.to_vec(),
+                ));
             }
         }
-        data.truncate(len);
-        self.id = id;
-        self.data = data;
-        self.disk_chunks = chunks as u64;
-        self.header_dirty = false;
-        self.meta_dirty = false;
+        records.sort_by_key(|(record, ..)| std::cmp::Reverse(record.seq));
+        let on_disk = (file_len / PAGE_SIZE as u64).saturating_sub(JOURNAL_DATA_AT);
+        let wanted = records
+            .iter()
+            .map(|(_, head, _)| head.len.get() / CHUNK as u64)
+            .max()
+            .unwrap_or(0)
+            .min(on_disk);
+        // Each chunk's plaintext and tag, or None if it did not authenticate.
+        let mut raw = vec![0_u8; wanted as usize * PAGE_SIZE];
+        if pread(&self.file, &mut raw, JOURNAL_DATA_AT * PAGE_SIZE as u64).is_err() {
+            return;
+        }
+        let mut opener = codec.opener();
+        let chunks: Vec<Option<[u8; 16]>> = raw
+            .chunks_exact_mut(PAGE_SIZE)
+            .zip(JOURNAL_DATA_AT..)
+            .map(|(page, at)| {
+                let tag: [u8; 16] = trailer_tag(&page[PAYLOAD_LEN..]).try_into().unwrap();
+                opener
+                    .open(Domain::Journal, at, &id, page)
+                    .ok()
+                    .map(|()| tag)
+            })
+            .collect();
+        for (record, head, rest) in records {
+            let len = head.len.get() as usize;
+            let full = len / CHUNK;
+            let Some(tags) = chunks
+                .get(..full)
+                .and_then(|tags| tags.iter().copied().collect::<Option<Vec<_>>>())
+            else {
+                continue;
+            };
+            if seal_of(&tags) != head.seal {
+                continue;
+            }
+            let mut data = Vec::with_capacity(len);
+            for chunk in raw.chunks_exact(PAGE_SIZE).take(full) {
+                data.extend_from_slice(&chunk[..CHUNK]);
+            }
+            data.extend_from_slice(&rest[..len - full * CHUNK]);
+            self.id = id;
+            self.data = data;
+            self.tags = tags;
+            self.changed = false;
+            self.header_dirty = false;
+            self.durable = record;
+            self.disk_chunks = on_disk;
+            return;
+        }
     }
 
     fn read(&self, offset: u64, out: &mut [u8]) -> bool {
@@ -600,12 +715,12 @@ impl JournalFile {
         let end = start + bytes.len();
         if end > self.data.len() {
             self.data.resize(end, 0);
-            self.meta_dirty = true;
         }
         self.data[start..end].copy_from_slice(bytes);
-        let first = (start / PAYLOAD_LEN) as u64;
-        let last = (end.max(1) - 1) as u64 / PAYLOAD_LEN as u64;
+        let first = (start / CHUNK) as u64;
+        let last = (end.max(1) - 1) as u64 / CHUNK as u64;
         self.dirty.extend(first..=last);
+        self.changed = true;
         Ok(())
     }
 
@@ -613,19 +728,15 @@ impl JournalFile {
         let size = size as usize;
         if size < self.data.len() {
             self.data.truncate(size);
-            self.meta_dirty = true;
-            // The chunk now holding the end changed its zero padding.
-            if size > 0 {
-                self.dirty.insert(((size - 1) / PAYLOAD_LEN) as u64);
-            }
-            let chunks = size.div_ceil(PAYLOAD_LEN) as u64;
-            self.dirty.retain(|chunk| *chunk < chunks);
+            self.tags.truncate(size / CHUNK);
+            self.changed = true;
         }
     }
 
-    /// Encrypts every dirty chunk, the length and the header to disk.
+    /// Encrypts the full chunks that changed, then a commit record for the
+    /// whole journal into the slot the last sync did not make durable.
     fn flush(&mut self) -> Result<()> {
-        if self.read_only {
+        if self.read_only || !(self.changed || self.header_dirty) {
             return Ok(());
         }
         let codec = &self.core.codec;
@@ -642,11 +753,17 @@ impl JournalFile {
             pwrite(&self.file, &page, 0)?;
             self.header_dirty = false;
         }
-        // Consecutive dirty chunks are sealed side by side and written with
-        // one call.
+        // Full chunks that changed or were never written, sealed side by
+        // side in runs and written with one call each.
+        let full = (self.data.len() / CHUNK) as u64;
         let dirty = std::mem::take(&mut self.dirty);
-        let live = self.data.len().div_ceil(PAYLOAD_LEN) as u64;
-        let mut chunks = dirty.into_iter().filter(|chunk| *chunk < live).peekable();
+        let written = self.tags.len() as u64;
+        let mut chunks = dirty
+            .into_iter()
+            .filter(|chunk| *chunk < written)
+            .chain(written..full)
+            .peekable();
+        self.tags.resize(full as usize, [0; 16]);
         let mut run = Vec::new();
         while let Some(first) = chunks.next() {
             let mut last = first;
@@ -656,31 +773,35 @@ impl JournalFile {
             run.clear();
             run.resize((last - first + 1) as usize * PAGE_SIZE, 0);
             for (page, chunk) in run.chunks_exact_mut(PAGE_SIZE).zip(first..) {
-                let from = chunk as usize * PAYLOAD_LEN;
-                let to = (from + PAYLOAD_LEN).min(self.data.len());
-                page[..to - from].copy_from_slice(&self.data[from..to]);
+                let from = chunk as usize * CHUNK;
+                page[..CHUNK].copy_from_slice(&self.data[from..from + CHUNK]);
             }
-            codec.seal_pages(Domain::Journal, first + 1, &self.id, &mut run)?;
+            codec.seal_pages(Domain::Journal, JOURNAL_DATA_AT + first, &self.id, &mut run)?;
+            for (page, chunk) in run.chunks_exact(PAGE_SIZE).zip(first..) {
+                self.tags[chunk as usize] = trailer_tag(&page[PAYLOAD_LEN..]).try_into().unwrap();
+            }
             pwrite(
                 &self.file,
                 &run,
                 (JOURNAL_DATA_AT + first) * PAGE_SIZE as u64,
             )?;
+            self.disk_chunks = self.disk_chunks.max(last + 1);
         }
+        let record = self.durable.next();
+        let head = RecordHead {
+            seq: record.seq.into(),
+            len: (self.data.len() as u64).into(),
+            seal: seal_of(&self.tags),
+        };
         let mut page = [0_u8; PAGE_SIZE];
-        if self.meta_dirty {
-            page.fill(0);
-            page[..8].copy_from_slice(&(self.data.len() as u64).to_le_bytes());
-            codec.seal(Domain::Journal, 0, &self.id, &mut page)?;
-            pwrite(&self.file, &page, PAGE_SIZE as u64)?;
-            self.meta_dirty = false;
-            let chunks = self.data.len().div_ceil(PAYLOAD_LEN) as u64;
-            if chunks < self.disk_chunks {
-                self.file
-                    .set_len((JOURNAL_DATA_AT + chunks) * PAGE_SIZE as u64)?;
-            }
-            self.disk_chunks = chunks;
-        }
+        let tail = &self.data[full as usize * CHUNK..];
+        page[..size_of::<RecordHead>()].copy_from_slice(head.as_bytes());
+        page[size_of::<RecordHead>()..][..tail.len()].copy_from_slice(tail);
+        let at = record_page(record.slot);
+        codec.seal(Domain::Journal, at, &self.id, &mut page)?;
+        pwrite(&self.file, &page, at * PAGE_SIZE as u64)?;
+        self.unsynced = Some(record);
+        self.changed = false;
         Ok(())
     }
 
@@ -689,8 +810,27 @@ impl JournalFile {
         if self.read_only {
             return Ok(());
         }
-        sync_file(&self.file, self.core.sync_mode)
+        sync_file(&self.file, self.core.sync_mode)?;
+        if let Some(record) = self.unsynced.take() {
+            self.durable = record;
+        }
+        // Chunks past the durable record are no longer needed.
+        let full = self.tags.len() as u64;
+        if full < self.disk_chunks {
+            self.file
+                .set_len((JOURNAL_DATA_AT + full) * PAGE_SIZE as u64)?;
+            self.disk_chunks = full;
+        }
+        Ok(())
     }
+}
+
+fn seal_of(tags: &[[u8; 16]]) -> [u8; 32] {
+    let mut seal = Seal::new();
+    for tag in tags {
+        seal.add(tag);
+    }
+    seal.finish()
 }
 
 // ---- connection-level file controls ------------------------------------
@@ -727,4 +867,127 @@ fn file_control_reserve(conn: &rusqlite::Connection, value: &mut c_int) -> Resul
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Container, CreateOptions, NewKey};
+
+    fn pattern(len: usize, seed: u8) -> Vec<u8> {
+        (0..len).map(|i| (i as u8).wrapping_mul(31) ^ seed).collect()
+    }
+
+    /// Runs `change` as one unsynced flush on a synced journal, then loads
+    /// every disk image a crash during that flush could leave: each page
+    /// it wrote is old, new or torn in half. Every image must load as one
+    /// of `allowed`.
+    fn tear(
+        core: &Arc<Core>,
+        dir: &std::path::Path,
+        journal: &mut JournalFile,
+        change: impl FnOnce(&mut JournalFile),
+        allowed: &[&[u8]],
+    ) {
+        let path = dir.join("journal");
+        let before = std::fs::read(&path).unwrap();
+        change(journal);
+        journal.flush().unwrap();
+        let after = std::fs::read(&path).unwrap();
+        let pages = after.len().max(before.len()) / PAGE_SIZE;
+        let page_of = |image: &[u8], page: usize| -> Vec<u8> {
+            let mut out = vec![0_u8; PAGE_SIZE];
+            if let Some(bytes) = image.get(page * PAGE_SIZE..(page + 1) * PAGE_SIZE) {
+                out.copy_from_slice(bytes);
+            }
+            out
+        };
+        let changed: Vec<usize> = (0..pages)
+            .filter(|page| page_of(&before, *page) != page_of(&after, *page))
+            .collect();
+        assert!(!changed.is_empty() && changed.len() <= 8, "{changed:?}");
+        let image_path = dir.join("image");
+        for mut code in 0..3_usize.pow(changed.len() as u32) {
+            let mut image = vec![0_u8; pages * PAGE_SIZE];
+            for page in 0..pages {
+                image[page * PAGE_SIZE..][..PAGE_SIZE].copy_from_slice(&page_of(&before, page));
+            }
+            for page in &changed {
+                let new = page_of(&after, *page);
+                let target = &mut image[page * PAGE_SIZE..][..PAGE_SIZE];
+                match code % 3 {
+                    0 => {}
+                    1 => target.copy_from_slice(&new),
+                    _ => target[..PAGE_SIZE / 2].copy_from_slice(&new[..PAGE_SIZE / 2]),
+                }
+                code /= 3;
+            }
+            std::fs::write(&image_path, &image).unwrap();
+            let loaded = JournalFile::open_at(core.clone(), &image_path, false, true).unwrap();
+            assert!(
+                allowed.contains(&loaded.data.as_slice()),
+                "a torn flush loaded {} bytes, none of the allowed states",
+                loaded.data.len()
+            );
+        }
+        journal.sync().unwrap();
+        let reloaded = JournalFile::open_at(core.clone(), &path, false, true).unwrap();
+        assert_eq!(reloaded.data, journal.data);
+    }
+
+    #[test]
+    fn a_torn_flush_leaves_the_synced_journal_or_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Container::create(
+            dir.path().join("c.nvlhd"),
+            NewKey::Open,
+            CreateOptions::default(),
+        )
+        .unwrap();
+        let core = c.core.clone();
+        let mut journal =
+            JournalFile::open_at(core.clone(), &dir.path().join("journal"), true, false).unwrap();
+
+        // A transaction's first sync, ending inside a chunk.
+        let first = pattern(3 * CHUNK + 1234, 1);
+        journal.write(0, &first).unwrap();
+        journal.sync().unwrap();
+
+        // A spill: appends after the sync, rewriting that partial chunk.
+        let mut grown = first.clone();
+        grown.extend_from_slice(&pattern(3 * CHUNK + 777, 2));
+        tear(
+            &core,
+            dir.path(),
+            &mut journal,
+            |j| j.write(first.len() as u64, &grown[first.len()..]).unwrap(),
+            &[&first, &grown],
+        );
+
+        // Commit: the header is zeroed in place.
+        let mut zeroed = grown.clone();
+        zeroed[..28].fill(0);
+        tear(
+            &core,
+            dir.path(),
+            &mut journal,
+            |j| j.write(0, &[0; 28]).unwrap(),
+            &[&grown, &zeroed, &[]],
+        );
+
+        // The next transaction overwrites it from the start, shorter.
+        let next = pattern(CHUNK + 5, 3);
+        tear(
+            &core,
+            dir.path(),
+            &mut journal,
+            |j| {
+                j.truncate(0);
+                j.write(0, &next).unwrap();
+            },
+            &[&zeroed, &next, &[]],
+        );
+        drop(journal);
+        c.close().unwrap();
+    }
 }

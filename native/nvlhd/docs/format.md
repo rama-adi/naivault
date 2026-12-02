@@ -172,6 +172,19 @@ Exists while a writable container is open. With exclusive locking, SQLite keeps 
 
 | Physical Page | Contents |
 | --- | --- |
+| Page `0` | **Plaintext header** (44 bytes, zero-padded to 4,096):<br>`0..8`: magic `"NVLHDJ\0\x02"`<br>`8..24`: `container_uuid` (`[u8; 16]`)<br>`24..40`: random `journal_id` (`[u8; 16]`, used as `file_id` in AAD)<br>`40..44`: `crc32c` over `0..40` |
+| Pages `1`, `2` | **Commit records** (two slots), each: `seq: u64 LE` at `0..8`, `len: u64 LE` (journal length in bytes) at `8..16`, `seal: [u8; 32]` at `16..48`, then the journal's partial last chunk (`len % 4000` bytes), zero-padded |
+| Page `k + 3` | **Data chunk `k`:** bytes `[k*4000 .. (k+1)*4000]` of the SQLite rollback journal (the rest of the payload zeroed), present for every full chunk |
+
+Every page after page 0 is sealed with `domain = 1`, `page_number` = its physical page number and `file_id = journal_id`. A record's `seal` is SHA-256 over the 16-byte GCM tags of data chunks `0 .. len / 4000`, in order.
+
+**Loading:** if the header fails validation or `container_uuid` does not match, the journal is empty (0 bytes), which SQLite treats as a cold journal. Otherwise the journal is the newest record (highest `seq`) that authenticates and whose full chunks all authenticate and match its `seal`; the journal's bytes are those chunks followed by the record's partial chunk. If no record qualifies, the journal is empty, and the next write starts over under a new `journal_id`.
+
+**Writing:** writes stay in memory until SQLite syncs (or closes) the journal. A flush writes the full chunks that changed, then a record for the whole journal into the slot the last sync did not make durable, with `seq` one higher. The record that slot replaces is never the durable one, and the chunks the durable record covers are never rewritten while the journal is live: SQLite only appends to a live journal, and the partial chunk it appends to lives in the record. So a crash during a flush leaves the last synced journal or the new one, never a mix, even if a page write is torn.
+
+This is why the VFS can report `SQLITE_IOCAP_SAFE_APPEND`: an append torn by a crash never shows up, so SQLite takes the record count from the journal's size and syncs the journal once before writing index pages, instead of twice.
+
+--- | --- |
 | Page `0` | **Plaintext header** (44 bytes, zero-padded to 4,096):<br>`0..8`: magic `"NVLHDJ\0\x01"`<br>`8..24`: `container_uuid` (`[u8; 16]`)<br>`24..40`: random `journal_id` (`[u8; 16]`, used as `file_id` in AAD)<br>`40..44`: `crc32c` over `0..40` |
 | Page `1` | **Encrypted logical length:** `logical_len: u64 LE` at bytes `0..8` (rest zeroed), sealed with `domain = 1`, `page_number = 0`, `file_id = journal_id` |
 | Page `k + 2` | **Encrypted data chunk `k`:** bytes `[k*4064 .. (k+1)*4064]` of the SQLite rollback journal, sealed with `domain = 1`, `page_number = k + 1`, `file_id = journal_id` |

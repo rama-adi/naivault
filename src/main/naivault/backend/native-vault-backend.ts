@@ -177,8 +177,8 @@ const COMPRESSION_MAX_QUEUE_ROWS = 256
 
 /** What an `.nvlhd` reports as its schema version (`.naivl` schemas were 1-3). */
 const UPGRADED_SCHEMA_VERSION = 4
-const UPGRADE_BATCH_SIZE = 256
-const SAFE_UPGRADE_BATCH_SIZE = 32
+const UPGRADE_BATCH_SIZE = 32
+const SAFE_UPGRADE_BATCH_SIZE = 16
 
 function upgradeVaultInWorker(
   request: WorkerUpgradeRequest,
@@ -745,8 +745,8 @@ export class NativeVaultBackend implements VaultBackend {
 
       emit('prepare', 'Preparing…', 0)
       await this.closeNativeHandle()
-      emit('prepare', 'Prepared', 0, undefined, 'completed')
-      emit('open_worker', 'Starting…', 0)
+      emit('prepare', 'Preparing…', 0, undefined, 'completed')
+      emit('open_worker', 'Reading vault…', 0)
 
       let latestMigrationProgress = 0
       const workerRequest = {
@@ -757,7 +757,7 @@ export class NativeVaultBackend implements VaultBackend {
       }
       const handleWorkerProgress = (message: WorkerProgressMessage): void => {
         if (message.kind === 'opened') {
-          emit('open_worker', 'Started', 0, undefined, 'completed')
+          emit('open_worker', 'Upgrading vault…', 0, undefined, 'completed')
         }
         if (message.kind === 'batch') {
           const progress =
@@ -1000,7 +1000,7 @@ export class NativeVaultBackend implements VaultBackend {
     }
     const handleProgress = (message: WorkerUpgradeProgressMessage): void => {
       if (message.kind === 'opened') {
-        emit('open_worker', 'Started', 0, undefined, 'completed')
+        emit('open_worker', 'Reading vault…', 0, undefined, 'completed')
         return
       }
       const progress =
@@ -1028,8 +1028,8 @@ export class NativeVaultBackend implements VaultBackend {
 
     try {
       emit('prepare', 'Preparing…', 0)
-      emit('prepare', 'Prepared', 0, undefined, 'completed')
-      emit('open_worker', 'Starting…', 0)
+      emit('prepare', 'Preparing…', 0, undefined, 'completed')
+      emit('open_worker', 'Opening vault…', 0)
       const workerRequest = {
         legacyPath: upgrade.legacyPath,
         targetPath: upgrade.targetPath,

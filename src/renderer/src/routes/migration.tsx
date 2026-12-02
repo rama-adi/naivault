@@ -1,4 +1,4 @@
-import { AlertTriangleIcon, ArrowLeftIcon } from 'lucide-react'
+import { AlertTriangleIcon, ArrowLeftIcon, Loader2Icon } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { Navigate, useNavigate } from 'react-router-dom'
 import type { MigrationProgressEvent, VaultSession } from '../../../shared'
@@ -176,16 +176,29 @@ export function MigrationPage(): React.JSX.Element {
               aria-live="polite"
             >
               <div className="flex items-center justify-between gap-4 text-sm">
-                <span className="font-medium">{phaseTitle(phase, progressEvent)}</span>
+                <span className="flex items-center gap-2 font-medium">
+                  {migrating && (
+                    <Loader2Icon
+                      aria-hidden
+                      className="size-4 shrink-0 animate-spin text-muted-foreground"
+                    />
+                  )}
+                  {phaseTitle(phase, progressEvent)}
+                </span>
                 <span className="tabular-nums text-muted-foreground">{Math.round(progress)}%</span>
               </div>
-              <Progress value={progress} aria-label="Upgrade progress" />
+              <Progress
+                value={progress}
+                aria-label="Upgrade progress"
+                className={cn(migrating && progress === 0 && 'animate-pulse')}
+              />
               {progressDetail && <p className="text-xs text-muted-foreground">{progressDetail}</p>}
             </section>
 
             <div className="flex flex-wrap gap-2">
               <Button disabled={migrating || phase === 'done'} onClick={() => setConfirmOpen(true)}>
-                {phase === 'done' ? 'Upgrade complete' : 'Upgrade vault'}
+                {migrating && <Loader2Icon className="animate-spin" data-icon="inline-start" />}
+                {phase === 'done' ? 'Upgrade complete' : migrating ? 'Upgrading…' : 'Upgrade vault'}
               </Button>
               {phase === 'done' && (
                 <Button variant="outline" onClick={() => navigate('/items')}>

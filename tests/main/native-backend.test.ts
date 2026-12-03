@@ -679,7 +679,7 @@ describe('NativeVaultBackend temp vault slice', () => {
     }
   )
 
-  it('reports the vault file as the open vault size, with no sidecar files', async () => {
+  it('reports the vault file plus its write-ahead log as the open vault size', async () => {
     const vaultPath = await tempVaultPath()
     const backend = new NativeVaultBackend()
     const session = await backend.createVault({ vaultPath, lockMode: 'open' })
@@ -697,7 +697,9 @@ describe('NativeVaultBackend temp vault slice', () => {
     }
 
     const open = await backend.getVaultCompression({ sessionId: session.id })
-    expect(open.currentVaultSize).toBe((await stat(vaultPath)).size)
+    // A vault open for writing keeps its index log in `<vault>-wal` until close.
+    const wal = await stat(`${vaultPath}-wal`).catch(() => null)
+    expect(open.currentVaultSize).toBe((await stat(vaultPath)).size + (wal?.size ?? 0))
     expect(open.currentVaultSize).toBeGreaterThan(8 * image.byteLength)
     expect(open.originalVaultSize).toBe(open.currentVaultSize)
     // Committed writes leave no journal behind, open or closed.

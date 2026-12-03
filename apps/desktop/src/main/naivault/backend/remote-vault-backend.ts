@@ -12,7 +12,6 @@ import { zstdDecompressSync } from 'node:zlib'
 import { Encoder, type Options } from 'cbor-x'
 import { createNaiVaultError, type NaiVaultError } from '../../../shared/errors'
 import {
-  attachNovelAiMetadataToPng,
   parseNovelAiMetadata,
   stripNovelAiMetadataFromPng
 } from '../import-support'
@@ -62,15 +61,16 @@ interface RemoteCategory {
 }
 
 /**
- * A `/v1/items` row: id, created_at (Unix seconds), primary caption, search
- * text (lowercase captions, then category titles, one per line) and category ids.
+ * A `/v1/items` row (protocol v5): id, created_at (Unix seconds), primary
+ * caption, search text (lowercase captions and category titles, one per line),
+ * and category indices into `categories`.
  */
 type RemoteItem = [
   id: string,
   createdAt: number,
   primaryCaption: string | null,
   searchText: string,
-  categoryIds: string[]
+  categoryIndices: number[]
 ]
 
 /** Captions in the store's order, as runs of one type. */
@@ -83,8 +83,8 @@ interface RemoteItemPage {
   items: RemoteItem[]
   total: number
   next_offset?: number | null
-  /** Title of every category the rows reference, by id. */
-  categories: Record<string, string>
+  /** Deduplicated `[id, title]` pairs referenced by `categoryIndices`. */
+  categories: Array<[id: string, title: string]>
 }
 
 /** One HTTP request as the transport sends it. */
@@ -252,16 +252,14 @@ export interface RemoteLogin {
   pairingCode?: string
 }
 
-const PROTOCOL_VERSION = 4
+const PROTOCOL_VERSION = 5
 /**
- * Default cap on requests in flight per backend. Each one holds a socket and
- * a server thread, and a scrolling gallery asks for dozens of tiles at once.
- * Over the network more requests in flight hide round trips; on loopback the
- * vault's single store lock serializes them anyway, and 4 loaded tiles as
- * fast as 8 with 8 fewer server threads.
+ * Default cap on requests in flight per backend. Both loopback and LAN now run
+ * concurrent `nvlhd::Reader` handles in parallel on the server, so 8 concurrent
+ * tile/image requests keep multiple cores fed without spawning excess threads.
  */
 const MAX_CONCURRENT_REQUESTS = 8
-const MAX_CONCURRENT_LOOPBACK_REQUESTS = 4
+const MAX_CONCURRENT_LOOPBACK_REQUESTS = 8
 /**
  * Ids per `/v1/items?ids=` request. Content-hash ids are 68 characters, so
  * this keeps the query well inside the server's 64 KiB header limit.
@@ -796,27 +794,10 @@ export class RemoteVaultBackend implements VaultBackend {
   }
 
   async loadFullImage(request: FullImageRequest): Promise<FullImage> {
-    // Both requests start together; only PNGs carry metadata, so the metadata
-    // outcome is ignored (never left unhandled) for any other format.
-    const metadataRequest = request.includeMetadata
-      ? this.loadMetadataJson(request.imageId)
-      : undefined
-    void metadataRequest?.catch(() => undefined)
-    const reply = await this.exchange(
-      'GET',
-      `/v1/images/${encodeURIComponent(request.imageId)}/full`
-    )
-    const mimeType = reply.contentType
-    const data = reply.body
-    if (!metadataRequest || mimeType !== 'image/png') {
-      return { imageId: request.imageId, mimeType, data }
-    }
-    const metadata = await metadataRequest
-    return {
-      imageId: request.imageId,
-      mimeType,
-      data: metadata ? attachNovelAiMetadataToPng(data, metadata) : data
-    }
+    const base = `/v1/images/${encodeURIComponent(request.imageId)}/full`
+    const path = request.includeMetadata ? `${base}?withMetadata=1` : base
+    const reply = await this.exchange('GET', path)
+    return { imageId: request.imageId, mimeType: reply.contentType, data: reply.body }
   }
 
   async loadImageMetadata(request: ImageMetadataRequest): Promise<NovelAIMetadata | null> {
@@ -1293,10 +1274,23 @@ function envelopeNonce(prefix: number, counter: number): Buffer {
   return nonce
 }
 
+const ENVELOPE_METHOD_CODES: Record<string, number> = {
+  GET: 0,
+  POST: 1,
+  DELETE: 2
+}
+
+const ENVELOPE_CONTENT_TYPES = [
+  'application/cbor',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'application/octet-stream'
+] as const
+
 /**
- * `counter || AES-256-GCM(c2s, CBOR {m, p, b?}) || tag`. The CBOR head is
- * written by hand and the body encrypted straight after it, so a large
- * upload is not copied into a CBOR encoder first.
+ * Protocol v5 request envelope:
+ * `counter (8B) || AES-256-GCM(c2s, method(1B) || path_len(2B BE) || path || body) || tag (16B)`.
  */
 function sealRequest(
   session: EnvelopeSession,
@@ -1308,7 +1302,7 @@ function sealRequest(
   const nonce = envelopeNonce(C2S_NONCE_PREFIX, counter)
   const cipher = createCipheriv('aes-256-gcm', session.c2s, nonce)
   cipher.setAAD(session.aad)
-  const head = cipher.update(sealedRequestHead(method, path, body?.byteLength))
+  const head = cipher.update(sealedRequestHead(method, path))
   const sealedBody = body ? cipher.update(body) : undefined
   const final = cipher.final()
   const parts = [nonce.subarray(4), head]
@@ -1317,60 +1311,20 @@ function sealRequest(
   return Buffer.concat(parts)
 }
 
-/** The CBOR map `{m, p, b?}` up to and including the head of `b`; the body bytes follow it. */
-function sealedRequestHead(method: string, path: string, bodyLength: number | undefined): Buffer {
-  // Map head, three 1-char keys and three item heads of at most 9 bytes.
-  const head = Buffer.allocUnsafe(40 + Buffer.byteLength(method) + Buffer.byteLength(path))
-  let at = 0
-  head[at++] = 0xa0 | (bodyLength === undefined ? 2 : 3)
-  at = writeCborText(head, at, 'm')
-  at = writeCborText(head, at, method)
-  at = writeCborText(head, at, 'p')
-  at = writeCborText(head, at, path)
-  if (bodyLength !== undefined) {
-    at = writeCborText(head, at, 'b')
-    at = writeCborHead(head, at, 2, bodyLength)
-  }
-  return head.subarray(0, at)
-}
-
-function writeCborText(out: Buffer, at: number, text: string): number {
-  const end = writeCborHead(out, at, 3, Buffer.byteLength(text))
-  return end + out.write(text, end)
-}
-
-/** A CBOR data item head: major type and argument, shortest encoding. */
-function writeCborHead(out: Buffer, at: number, major: number, value: number): number {
-  const type = major << 5
-  if (value < 24) {
-    out[at] = type | value
-    return at + 1
-  }
-  if (value <= 0xff) {
-    out[at] = type | 24
-    out[at + 1] = value
-    return at + 2
-  }
-  if (value <= 0xffff) {
-    out[at] = type | 25
-    out.writeUInt16BE(value, at + 1)
-    return at + 3
-  }
-  if (value <= 0xffff_ffff) {
-    out[at] = type | 26
-    out.writeUInt32BE(value, at + 1)
-    return at + 5
-  }
-  out[at] = type | 27
-  out.writeUInt32BE(Math.floor(value / 0x1_0000_0000), at + 1)
-  out.writeUInt32BE(value >>> 0, at + 5)
-  return at + 9
+/** Binary request head: `method_code (1B) || path_len (u16 BE) || UTF-8 path`. */
+function sealedRequestHead(method: string, path: string): Buffer {
+  const pathLength = Buffer.byteLength(path)
+  const head = Buffer.allocUnsafe(3 + pathLength)
+  head[0] = ENVELOPE_METHOD_CODES[method] ?? 255
+  head.writeUInt16BE(pathLength, 1)
+  head.write(path, 3, 'utf8')
+  return head
 }
 
 /**
- * Opens `AES-256-GCM(s2c, CBOR {s, t, z?, b})` sealed under the request's
- * counter. `b` stays a view into the decrypted buffer, so an image is
- * copied once (by the decryption) on its way in.
+ * Opens Protocol v5 binary reply:
+ * `AES-256-GCM(s2c, status(2B BE) || flags(1B) || content_type(1B) || body) || tag`.
+ * `body` stays a zero-copy view into the decrypted buffer, with no CBOR decode.
  */
 function openReply(session: EnvelopeSession, counter: number, sealed: Uint8Array): SealedReply {
   let plain: Buffer
@@ -1389,28 +1343,23 @@ function openReply(session: EnvelopeSession, counter: number, sealed: Uint8Array
   } catch {
     throw createNaiVaultError('native_failure', 'A reply failed authentication')
   }
-  // SAFETY: the reply authenticated, so it is the server's `{s, t, z?, b}`;
-  // the fields are still checked before use.
-  const reply = decodeOrNull(plain) as Partial<{
-    s: unknown
-    t: unknown
-    z: unknown
-    b: unknown
-  }> | null
-  if (typeof reply?.s !== 'number' || !(reply.b instanceof Uint8Array)) {
+  if (plain.byteLength < 4) {
     throw createNaiVaultError('native_failure', 'Malformed reply')
   }
+  const status = plain.readUInt16BE(0)
+  const zstd = (plain[2] & 1) !== 0
+  const contentType = ENVELOPE_CONTENT_TYPES[plain[3]] ?? 'application/octet-stream'
   return {
-    status: reply.s,
-    contentType: typeof reply.t === 'string' && reply.t ? reply.t : 'application/octet-stream',
-    zstd: reply.z === true,
+    status,
+    contentType,
+    zstd,
     // A plain Uint8Array view (not a Buffer), as callers and IPC expect.
     // SAFETY: decryption output is a fresh Buffer over its own plain
     // ArrayBuffer, never a SharedArrayBuffer.
     body: new Uint8Array(
-      reply.b.buffer,
-      reply.b.byteOffset,
-      reply.b.byteLength
+      plain.buffer,
+      plain.byteOffset + 4,
+      plain.byteLength - 4
     ) as Uint8Array<ArrayBuffer>
   }
 }
@@ -1607,18 +1556,15 @@ function mapCategory(row: RemoteCategory): Category {
   return { id: row.id, title: row.title, imageCount: row.image_count }
 }
 
-/** Expands `/v1/items` rows into gallery thumbnails. Rows of one page share category objects. */
+/** Expands `/v1/items` rows into gallery thumbnails. Rows share category objects by index. */
 function mapItems(page: RemoteItemPage): ThumbnailPage['items'] {
-  const categories = new Map<string, Category>()
-  for (const [id, title] of Object.entries(page.categories)) categories.set(id, { id, title })
-  return page.items.map(([id, createdAt, primaryCaption, searchText, categoryIds]) => ({
+  const categories: Category[] = page.categories.map(([id, title]) => ({ id, title }))
+  return page.items.map(([id, createdAt, primaryCaption, searchText, categoryIndices]) => ({
     imageId: id,
     createdAt: new Date(createdAt * 1000).toISOString(),
     primaryCaption: primaryCaption ?? undefined,
     searchText,
-    categories: categoryIds.map(
-      (categoryId) => categories.get(categoryId) ?? { id: categoryId, title: '' }
-    )
+    categories: categoryIndices.map((idx) => categories[idx] ?? { id: '', title: '' })
   }))
 }
 

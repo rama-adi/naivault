@@ -45,35 +45,57 @@ pub fn file_extension(kind: &str, bytes: &[u8]) -> &'static str {
 struct Chunk<'a> {
     kind: [u8; 4],
     data: &'a [u8],
+    /// The complete raw PNG chunk (`length || kind || data || crc`), copied
+    /// verbatim by [`rewrite`] without recomputing CRC32 over pixel data.
+    raw: &'a [u8],
 }
 
 fn invalid(message: impl Into<String>) -> StoreError {
     StoreError::InvalidImage(message.into())
 }
 
-fn chunks(png: &[u8]) -> Result<Vec<Chunk<'_>>, StoreError> {
+struct ChunkIter<'a> {
+    png: &'a [u8],
+    at: usize,
+    done: bool,
+}
+
+impl<'a> Iterator for ChunkIter<'a> {
+    type Item = Chunk<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done || self.at + 12 > self.png.len() {
+            return None;
+        }
+        let len_bytes: [u8; 4] = self.png[self.at..self.at + 4].try_into().ok()?;
+        let kind: [u8; 4] = self.png[self.at + 4..self.at + 8].try_into().ok()?;
+        let len = u32::from_be_bytes(len_bytes) as usize;
+        let data_start = self.at + 8;
+        let data_end = data_start.checked_add(len)?;
+        let chunk_end = data_end.checked_add(4)?;
+        if chunk_end > self.png.len() {
+            self.done = true;
+            return None;
+        }
+        let raw = &self.png[self.at..chunk_end];
+        let data = &self.png[data_start..data_end];
+        self.at = chunk_end;
+        if &kind == b"IEND" {
+            self.done = true;
+        }
+        Some(Chunk { kind, data, raw })
+    }
+}
+
+fn chunks(png: &[u8]) -> Result<ChunkIter<'_>, StoreError> {
     if png.len() < 24 || png[..8] != SIGNATURE {
         return Err(invalid("file is not a PNG image"));
     }
-    let mut out = Vec::new();
-    let mut at = 8;
-    while at + 12 <= png.len() {
-        let len = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
-        let kind: [u8; 4] = png[at + 4..at + 8].try_into().unwrap();
-        let end = at + 8 + len;
-        if end + 4 > png.len() {
-            break;
-        }
-        out.push(Chunk {
-            kind,
-            data: &png[at + 8..end],
-        });
-        at = end + 4;
-        if &kind == b"IEND" {
-            break;
-        }
-    }
-    Ok(out)
+    Ok(ChunkIter {
+        png,
+        at: 8,
+        done: false,
+    })
 }
 
 fn latin1(bytes: &[u8]) -> String {
@@ -127,8 +149,10 @@ pub fn parse(png: &[u8]) -> Result<ParsedPng, StoreError> {
     };
     for chunk in chunks(png)? {
         if &chunk.kind == b"IHDR" && chunk.data.len() >= 8 {
-            parsed.width = u32::from_be_bytes(chunk.data[0..4].try_into().unwrap());
-            parsed.height = u32::from_be_bytes(chunk.data[4..8].try_into().unwrap());
+            if let (Ok(w), Ok(h)) = (chunk.data[0..4].try_into(), chunk.data[4..8].try_into()) {
+                parsed.width = u32::from_be_bytes(w);
+                parsed.height = u32::from_be_bytes(h);
+            }
         } else if let Some(entry) = text_entry(&chunk) {
             parsed.text.push(entry);
         }
@@ -175,17 +199,8 @@ pub fn novelai_metadata_json(png: &ParsedPng) -> Option<String> {
         })
 }
 
-fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(kind);
-    out.extend_from_slice(data);
-    let mut crc = flate2::Crc::new();
-    crc.update(kind);
-    crc.update(data);
-    out.extend_from_slice(&crc.sum().to_be_bytes());
-}
-
-/// Rewrites `png`, letting `keep` drop chunks.
+/// Rewrites `png`, letting `keep` drop chunks and copying kept chunks
+/// verbatim (preserving their existing CRC32 without rehashing `IDAT`).
 fn rewrite(
     png: &[u8],
     mut keep: impl FnMut(&Chunk<'_>) -> bool,
@@ -198,7 +213,7 @@ fn rewrite(
             out.extend_from_slice(before_end);
         }
         if keep(&chunk) {
-            write_chunk(&mut out, &chunk.kind, chunk.data);
+            out.extend_from_slice(chunk.raw);
         }
     }
     Ok(out)
@@ -214,14 +229,69 @@ pub fn strip_metadata(png: &[u8], metadata_json: &str) -> Result<Vec<u8>, StoreE
     )
 }
 
+/// Builds a PNG `tEXt` chunk for `Comment\0<metadata_json>`.
+fn comment_chunk(metadata_json: &str) -> Vec<u8> {
+    let payload_len = 8 + metadata_json.len();
+    let mut chunk = Vec::with_capacity(12 + payload_len);
+    chunk.extend_from_slice(&(payload_len as u32).to_be_bytes());
+    chunk.extend_from_slice(b"tEXt");
+    chunk.extend_from_slice(b"Comment\0");
+    chunk.extend_from_slice(metadata_json.as_bytes());
+    let mut crc = flate2::Crc::new();
+    crc.update(b"tEXt");
+    crc.update(b"Comment\0");
+    crc.update(metadata_json.as_bytes());
+    chunk.extend_from_slice(&crc.sum().to_be_bytes());
+    chunk
+}
+
+/// Inserts a `Comment` chunk directly before `IEND` in `buf[start..]` in place
+/// (shifting only the trailing `IEND` chunk, with zero `IDAT` CRC recomputation).
+/// Returns `Ok(true)` if modified, `Ok(false)` if the PNG already carries
+/// NovelAI metadata (or has no `IEND`).
+pub fn attach_metadata_in_place_at(
+    buf: &mut Vec<u8>,
+    start: usize,
+    metadata_json: &str,
+) -> Result<bool, StoreError> {
+    let slice = &buf[start..];
+    let parsed = parse(slice)?;
+    if novelai_metadata_json(&parsed).is_some() {
+        return Ok(false);
+    }
+    let Some(rel_iend) = find_iend_offset(slice)? else {
+        return Ok(false);
+    };
+    let iend_at = start + rel_iend;
+    let chunk = comment_chunk(metadata_json);
+    let old_len = buf.len();
+    buf.resize(old_len + chunk.len(), 0);
+    buf.copy_within(iend_at..old_len, iend_at + chunk.len());
+    buf[iend_at..iend_at + chunk.len()].copy_from_slice(&chunk);
+    Ok(true)
+}
+
+/// Inserts a `Comment` chunk directly before `IEND` in `png` in place.
+pub fn attach_metadata_in_place(png: &mut Vec<u8>, metadata_json: &str) -> Result<bool, StoreError> {
+    attach_metadata_in_place_at(png, 0, metadata_json)
+}
+
+fn find_iend_offset(png: &[u8]) -> Result<Option<usize>, StoreError> {
+    let mut offset = 8;
+    for chunk in chunks(png)? {
+        if &chunk.kind == b"IEND" {
+            return Ok(Some(offset));
+        }
+        offset += chunk.raw.len();
+    }
+    Ok(None)
+}
+
 /// The PNG with `metadata_json` as its `Comment`, unless it already has it.
 pub fn attach_metadata(png: &[u8], metadata_json: &str) -> Result<Vec<u8>, StoreError> {
     if novelai_metadata_json(&parse(png)?).as_deref() == Some(metadata_json.trim()) {
         return Ok(png.to_vec());
     }
-    let mut data = b"Comment\0".to_vec();
-    data.extend_from_slice(metadata_json.as_bytes());
-    let mut chunk = Vec::new();
-    write_chunk(&mut chunk, b"tEXt", &data);
+    let chunk = comment_chunk(metadata_json);
     rewrite(png, |_| true, &chunk)
 }

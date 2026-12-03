@@ -71,7 +71,7 @@ struct Converted {
 const STREAMS: &str = "('image', 'thumb')";
 
 impl Vault {
-    pub(crate) fn configured_compression(&self) -> Result<Algorithm> {
+    pub fn configured_compression(&self) -> Result<Algorithm> {
         match self.setting(COMPRESSION_KEY)? {
             None => Ok(Algorithm::None),
             Some(value) => Algorithm::parse(&value),
@@ -104,12 +104,8 @@ impl Vault {
         })
     }
 
-    fn pending_compression(
-        &self,
-        codec: Codec,
-        limit: usize,
-    ) -> Result<(u32, Vec<(Pending, i64)>)> {
-        let remaining = self.c.raw_query(
+    fn pending_compression_count(&self, codec: Codec) -> Result<u32> {
+        let rows = self.c.raw_query(
             &format!(
                 "SELECT COUNT(DISTINCT oid) FROM nvlhd_streams
                  WHERE name IN {STREAMS} AND codec != ?1"
@@ -117,7 +113,15 @@ impl Vault {
             [codec.code()],
             |row| row.get::<_, i64>(0),
         )?;
-        let rows = self.c.raw_query(
+        Ok(rows.first().copied().unwrap_or(0) as u32)
+    }
+
+    fn pending_compression_candidates(
+        &self,
+        codec: Codec,
+        limit: usize,
+    ) -> Result<Vec<(Pending, i64)>> {
+        Ok(self.c.raw_query(
             &format!(
                 "SELECT o.id,
                         (SELECT e.start_page FROM nvlhd_streams i
@@ -141,8 +145,7 @@ impl Vault {
                     row.get::<_, Option<i64>>(2)?.unwrap_or(0),
                 ))
             },
-        )?;
-        Ok((remaining.first().copied().unwrap_or(0) as u32, rows))
+        )?)
     }
 
     /// Switches the vault to `algorithm` and recompresses up to `max_rows`
@@ -170,7 +173,7 @@ impl Vault {
 
         let codec = target.codec();
         let total = self.c.object_count()? as u32;
-        let (_, candidates) = self.pending_compression(codec, max_rows)?;
+        let candidates = self.pending_compression_candidates(codec, max_rows)?;
         let budget = queue_byte_budget.max(1);
         let mut queued_bytes = 0_usize;
         let mut selected = Vec::new();
@@ -184,36 +187,46 @@ impl Vault {
         }
         let queued_items = selected.len() as u32;
 
-        // Bound memory: convert and commit a few images at a time. Reads
-        // run here (the container is single-threaded); decoding and
-        // encoding run on the pool.
-        let chunk = rayon::current_num_threads().clamp(1, 8);
-        for pending in selected.chunks(chunk) {
-            let mut loaded = Vec::with_capacity(pending.len());
-            for item in pending {
-                loaded.push((
-                    item,
-                    self.stored_unless(item, IMAGE_STREAM, codec)?,
-                    self.stored_unless(item, THUMB_STREAM, codec)?,
-                ));
+        // Bound memory: convert and commit a small chunk at a time. Each worker
+        // gets its own concurrent `VaultReader`, so encrypted page reads,
+        // decryption, decompression, and recompression all run in parallel.
+        let threads = rayon::current_num_threads().clamp(1, 8);
+        for pending in selected.chunks(threads) {
+            let worker_count = threads.min(pending.len());
+            let per_worker = pending.len().div_ceil(worker_count);
+            let mut jobs = Vec::with_capacity(worker_count);
+            for slice in pending.chunks(per_worker) {
+                jobs.push((self.reader()?, slice));
             }
-            let converted = loaded
+            let converted = jobs
                 .into_par_iter()
-                .map(|(item, image, thumbnail)| {
-                    Ok(Converted {
-                        id: item.id.clone(),
-                        first_page: item.first_page,
-                        image: image
-                            .map(|stored| target.encode(&stored.decode()?))
-                            .transpose()?,
-                        thumbnail: thumbnail
-                            .map(|stored| target.encode(&stored.decode()?))
-                            .transpose()?,
-                    })
+                .map(|(reader, slice)| {
+                    let mut out = Vec::with_capacity(slice.len());
+                    for item in slice {
+                        let image = match reader.read_stream_encoded(&item.id, IMAGE_STREAM)? {
+                            Some(stored) if stored.codec() != codec => {
+                                Some(target.encode(&stored.decode()?)?)
+                            }
+                            _ => None,
+                        };
+                        let thumbnail = match reader.read_stream_encoded(&item.id, THUMB_STREAM)? {
+                            Some(stored) if stored.codec() != codec => {
+                                Some(target.encode(&stored.decode()?)?)
+                            }
+                            _ => None,
+                        };
+                        out.push(Converted {
+                            id: item.id.clone(),
+                            first_page: item.first_page,
+                            image,
+                            thumbnail,
+                        });
+                    }
+                    Ok(out)
                 })
                 .collect::<Result<Vec<_>>>()?;
             self.c.write(|tx| {
-                for item in &converted {
+                for item in converted.iter().flatten() {
                     if let Some(image) = &item.image {
                         let policy = item.first_page.map_or(Alloc::BestFit, Alloc::LowestBelow);
                         tx.put_stream_with(&item.id, IMAGE_STREAM, image, policy)?;
@@ -226,7 +239,7 @@ impl Vault {
             })?;
         }
 
-        let (remaining, _) = self.pending_compression(codec, 1)?;
+        let remaining = self.pending_compression_count(codec)?;
         let finalized = remaining == 0;
         if finalized {
             self.c.compact(|_| {})?;
@@ -239,15 +252,5 @@ impl Vault {
             queued_items,
             queued_bytes: queued_bytes as i64,
         })
-    }
-
-    /// A stream's stored bytes, unless it is missing or already `codec`.
-    fn stored_unless(&self, item: &Pending, name: &str, codec: Codec) -> Result<Option<Encoded>> {
-        match self.c.stream_info(&item.id, name)? {
-            Some(info) if info.codec != codec => {
-                Ok(Some(self.c.read_stream_encoded(&item.id, name)?))
-            }
-            _ => Ok(None),
-        }
     }
 }

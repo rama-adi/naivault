@@ -159,8 +159,7 @@ fn list_images(
         sort: ThumbnailSummarySort::Newest,
         category_mode: ThumbnailSummaryCategoryMode::Any,
         category_ids: Vec::new(),
-        caption_type: None,
-        caption_text: None,
+        caption: None,
         search: search.map(str::to_owned),
     };
     if let Some(title) = category {

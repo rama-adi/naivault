@@ -10,9 +10,10 @@ pub mod transport;
 
 pub use naivault_vault as vault;
 pub use naivault_vault::{
-    CaptionRecord, CategoryRecord, CompressionBatch, CompressionConfig, ImageInput, LockMode,
-    MigrationBatch, PairedDeviceRecord, StoreError, TagRebuildBatch, ThumbnailSummaryCategoryMode,
-    ThumbnailSummaryFilter, ThumbnailSummaryPage, ThumbnailSummarySort, Vault, error, metadata,
+    CaptionFilter, CaptionRecord, CategoryRecord, CompactThumbnailPage, CompressionBatch,
+    CompressionConfig, ImageInput, LockMode, MigrationBatch, NAIVAULT_APP_ID, PairedDeviceRecord,
+    StoreError, TagRebuildBatch, ThumbnailSummaryCategoryMode, ThumbnailSummaryFilter,
+    ThumbnailSummaryPage, ThumbnailSummarySort, Vault, VaultReader, error, metadata,
 };
 pub use server::{
     Hub, HubConfig, MountConfig, PROTOCOL_VERSION, ServerEventReceiver, ServerEventSender,

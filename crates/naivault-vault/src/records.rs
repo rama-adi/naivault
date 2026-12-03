@@ -69,6 +69,22 @@ pub struct ThumbnailSummaryPage {
     pub next_offset: Option<usize>,
 }
 
+/// One gallery row in [`CompactThumbnailPage`]: `(id, created_at, primary_caption,
+/// search_text, category_indices)`.
+pub type CompactThumbnailRow = (String, i64, Option<String>, String, Vec<u32>);
+
+/// Wire-compact gallery page: deduplicates category `(id, title)` pairs once
+/// per page instead of repeating them on every row, while keeping `search_text`
+/// as a single contiguous UTF-8 string per row for fast zero-loop decoding.
+#[derive(Debug, Clone, Serialize)]
+pub struct CompactThumbnailPage {
+    pub items: Vec<CompactThumbnailRow>,
+    pub total: usize,
+    pub next_offset: Option<usize>,
+    /// Deduplicated `(id, title)` categories indexed by each row's `category_indices`.
+    pub categories: Vec<(String, String)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThumbnailSummarySort {
     Newest,
@@ -87,14 +103,21 @@ pub enum ThumbnailSummaryCategoryMode {
     SelectedAll,
 }
 
+/// A caption filter always carries both type and text; a half-specified filter
+/// is unrepresentable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptionFilter {
+    pub caption_type: String,
+    pub text: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ThumbnailSummaryFilter {
     pub min_created_at: Option<i64>,
     pub sort: ThumbnailSummarySort,
     pub category_mode: ThumbnailSummaryCategoryMode,
     pub category_ids: Vec<String>,
-    pub caption_type: Option<String>,
-    pub caption_text: Option<String>,
+    pub caption: Option<CaptionFilter>,
     /// Case-insensitive substring of any caption or category title.
     pub search: Option<String>,
 }

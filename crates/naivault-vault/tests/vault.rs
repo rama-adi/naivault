@@ -46,8 +46,7 @@ fn filter() -> ThumbnailSummaryFilter {
         sort: ThumbnailSummarySort::Newest,
         category_mode: ThumbnailSummaryCategoryMode::Any,
         category_ids: Vec::new(),
-        caption_type: None,
-        caption_text: None,
+        caption: None,
         search: None,
     }
 }
@@ -296,4 +295,49 @@ fn one_session_at_a_time() {
     assert!(matches!(Vault::open(&path, None), Err(StoreError::Locked)));
     drop(vault);
     Vault::open(&path, None).unwrap();
+}
+
+#[test]
+fn app_id_is_stamped_and_enforced() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault_path = dir.path().join("naivault.nvlhd");
+    let vault = Vault::create(&vault_path, LockMode::Open, None).unwrap();
+    assert_eq!(
+        vault.container().app_id().unwrap(),
+        naivault_vault::NAIVAULT_APP_ID
+    );
+    drop(vault);
+    assert_eq!(
+        naivault_vault::nvlhd::Container::peek(&vault_path)
+            .unwrap()
+            .app_id,
+        naivault_vault::NAIVAULT_APP_ID
+    );
+    assert_eq!(
+        naivault_vault::inspect(&vault_path).unwrap(),
+        naivault_vault::VaultFileKind::Container
+    );
+
+    let other_path = dir.path().join("other.nvlhd");
+    let other = naivault_vault::nvlhd::Container::create(
+        &other_path,
+        naivault_vault::nvlhd::NewKey::Open,
+        naivault_vault::nvlhd::CreateOptions {
+            app_id: naivault_vault::nvlhd::app_id_from_str("OTHER-APP").unwrap(),
+            ..naivault_vault::nvlhd::CreateOptions::default()
+        },
+    )
+    .unwrap();
+    drop(other);
+
+    assert_eq!(
+        naivault_vault::inspect(&other_path).unwrap(),
+        naivault_vault::VaultFileKind::Other
+    );
+    assert!(matches!(
+        Vault::open(&other_path, None),
+        Err(StoreError::Container(
+            naivault_vault::nvlhd::Error::AppIdMismatch
+        ))
+    ));
 }

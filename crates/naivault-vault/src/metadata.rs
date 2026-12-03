@@ -101,13 +101,83 @@ pub fn extract_undesired_content(parsed: &CommentMetadata) -> &str {
         .unwrap_or_default()
 }
 
+/// Iterates over each character's `(index, caption, optional_undesired)` without
+/// cloning captions or `centers`.
+pub(crate) fn for_each_chara_caption<E>(
+    parsed: &CommentMetadata,
+    mut f: impl FnMut(usize, &str, Option<&str>) -> Result<(), E>,
+) -> Result<(), E> {
+    let Some(rows) =
+        caption(parsed.prompt_structure.as_ref()).and_then(|c| c.char_captions.as_deref())
+    else {
+        return Ok(());
+    };
+    let negative_rows =
+        caption(parsed.negative_prompt_structure.as_ref()).and_then(|c| c.char_captions.as_deref());
+    for (idx, row) in rows.iter().enumerate() {
+        let Some(char_caption) = row.char_caption.as_deref() else {
+            continue;
+        };
+        let undesired = negative_rows
+            .and_then(|negative| negative.get(idx))
+            .and_then(|negative| negative.char_caption.as_deref())
+            .filter(|value| !value.trim().is_empty());
+        f(idx, char_caption, undesired)?;
+    }
+    Ok(())
+}
+
+/// Visits every deduplicated, trimmed, lowercased comma-separated token in
+/// `caption_text` in first-appearance order.
+pub(crate) fn for_each_caption_token<E>(
+    caption_text: &str,
+    mut visit: impl FnMut(&str) -> Result<(), E>,
+) -> Result<(), E> {
+    if caption_text.is_empty() {
+        return Ok(());
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut scratch = String::new();
+    for part in caption_text.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_lower_ascii = trimmed
+            .bytes()
+            .all(|b| b.is_ascii() && !b.is_ascii_uppercase());
+        let token = if is_lower_ascii {
+            trimmed
+        } else {
+            scratch.clear();
+            if trimmed.is_ascii() {
+                scratch.reserve(trimmed.len());
+                for b in trimmed.bytes() {
+                    scratch.push(b.to_ascii_lowercase() as char);
+                }
+            } else {
+                // `str::to_lowercase` handles context-sensitive Unicode casing
+                // (such as Greek final sigma `ΟΔΟΣ` -> `οδος`).
+                scratch.push_str(&trimmed.to_lowercase());
+            }
+            scratch.as_str()
+        };
+        if seen.contains(token) {
+            continue;
+        }
+        visit(token)?;
+        seen.insert(token.to_owned());
+    }
+    Ok(())
+}
+
 pub fn split_caption_tokens(caption_text: &str) -> Vec<String> {
-    let mut seen = HashSet::new();
-    caption_text
-        .split(',')
-        .map(|s| s.trim().to_lowercase())
-        .filter(|token| !token.is_empty() && seen.insert(token.clone()))
-        .collect()
+    let mut out = Vec::new();
+    let _ = for_each_caption_token::<std::convert::Infallible>(caption_text, |token| {
+        out.push(token.to_owned());
+        Ok(())
+    });
+    out
 }
 
 #[cfg(test)]

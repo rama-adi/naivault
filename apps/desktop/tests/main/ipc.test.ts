@@ -168,7 +168,7 @@ const stoppedServer: VaultServerInfo = {
   authMode: 'open',
   defaultAccess: 'read',
   itemRules: [],
-  protocolVersion: 4
+  protocolVersion: 5
 }
 
 async function invoke<T>(
@@ -306,7 +306,7 @@ describe('NaiVault main IPC contract', () => {
       authMode: 'password' as const,
       defaultAccess: 'read' as const,
       itemRules: [],
-      protocolVersion: 4 as const
+      protocolVersion: 5 as const
     }
     backend.getVaultServer = vi.fn(async () =>
       lanOn ? runningServer : { ...runningServer, state: 'stopped' as const, lanEnabled: false }
@@ -530,7 +530,7 @@ describe('NaiVault main IPC contract', () => {
         port: 43123,
         instanceId: 'host-1',
         computerName: 'Ramas-MacBook',
-        protocolVersion: 4
+        protocolVersion: 5
       },
       // Answers the scan but shares nothing this device can reach.
       {
@@ -538,7 +538,7 @@ describe('NaiVault main IPC contract', () => {
         port: 43123,
         instanceId: 'host-2',
         computerName: 'Studio',
-        protocolVersion: 4
+        protocolVersion: 5
       }
     ])
     const describeHost = vi.fn(async function (this: { endpoint: string }) {

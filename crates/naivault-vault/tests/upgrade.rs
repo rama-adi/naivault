@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 
 use naivault_vault::legacy::{UpgradePhase, Upgrader, upgrade};
 use naivault_vault::{
-    ThumbnailSummaryCategoryMode, ThumbnailSummaryFilter, ThumbnailSummarySort, Vault,
+    CaptionFilter, ThumbnailSummaryCategoryMode, ThumbnailSummaryFilter, ThumbnailSummarySort,
+    Vault,
 };
 use serde_json::{Value, json};
 
@@ -61,8 +62,9 @@ fn parse_filter(spec: &Value) -> ThumbnailSummaryFilter {
             .iter()
             .map(|id| id.as_str().unwrap().to_owned())
             .collect(),
-        caption_type: text("caption_type"),
-        caption_text: text("caption_text"),
+        caption: text("caption_type")
+            .zip(text("caption_text"))
+            .map(|(caption_type, text)| CaptionFilter { caption_type, text }),
         search: text("search"),
     }
 }

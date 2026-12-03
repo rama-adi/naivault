@@ -2,6 +2,8 @@
 //! resumable batches. Each image is re-indexed in place, so the gallery
 //! stays complete while a rebuild runs.
 
+use rayon::prelude::*;
+
 use crate::images::{index_captions, into_nvlhd};
 use crate::metadata::CommentMetadata;
 use crate::records::TagRebuildBatch;
@@ -30,11 +32,13 @@ impl Vault {
             let ids = self.c.object_ids()?;
             self.c.write(|tx| {
                 tx.raw_execute("DELETE FROM tag_rebuild_pending", [])?;
-                for id in &ids {
-                    tx.raw_execute(
+                {
+                    let mut insert = tx.prepare_raw_execute(
                         "INSERT INTO tag_rebuild_pending (image_id) VALUES (?1)",
-                        [id],
                     )?;
+                    for id in &ids {
+                        insert.execute([id])?;
+                    }
                 }
                 tx.set_app_setting(TOTAL_KEY, ids.len().to_string().as_bytes())?;
                 tx.set_app_setting(ACTIVE_KEY, b"1")
@@ -49,19 +53,21 @@ impl Vault {
             [limit.clamp(1, MAX_BATCH) as i64],
             |row| row.get::<_, String>(0),
         )?;
-        let mut parsed = Vec::with_capacity(batch.len());
+        let mut raw_json = Vec::with_capacity(batch.len());
         for id in &batch {
-            let metadata = self
-                .load_image_metadata_json(id)?
-                .map(|json| serde_json::from_str::<CommentMetadata>(&json))
-                .transpose()
-                // An unreadable payload indexes nothing rather than failing
-                // the whole rebuild.
-                .unwrap_or(None);
-            parsed.push((id, metadata));
+            raw_json.push((id.as_str(), self.load_image_metadata_json(id)?));
         }
+        let parsed: Vec<(&str, Option<CommentMetadata>)> = raw_json
+            .into_par_iter()
+            .map(|(id, json)| {
+                let metadata = json
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str::<CommentMetadata>(text).ok());
+                (id, metadata)
+            })
+            .collect();
         self.c.write(|tx| {
-            for (id, metadata) in &parsed {
+            for &(id, ref metadata) in &parsed {
                 let old = tx.unlink_tags(id)?;
                 if tx.container().object(id)?.is_some()
                     && let Some(metadata) = metadata
@@ -71,7 +77,11 @@ impl Vault {
                 for tag in old {
                     tx.delete_tag_if_unlinked(&tag)?;
                 }
-                tx.raw_execute("DELETE FROM tag_rebuild_pending WHERE image_id = ?1", [id])?;
+            }
+            let mut delete_pending =
+                tx.prepare_raw_execute("DELETE FROM tag_rebuild_pending WHERE image_id = ?1")?;
+            for &(id, _) in &parsed {
+                delete_pending.execute([id])?;
             }
             Ok(())
         })?;

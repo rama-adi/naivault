@@ -7,7 +7,7 @@
 //! a failure without a timer, and stops a client from opening many
 //! handshakes in parallel before any of them counts.
 
-use super::{Caller, ServerEvent, ServerState, emit, error_response_body, with_store};
+use super::{Caller, ServerEvent, ServerState, emit, error_response_body, with_reader, with_store};
 use crate::transport::{
     C2S_NONCE_PREFIX, COUNTER_LEN, EnvelopeKey, HANDSHAKE_COUNTER, KEY_LEN, ReplayWindow,
     S2C_NONCE_PREFIX, SessionKeys, Transcript, TransportError, confirmation_matches, spake2_server,
@@ -543,7 +543,7 @@ fn handshake_at(state: &ServerState, body: &[u8], ip: IpAddr, now: Instant) -> P
         }
         HandshakeMode::Device => {
             let id = device_id.as_deref().unwrap_or_default();
-            match with_store(state, |store| store.paired_device_key(id)) {
+            match with_reader(state, |reader| reader.paired_device_key(id)) {
                 Ok(Some(key)) => Zeroizing::new(key.to_vec()),
                 // An unknown device runs the handshake with a random key, so
                 // it fails at confirmation exactly like a wrong key would and

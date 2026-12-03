@@ -1136,6 +1136,6 @@ function stoppedServerInfo(): VaultServerInfo {
     authMode: 'open',
     defaultAccess: 'read',
     itemRules: [],
-    protocolVersion: 4
+    protocolVersion: 5
   }
 }

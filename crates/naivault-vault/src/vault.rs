@@ -5,10 +5,12 @@
 
 use std::path::Path;
 
-use nvlhd::{Container, CreateOptions, KdfParams, NewKey, OpenOptions, Unlock};
+use nvlhd::{Container, CreateOptions, Encoded, KdfParams, NewKey, OpenOptions, Reader, Unlock};
+use zeroize::Zeroizing;
 
 use crate::error::StoreError;
-use crate::records::LockMode;
+use crate::png;
+use crate::records::{CategoryRecord, DEVICE_KEY_LEN, LockMode};
 
 pub(crate) const IMAGE_STREAM: &str = "image";
 pub(crate) const THUMB_STREAM: &str = "thumb";
@@ -20,6 +22,10 @@ pub(crate) const PAIRING_REQUIRED_KEY: &str = "naivault.pairing_required";
 /// The `.naivl` a converted vault came from, by vault id (resumable
 /// conversions match on it).
 pub const CONVERTED_FROM_KEY: &str = "naivault.converted_from_vault_id";
+
+/// Authenticated NVLHD application identifier written to every NaiVault
+/// container superblock and verified on open.
+pub const NAIVAULT_APP_ID: [u8; 16] = *b"NAIVAULT-V1\0\0\0\0\0";
 
 /// The application schema (`nvlhd_app_settings.app_schema_version`).
 pub const APP_SCHEMA_VERSION: u32 = 1;
@@ -53,7 +59,14 @@ impl Vault {
             (LockMode::Open, None) => NewKey::Open,
             (LockMode::MasterPassword, Some(password)) => NewKey::Password { password, kdf },
         };
-        let c = Container::create(path, key, CreateOptions::default())?;
+        let c = Container::create(
+            path,
+            key,
+            CreateOptions {
+                app_id: NAIVAULT_APP_ID,
+                ..CreateOptions::default()
+            },
+        )?;
         Self::from_container(c)
     }
 
@@ -79,6 +92,10 @@ impl Vault {
         master_password: Option<&str>,
         options: OpenOptions,
     ) -> Result<Self> {
+        let options = OpenOptions {
+            expected_app_id: options.expected_app_id.or(Some(NAIVAULT_APP_ID)),
+            ..options
+        };
         let c = Container::open(path, Unlock::from_option(master_password), options)?;
         Self::from_container(c)
     }
@@ -94,10 +111,10 @@ impl Vault {
                         key BLOB NOT NULL,
                         created_at INTEGER NOT NULL,
                         last_seen INTEGER NULL
-                    );
+                    ) WITHOUT ROWID;
                     CREATE TABLE IF NOT EXISTS tag_rebuild_pending (
                         image_id TEXT PRIMARY KEY
-                    );",
+                    ) WITHOUT ROWID;",
                 ),
                 _ => Err(nvlhd::Error::Unsupported("unknown vault schema step")),
             })?;
@@ -105,6 +122,15 @@ impl Vault {
             return Err(StoreError::ReadOnly);
         }
         Ok(Self { c })
+    }
+
+    /// Opens a concurrent read-only handle over this vault's container.
+    /// Readers run in parallel across threads via SQLite WAL + lock-free
+    /// encrypted arena `pread` without contending on the writer handle.
+    pub fn reader(&self) -> Result<VaultReader> {
+        Ok(VaultReader {
+            r: self.c.reader()?,
+        })
     }
 
     /// Drops down to the container API.
@@ -183,5 +209,107 @@ impl Vault {
             total,
             finalized: true,
         })
+    }
+}
+
+/// Concurrent read-only handle to an open [`Vault`], backed by `nvlhd::Reader`.
+///
+/// Compile-time read-only and `Send`: multiple threads can read thumbnails,
+/// full images, metadata, categories, and device keys in parallel without
+/// acquiring the writer mutex. Must be dropped before [`Vault::close`].
+pub struct VaultReader {
+    pub(crate) r: Reader,
+}
+
+impl VaultReader {
+    /// Reads an image's thumbnail into `out` (clearing `out` first).
+    pub fn load_thumbnail_into(&self, image_id: &str, out: &mut Vec<u8>) -> Result<bool> {
+        match self.r.read_stream_into(image_id, THUMB_STREAM, out) {
+            Ok(()) => Ok(true),
+            Err(nvlhd::Error::NotFound(_)) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Reads the full image stream into `out` (clearing `out` first) and
+    /// returns `(mime_type, created_at)`.
+    pub fn load_full_image_into(&self, image_id: &str, out: &mut Vec<u8>) -> Result<(String, i64)> {
+        let object = self
+            .r
+            .object(image_id)?
+            .ok_or(StoreError::NotFound("image"))?;
+        self.r.read_stream_into(image_id, IMAGE_STREAM, out)?;
+        Ok((object.kind, object.created_at))
+    }
+
+    /// Reads the full image stream into `out` and, when `with_metadata` is
+    /// true and the image is a PNG lacking its NovelAI comment chunk, splices
+    /// the stored metadata JSON in place before `IEND` with zero `IDAT` CRC
+    /// recomputation.
+    pub fn load_full_image_export_into(
+        &self,
+        image_id: &str,
+        with_metadata: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<(String, i64)> {
+        let (kind, created_at) = self.load_full_image_into(image_id, out)?;
+        if with_metadata
+            && png::is_png(out)
+            && let Some(json) = self.load_image_metadata_json(image_id)?
+        {
+            let _ = png::attach_metadata_in_place(out, &json);
+        }
+        Ok((kind, created_at))
+    }
+
+    pub fn load_image_metadata_json(&self, image_id: &str) -> Result<Option<String>> {
+        self.r
+            .meta(image_id, METADATA)?
+            .map(|bytes| {
+                String::from_utf8(bytes).map_err(|_| StoreError::InvalidMetadata("utf8 decode"))
+            })
+            .transpose()
+    }
+
+    pub fn load_categories(&self) -> Result<Vec<CategoryRecord>> {
+        Ok(self
+            .r
+            .collections()?
+            .into_iter()
+            .map(|collection| CategoryRecord {
+                id: collection.id,
+                title: collection.title,
+                created_at: collection.created_at,
+                image_count: Some(collection.object_count as u32),
+            })
+            .collect())
+    }
+
+    pub fn paired_device_key(&self, id: &str) -> Result<Option<Zeroizing<[u8; DEVICE_KEY_LEN]>>> {
+        let rows = self.r.raw_query(
+            "SELECT key FROM paired_devices WHERE id = ?1",
+            [id],
+            |row| row.get::<_, Vec<u8>>(0),
+        )?;
+        let Some(plain) = rows.into_iter().next().map(Zeroizing::new) else {
+            return Ok(None);
+        };
+        let key: [u8; DEVICE_KEY_LEN] = plain
+            .as_slice()
+            .try_into()
+            .map_err(|_| StoreError::InvalidMetadata("paired device key length"))?;
+        Ok(Some(Zeroizing::new(key)))
+    }
+
+    pub(crate) fn read_stream_encoded(
+        &self,
+        image_id: &str,
+        name: &str,
+    ) -> Result<Option<Encoded>> {
+        match self.r.read_stream_encoded(image_id, name) {
+            Ok(encoded) => Ok(Some(encoded)),
+            Err(nvlhd::Error::NotFound(_)) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 }

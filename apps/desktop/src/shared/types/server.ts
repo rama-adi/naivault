@@ -35,7 +35,7 @@ export interface VaultServerInfo {
   discoverableAs?: string
   defaultAccess: RemoteAccess
   itemRules: ItemAccessRule[]
-  protocolVersion: 4
+  protocolVersion: 5
 }
 
 /** The host's "Require pairing code" switch and, while it is on, the current code. */

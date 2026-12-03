@@ -56,6 +56,7 @@ pub(crate) fn map_store_error(error: core::StoreError) -> Error {
         ),
         core::StoreError::Container(error) => match error {
             core::vault::nvlhd::Error::NotContainer
+            | core::vault::nvlhd::Error::AppIdMismatch
             | core::vault::nvlhd::Error::Corrupt(_)
             | core::vault::nvlhd::Error::Unsupported(_)
             | core::vault::nvlhd::Error::Incomplete => code_error(

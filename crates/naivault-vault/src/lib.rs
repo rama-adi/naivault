@@ -30,7 +30,10 @@ pub use metadata::ImageInput;
 pub use nvlhd;
 pub use nvlhd::KdfParams;
 pub use records::*;
-pub use vault::{APP_SCHEMA_VERSION, CONVERTED_FROM_KEY, VAULT_FORMAT_VERSION, Vault};
+pub use vault::{
+    APP_SCHEMA_VERSION, CONVERTED_FROM_KEY, NAIVAULT_APP_ID, VAULT_FORMAT_VERSION, Vault,
+    VaultReader,
+};
 
 /// File extension of an NVLHD vault.
 pub const VAULT_EXTENSION: &str = "nvlhd";

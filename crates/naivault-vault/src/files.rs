@@ -35,7 +35,10 @@ pub fn inspect(path: &Path) -> std::io::Result<VaultFileKind> {
     Ok(if header.is_empty() {
         VaultFileKind::Empty
     } else if header.starts_with(&nvlhd::MAGIC) {
-        VaultFileKind::Container
+        match nvlhd::Container::peek(path) {
+            Ok(info) if info.app_id != crate::NAIVAULT_APP_ID => VaultFileKind::Other,
+            _ => VaultFileKind::Container,
+        }
     } else if header == SQLITE_HEADER {
         VaultFileKind::Legacy
     } else {

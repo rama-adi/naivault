@@ -29,8 +29,8 @@ use crate::legacy::connection::configure_connection;
 use crate::legacy::export::{ExportedImage, StoredPayload};
 use crate::legacy::store::VaultStore;
 use crate::vault::{
-    COMPRESSION_KEY, CONVERTED_FROM_KEY, IMAGE_STREAM, METADATA, ORIGINAL_SIZE_KEY,
-    PAIRING_REQUIRED_KEY, THUMB_STREAM, Vault,
+    COMPRESSION_KEY, CONVERTED_FROM_KEY, IMAGE_STREAM, METADATA, NAIVAULT_APP_ID,
+    ORIGINAL_SIZE_KEY, PAIRING_REQUIRED_KEY, THUMB_STREAM, Vault,
 };
 
 type Result<T, E = StoreError> = std::result::Result<T, E>;
@@ -369,6 +369,7 @@ impl Upgrader {
                     &self.partial,
                     NewKey::Existing { vault_key, slot },
                     CreateOptions {
+                        app_id: NAIVAULT_APP_ID,
                         incomplete: true,
                         ..CreateOptions::default()
                     },
@@ -455,6 +456,7 @@ impl Upgrader {
             Unlock::from_option(self.password.as_deref()),
             OpenOptions {
                 allow_incomplete: true,
+                expected_app_id: Some(NAIVAULT_APP_ID),
                 ..OpenOptions::default()
             },
         );

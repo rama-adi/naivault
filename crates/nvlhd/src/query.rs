@@ -684,6 +684,27 @@ impl ReadCache {
         slots.iter().map(|&slot| &self.collections[slot as usize])
     }
 
+    /// Returns both the tag and collection iterators for `object_id` with a
+    /// single hash lookup.
+    pub fn object_links(
+        &self,
+        object_id: &str,
+    ) -> (
+        impl Iterator<Item = &CachedTag> + Clone,
+        impl Iterator<Item = &CachedCollection> + Clone,
+    ) {
+        let (tag_slots, col_slots) = match self.by_id.get(object_id) {
+            Some(&idx) => (self.tag_slots_for(idx), self.col_slots_for(idx)),
+            None => (&[][..], &[][..]),
+        };
+        (
+            tag_slots.iter().map(|&slot| &self.tags[slot as usize]),
+            col_slots
+                .iter()
+                .map(|&slot| &self.collections[slot as usize]),
+        )
+    }
+
     /// Whether a tag text or collection title of the object contains
     /// `lower_query` (already lowercase). Tests only this object's own links.
     pub fn matches_text(&self, object_id: &str, lower_query: &str) -> bool {

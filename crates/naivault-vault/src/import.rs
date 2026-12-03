@@ -58,25 +58,30 @@ impl Vault {
         image_id: &str,
         with_metadata: WithMetadata,
     ) -> Result<(String, Vec<u8>)> {
-        let (kind, bytes, _) = self.load_full_image_bytes(image_id)?;
+        let (kind, mut bytes, _) = self.load_full_image_bytes(image_id)?;
         // By signature: older vaults record the type as `png`.
         if !png::is_png(&bytes) {
             return Ok((kind, bytes));
         }
-        let in_file = png::parse(&bytes)
-            .ok()
-            .and_then(|parsed| png::novelai_metadata_json(&parsed));
-        let rewritten = match (with_metadata, in_file) {
-            // The file keeps whatever NovelAI wrote into it.
-            (WithMetadata::Yes, Some(_)) => return Ok((kind, bytes)),
-            (WithMetadata::Yes, None) => match self.load_image_metadata_json(image_id)? {
-                Some(json) => png::attach_metadata(&bytes, &json),
-                None => return Ok((kind, bytes)),
-            },
-            (WithMetadata::No, Some(json)) => png::strip_metadata(&bytes, &json),
-            (WithMetadata::No, None) => return Ok((kind, bytes)),
-        };
-        Ok((kind, rewritten.unwrap_or(bytes)))
+        match with_metadata {
+            WithMetadata::Yes => {
+                if let Some(json) = self.load_image_metadata_json(image_id)? {
+                    let _ = png::attach_metadata_in_place(&mut bytes, &json);
+                }
+                Ok((kind, bytes))
+            }
+            WithMetadata::No => {
+                let in_file = png::parse(&bytes)
+                    .ok()
+                    .and_then(|parsed| png::novelai_metadata_json(&parsed));
+                if let Some(json) = in_file
+                    && let Ok(stripped) = png::strip_metadata(&bytes, &json)
+                {
+                    return Ok((kind, stripped));
+                }
+                Ok((kind, bytes))
+            }
+        }
     }
 }
 

@@ -5,8 +5,8 @@ use nvlhd::{Codec, Encoded, NewObject, Tx};
 use crate::compression::Algorithm;
 use crate::error::StoreError;
 use crate::metadata::{
-    CommentMetadata, ImageInput, extract_base_caption, extract_chara_payload,
-    extract_undesired_content, split_caption_tokens,
+    CommentMetadata, ImageInput, extract_base_caption, extract_undesired_content,
+    for_each_caption_token, for_each_chara_caption,
 };
 use crate::vault::{IMAGE_STREAM, METADATA, Result, THUMB_STREAM, Vault};
 
@@ -58,9 +58,9 @@ pub(crate) fn index_captions(
     parsed: &CommentMetadata,
 ) -> Result<()> {
     index_tokens(tx, image_id, extract_base_caption(parsed), "generic", None)?;
-    for (index, row) in extract_chara_payload(parsed).iter().enumerate() {
-        index_tokens(tx, image_id, &row.captions, "chara", Some(index as i64))?;
-        if let Some(undesired) = row.undesired_content.as_deref() {
+    for_each_chara_caption(parsed, |index, captions, undesired| {
+        index_tokens(tx, image_id, captions, "chara", Some(index as i64))?;
+        if let Some(undesired) = undesired {
             index_tokens(
                 tx,
                 image_id,
@@ -69,7 +69,8 @@ pub(crate) fn index_captions(
                 Some(index as i64),
             )?;
         }
-    }
+        Ok::<(), StoreError>(())
+    })?;
     index_tokens(
         tx,
         image_id,
@@ -87,11 +88,11 @@ fn index_tokens(
     caption_type: &str,
     chara_idx: Option<i64>,
 ) -> Result<()> {
-    for token in split_caption_tokens(caption) {
-        let tag = tx.tag(caption_type, &token)?;
+    for_each_caption_token(caption, |token| {
+        let tag = tx.tag(caption_type, token)?;
         tx.link_tag(image_id, &tag, chara_idx)?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 impl Vault {

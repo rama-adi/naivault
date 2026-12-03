@@ -17,16 +17,18 @@ use crate::discovery::{announce, computer_name};
 use crate::transport::{KEY_LEN, TAG_LEN};
 use crossbeam_channel as channel;
 use naivault_vault::ImageInput;
+use naivault_vault::PreparedImage;
 use naivault_vault::StoreError;
 use naivault_vault::{
-    CategoryRecord, PairedDeviceRecord, ThumbnailSummaryCategoryMode, ThumbnailSummaryFilter,
-    ThumbnailSummarySort, Vault,
+    CaptionFilter, CategoryRecord, CompactThumbnailPage, PairedDeviceRecord,
+    ThumbnailSummaryCategoryMode, ThumbnailSummaryFilter, ThumbnailSummarySort, Vault, VaultReader,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::ops::Deref;
+use std::ops::{Deref, Range};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock, RwLockReadGuard, Weak};
 use std::thread::{self, JoinHandle};
@@ -211,11 +213,17 @@ pub struct ServerInfo {
 }
 
 /// Wire protocol version shared with the discovery announcement.
-pub const PROTOCOL_VERSION: u8 = 4;
+pub const PROTOCOL_VERSION: u8 = 5;
 
 const MAX_REQUEST_BYTES: usize = 128 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+/// Maximum idle concurrent `VaultReader` handles retained per mounted vault.
+const MAX_POOLED_READERS: usize = 16;
+/// Per-connection scratch buffers that exceed this after a large image are
+/// trimmed back down so long-lived keep-alive sockets do not retain peak RSS.
+const MAX_RETAINED_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+const TRIMMED_SCRATCH_BYTES: usize = 256 * 1024;
 /// How long a kept-alive connection may sit between requests (and how long
 /// any single read inside a request may stall) before the thread gives up.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -226,7 +234,198 @@ const CBOR: &str = "application/cbor";
 /// Content type of every `/v1/x` envelope, request and response alike.
 const ENVELOPE: &str = "application/octet-stream";
 
-type Response = (u16, &'static str, Vec<u8>);
+/// Protocol v5 binary envelope request method code (byte 0 of decrypted request).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum EnvelopeMethod {
+    Get = 0,
+    Post = 1,
+    Delete = 2,
+}
+
+impl EnvelopeMethod {
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Get),
+            1 => Some(Self::Post),
+            2 => Some(Self::Delete),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+/// Protocol v5 binary envelope content-type code (byte 3 of decrypted reply).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum ContentType {
+    Cbor = 0,
+    Png = 1,
+    Jpeg = 2,
+    Webp = 3,
+    OctetStream = 4,
+}
+
+impl ContentType {
+    fn from_mime(mime: &str) -> Self {
+        match mime {
+            "image/png" => Self::Png,
+            "image/jpeg" => Self::Jpeg,
+            "image/webp" => Self::Webp,
+            "application/cbor" => Self::Cbor,
+            _ => Self::OctetStream,
+        }
+    }
+
+    fn sniff_image(bytes: &[u8]) -> Self {
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            Self::Png
+        } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            Self::Jpeg
+        } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+            Self::Webp
+        } else {
+            Self::OctetStream
+        }
+    }
+
+    #[cfg(test)]
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Cbor),
+            1 => Some(Self::Png),
+            2 => Some(Self::Jpeg),
+            3 => Some(Self::Webp),
+            4 => Some(Self::OctetStream),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Cbor => CBOR,
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Webp => "image/webp",
+            Self::OctetStream => "application/octet-stream",
+        }
+    }
+}
+
+/// Bounded pool of concurrent `VaultReader` handles for one mounted vault.
+///
+/// Readers run SQLite WAL queries and encrypted arena `pread`s in parallel
+/// across request threads without taking the vault writer mutex. Unmounting
+/// calls [`ReaderPool::close_and_drain`] so every `nvlhd::Reader` is dropped
+/// before the embedder closes the vault.
+#[derive(Default)]
+struct ReaderPool {
+    state: Mutex<ReaderPoolState>,
+    drained: Condvar,
+}
+
+#[derive(Default)]
+struct ReaderPoolState {
+    idle: Vec<VaultReader>,
+    in_flight: usize,
+    closed: bool,
+}
+
+struct PooledReader<'a> {
+    pool: &'a ReaderPool,
+    reader: Option<VaultReader>,
+}
+
+impl Deref for PooledReader<'_> {
+    type Target = VaultReader;
+
+    fn deref(&self) -> &VaultReader {
+        self.reader.as_ref().expect("reader live until drop")
+    }
+}
+
+impl Drop for PooledReader<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.pool.state);
+        state.in_flight -= 1;
+        if let Some(reader) = self.reader.take()
+            && !state.closed
+            && state.idle.len() < MAX_POOLED_READERS
+        {
+            state.idle.push(reader);
+        }
+        if state.closed && state.in_flight == 0 {
+            self.pool.drained.notify_all();
+        }
+    }
+}
+
+impl ReaderPool {
+    fn acquire<'a>(
+        &'a self,
+        store: &Mutex<Option<Vault>>,
+    ) -> std::result::Result<PooledReader<'a>, StoreError> {
+        let existing = {
+            let mut state = lock(&self.state);
+            if state.closed {
+                return Err(StoreError::Internal("vault closed"));
+            }
+            state.in_flight += 1;
+            state.idle.pop()
+        };
+        if let Some(reader) = existing {
+            return Ok(PooledReader {
+                pool: self,
+                reader: Some(reader),
+            });
+        }
+        let created = {
+            let guard = store
+                .lock()
+                .map_err(|_| StoreError::Internal("vault mutex poisoned"))?;
+            match guard.as_ref() {
+                Some(vault) => vault.reader(),
+                None => Err(StoreError::Internal("vault closed")),
+            }
+        };
+        match created {
+            Ok(reader) => Ok(PooledReader {
+                pool: self,
+                reader: Some(reader),
+            }),
+            Err(error) => {
+                let mut state = lock(&self.state);
+                state.in_flight -= 1;
+                if state.closed && state.in_flight == 0 {
+                    self.drained.notify_all();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn close_and_drain(&self) {
+        let mut state = lock(&self.state);
+        state.closed = true;
+        state.idle.clear();
+        while state.in_flight > 0 {
+            state = self
+                .drained
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+type Response = (u16, ContentType);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RemotePermission {
@@ -254,11 +453,13 @@ impl Default for AccessPolicy {
 }
 
 impl AccessPolicy {
-    fn from_config(config: &MountConfig) -> std::result::Result<Self, StoreError> {
-        let default_permission =
-            parse_permission(config.default_access.as_deref().unwrap_or("read"))?;
-        let mut item_permissions = HashMap::new();
-        for rule in &config.item_rules {
+    fn from_parts(
+        default_access: &str,
+        item_rules: &[ServerAccessRule],
+    ) -> std::result::Result<Self, StoreError> {
+        let default_permission = parse_permission(default_access)?;
+        let mut item_permissions = HashMap::with_capacity(item_rules.len());
+        for rule in item_rules {
             if rule.image_id.is_empty() {
                 return Err(StoreError::InvalidMetadata(
                     "empty server access rule image id",
@@ -270,6 +471,17 @@ impl AccessPolicy {
             default_permission,
             item_permissions,
         })
+    }
+
+    fn from_config(config: &MountConfig) -> std::result::Result<Self, StoreError> {
+        Self::from_parts(
+            config.default_access.as_deref().unwrap_or("read"),
+            &config.item_rules,
+        )
+    }
+
+    pub(crate) fn can_write_vault(&self) -> bool {
+        self.permits_item("__vault_write__", RemotePermission::Write)
     }
 
     pub(crate) fn permits_item(&self, item_id: &str, requested: RemotePermission) -> bool {
@@ -511,6 +723,7 @@ impl Hub {
         let mount_id = auth::random_id();
         let state = Arc::new(ServerState {
             store,
+            readers: ReaderPool::default(),
             auth: Auth::new(mount_id.clone(), config.password, pairing_required),
             vault_id,
             policy: RwLock::new(policy),
@@ -746,11 +959,7 @@ impl VaultMount {
         default_access: &str,
         item_rules: &[ServerAccessRule],
     ) -> std::result::Result<(), StoreError> {
-        let policy = AccessPolicy::from_config(&MountConfig {
-            default_access: Some(default_access.to_string()),
-            item_rules: item_rules.to_vec(),
-            ..MountConfig::default()
-        })?;
+        let policy = AccessPolicy::from_parts(default_access, item_rules)?;
         self.state.set_policy(policy);
         Ok(())
     }
@@ -762,6 +971,9 @@ impl Drop for VaultMount {
         // Long polls parked on this vault answer now instead of at their
         // timeout; their next request finds the vault gone.
         self.state.changes.close();
+        // Drop every pooled/in-flight VaultReader before returning so the
+        // embedder can close the container immediately with active_readers == 0.
+        self.state.readers.close_and_drain();
         let _ = self.hub.reconcile();
     }
 }
@@ -792,6 +1004,7 @@ pub enum ServerEvent {
 /// One mounted vault: everything a request to it needs.
 pub(crate) struct ServerState {
     store: Arc<Mutex<Option<Vault>>>,
+    readers: ReaderPool,
     /// Handshakes, sessions (the owner's included), rate limits and pairing.
     /// Its instance id is the mount id.
     auth: Auth,
@@ -956,10 +1169,46 @@ impl Drop for ConnectionGuard {
     }
 }
 
+/// Reusable per-connection scratch buffers and zstd compressor, avoiding heap
+/// allocations and 128 KiB zstd CCtx allocations on every keep-alive request.
+struct ConnScratch {
+    read_buf: Vec<u8>,
+    body_buf: Vec<u8>,
+    zstd_buf: Vec<u8>,
+    wire_buf: Vec<u8>,
+    compressor: Option<zstd::bulk::Compressor<'static>>,
+}
+
+impl ConnScratch {
+    fn new() -> Self {
+        Self {
+            read_buf: Vec::with_capacity(8 * 1024),
+            body_buf: Vec::with_capacity(32 * 1024),
+            zstd_buf: Vec::new(),
+            wire_buf: Vec::with_capacity(32 * 1024),
+            compressor: None,
+        }
+    }
+
+    fn trim_excess(&mut self) {
+        for buf in [
+            &mut self.read_buf,
+            &mut self.body_buf,
+            &mut self.zstd_buf,
+            &mut self.wire_buf,
+        ] {
+            if buf.capacity() > MAX_RETAINED_SCRATCH_BYTES && buf.len() <= TRIMMED_SCRATCH_BYTES {
+                buf.shrink_to(TRIMMED_SCRATCH_BYTES);
+            }
+        }
+    }
+}
+
 fn reject_overloaded(mut stream: TcpStream) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-    let (status, content_type, body) = error_response(503, "server_busy");
-    let _ = write_response(&mut stream, status, content_type, &body, None, false);
+    let body = error_response_body("server_busy");
+    let mut wire = Vec::new();
+    let _ = write_response_into(&mut stream, &mut wire, 503, CBOR, &body, None, false);
 }
 
 fn handle_connection(mut stream: TcpStream, shared: Arc<Shared>) {
@@ -969,86 +1218,135 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<Shared>) {
     let _ = stream.set_read_timeout(Some(IDLE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     let peer = stream.peer_addr().ok();
-    let client = peer
-        .map(|address| address.to_string())
-        .unwrap_or_else(|| "unknown".to_string());
     let ip = peer.map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |address| address.ip());
-    // Bytes read past the end of one request belong to the next one.
-    let mut buffer = Vec::new();
+    // Only format the peer address string when an event subscriber exists.
+    let client = if shared.events.is_some() {
+        peer.map(|address| address.to_string())
+            .unwrap_or_else(|| "unknown".to_string())
+    } else {
+        String::new()
+    };
+    let mut scratch = ConnScratch::new();
     loop {
-        let request = match read_request(&mut stream, &mut buffer) {
-            Ok(Some(request)) => request,
+        let parsed = match read_http_request(&mut stream, &mut scratch.read_buf) {
+            Ok(Some(parsed)) => parsed,
             // The peer closed or idled out between requests: nothing to answer.
             Ok(None) => return,
             Err(_) => {
-                emit_to(
-                    &shared.events,
-                    ServerEvent::Request {
-                        method: String::new(),
-                        path: String::new(),
-                        status: 400,
-                        bytes: 0,
-                        client,
-                        vault: None,
-                    },
+                if shared.events.is_some() {
+                    emit_to(
+                        &shared.events,
+                        ServerEvent::Request {
+                            method: String::new(),
+                            path: String::new(),
+                            status: 400,
+                            bytes: 0,
+                            client,
+                            vault: None,
+                        },
+                    );
+                }
+                let body = error_response_body("bad_request");
+                let _ = write_response_into(
+                    &mut stream,
+                    &mut scratch.wire_buf,
+                    400,
+                    CBOR,
+                    &body,
+                    None,
+                    false,
                 );
-                let (status, content_type, body) = error_response(400, "bad_request");
-                let _ = write_response(&mut stream, status, content_type, &body, None, false);
                 return;
             }
         };
-        let keep_alive = request.keep_alive;
+        let keep_alive = parsed.keep_alive;
+        let request_length = parsed.request_length;
         // Each request is checked against its vault's sharing on its own, so
         // a vault taken off the LAN is gone even on a connection opened before.
-        let written = match (request.method.as_str(), request.path.as_str()) {
-            ("POST", "/v1/x") => match request
-                .headers
-                .get("x-vault")
-                .and_then(|vault| shared.mount_for(vault, ip))
-            {
-                Some(state) => serve_envelope(&mut stream, request, &state, &client),
-                None => answer_plain(
-                    &mut stream,
-                    &shared.events,
-                    None,
-                    &request,
-                    (404, error_response_body("vault_not_found"), None),
-                    &client,
-                ),
-            },
-            ("GET", "/v1/info") => {
-                let (status, _, body) =
-                    info_route(&shared, ip).unwrap_or_else(|_| error_response(500, "server_error"));
+        let written = match parsed.route {
+            OuterRoute::Envelope => {
+                let mount = parsed
+                    .vault_range
+                    .as_ref()
+                    .and_then(|range| std::str::from_utf8(&scratch.read_buf[range.clone()]).ok())
+                    .and_then(|vault| shared.mount_for(vault, ip));
+                match mount {
+                    Some(state) => serve_envelope(
+                        &mut stream,
+                        &parsed,
+                        &mut scratch,
+                        &state,
+                        &client,
+                    ),
+                    None => answer_plain(
+                        &mut stream,
+                        &mut scratch.wire_buf,
+                        &shared.events,
+                        None,
+                        &parsed.method_str(&scratch.read_buf),
+                        &parsed.path_str(&scratch.read_buf),
+                        keep_alive,
+                        (404, error_response_body("vault_not_found"), None),
+                        &client,
+                    ),
+                }
+            }
+            OuterRoute::Info => {
+                let (status, body) = match info_route(&shared, ip) {
+                    Ok(bytes) => (200, bytes),
+                    Err(_) => (500, error_response_body("server_error")),
+                };
                 answer_plain(
                     &mut stream,
+                    &mut scratch.wire_buf,
                     &shared.events,
                     None,
-                    &request,
+                    "GET",
+                    "/v1/info",
+                    keep_alive,
                     (status, body, None),
                     &client,
                 )
             }
-            ("POST", "/v1/handshake" | "/v1/handshake/confirm") => {
-                let (state, reply) = login_route(&shared, &request, ip, &client);
+            OuterRoute::Handshake | OuterRoute::HandshakeConfirm => {
+                let is_handshake = matches!(parsed.route, OuterRoute::Handshake);
+                let body = &scratch.read_buf[parsed.body_range.clone()];
+                let (state, reply) = login_route(&shared, is_handshake, body, ip, &client);
                 answer_plain(
                     &mut stream,
+                    &mut scratch.wire_buf,
                     &shared.events,
                     state.as_deref(),
-                    &request,
+                    "POST",
+                    if is_handshake {
+                        "/v1/handshake"
+                    } else {
+                        "/v1/handshake/confirm"
+                    },
+                    keep_alive,
                     reply,
                     &client,
                 )
             }
             // Every data route answers only inside an envelope.
-            _ => answer_plain(
+            OuterRoute::Other => answer_plain(
                 &mut stream,
+                &mut scratch.wire_buf,
                 &shared.events,
                 None,
-                &request,
+                &parsed.method_str(&scratch.read_buf),
+                &parsed.path_str(&scratch.read_buf),
+                keep_alive,
                 (404, error_response_body("not_found"), None),
                 &client,
             ),
         };
+        if scratch.read_buf.len() == request_length {
+            scratch.read_buf.clear();
+        } else {
+            scratch.read_buf.drain(..request_length);
+        }
+        scratch.trim_excess();
         if written.is_err() || !keep_alive {
             return;
         }
@@ -1057,209 +1355,295 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<Shared>) {
 
 /// The vault a login request is for; the rest of the body is the login's.
 #[derive(Deserialize)]
-struct VaultSelector {
-    vault: String,
+struct VaultSelector<'a> {
+    vault: &'a str,
 }
 
 /// `/v1/handshake` and `/v1/handshake/confirm`, for the vault the body names
 /// if `ip` may reach it.
 fn login_route(
     shared: &Shared,
-    request: &Request,
+    is_handshake: bool,
+    body: &[u8],
     ip: IpAddr,
     client: &str,
 ) -> (Option<Arc<ServerState>>, auth::PlainResponse) {
-    let state = serde_cbor::from_slice::<VaultSelector>(&request.body)
+    let state = serde_cbor::from_slice::<VaultSelector<'_>>(body)
         .ok()
-        .and_then(|selector| shared.mount_for(&selector.vault, ip));
+        .and_then(|selector| shared.mount_for(selector.vault, ip));
     let reply = match &state {
-        Some(state) if request.path == "/v1/handshake" => {
-            auth::handshake_route(state, &request.body, ip)
-        }
-        Some(state) => auth::confirm_route(state, &request.body, ip, client),
+        Some(state) if is_handshake => auth::handshake_route(state, body, ip),
+        Some(state) => auth::confirm_route(state, body, ip, client),
         None => (404, error_response_body("vault_not_found"), None),
     };
     (state, reply)
 }
 
 /// Writes a plaintext CBOR reply and reports it.
+#[allow(clippy::too_many_arguments)]
 fn answer_plain(
     stream: &mut impl Write,
+    wire_buf: &mut Vec<u8>,
     events: &Option<ServerEventSender>,
     vault: Option<&ServerState>,
-    request: &Request,
+    method: &str,
+    path: &str,
+    keep_alive: bool,
     (status, body, retry_after): auth::PlainResponse,
     client: &str,
 ) -> std::io::Result<()> {
-    emit_to(
-        events,
-        ServerEvent::Request {
-            method: request.method.clone(),
-            path: request.path.clone(),
-            status,
-            bytes: body.len() as u64,
-            client: client.to_string(),
-            vault: vault.and_then(ServerState::label),
-        },
-    );
-    write_response(stream, status, CBOR, &body, retry_after, request.keep_alive)
+    if events.is_some() {
+        emit_to(
+            events,
+            ServerEvent::Request {
+                method: method.to_owned(),
+                path: path.to_owned(),
+                status,
+                bytes: body.len() as u64,
+                client: client.to_owned(),
+                vault: vault.and_then(ServerState::label),
+            },
+        );
+    }
+    write_response_into(stream, wire_buf, status, CBOR, &body, retry_after, keep_alive)
 }
 
-/// The inner request of a `/v1/x` envelope.
-#[derive(Deserialize)]
-struct SealedRequest {
-    m: String,
-    /// Path and query, e.g. `/v1/items?limit=100`.
-    p: String,
-    #[serde(default, with = "serde_bytes")]
-    b: Option<Vec<u8>>,
+/// Decodes a Protocol v5 binary request envelope directly from the decrypted
+/// slice with zero allocations and zero body copies:
+/// `method_code (1B) || path_len (u16 BE) || path UTF-8 || raw body`.
+fn decode_sealed_request(plain: &[u8]) -> Option<(EnvelopeMethod, &str, &[u8])> {
+    if plain.len() < 3 {
+        return None;
+    }
+    let method = EnvelopeMethod::from_code(plain[0])?;
+    let path_len = u16::from_be_bytes([plain[1], plain[2]]) as usize;
+    let path_end = 3 + path_len;
+    if path_end > plain.len() {
+        return None;
+    }
+    let target = std::str::from_utf8(&plain[3..path_end]).ok()?;
+    Some((method, target, &plain[path_end..]))
 }
 
-/// `POST /v1/x`: opens the envelope in place, routes the inner request like
-/// any other, and seals the reply in place under the same counter. Only a
-/// missing session or an envelope that fails authentication is answered in
-/// plaintext (401 `session`), which tells the client to handshake again.
+/// `POST /v1/x`: opens the Protocol v5 binary envelope in place inside
+/// `scratch.read_buf`, routes the inner request with zero body copies, and
+/// seals the 4-byte binary reply head + body in place inside `scratch.wire_buf`.
+/// Only a missing session or an envelope that fails authentication is answered
+/// in plaintext (401 `session`), which tells the client to handshake again.
 fn serve_envelope(
     stream: &mut impl Write,
-    mut request: Request,
+    parsed: &ParsedHttp,
+    scratch: &mut ConnScratch,
     state: &ServerState,
     client: &str,
 ) -> std::io::Result<()> {
-    let keep_alive = request.keep_alive;
-    let opened = request
-        .headers
-        .get("x-session")
-        .and_then(|id| state.auth.session(id, Instant::now()))
-        .and_then(|session| {
-            let (counter, plain) = session.open_request(&mut request.body).ok()?;
-            let inner = serde_cbor::from_slice::<SealedRequest>(&request.body[plain]).ok()?;
-            Some((session, counter, inner))
-        });
-    let Some((session, counter, inner)) = opened else {
+    let keep_alive = parsed.keep_alive;
+    let session = parsed
+        .session_range
+        .as_ref()
+        .and_then(|range| std::str::from_utf8(&scratch.read_buf[range.clone()]).ok())
+        .and_then(|id| state.auth.session(id, Instant::now()));
+    let opened = session.and_then(|session| {
+        let (counter, rel_plain) = session
+            .open_request(&mut scratch.read_buf[parsed.body_range.clone()])
+            .ok()?;
+        let abs_start = parsed.body_range.start + rel_plain.start;
+        let abs_end = parsed.body_range.start + rel_plain.end;
+        // Validate framing before committing to routing.
+        decode_sealed_request(&scratch.read_buf[abs_start..abs_end])?;
+        Some((session, counter, abs_start..abs_end))
+    });
+    let Some((session, counter, plain_range)) = opened else {
+        if state.events.is_some() {
+            emit(
+                state,
+                ServerEvent::Request {
+                    method: parsed.method_str(&scratch.read_buf).into_owned(),
+                    path: parsed.path_str(&scratch.read_buf).into_owned(),
+                    status: 401,
+                    bytes: 0,
+                    client: client.to_owned(),
+                    vault: state.label(),
+                },
+            );
+        }
+        let body = error_response_body("session");
+        return write_response_into(
+            stream,
+            &mut scratch.wire_buf,
+            401,
+            CBOR,
+            &body,
+            None,
+            keep_alive,
+        );
+    };
+
+    let (method, target, inner_body) =
+        decode_sealed_request(&scratch.read_buf[plain_range]).expect("validated above");
+    let (path, raw_query) = target.split_once('?').unwrap_or((target, ""));
+    let query = QueryParams(raw_query);
+
+    scratch.body_buf.clear();
+    let (status, content_type) = route(
+        method,
+        path,
+        query,
+        inner_body,
+        state,
+        session.caller,
+        &mut scratch.body_buf,
+    );
+    let zstd = compress_in_place(
+        content_type,
+        &scratch.body_buf,
+        &mut scratch.zstd_buf,
+        &mut scratch.compressor,
+        session.zstd,
+    );
+    let reply_body = if zstd {
+        scratch.zstd_buf.as_slice()
+    } else {
+        scratch.body_buf.as_slice()
+    };
+
+    if state.events.is_some() {
         emit(
             state,
             ServerEvent::Request {
-                method: request.method,
-                path: request.path,
-                status: 401,
-                bytes: 0,
-                client: client.to_string(),
+                method: method.as_str().to_owned(),
+                path: path.to_owned(),
+                status,
+                bytes: reply_body.len() as u64,
+                client: client.to_owned(),
                 vault: state.label(),
             },
         );
-        let body = error_response_body("session");
-        return write_response(stream, 401, CBOR, &body, None, keep_alive);
-    };
-    let (path, raw_query) = inner.p.split_once('?').unwrap_or((&inner.p, ""));
-    let routed = Request {
-        method: inner.m,
-        path: path.to_string(),
-        query: parse_query(raw_query),
-        headers: HashMap::new(),
-        body: inner.b.unwrap_or_default(),
-        keep_alive,
-    };
-    let (method, path) = (routed.method.clone(), routed.path.clone());
-    let (status, content_type, body) = route(routed, state, session.caller);
-    let (body, zstd) = compress(content_type, body, session.zstd);
-    emit(
-        state,
-        ServerEvent::Request {
-            method,
-            path,
-            status,
-            bytes: body.len() as u64,
-            client: client.to_string(),
-            vault: state.label(),
+    }
+
+    // One reusable buffer: HTTP head, 4-byte binary reply head, body, GCM tag.
+    let sealed_len = 4 + reply_body.len() + TAG_LEN;
+    scratch.wire_buf.clear();
+    scratch.wire_buf.reserve(160 + sealed_len);
+    write_response_head(&mut scratch.wire_buf, 200, ENVELOPE, sealed_len, None, keep_alive);
+    let from = scratch.wire_buf.len();
+    scratch.wire_buf.extend_from_slice(&[
+        (status >> 8) as u8,
+        status as u8,
+        u8::from(zstd),
+        content_type as u8,
+    ]);
+    scratch.wire_buf.extend_from_slice(reply_body);
+    session.seal_response(counter, &mut scratch.wire_buf, from);
+    stream.write_all(&scratch.wire_buf)
+}
+
+/// Applies the optional zstd encoding of a session that negotiated it, reusing
+/// the connection's zstd compressor and output buffer. Returns `true` when
+/// `zstd_buf` holds a smaller compressed body.
+fn compress_in_place(
+    content_type: ContentType,
+    body: &[u8],
+    zstd_buf: &mut Vec<u8>,
+    compressor: &mut Option<zstd::bulk::Compressor<'static>>,
+    accepts_zstd: bool,
+) -> bool {
+    if !accepts_zstd || content_type != ContentType::Cbor || body.len() < ZSTD_MIN_BYTES {
+        return false;
+    }
+    let comp = match compressor {
+        Some(c) => c,
+        None => match zstd::bulk::Compressor::new(3) {
+            Ok(c) => compressor.insert(c),
+            Err(_) => return false,
         },
-    );
-
-    // One buffer: HTTP head, the CBOR reply head, then the body, sealed in
-    // place from the CBOR head on. Its length is known before sealing.
-    let reply_head = sealed_reply_head(status, content_type, zstd, body.len());
-    let sealed_len = reply_head.len() + body.len() + TAG_LEN;
-    let head = response_head(200, ENVELOPE, sealed_len, None, keep_alive);
-    let mut wire = Vec::with_capacity(head.len() + sealed_len);
-    wire.extend_from_slice(head.as_bytes());
-    let from = wire.len();
-    wire.extend_from_slice(&reply_head);
-    wire.extend_from_slice(&body);
-    drop(body);
-    session.seal_response(counter, &mut wire, from);
-    stream.write_all(&wire)
+    };
+    let bound = zstd::zstd_safe::compress_bound(body.len());
+    zstd_buf.clear();
+    zstd_buf.reserve(bound);
+    matches!(
+        comp.compress_to_buffer(body, zstd_buf),
+        Ok(written) if written < body.len()
+    )
 }
 
-/// The CBOR map `{s: status, t: content type, z?: true, b: <body>}` up to
-/// and including the head of `b`, so the body bytes follow without a copy
-/// into a separate encoder. Hand-encoded: four short keys, fixed layout.
-fn sealed_reply_head(status: u16, content_type: &str, zstd: bool, body_len: usize) -> Vec<u8> {
-    let mut head = Vec::with_capacity(32 + content_type.len());
-    head.push(0xA0 | if zstd { 4 } else { 3 });
-    head.extend_from_slice(&[0x61, b's']);
-    cbor_head(&mut head, 0, status as u64);
-    head.extend_from_slice(&[0x61, b't']);
-    cbor_head(&mut head, 3, content_type.len() as u64);
-    head.extend_from_slice(content_type.as_bytes());
-    if zstd {
-        head.extend_from_slice(&[0x61, b'z', 0xF5]);
-    }
-    head.extend_from_slice(&[0x61, b'b']);
-    cbor_head(&mut head, 2, body_len as u64);
-    head
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OuterRoute {
+    Envelope,
+    Info,
+    Handshake,
+    HandshakeConfirm,
+    Other,
 }
 
-/// A CBOR data item head: major type and argument, shortest encoding.
-fn cbor_head(out: &mut Vec<u8>, major: u8, value: u64) {
-    let major = major << 5;
-    if value < 24 {
-        out.push(major | value as u8);
-    } else if value <= u64::from(u8::MAX) {
-        out.extend_from_slice(&[major | 24, value as u8]);
-    } else if value <= u64::from(u16::MAX) {
-        out.push(major | 25);
-        out.extend_from_slice(&(value as u16).to_be_bytes());
-    } else if value <= u64::from(u32::MAX) {
-        out.push(major | 26);
-        out.extend_from_slice(&(value as u32).to_be_bytes());
-    } else {
-        out.push(major | 27);
-        out.extend_from_slice(&value.to_be_bytes());
-    }
-}
-
-/// Applies the optional zstd encoding of a session that negotiated it. Only
-/// CBOR is eligible: image bytes are already compressed. The compressed body
-/// is kept only when it actually comes out smaller.
-fn compress(content_type: &str, body: Vec<u8>, accepts_zstd: bool) -> (Vec<u8>, bool) {
-    if !accepts_zstd || content_type != CBOR || body.len() < ZSTD_MIN_BYTES {
-        return (body, false);
-    }
-    match zstd::bulk::compress(&body, 3) {
-        Ok(compressed) if compressed.len() < body.len() => (compressed, true),
-        _ => (body, false),
-    }
-}
-
-struct Request {
-    method: String,
-    path: String,
-    query: HashMap<String, String>,
-    headers: HashMap<String, String>,
-    body: Vec<u8>,
-    /// HTTP/1.1 keeps the connection open unless the client sends
-    /// `Connection: close`; HTTP/1.0 only when it asks for keep-alive.
+/// Zero-allocation parsed HTTP/1.x request referencing slices inside `read_buf`.
+struct ParsedHttp {
+    route: OuterRoute,
+    method_range: Range<usize>,
+    path_range: Range<usize>,
+    session_range: Option<Range<usize>>,
+    vault_range: Option<Range<usize>>,
+    body_range: Range<usize>,
+    request_length: usize,
     keep_alive: bool,
+}
+
+impl ParsedHttp {
+    fn method_str<'a>(&self, buf: &'a [u8]) -> Cow<'a, str> {
+        String::from_utf8_lossy(&buf[self.method_range.clone()])
+    }
+
+    fn path_str<'a>(&self, buf: &'a [u8]) -> Cow<'a, str> {
+        String::from_utf8_lossy(&buf[self.path_range.clone()])
+    }
+}
+
+/// Borrowed view over an HTTP query string (`a=1&b=2`). Avoids allocating a
+/// `HashMap<String, String>` on every request; values without `%` or `+` borrow
+/// straight from the decrypted request buffer.
+#[derive(Clone, Copy)]
+struct QueryParams<'a>(&'a str);
+
+impl<'a> QueryParams<'a> {
+    fn get(&self, wanted: &str) -> Option<Cow<'a, str>> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let mut found = None;
+        for part in self.0.split('&') {
+            if part.is_empty() {
+                continue;
+            }
+            let (raw_key, raw_val) = part.split_once('=').unwrap_or((part, ""));
+            let key = percent_decode_cow(raw_key);
+            if key.as_ref() == wanted {
+                found = Some(percent_decode_cow(raw_val));
+            }
+        }
+        found
+    }
+
+    fn comma_list(&self, key: &str) -> Option<Vec<String>> {
+        self.get(key).map(|raw| {
+            raw.split(',')
+                .filter(|id| !id.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+    }
 }
 
 fn invalid(message: &'static str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message)
 }
 
-/// Reads the next request off a kept-alive connection. `buffer` carries bytes
-/// across calls, so anything read past this request's end is kept for the
-/// next one. `Ok(None)` means the peer closed or idled out cleanly before
-/// sending another request.
-fn read_request(stream: &mut impl Read, buffer: &mut Vec<u8>) -> std::io::Result<Option<Request>> {
+/// Reads the next request off a kept-alive connection into `buffer` with zero
+/// `HashMap` or body copy allocations. `buffer` carries pipelined bytes across
+/// calls. `Ok(None)` means the peer closed or idled out cleanly.
+fn read_http_request(
+    stream: &mut impl Read,
+    buffer: &mut Vec<u8>,
+) -> std::io::Result<Option<ParsedHttp>> {
     let mut chunk = [0_u8; 4096];
     let mut search_from = 0;
     let header_end = loop {
@@ -1300,60 +1684,105 @@ fn read_request(stream: &mut impl Read, buffer: &mut Vec<u8>) -> std::io::Result
     if header_end > MAX_HEADER_BYTES {
         return Err(invalid("headers too large"));
     }
-    let header_text =
-        std::str::from_utf8(&buffer[..header_end]).map_err(|_| invalid("header utf8"))?;
-    let mut lines = header_text.split("\r\n");
-    let start = lines.next().ok_or_else(|| invalid("request line"))?;
-    let mut start_parts = start.split_whitespace();
-    let method = start_parts.next().unwrap_or_default().to_string();
-    let target = start_parts.next().unwrap_or_default().to_string();
-    let version = start_parts.next().unwrap_or_default();
-    if method.is_empty()
-        || target.is_empty()
-        || !version.starts_with("HTTP/")
-        || start_parts.next().is_some()
-    {
-        return Err(invalid("request line"));
-    }
-    let http_10 = version == "HTTP/1.0";
-    let mut headers = HashMap::new();
-    for line in lines.filter(|line| !line.is_empty()) {
-        let Some((name, value)) = line.split_once(':') else {
-            return Err(invalid("malformed header"));
-        };
-        let name = name.trim().to_ascii_lowercase();
-        if name.is_empty() || (name == "content-length" && headers.contains_key(&name)) {
-            return Err(invalid("duplicate or empty header"));
+    let base_ptr = buffer.as_ptr() as usize;
+    let slice_range = |s: &str| -> Range<usize> {
+        let start = s.as_ptr() as usize - base_ptr;
+        start..start + s.len()
+    };
+
+    let (
+        route,
+        method_range,
+        path_range,
+        session_range,
+        vault_range,
+        content_length,
+        keep_alive,
+    ) = {
+        let header_text =
+            std::str::from_utf8(&buffer[..header_end]).map_err(|_| invalid("header utf8"))?;
+        let mut lines = header_text.split("\r\n");
+        let start = lines.next().ok_or_else(|| invalid("request line"))?;
+        let mut start_parts = start.split_whitespace();
+        let method = start_parts.next().unwrap_or_default();
+        let target = start_parts.next().unwrap_or_default();
+        let version = start_parts.next().unwrap_or_default();
+        if method.is_empty()
+            || target.is_empty()
+            || !version.starts_with("HTTP/")
+            || start_parts.next().is_some()
+        {
+            return Err(invalid("request line"));
         }
-        headers.insert(name, value.trim().to_string());
-    }
-    if headers.contains_key("transfer-encoding") {
-        return Err(invalid("transfer encoding unsupported"));
-    }
-    let content_length = headers
-        .get("content-length")
-        .map(|value| value.parse::<usize>())
-        .transpose()
-        .map_err(|_| invalid("content length"))?
-        .unwrap_or(0);
+        let http_10 = version == "HTTP/1.0";
+        let (path, _) = target.split_once('?').unwrap_or((target, ""));
+        let route = match (method, path) {
+            ("POST", "/v1/x") => OuterRoute::Envelope,
+            ("GET", "/v1/info") => OuterRoute::Info,
+            ("POST", "/v1/handshake") => OuterRoute::Handshake,
+            ("POST", "/v1/handshake/confirm") => OuterRoute::HandshakeConfirm,
+            _ => OuterRoute::Other,
+        };
+
+        let mut content_length: Option<usize> = None;
+        let mut conn_close = false;
+        let mut conn_keep_alive = false;
+        let mut session_range = None;
+        let mut vault_range = None;
+
+        for line in lines.filter(|line| !line.is_empty()) {
+            let Some((name, value)) = line.split_once(':') else {
+                return Err(invalid("malformed header"));
+            };
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(invalid("duplicate or empty header"));
+            }
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                if content_length.is_some() {
+                    return Err(invalid("duplicate or empty header"));
+                }
+                content_length = Some(value.parse::<usize>().map_err(|_| invalid("content length"))?);
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                return Err(invalid("transfer encoding unsupported"));
+            } else if name.eq_ignore_ascii_case("connection") {
+                for part in value.split(',') {
+                    let part = part.trim();
+                    if part.eq_ignore_ascii_case("close") {
+                        conn_close = true;
+                    } else if part.eq_ignore_ascii_case("keep-alive") {
+                        conn_keep_alive = true;
+                    }
+                }
+            } else if name.eq_ignore_ascii_case("x-session") {
+                session_range = Some(slice_range(value));
+            } else if name.eq_ignore_ascii_case("x-vault") {
+                vault_range = Some(slice_range(value));
+            }
+        }
+        let keep_alive = if http_10 {
+            conn_keep_alive
+        } else {
+            !conn_close
+        };
+        (
+            route,
+            slice_range(method),
+            slice_range(path),
+            session_range,
+            vault_range,
+            content_length.unwrap_or(0),
+            keep_alive,
+        )
+    };
+
     let request_length = header_end
         .checked_add(content_length)
         .ok_or_else(|| invalid("request too large"))?;
     if request_length > MAX_REQUEST_BYTES {
         return Err(invalid("too large"));
     }
-    let has_token = |token: &str| {
-        headers.get("connection").is_some_and(|value| {
-            value
-                .split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case(token))
-        })
-    };
-    let keep_alive = if http_10 {
-        has_token("keep-alive")
-    } else {
-        !has_token("close")
-    };
     // Read the rest of the body straight into place; reading exactly this
     // much never swallows the start of a pipelined next request.
     if buffer.len() < request_length {
@@ -1361,167 +1790,179 @@ fn read_request(stream: &mut impl Read, buffer: &mut Vec<u8>) -> std::io::Result
         buffer.resize(request_length, 0);
         stream.read_exact(&mut buffer[filled..])?;
     }
-    let body = buffer[header_end..request_length].to_vec();
-    buffer.drain(..request_length);
-    let (path, raw_query) = target.split_once('?').unwrap_or((&target, ""));
-    Ok(Some(Request {
-        method,
-        path: path.to_string(),
-        query: parse_query(raw_query),
-        headers,
-        body,
+    Ok(Some(ParsedHttp {
+        route,
+        method_range,
+        path_range,
+        session_range,
+        vault_range,
+        body_range: header_end..request_length,
+        request_length,
         keep_alive,
     }))
 }
 
-/// A comma-separated query parameter, when present.
-fn comma_list(query: &HashMap<String, String>, key: &str) -> Option<Vec<String>> {
-    query.get(key).map(|raw| {
-        raw.split(',')
-            .filter(|id| !id.is_empty())
-            .map(ToOwned::to_owned)
-            .collect()
-    })
+/// Splits a URL path into up to 5 non-empty segments without heap allocation.
+fn split_path(path: &str) -> ([&str; 5], usize) {
+    let mut segs = [""; 5];
+    let mut count = 0;
+    for part in path.trim_start_matches('/').split('/') {
+        if count == segs.len() {
+            return (segs, 6);
+        }
+        segs[count] = part;
+        count += 1;
+    }
+    (segs, count)
 }
 
-/// The data routes, reached only through an opened `/v1/x` envelope.
-fn route(request: Request, state: &ServerState, caller: Caller) -> Response {
-    let segments: Vec<&str> = request.path.trim_start_matches('/').split('/').collect();
-    let result = match (request.method.as_str(), segments.as_slice()) {
-        ("POST", ["v1", "images"]) => write_route(state, caller, |store| {
+/// The data routes, reached only through an opened `/v1/x` envelope. Writes
+/// response bytes directly into `out`.
+fn route(
+    method: EnvelopeMethod,
+    path: &str,
+    query: QueryParams<'_>,
+    body: &[u8],
+    state: &ServerState,
+    caller: Caller,
+    out: &mut Vec<u8>,
+) -> Response {
+    let (segs, seg_count) = split_path(path);
+    let segments = if seg_count <= segs.len() {
+        &segs[..seg_count]
+    } else {
+        &[]
+    };
+    let result: std::result::Result<Response, StoreError> = match (method, segments) {
+        (EnvelopeMethod::Post, ["v1", "images"]) => {
+            if !state.policy(caller).can_write_vault() {
+                Err(StoreError::WriteDenied)
+            } else {
+                handle_insert_image(state, body, out)
+            }
+        }
+        (EnvelopeMethod::Post, ["v1", "categories"]) => write_route(state, caller, |store| {
             #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct InsertRequest {
-                image_id: Option<String>,
-                metadata_comment_json: String,
-                image_type: String,
-                #[serde(with = "serde_bytes")]
-                image: Vec<u8>,
-                #[serde(with = "serde_bytes")]
-                thumbnail: Vec<u8>,
-                created_at: Option<i64>,
+            struct CategoryRequest<'a> {
+                #[serde(borrow)]
+                title: Cow<'a, str>,
             }
-            let body: InsertRequest = decode(&request.body)?;
-            let image_id = store.insert_image(ImageInput {
-                id: body.image_id.as_deref(),
-                metadata_comment_json: &body.metadata_comment_json,
-                image_type: &body.image_type,
-                image_bytes: &body.image,
-                thumbnail_bytes: &body.thumbnail,
-                created_at: body.created_at,
-            })?;
-            #[derive(Serialize)]
-            #[serde(rename_all = "camelCase")]
-            struct Inserted {
-                image_id: String,
-            }
-            cbor_response(&Inserted { image_id })
+            let req: CategoryRequest<'_> = decode(body)?;
+            cbor_into(
+                out,
+                &CategoryId {
+                    category_id: store.add_category(&req.title)?,
+                },
+            )
         }),
-        ("POST", ["v1", "categories"]) => write_route(state, caller, |store| {
-            #[derive(Deserialize)]
-            struct CategoryRequest {
-                title: String,
-            }
-            let body: CategoryRequest = decode(&request.body)?;
-            cbor_response(&CategoryId {
-                category_id: store.add_category(&body.title)?,
-            })
+        (EnvelopeMethod::Delete, ["v1", "images", id]) => write_route(state, caller, |store| {
+            cbor_into(
+                out,
+                &Deleted {
+                    deleted: store.delete_image(id)?,
+                },
+            )
         }),
-        ("DELETE", ["v1", "images", id]) => write_route(state, caller, |store| {
-            cbor_response(&Deleted {
-                deleted: store.delete_image(id)?,
-            })
-        }),
-        ("DELETE", ["v1", "categories", id]) => write_route(state, caller, |store| {
-            cbor_response(&Deleted {
-                deleted: store.delete_category(id)?,
-            })
-        }),
-        ("POST", ["v1", "images", image_id, "categories"]) => write_route(state, caller, |store| {
-            let body: CategoryId = decode(&request.body)?;
-            store.assign_image_to_category(image_id, &body.category_id)?;
-            #[derive(Serialize)]
-            struct Assigned {
-                assigned: bool,
-            }
-            cbor_response(&Assigned { assigned: true })
-        }),
-        ("GET", ["v1", "items"]) => {
-            with_store(state, |store| load_items(store, &request.query)).and_then(|mut page| {
-                let policy = state.policy(caller);
-                if !policy.is_unrestricted() {
-                    retain_readable(
-                        &policy,
-                        &mut page.items,
-                        &mut page.total,
-                        &mut page.next_offset,
-                        |item| &item.0,
-                    );
-                    // Hidden rows must not leak the titles they referenced.
-                    let referenced: HashSet<&String> =
-                        page.items.iter().flat_map(|item| &item.4).collect();
-                    page.categories.retain(|id, _| referenced.contains(id));
-                }
-                cbor_response(&page)
+        (EnvelopeMethod::Delete, ["v1", "categories", id]) => {
+            write_route(state, caller, |store| {
+                cbor_into(
+                    out,
+                    &Deleted {
+                        deleted: store.delete_category(id)?,
+                    },
+                )
             })
         }
-        ("GET", ["v1", "categories"]) => {
+        (EnvelopeMethod::Post, ["v1", "images", image_id, "categories"]) => {
+            write_route(state, caller, |store| {
+                let req: CategoryId = decode(body)?;
+                store.assign_image_to_category(image_id, &req.category_id)?;
+                #[derive(Serialize)]
+                struct Assigned {
+                    assigned: bool,
+                }
+                cbor_into(out, &Assigned { assigned: true })
+            })
+        }
+        (EnvelopeMethod::Get, ["v1", "items"]) => {
+            with_store(state, |store| load_items(store, query)).and_then(|mut page| {
+                let policy = state.policy(caller);
+                if !policy.is_unrestricted() {
+                    filter_compact_page(&policy, &mut page);
+                }
+                cbor_into(out, &page)
+            })
+        }
+        (EnvelopeMethod::Get, ["v1", "categories"]) => {
             // Category rows currently expose aggregate counts without their
             // member IDs. Until ACL predicates move into SQL, suppress this
             // aggregate under a restrictive item policy rather than leak it.
             if state.policy(caller).is_unrestricted() {
-                with_store(state, Vault::load_categories)
-                    .and_then(|categories| cbor_response(&categories))
+                with_reader(state, VaultReader::load_categories)
+                    .and_then(|categories| cbor_into(out, &categories))
             } else {
-                cbor_response(&Vec::<CategoryRecord>::new())
+                cbor_into(out, &Vec::<CategoryRecord>::new())
             }
         }
         // Tags as (text, type, image count) tuples; a tag's images load on
         // demand from `/v1/tags/images`, so this list stays small.
-        ("GET", ["v1", "tags"]) => {
+        (EnvelopeMethod::Get, ["v1", "tags"]) => {
             let policy = state.policy(caller);
             with_store(state, |store| {
-                store.load_tag_counts(|image_id| {
-                    policy.permits_item(image_id, RemotePermission::Read)
-                })
+                if policy.is_unrestricted() {
+                    store.load_tag_counts(|_| true)
+                } else {
+                    store.load_tag_counts(|image_id| {
+                        policy.permits_item(image_id, RemotePermission::Read)
+                    })
+                }
             })
-            .and_then(|tags| cbor_response(&tags))
+            .and_then(|tags| cbor_into(out, &tags))
         }
         // The ids of one tag's images, newest first.
-        ("GET", ["v1", "tags", "images"]) => {
-            let (Some(caption_type), Some(text)) =
-                (request.query.get("type"), request.query.get("text"))
-            else {
-                return error_response(400, "bad_request");
+        (EnvelopeMethod::Get, ["v1", "tags", "images"]) => {
+            let (Some(caption_type), Some(text)) = (query.get("type"), query.get("text")) else {
+                return error_into(out, 400, "bad_request");
             };
             with_store(state, |store| {
-                store.find_image_ids_by_caption(caption_type, text)
+                store.find_image_ids_by_caption(&caption_type, &text)
             })
             .and_then(|mut ids| {
                 let policy = state.policy(caller);
-                ids.retain(|id| policy.permits_item(id, RemotePermission::Read));
-                cbor_response(&ids)
+                if !policy.is_unrestricted() {
+                    ids.retain(|id| policy.permits_item(id, RemotePermission::Read));
+                }
+                cbor_into(out, &ids)
             })
         }
-        ("GET", ["v1", "changes"]) => changes_route(state, &request.query),
-        ("GET", ["v1", "images", id, "metadata"]) if is_readable(state, caller, id) => {
-            with_store(state, |store| store.load_image_metadata_json(id)).and_then(|json| {
+        (EnvelopeMethod::Get, ["v1", "changes"]) => changes_route(state, query, out),
+        (EnvelopeMethod::Get, ["v1", "images", id, "metadata"])
+            if is_readable(state, caller, id) =>
+        {
+            with_reader(state, |reader| reader.load_image_metadata_json(id)).and_then(|json| {
                 match json {
                     // The stored JSON text travels verbatim as a CBOR string: clients
                     // re-embed it in PNGs, so key order and spacing must survive.
-                    Some(json) => cbor_response(&json),
-                    None => Ok(error_response(404, "not_found")),
+                    Some(json) => cbor_into(out, &json),
+                    None => Ok(error_into(out, 404, "not_found")),
                 }
             })
         }
-        ("GET", ["v1", "images", id, "thumbnail"]) if is_readable(state, caller, id) => {
-            with_store(state, |store| store.load_thumbnail(id)).map(|thumbnail| match thumbnail {
-                Some(bytes) => (200, sniff_image_type(&bytes), bytes),
-                None => error_response(404, "not_found"),
+        (EnvelopeMethod::Get, ["v1", "images", id, "thumbnail"])
+            if is_readable(state, caller, id) =>
+        {
+            with_reader(state, |reader| reader.load_thumbnail_into(id, out)).map(|found| {
+                if found {
+                    (200, ContentType::sniff_image(out))
+                } else {
+                    error_into(out, 404, "not_found")
+                }
             })
         }
         // One image's captions in the store's order, as (type, texts) runs.
-        ("GET", ["v1", "images", id, "captions"]) if is_readable(state, caller, id) => {
+        (EnvelopeMethod::Get, ["v1", "images", id, "captions"])
+            if is_readable(state, caller, id) =>
+        {
             with_store(state, |store| store.load_image_captions(id)).and_then(|captions| {
                 let mut runs: Vec<(String, Vec<String>)> = Vec::new();
                 for caption in captions {
@@ -1532,88 +1973,125 @@ fn route(request: Request, state: &ServerState, caller: Caller) -> Response {
                         _ => runs.push((caption.caption_type, vec![caption.text])),
                     }
                 }
-                cbor_response(&runs)
+                cbor_into(out, &runs)
             })
         }
-        ("GET", ["v1", "images", id, "full"]) if is_readable(state, caller, id) => {
-            with_store(state, |store| {
-                let (mime, bytes, _) = store.load_full_image_bytes(id)?;
-                Ok((200, content_type(&mime), bytes))
+        (EnvelopeMethod::Get, ["v1", "images", id, "full"])
+            if is_readable(state, caller, id) =>
+        {
+            let with_metadata = query
+                .get("withMetadata")
+                .is_some_and(|v| v.as_ref() == "1" || v.eq_ignore_ascii_case("true"));
+            with_reader(state, |reader| {
+                let (mime, _) = reader.load_full_image_export_into(id, with_metadata, out)?;
+                Ok((200, ContentType::from_mime(&mime)))
             })
         }
-        _ => Ok(error_response(404, "not_found")),
+        _ => Ok(error_into(out, 404, "not_found")),
     };
     match result {
         Ok(response) => response,
         // Client faults get distinct statuses so remote backends can show
         // actionable messages instead of a generic server error.
-        Err(StoreError::WriteDenied) => error_response(403, "forbidden"),
-        Err(StoreError::InvalidMetadata(_)) => error_response(400, "bad_request"),
-        Err(error) if error.is_read_only() => error_response(409, "read_only_vault"),
-        Err(_) => error_response(500, "server_error"),
+        Err(StoreError::WriteDenied) => error_into(out, 403, "forbidden"),
+        Err(StoreError::InvalidMetadata(_)) => error_into(out, 400, "bad_request"),
+        Err(error) if error.is_read_only() => error_into(out, 409, "read_only_vault"),
+        Err(_) => error_into(out, 500, "server_error"),
     }
 }
 
-/// One gallery row: id, created_at, primary caption, search text and
-/// category ids. Tuples go out as CBOR arrays, so no row repeats field names;
-/// category titles travel once per page instead of once per row. The search
-/// text (lowercase captions, then category titles, one per line) lets the
-/// client filter its cached gallery as the user types; the captions
-/// themselves load per image from `/v1/images/{id}/captions`.
-type ItemRow = (String, i64, Option<String>, String, Vec<String>);
-
-#[derive(Serialize)]
-struct ItemPage {
-    items: Vec<ItemRow>,
-    total: usize,
-    next_offset: Option<usize>,
-    /// Title of every category the rows reference, by id.
-    categories: HashMap<String, String>,
+/// Parses metadata and compresses payloads completely OUTSIDE the vault writer
+/// mutex, borrowing image/thumbnail bytes zero-copy from the decrypted request
+/// buffer, then acquires the mutex only for the fast NVLHD commit.
+fn handle_insert_image(
+    state: &ServerState,
+    body: &[u8],
+    out: &mut Vec<u8>,
+) -> std::result::Result<Response, StoreError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct InsertRequest<'a> {
+        #[serde(borrow)]
+        image_id: Option<Cow<'a, str>>,
+        #[serde(borrow)]
+        metadata_comment_json: Cow<'a, str>,
+        #[serde(borrow)]
+        image_type: Cow<'a, str>,
+        #[serde(borrow, with = "serde_bytes")]
+        image: &'a [u8],
+        #[serde(borrow, with = "serde_bytes")]
+        thumbnail: &'a [u8],
+        created_at: Option<i64>,
+    }
+    let req: InsertRequest<'_> = decode(body)?;
+    let algorithm = with_store(state, Vault::configured_compression)?;
+    let prepared = PreparedImage::new(
+        ImageInput {
+            id: req.image_id.as_deref(),
+            metadata_comment_json: &req.metadata_comment_json,
+            image_type: &req.image_type,
+            image_bytes: req.image,
+            thumbnail_bytes: req.thumbnail,
+            created_at: req.created_at,
+        },
+        algorithm,
+    )?;
+    let image_id = with_store(state, |store| store.insert_prepared(prepared))?;
+    state.changes.publish();
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Inserted {
+        image_id: String,
+    }
+    cbor_into(out, &Inserted { image_id })
 }
 
-/// `GET /v1/items`: one page of gallery rows, by `ids` (in that order) or by
-/// the date/category/caption/search filters, without image bytes.
+/// Filters hidden rows out of a [`CompactThumbnailPage`] and re-indexes
+/// `categories` so hidden rows never leak their category titles.
+fn filter_compact_page(policy: &AccessPolicy, page: &mut CompactThumbnailPage) {
+    retain_readable(
+        policy,
+        &mut page.items,
+        &mut page.total,
+        &mut page.next_offset,
+        |item| &item.0,
+    );
+    let mut cat_remap: Vec<Option<u32>> = vec![None; page.categories.len()];
+    let mut new_cats: Vec<(String, String)> = Vec::new();
+    for item in &mut page.items {
+        for idx in &mut item.4 {
+            let old = *idx as usize;
+            let mapped = match cat_remap[old] {
+                Some(m) => m,
+                None => {
+                    let m = new_cats.len() as u32;
+                    cat_remap[old] = Some(m);
+                    new_cats.push(std::mem::take(&mut page.categories[old]));
+                    m
+                }
+            };
+            *idx = mapped;
+        }
+    }
+    page.categories = new_cats;
+}
+
+/// `GET /v1/items`: one wire-compact page of gallery rows, by `ids` (in that
+/// order) or by the date/category/caption/search filters, without image bytes.
 fn load_items(
     store: &Vault,
-    query: &HashMap<String, String>,
-) -> std::result::Result<ItemPage, StoreError> {
+    query: QueryParams<'_>,
+) -> std::result::Result<CompactThumbnailPage, StoreError> {
     let (limit, offset, category) = page_params(query)?;
-    let summaries = match comma_list(query, "ids") {
-        Some(ids) => store.load_thumbnail_summary_by_ids(&ids, limit, offset)?,
-        None => store.load_filtered_thumbnail_summary(
+    match query.comma_list("ids") {
+        Some(ids) => store.load_compact_thumbnail_summary_by_ids(&ids, limit, offset),
+        None => store.load_compact_thumbnail_summary(
             &summary_filter(query)?,
             limit,
             offset,
             category.as_deref(),
-        )?,
-    };
-    let mut categories = HashMap::new();
-    let mut items = Vec::with_capacity(summaries.items.len());
-    for summary in summaries.items {
-        let category_ids = summary
-            .categories
-            .into_iter()
-            .map(|category| {
-                categories
-                    .entry(category.id.clone())
-                    .or_insert(category.title);
-                category.id
-            })
-            .collect();
-        items.push((
-            summary.id,
-            summary.created_at,
-            summary.primary_caption,
-            summary.search_text,
-            category_ids,
-        ));
+        ),
     }
-    Ok(ItemPage {
-        items,
-        total: summaries.total,
-        next_offset: summaries.next_offset,
-        categories,
-    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1628,7 +2106,7 @@ struct Deleted {
 }
 
 /// `GET /v1/info`: the hub and the vaults `ip` may reach, unauthenticated.
-fn info_route(shared: &Shared, ip: IpAddr) -> std::result::Result<Response, StoreError> {
+fn info_route(shared: &Shared, ip: IpAddr) -> std::result::Result<Vec<u8>, StoreError> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Info<'a> {
@@ -1654,9 +2132,7 @@ fn info_route(shared: &Shared, ip: IpAddr) -> std::result::Result<Response, Stor
         .filter(|state| state.visible_to(ip))
         .map(|state| {
             // `mode` describes what LAN clients may do; the owner always writes.
-            let writable = state
-                .policy(Caller::Client)
-                .permits_item("__vault_write__", RemotePermission::Write);
+            let writable = state.policy(Caller::Client).can_write_vault();
             VaultInfo {
                 id: state.auth.instance_id.clone(),
                 vault_id: state.vault_id.clone(),
@@ -1668,12 +2144,13 @@ fn info_route(shared: &Shared, ip: IpAddr) -> std::result::Result<Response, Stor
         })
         .collect();
     vaults.sort_by(|left, right| (&left.file_name, &left.id).cmp(&(&right.file_name, &right.id)));
-    cbor_response(&Info {
+    serde_cbor::to_vec(&Info {
         protocol_version: PROTOCOL_VERSION,
         instance_id: &shared.instance_id,
         computer_name: &shared.computer_name,
         vaults,
     })
+    .map_err(|_| StoreError::Internal("cbor encode"))
 }
 
 /// Drops rows the item policy hides from a page. We deliberately avoid
@@ -1708,10 +2185,7 @@ fn write_route<T>(
     caller: Caller,
     action: impl FnOnce(&Vault) -> std::result::Result<T, StoreError>,
 ) -> std::result::Result<T, StoreError> {
-    if !state
-        .policy(caller)
-        .permits_item("__vault_write__", RemotePermission::Write)
-    {
+    if !state.policy(caller).can_write_vault() {
         return Err(StoreError::WriteDenied);
     }
     // Only committed mutations move the change cursor; failed requests must
@@ -1729,14 +2203,17 @@ fn write_route<T>(
 /// `timeoutMs` elapses, whichever comes first.
 fn changes_route(
     state: &ServerState,
-    query: &HashMap<String, String>,
+    query: QueryParams<'_>,
+    out: &mut Vec<u8>,
 ) -> std::result::Result<Response, StoreError> {
     const MAX_POLL_MS: u64 = 60_000;
     #[derive(Serialize)]
     struct Changes {
         cursor: u64,
     }
-    let since = query.get("since").and_then(|raw| raw.parse::<u64>().ok());
+    let since = query
+        .get("since")
+        .and_then(|raw| raw.parse::<u64>().ok());
     let timeout_ms = query
         .get("timeoutMs")
         .and_then(|raw| raw.parse::<u64>().ok())
@@ -1748,12 +2225,21 @@ fn changes_route(
             .changes
             .wait_after(since, Duration::from_millis(timeout_ms)),
     };
-    cbor_response(&Changes { cursor })
+    cbor_into(out, &Changes { cursor })
 }
 
-/// Runs `action` under the store lock. Every reader in the server, and the
-/// embedder, waits on that lock, so `action` only reads the store: encoding,
-/// compression and ACL filtering happen on its result, after the lock is gone.
+/// Runs `action` on a concurrent pooled [`VaultReader`] without taking the
+/// vault writer mutex (except on the lazy first open of each reader handle).
+pub(crate) fn with_reader<T>(
+    state: &ServerState,
+    action: impl FnOnce(&VaultReader) -> std::result::Result<T, StoreError>,
+) -> std::result::Result<T, StoreError> {
+    let reader = state.readers.acquire(&state.store)?;
+    action(&reader)
+}
+
+/// Runs `action` under the store lock. Used for mutations and in-memory
+/// `ReadCache`-backed queries.
 fn with_store<T>(
     state: &ServerState,
     action: impl FnOnce(&Vault) -> std::result::Result<T, StoreError>,
@@ -1766,9 +2252,9 @@ fn with_store<T>(
     action(store)
 }
 
-fn page_params(
-    query: &HashMap<String, String>,
-) -> std::result::Result<(usize, usize, Option<String>), StoreError> {
+fn page_params<'a>(
+    query: QueryParams<'a>,
+) -> std::result::Result<(usize, usize, Option<Cow<'a, str>>), StoreError> {
     let parse = |key: &str, default: usize| -> std::result::Result<usize, StoreError> {
         query.get(key).map_or(Ok(default), |value| {
             value
@@ -1779,7 +2265,7 @@ fn page_params(
     Ok((
         parse("limit", 100)?.clamp(1, 1000),
         parse("offset", 0)?,
-        query.get("categoryId").cloned(),
+        query.get("categoryId"),
     ))
 }
 
@@ -1787,20 +2273,16 @@ fn page_params(
 /// invalid, which answers 400 like any other malformed filter. `search` is a
 /// case-insensitive substring of any caption or category title.
 fn summary_filter(
-    query: &HashMap<String, String>,
+    query: QueryParams<'_>,
 ) -> std::result::Result<ThumbnailSummaryFilter, StoreError> {
-    let sort = match query.get("sort").map(String::as_str).unwrap_or("newest") {
+    let sort = match query.get("sort").as_deref().unwrap_or("newest") {
         "newest" => ThumbnailSummarySort::Newest,
         "oldest" => ThumbnailSummarySort::Oldest,
         "caption_asc" => ThumbnailSummarySort::CaptionAsc,
         "caption_desc" => ThumbnailSummarySort::CaptionDesc,
         _ => return Err(StoreError::InvalidMetadata("summary sort")),
     };
-    let category_mode = match query
-        .get("categoryMode")
-        .map(String::as_str)
-        .unwrap_or("any")
-    {
+    let category_mode = match query.get("categoryMode").as_deref().unwrap_or("any") {
         "any" => ThumbnailSummaryCategoryMode::Any,
         "categorized" => ThumbnailSummaryCategoryMode::Categorized,
         "uncategorized" => ThumbnailSummaryCategoryMode::Uncategorized,
@@ -1813,14 +2295,25 @@ fn summary_filter(
         .map(|value| value.parse::<i64>())
         .transpose()
         .map_err(|_| StoreError::InvalidMetadata("summary minimum date"))?;
+    let caption = match (query.get("captionType"), query.get("captionText")) {
+        (Some(caption_type), Some(text)) => Some(CaptionFilter {
+            caption_type: caption_type.into_owned(),
+            text: text.into_owned(),
+        }),
+        (None, None) => None,
+        _ => {
+            return Err(StoreError::InvalidMetadata(
+                "caption type and text must be provided together",
+            ));
+        }
+    };
     Ok(ThumbnailSummaryFilter {
         min_created_at,
         sort,
         category_mode,
-        category_ids: comma_list(query, "categoryIds").unwrap_or_default(),
-        caption_type: query.get("captionType").cloned(),
-        caption_text: query.get("captionText").cloned(),
-        search: query.get("search").cloned(),
+        category_ids: query.comma_list("categoryIds").unwrap_or_default(),
+        caption,
+        search: query.get("search").map(Cow::into_owned),
     })
 }
 
@@ -1828,14 +2321,24 @@ fn decode<'de, T: Deserialize<'de>>(body: &'de [u8]) -> std::result::Result<T, S
     serde_cbor::from_slice(body).map_err(|_| StoreError::InvalidMetadata("request body"))
 }
 
-fn cbor_response(value: &impl Serialize) -> std::result::Result<Response, StoreError> {
-    serde_cbor::to_vec(value)
-        .map(|bytes| (200, CBOR, bytes))
+fn cbor_into(
+    out: &mut Vec<u8>,
+    value: &impl Serialize,
+) -> std::result::Result<Response, StoreError> {
+    out.clear();
+    serde_cbor::to_writer(out, value)
+        .map(|()| (200, ContentType::Cbor))
         .map_err(|_| StoreError::Internal("cbor encode"))
 }
 
-fn error_response(status: u16, code: &str) -> Response {
-    (status, CBOR, error_response_body(code))
+fn error_into(out: &mut Vec<u8>, status: u16, code: &str) -> Response {
+    #[derive(Serialize)]
+    struct Error<'a> {
+        error: &'a str,
+    }
+    out.clear();
+    let _ = serde_cbor::to_writer(out, &Error { error: code });
+    (status, ContentType::Cbor)
 }
 
 /// The CBOR `{error: code}` body of every error reply.
@@ -1848,54 +2351,41 @@ pub(crate) fn error_response_body(code: &str) -> Vec<u8> {
     serde_cbor::to_vec(&Error { error: code }).unwrap_or_default()
 }
 
-fn content_type(mime: &str) -> &'static str {
-    match mime {
-        "image/png" => "image/png",
-        "image/jpeg" => "image/jpeg",
-        "image/webp" => "image/webp",
-        _ => "application/octet-stream",
-    }
-}
-
-/// Thumbnails are stored without a type: the app writes PNGs, but network
-/// clients may upload any image, so the magic bytes decide.
-fn sniff_image_type(bytes: &[u8]) -> &'static str {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "image/png"
-    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        "image/jpeg"
-    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        "image/webp"
-    } else {
-        "application/octet-stream"
-    }
-}
-
 /// Writes the status line, headers, and body as one buffer: with Nagle off,
 /// separate writes would leave as separate segments.
-fn write_response(
+fn write_response_into(
     stream: &mut impl Write,
+    wire_buf: &mut Vec<u8>,
     status: u16,
     content_type: &str,
     body: &[u8],
     retry_after: Option<u64>,
     keep_alive: bool,
 ) -> std::io::Result<()> {
-    let head = response_head(status, content_type, body.len(), retry_after, keep_alive);
-    let mut wire = Vec::with_capacity(head.len() + body.len());
-    wire.extend_from_slice(head.as_bytes());
-    wire.extend_from_slice(body);
-    stream.write_all(&wire)
+    wire_buf.clear();
+    wire_buf.reserve(160 + body.len());
+    write_response_head(
+        wire_buf,
+        status,
+        content_type,
+        body.len(),
+        retry_after,
+        keep_alive,
+    );
+    wire_buf.extend_from_slice(body);
+    stream.write_all(wire_buf)
 }
 
-/// Status line and headers; `retry_after` (seconds) goes on 429s.
-fn response_head(
+/// Appends status line and headers directly into `out` without allocating a
+/// `String`. `retry_after` (seconds) goes on 429s.
+fn write_response_head(
+    out: &mut Vec<u8>,
     status: u16,
     content_type: &str,
     content_length: usize,
     retry_after: Option<u64>,
     keep_alive: bool,
-) -> String {
+) {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -1908,26 +2398,20 @@ fn response_head(
         _ => "Internal Server Error",
     };
     let connection = if keep_alive { "keep-alive" } else { "close" };
-    let retry_after = retry_after
-        .map(|seconds| format!("Retry-After: {seconds}\r\n"))
-        .unwrap_or_default();
-    format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {content_length}\r\nConnection: {connection}\r\n{retry_after}\r\n"
-    )
+    let _ = write!(
+        out,
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {content_length}\r\nConnection: {connection}\r\n"
+    );
+    if let Some(seconds) = retry_after {
+        let _ = write!(out, "Retry-After: {seconds}\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
 }
 
-fn parse_query(query: &str) -> HashMap<String, String> {
-    query
-        .split('&')
-        .filter_map(|part| {
-            part.split_once('=')
-                .or_else(|| (!part.is_empty()).then_some((part, "")))
-        })
-        .map(|(key, value)| (percent_decode(key), percent_decode(value)))
-        .collect()
-}
-
-fn percent_decode(value: &str) -> String {
+fn percent_decode_cow(value: &str) -> Cow<'_, str> {
+    if !value.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
+        return Cow::Borrowed(value);
+    }
     let mut out = Vec::with_capacity(value.len());
     let bytes = value.as_bytes();
     let mut index = 0;
@@ -1947,7 +2431,7 @@ fn percent_decode(value: &str) -> String {
         });
         index += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn hex(value: u8) -> Option<u8> {
@@ -1991,15 +2475,13 @@ mod tests {
             "POST /v1/handshake?source=test HTTP/1.1\r\nX-Padding: {padding}\r\nContent-Length: 2\r\n\r\n{{}}"
         );
 
-        let request = read_request(&mut Cursor::new(wire), &mut Vec::new())
+        let mut buffer = Vec::new();
+        let request = read_http_request(&mut Cursor::new(wire), &mut buffer)
             .unwrap()
             .unwrap();
 
-        assert_eq!(request.body, b"{}");
-        assert_eq!(
-            request.query.get("source").map(String::as_str),
-            Some("test")
-        );
+        assert_eq!(&buffer[request.body_range.clone()], b"{}");
+        assert_eq!(request.route, OuterRoute::Handshake);
     }
 
     #[test]
@@ -2008,18 +2490,22 @@ mod tests {
         let mut stream = Cursor::new(wire);
         let mut buffer = Vec::new();
 
-        let first = read_request(&mut stream, &mut buffer).unwrap().unwrap();
-        let second = read_request(&mut stream, &mut buffer).unwrap().unwrap();
-
-        assert_eq!(
-            (first.path.as_str(), first.body.as_slice()),
-            ("/v1/a", &b"abc"[..])
-        );
+        let first = read_http_request(&mut stream, &mut buffer)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.path_str(&buffer).as_ref(), "/v1/a");
+        assert_eq!(&buffer[first.body_range.clone()], &b"abc"[..]);
         assert!(first.keep_alive);
-        assert_eq!(second.path, "/v1/b");
+        buffer.drain(..first.request_length);
+
+        let second = read_http_request(&mut stream, &mut buffer)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.path_str(&buffer).as_ref(), "/v1/b");
         assert!(!second.keep_alive);
+        buffer.drain(..second.request_length);
         // A clean EOF between requests is not a parse error.
-        assert!(read_request(&mut stream, &mut buffer).unwrap().is_none());
+        assert!(read_http_request(&mut stream, &mut buffer).unwrap().is_none());
     }
 
     #[test]
@@ -2027,7 +2513,7 @@ mod tests {
         let wire =
             b"POST /v1/handshake HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}";
 
-        let error = read_request(&mut Cursor::new(wire), &mut Vec::new())
+        let error = read_http_request(&mut Cursor::new(wire), &mut Vec::new())
             .err()
             .unwrap();
 
@@ -2041,7 +2527,7 @@ mod tests {
             MAX_REQUEST_BYTES
         );
 
-        let error = read_request(&mut Cursor::new(wire), &mut Vec::new())
+        let error = read_http_request(&mut Cursor::new(wire), &mut Vec::new())
             .err()
             .unwrap();
 
@@ -2050,14 +2536,23 @@ mod tests {
 
     #[test]
     fn thumbnail_types_come_from_their_magic_bytes() {
-        assert_eq!(sniff_image_type(b"\x89PNG\r\n\x1a\n...."), "image/png");
-        assert_eq!(sniff_image_type(&[0xFF, 0xD8, 0xFF, 0xE0]), "image/jpeg");
-        assert_eq!(sniff_image_type(b"RIFF\0\0\0\0WEBPVP8 "), "image/webp");
         assert_eq!(
-            sniff_image_type(b"RIFF\0\0\0\0WAVE"),
-            "application/octet-stream"
+            ContentType::sniff_image(b"\x89PNG\r\n\x1a\n...."),
+            ContentType::Png
         );
-        assert_eq!(sniff_image_type(b""), "application/octet-stream");
+        assert_eq!(
+            ContentType::sniff_image(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            ContentType::Jpeg
+        );
+        assert_eq!(
+            ContentType::sniff_image(b"RIFF\0\0\0\0WEBPVP8 "),
+            ContentType::Webp
+        );
+        assert_eq!(
+            ContentType::sniff_image(b"RIFF\0\0\0\0WAVE"),
+            ContentType::OctetStream
+        );
+        assert_eq!(ContentType::sniff_image(b""), ContentType::OctetStream);
     }
 
     #[test]
@@ -2224,7 +2719,7 @@ mod tests {
         assert_eq!(reply.status, 200);
         assert_eq!(reply.headers["content-type"], CBOR);
         let info = reply.value();
-        assert_eq!(info["protocolVersion"], 4);
+        assert_eq!(info["protocolVersion"], 5);
         assert_eq!(info["computerName"], computer_name());
         assert_eq!(info["instanceId"].as_str().unwrap().len(), 22);
         let vaults = info["vaults"].as_array().unwrap();
@@ -2373,7 +2868,7 @@ mod tests {
         let lan_peer = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 77));
         let visible_from_lan = || -> Vec<String> {
             let info: serde_json::Value =
-                serde_cbor::from_slice(&info_route(&hub.0.shared, lan_peer).unwrap().2).unwrap();
+                serde_cbor::from_slice(&info_route(&hub.0.shared, lan_peer).unwrap()).unwrap();
             info["vaults"]
                 .as_array()
                 .unwrap()
@@ -2406,13 +2901,7 @@ mod tests {
         // shared one it gets as far as the handshake.
         let handshake = |vault: &str| {
             let body = cbor(&json!({ "vault": vault, "mode": "open", "msg": [] }));
-            let request = read_request(
-                &mut Cursor::new(http("POST", "/v1/handshake", None, &body)),
-                &mut Vec::new(),
-            )
-            .unwrap()
-            .unwrap();
-            login_route(&hub.0.shared, &request, lan_peer, "192.168.1.77:5000").1
+            login_route(&hub.0.shared, true, &body, lan_peer, "192.168.1.77:5000").1
         };
         let refused = handshake(private.id());
         assert_eq!(refused.0, 404);
@@ -2893,20 +3382,36 @@ mod tests {
 
         let page = owner.get("/v1/items").value();
         assert_eq!(page["total"], 3);
+        let categories = page["categories"].as_array().unwrap();
         // Captions sort type first, then newest first: "cat" came after
         // "blue sky" in the prompt, so it is the primary caption.
-        assert_eq!(
-            page["items"][2],
-            json!(["a", 1, "cat", "cat\nblue sky\nshared", [shared]])
-        );
+        let row_a = &page["items"][2];
+        assert_eq!(row_a[0], "a");
+        assert_eq!(row_a[1], 1);
+        assert_eq!(row_a[2], "cat");
+        assert_eq!(row_a[3], "cat\nblue sky\nshared");
+        let row_a_cats: Vec<(&str, &str)> = row_a[4]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|idx| {
+                let pair = &categories[idx.as_u64().unwrap() as usize];
+                (pair[0].as_str().unwrap(), pair[1].as_str().unwrap())
+            })
+            .collect();
+        assert_eq!(row_a_cats, [(shared.as_str(), "shared")]);
         assert_eq!(
             owner.get("/v1/images/a/captions").value(),
             json!([["generic", ["cat", "blue sky"]]])
         );
         assert_eq!(owner.get("/v1/images/missing/captions").value(), json!([]));
+        let cat_map: HashMap<&str, &str> = categories
+            .iter()
+            .map(|pair| (pair[0].as_str().unwrap(), pair[1].as_str().unwrap()))
+            .collect();
         assert_eq!(
-            page["categories"],
-            json!({ shared.as_str(): "shared", private.as_str(): "private" })
+            cat_map,
+            HashMap::from([(shared.as_str(), "shared"), (private.as_str(), "private")])
         );
 
         // `ids` answers in the order asked and skips unknown ids.
@@ -2922,7 +3427,7 @@ mod tests {
         // A LAN client never sees a hidden row's category title either.
         let page = Client::auth(port).get("/v1/items").value();
         assert_eq!(page["total"], 2);
-        assert_eq!(page["categories"], json!({ shared.as_str(): "shared" }));
+        assert_eq!(page["categories"], json!([[shared.as_str(), "shared"]]));
         server.stop();
     }
 
@@ -2947,7 +3452,7 @@ mod tests {
         });
         let client = Client::auth(port);
         let page = client.get("/v1/items").value();
-        let titles = &page["categories"];
+        let page_cats = page["categories"].as_array().unwrap();
         let search_text = |row: &serde_json::Value| {
             let id = row[0].as_str().unwrap();
             let runs = client.get(&format!("/v1/images/{id}/captions")).value();
@@ -2958,8 +3463,8 @@ mod tests {
                     .iter()
                     .map(|text| text.as_str().unwrap().to_lowercase())
             });
-            let categories = row[4].as_array().unwrap().iter().map(|id| {
-                titles[id.as_str().unwrap()]
+            let categories = row[4].as_array().unwrap().iter().map(|idx| {
+                page_cats[idx.as_u64().unwrap() as usize][1]
                     .as_str()
                     .unwrap()
                     .to_lowercase()
@@ -3416,38 +3921,87 @@ mod tests {
     }
 
     #[test]
-    fn sealed_reply_heads_are_the_cbor_serde_reads() {
-        #[derive(Deserialize, Debug, PartialEq)]
-        struct Reply {
-            s: u16,
-            t: String,
-            z: Option<bool>,
-            #[serde(with = "serde_bytes")]
-            b: Vec<u8>,
+    fn binary_request_envelope_roundtrips_and_rejects_malformed() {
+        let mut plain = Vec::new();
+        plain.push(EnvelopeMethod::Post as u8);
+        let path = "/v1/images?limit=10";
+        plain.extend_from_slice(&(path.len() as u16).to_be_bytes());
+        plain.extend_from_slice(path.as_bytes());
+        plain.extend_from_slice(b"payload");
+        let (method, decoded_path, body) = decode_sealed_request(&plain).unwrap();
+        assert_eq!(method, EnvelopeMethod::Post);
+        assert_eq!(decoded_path, path);
+        assert_eq!(body, b"payload");
+        assert!(decode_sealed_request(&[]).is_none());
+        assert!(decode_sealed_request(&[9, 0, 0]).is_none());
+        assert!(decode_sealed_request(&[0, 0, 5, b'a']).is_none());
+    }
+
+    #[test]
+    fn concurrent_readers_serve_thumbnails_and_full_with_metadata_in_parallel() {
+        let dir = tempdir().unwrap();
+        // Build a minimal real 1x1 PNG without metadata so `?withMetadata=1` splices it.
+        let one_px = {
+            let mut plain = Vec::new();
+            let img = naivault_vault::png::attach_metadata(
+                &base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+                )
+                .unwrap(),
+                r#"{"prompt":"1girl"}"#,
+            )
+            .unwrap();
+            plain.extend_from_slice(&naivault_vault::png::strip_metadata(&img, r#"{"prompt":"1girl"}"#).unwrap());
+            plain
+        };
+        let vault = Vault::create(dir.path().join("par.nvlhd"), LockMode::Open, None).unwrap();
+        for i in 0..8 {
+            vault
+                .insert_image(ImageInput {
+                    id: Some(&format!("p-{i}")),
+                    metadata_comment_json: r#"{"prompt":"1girl"}"#,
+                    image_type: "image/png",
+                    image_bytes: &one_px,
+                    thumbnail_bytes: &one_px,
+                    created_at: Some(i),
+                })
+                .unwrap();
         }
-        for (status, zstd, len) in [
-            (200, false, 0),
-            (404, true, 23),
-            (500, false, 24),
-            (200, true, 70_000),
-        ] {
-            let body = vec![7_u8; len];
-            let mut encoded = sealed_reply_head(status, CBOR, zstd, len);
-            encoded.extend_from_slice(&body);
-            let reply: Reply = serde_cbor::from_slice(&encoded).unwrap();
-            assert_eq!(
-                reply,
-                Reply {
-                    s: status,
-                    t: CBOR.to_string(),
-                    z: zstd.then_some(true),
-                    b: body,
-                }
-            );
+        let store = Arc::new(Mutex::new(Some(vault)));
+        let hub = Hub::start(HubConfig::default()).unwrap();
+        let mount = hub.mount(store.clone(), MountConfig::default()).unwrap();
+        let target = target_of(&hub, &mount);
+        let client = Client::auth(target);
+
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let c = client.clone();
+                let expected = one_px.clone();
+                thread::spawn(move || {
+                    let thumb = c.get(&format!("/v1/images/p-{i}/thumbnail"));
+                    assert_eq!(thumb.status, 200);
+                    assert_eq!(thumb.headers["content-type"], "image/png");
+                    assert_eq!(thumb.body, expected);
+
+                    let full = c.get(&format!("/v1/images/p-{i}/full?withMetadata=1"));
+                    assert_eq!(full.status, 200);
+                    assert_eq!(full.headers["content-type"], "image/png");
+                    let parsed = naivault_vault::png::parse(&full.body).unwrap();
+                    assert_eq!(
+                        naivault_vault::png::novelai_metadata_json(&parsed).as_deref(),
+                        Some(r#"{"prompt":"1girl"}"#)
+                    );
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-        let mut long = Vec::new();
-        cbor_head(&mut long, 2, 5_000_000_000);
-        assert_eq!(long, [0x5B, 0, 0, 0, 1, 0x2A, 0x05, 0xF2, 0]);
+        drop(mount);
+        // After unmounting, ReaderPool drained every VaultReader so close() succeeds cleanly.
+        let vault = store.lock().unwrap().take().unwrap();
+        vault.close().unwrap();
     }
 
     /// A hub serving one vault, as the tests drive it: the mount keeps its
@@ -3817,18 +4371,23 @@ mod tests {
             }
         }
 
-        /// One sealed `/v1/x` request and the counter it spent.
+        /// One sealed Protocol v5 `/v1/x` request and the counter it spent.
         fn envelope(&self, method: &str, path: &str, body: Option<Vec<u8>>) -> (u64, Vec<u8>) {
-            use serde_cbor::Value;
             let counter = self.counter.fetch_add(1, Ordering::Relaxed) + 1;
-            let mut fields = std::collections::BTreeMap::from([
-                (Value::Text("m".into()), Value::Text(method.into())),
-                (Value::Text("p".into()), Value::Text(path.into())),
-            ]);
+            let method_code = match method {
+                "GET" => EnvelopeMethod::Get as u8,
+                "POST" => EnvelopeMethod::Post as u8,
+                "DELETE" => EnvelopeMethod::Delete as u8,
+                _ => 255,
+            };
+            let mut plain =
+                Vec::with_capacity(3 + path.len() + body.as_ref().map_or(0, Vec::len));
+            plain.push(method_code);
+            plain.extend_from_slice(&(path.len() as u16).to_be_bytes());
+            plain.extend_from_slice(path.as_bytes());
             if let Some(body) = body {
-                fields.insert(Value::Text("b".into()), Value::Bytes(body));
+                plain.extend_from_slice(&body);
             }
-            let plain = cbor(&Value::Map(fields));
             let mut sealed = counter.to_be_bytes().to_vec();
             sealed.extend_from_slice(&self.keys.0.seal(
                 counter,
@@ -3850,7 +4409,7 @@ mod tests {
             )
         }
 
-        /// Opens a `/v1/x` reply; a plaintext 401 passes through as is.
+        /// Opens a Protocol v5 `/v1/x` reply; a plaintext 401 passes through as is.
         fn open(&self, counter: u64, reply: Reply) -> Reply {
             if reply.status != 200 {
                 return reply;
@@ -3861,23 +4420,18 @@ mod tests {
                 .1
                 .open(counter, self.session_id.as_bytes(), &reply.body)
                 .unwrap();
-            #[derive(Deserialize)]
-            struct Sealed {
-                s: u16,
-                t: String,
-                z: Option<bool>,
-                #[serde(with = "serde_bytes")]
-                b: Vec<u8>,
-            }
-            let sealed: Sealed = serde_cbor::from_slice(&plain).unwrap();
-            let mut headers = HashMap::from([("content-type".to_string(), sealed.t)]);
-            if sealed.z == Some(true) {
+            assert!(plain.len() >= 4, "short binary reply");
+            let status = u16::from_be_bytes([plain[0], plain[1]]);
+            let flags = plain[2];
+            let ct = ContentType::from_code(plain[3]).expect("valid content type code");
+            let mut headers = HashMap::from([("content-type".to_string(), ct.as_str().to_string())]);
+            if flags & 1 != 0 {
                 headers.insert("x-zstd".to_string(), "1".to_string());
             }
             Reply {
-                status: sealed.s,
+                status,
                 headers,
-                body: sealed.b,
+                body: plain[4..].to_vec(),
             }
         }
 

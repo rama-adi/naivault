@@ -44,11 +44,20 @@ fn encode_png(
     image: &image::DynamicImage,
     compression: CompressionType,
 ) -> Result<Vec<u8>, StoreError> {
-    let rgba = image.to_rgba8();
-    let (width, height) = rgba.dimensions();
     let mut output = Vec::new();
-    PngEncoder::new_with_quality(&mut output, compression, FilterType::NoFilter)
-        .write_image(rgba.as_raw(), width, height, image::ColorType::Rgba8.into())
-        .map_err(|error| StoreError::InvalidImage(format!("encode png failed: {error}")))?;
+    let encoder = PngEncoder::new_with_quality(&mut output, compression, FilterType::Sub);
+    if image.color().has_alpha() {
+        let rgba = image.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        encoder
+            .write_image(rgba.as_raw(), width, height, image::ColorType::Rgba8.into())
+            .map_err(|error| StoreError::InvalidImage(format!("encode png failed: {error}")))?;
+    } else {
+        let rgb = image.to_rgb8();
+        let (width, height) = rgb.dimensions();
+        encoder
+            .write_image(rgb.as_raw(), width, height, image::ColorType::Rgb8.into())
+            .map_err(|error| StoreError::InvalidImage(format!("encode png failed: {error}")))?;
+    }
     Ok(output)
 }

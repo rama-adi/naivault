@@ -381,7 +381,7 @@ export function createFakeVault(seed: FakeVaultSeed = {}): FakeVault {
     authMode: passwordMode ? 'password' : seed.pairing?.required ? 'pairing' : 'open',
     defaultAccess: 'read',
     itemRules: [],
-    protocolVersion: 4,
+    protocolVersion: 5,
     ...seed.server
   }
   const pairing = {

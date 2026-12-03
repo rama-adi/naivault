@@ -1406,7 +1406,7 @@ function mapServerInfo(
     discoverableAs: info.discoverableAs,
     defaultAccess: access.defaultAccess,
     itemRules: access.itemRules,
-    protocolVersion: 4
+    protocolVersion: 5
   }
 }
 
@@ -1421,7 +1421,7 @@ function stoppedServerInfo(
     authMode: 'open',
     defaultAccess: access.defaultAccess,
     itemRules: access.itemRules,
-    protocolVersion: 4
+    protocolVersion: 5
   }
 }
 

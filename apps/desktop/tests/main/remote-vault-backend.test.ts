@@ -113,7 +113,7 @@ const onePixelPng = new Uint8Array(
 /** A host's `/v1/info` listing one vault, mounted as `instance`. */
 function hostInfo(authMode: 'password' | 'open'): Record<string, unknown> {
   return {
-    protocolVersion: 4,
+    protocolVersion: 5,
     instanceId: 'host-instance',
     computerName: 'host',
     vaults: [
@@ -570,7 +570,7 @@ describe('NativeVaultBackend host on the owner session', () => {
       expect(status.code).toMatch(/^\d{6}$/)
       expect(status.expiresInMs).toBeGreaterThan(0)
       const server = await backend.getVaultServer()
-      expect(server).toMatchObject({ authMode: 'pairing', protocolVersion: 4 })
+      expect(server).toMatchObject({ authMode: 'pairing', protocolVersion: 5 })
 
       const credentials = createMemoryDeviceCredentialStore()
       const remote = new RemoteVaultBackend(String(server.localAddress), {
@@ -671,8 +671,12 @@ function ownerStub(
       decipher.update(wire.subarray(8, wire.length - 16)),
       decipher.final()
     ])
-    // SAFETY: an authentic envelope holds the client's CBOR `{m, p, b?}`.
-    const { m, p, b } = cbor.decode(plain) as { m: string; p: string; b?: Uint8Array }
+    // Protocol v5 binary request: method(1B) || path_len(2B BE) || path || body.
+    const methodNames = ['GET', 'POST', 'DELETE']
+    const m = methodNames[plain[0]] ?? 'UNKNOWN'
+    const pathLen = plain.readUInt16BE(1)
+    const p = plain.subarray(3, 3 + pathLen).toString('utf8')
+    const b = plain.byteLength > 3 + pathLen ? plain.subarray(3 + pathLen) : undefined
     const request: InnerRequest = {
       method: m,
       url: new URL(p, 'http://vault.test'),
@@ -688,12 +692,18 @@ function ownerStub(
         (reply.body as Uint8Array)
       : cbor.encode(reply.body)
     if (reply.zstd) inner = zstdCompressSync(inner)
-    const sealedPlain = cbor.encode({
-      s: reply.status ?? 200,
-      t: reply.type ?? 'application/cbor',
-      ...(reply.zstd ? { z: true } : {}),
-      b: Buffer.from(inner)
-    })
+    const ctCodes: Record<string, number> = {
+      'application/cbor': 0,
+      'image/png': 1,
+      'image/jpeg': 2,
+      'image/webp': 3,
+      'application/octet-stream': 4
+    }
+    const replyHead = Buffer.allocUnsafe(4)
+    replyHead.writeUInt16BE(reply.status ?? 200, 0)
+    replyHead[2] = reply.zstd ? 1 : 0
+    replyHead[3] = ctCodes[reply.type ?? 'application/cbor'] ?? 4
+    const sealedPlain = Buffer.concat([replyHead, Buffer.from(inner)])
     const cipher = createCipheriv('aes-256-gcm', keys.s2c, envelopeNonce(2, counter))
     cipher.setAAD(aad)
     const sealed = Buffer.concat([cipher.update(sealedPlain), cipher.final(), cipher.getAuthTag()])
@@ -1094,32 +1104,24 @@ describe('RemoteVaultBackend wire format', () => {
     expect(innerPaths(requests)[1]).toBe('/v1/changes?timeoutMs=10&since=3')
   })
 
-  it('fetches a full image and its metadata in parallel', async () => {
-    let finishFull: ((reply: InnerReply) => void) | undefined
-    const { backend, requests } = ownerStub((request) => {
-      if (request.url.pathname.endsWith('/full')) {
-        return new Promise<InnerReply>((resolve) => {
-          finishFull = resolve
-        })
-      }
-      return { body: '{"prompt":"a cat"}' }
-    })
+  it('requests full images with metadata in a single round trip via ?withMetadata=1', async () => {
+    const { backend, requests } = ownerStub(() => ({
+      type: 'image/webp',
+      body: new Uint8Array([9]),
+      raw: true
+    }))
 
-    const loading = backend.loadFullImage({
-      sessionId: 'session',
-      imageId: 'image-1',
-      includeMetadata: true
-    })
-    await vi.waitFor(() =>
-      expect(requests.some((request) => request.url.pathname.endsWith('/metadata'))).toBe(true)
-    )
-    expect(finishFull).toBeDefined()
-    finishFull?.({ type: 'image/webp', body: new Uint8Array([9]), raw: true })
-
-    await expect(loading).resolves.toMatchObject({
+    await expect(
+      backend.loadFullImage({
+        sessionId: 'session',
+        imageId: 'image-1',
+        includeMetadata: true
+      })
+    ).resolves.toMatchObject({
       mimeType: 'image/webp',
       data: new Uint8Array([9])
     })
+    expect(innerPaths(requests)).toEqual(['/v1/images/image-1/full?withMetadata=1'])
   })
 
   it('loads one raw thumbnail typed by the server, without CBOR or zstd', async () => {
@@ -1227,10 +1229,10 @@ describe('RemoteVaultBackend request cap', () => {
 
 describe('RemoteVaultBackend item pages', () => {
   const itemPage = {
-    items: [['page-item', 10, 'Blue Sky ', 'alpha girl\nblue sky \ncat\nfavorites', ['c1']]],
+    items: [['page-item', 10, 'Blue Sky ', 'alpha girl\nblue sky \ncat\nfavorites', [0]]],
     total: 20,
     next_offset: 6,
-    categories: { c1: 'Favorites' }
+    categories: [['c1', 'Favorites']]
   }
 
   it('expands tuple rows, sharing category titles sent once per page', async () => {
@@ -1252,7 +1254,7 @@ describe('RemoteVaultBackend item pages', () => {
 
   it('leaves the title out of an uncaptioned row', async () => {
     const { backend } = ownerStub(() => ({
-      body: { items: [['x', 1, null, '', []]], total: 1, categories: {} }
+      body: { items: [['x', 1, null, '', []]], total: 1, categories: [] }
     }))
 
     const [item] = (await backend.loadThumbnailPage({ sessionId: 'session', limit: 5 })).items
@@ -1348,7 +1350,7 @@ describe('RemoteVaultBackend item pages', () => {
         body: {
           items: asked.map((id) => [id, 1, null, '', []]),
           total: asked.length,
-          categories: {}
+          categories: []
         }
       }
     })

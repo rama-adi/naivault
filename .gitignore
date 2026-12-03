@@ -6,7 +6,7 @@ out
 *.log*
 NaiVaultSwift
 *.naivl
-!crates/naivault-vault/tests/fixtures/swift-vaults/*.naivl
+!crates/naivault-vault/tests/fixtures/**/*.naivl
 test-results/
 *.tsbuildinfo
 

@@ -42,82 +42,129 @@ impl Codec {
     }
 }
 
+/// A non-identity compression codec; used internally so [`Encoded`] cannot
+/// represent uncompressed bytes with a mismatched `plain_size`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Compression {
+    Zstd,
+    ZstdMax,
+}
+
+impl Compression {
+    fn as_codec(self) -> Codec {
+        match self {
+            Self::Zstd => Codec::Zstd,
+            Self::ZstdMax => Codec::ZstdMax,
+        }
+    }
+
+    fn level(self) -> i32 {
+        match self {
+            Self::Zstd => ZSTD_LEVEL,
+            Self::ZstdMax => ZSTD_MAX_LEVEL,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EncodedData {
+    Raw(Vec<u8>),
+    Compressed {
+        compression: Compression,
+        plain_size: u64,
+        bytes: Vec<u8>,
+    },
+}
+
 /// Bytes as stored: after compression, before page encryption. For
 /// [`Codec::None`] the plain size is always the byte length.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Encoded {
-    codec: Codec,
-    plain_size: u64,
-    bytes: Vec<u8>,
-}
+pub struct Encoded(EncodedData);
 
 impl Encoded {
     /// Compresses `plain` with `codec`. A stream zstd does not shrink is kept
     /// as `Codec::None`, so a rewrite never grows (compaction relies on it).
     pub fn encode(plain: &[u8], codec: Codec) -> Result<Self> {
-        let Some(level) = codec.level() else {
-            return Ok(Self::raw(plain.to_vec()));
+        let compression = match codec {
+            Codec::None => return Ok(Self::raw(plain.to_vec())),
+            Codec::Zstd => Compression::Zstd,
+            Codec::ZstdMax => Compression::ZstdMax,
         };
-        let compressed =
-            zstd::bulk::compress(plain, level).map_err(|_| Error::Invalid("compression failed"))?;
+        let compressed = zstd::bulk::compress(plain, compression.level())
+            .map_err(|_| Error::Invalid("compression failed"))?;
         if compressed.len() >= plain.len() {
             return Ok(Self::raw(plain.to_vec()));
         }
-        Ok(Self {
-            codec,
+        Ok(Self(EncodedData::Compressed {
+            compression,
             plain_size: plain.len() as u64,
             bytes: compressed,
-        })
+        }))
     }
 
     pub fn raw(bytes: Vec<u8>) -> Self {
-        Self {
-            codec: Codec::None,
-            plain_size: bytes.len() as u64,
-            bytes,
-        }
+        Self(EncodedData::Raw(bytes))
     }
 
     /// Already-encoded bytes, e.g. copied from another store. Refused if
     /// they are not compressed but `plain_size` is not their length.
     pub fn stored(bytes: Vec<u8>, codec: Codec, plain_size: u64) -> Result<Self> {
-        if codec == Codec::None && plain_size != bytes.len() as u64 {
-            return Err(Error::Invalid("uncompressed bytes with another plain size"));
-        }
-        Ok(Self {
-            codec,
+        let compression = match codec {
+            Codec::None => {
+                if plain_size != bytes.len() as u64 {
+                    return Err(Error::Invalid("uncompressed bytes with another plain size"));
+                }
+                return Ok(Self(EncodedData::Raw(bytes)));
+            }
+            Codec::Zstd => Compression::Zstd,
+            Codec::ZstdMax => Compression::ZstdMax,
+        };
+        Ok(Self(EncodedData::Compressed {
+            compression,
             plain_size,
             bytes,
-        })
+        }))
     }
 
     pub fn codec(&self) -> Codec {
-        self.codec
+        match &self.0 {
+            EncodedData::Raw(_) => Codec::None,
+            EncodedData::Compressed { compression, .. } => compression.as_codec(),
+        }
     }
 
     /// Size after decoding.
     pub fn plain_size(&self) -> u64 {
-        self.plain_size
+        match &self.0 {
+            EncodedData::Raw(bytes) => bytes.len() as u64,
+            EncodedData::Compressed { plain_size, .. } => *plain_size,
+        }
     }
 
     /// The stored bytes.
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+        match &self.0 {
+            EncodedData::Raw(bytes) | EncodedData::Compressed { bytes, .. } => bytes,
+        }
     }
 
     pub fn into_bytes(self) -> Vec<u8> {
-        self.bytes
+        match self.0 {
+            EncodedData::Raw(bytes) | EncodedData::Compressed { bytes, .. } => bytes,
+        }
     }
 
     pub fn decode(self) -> Result<Vec<u8>> {
-        match self.codec {
-            Codec::None => Ok(self.bytes),
-            Codec::Zstd | Codec::ZstdMax => {
+        match self.0 {
+            EncodedData::Raw(bytes) => Ok(bytes),
+            EncodedData::Compressed {
+                plain_size, bytes, ..
+            } => {
                 let capacity =
-                    usize::try_from(self.plain_size).map_err(|_| Error::corrupt("stream size"))?;
-                let plain = zstd::bulk::decompress(&self.bytes, capacity)
+                    usize::try_from(plain_size).map_err(|_| Error::corrupt("stream size"))?;
+                let plain = zstd::bulk::decompress(&bytes, capacity)
                     .map_err(|_| Error::corrupt("stream failed to decompress"))?;
-                if plain.len() as u64 != self.plain_size {
+                if plain.len() as u64 != plain_size {
                     return Err(Error::corrupt("stream size mismatch"));
                 }
                 Ok(plain)
@@ -127,7 +174,7 @@ impl Encoded {
 
     /// [`content_digest`] of the stored bytes.
     pub fn digest(&self) -> [u8; 32] {
-        content_digest(&self.bytes)
+        content_digest(self.bytes())
     }
 }
 

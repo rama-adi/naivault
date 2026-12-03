@@ -4,17 +4,68 @@
 
 use std::fs::File;
 use std::io::IoSliceMut;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
+
+use zerocopy::IntoBytes;
 
 use crate::codec::{Seal, TagSink};
 use crate::error::{Error, Result};
 use crate::page_crypto::{
-    Domain, PAGE_SIZE, PAYLOAD_LEN, PageCodec, PageFailed, TRAILER_LEN, ZERO_FILE_ID, is_blank,
-    trailer_tag,
+    Domain, Opener, PAGE_SIZE, PAYLOAD_LEN, PageBuf, PageCodec, PageFailed, TrailerBuf,
+    ZERO_FILE_ID, is_blank, page_tag, trailer_tag,
 };
 use crate::superblock::Superblock;
 use crate::sys::{pread, pread_vectored, pwrite, sync_file};
+
+/// A non-empty contiguous run of physical pages `[start, start + count)`.
+/// Zero-length spans are unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PageSpan {
+    start: u64,
+    count: NonZeroU64,
+}
+
+impl PageSpan {
+    pub(crate) fn new(start: u64, count: u64) -> Option<Self> {
+        NonZeroU64::new(count).map(|count| Self { start, count })
+    }
+
+    pub(crate) fn start(self) -> u64 {
+        self.start
+    }
+
+    pub(crate) fn count(self) -> u64 {
+        self.count.get()
+    }
+
+    pub(crate) fn end(self) -> u64 {
+        self.start + self.count.get()
+    }
+
+    pub(crate) fn overlaps(self, other: Self) -> bool {
+        self.start < other.end() && other.start < self.end()
+    }
+
+    /// Merges `next` into `self` when `next` starts immediately after `self`.
+    pub(crate) fn try_merge(self, next: Self) -> Option<Self> {
+        (self.end() == next.start).then(|| Self {
+            start: self.start,
+            count: self.count.checked_add(next.count.get()).unwrap(),
+        })
+    }
+}
+
+/// Identifies a stream reader's pin set in [`Core`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PinId(u64);
+
+struct PinEntry {
+    id: PinId,
+    span: PageSpan,
+}
 
 /// First page after the superblock slots and reserved pages.
 pub const ARENA_START: u64 = 16;
@@ -43,13 +94,18 @@ pub(crate) struct Core {
     pub(crate) writable: bool,
     pub(crate) sync_mode: SyncMode,
     state: Mutex<CoreState>,
+    /// Mirrors `state.sb.toc_map.capacity_pages()` so commit-time checks
+    /// and `xFileSize` avoid acquiring the state lock on the fast path.
+    toc_capacity: AtomicU64,
     /// Page ranges open stream readers still read (reader pins,
     /// `docs/architecture.md` §6): the
     /// allocator never hands them out, even once they are freed.
-    pins: Mutex<Vec<(u64, u64, u64)>>,
-    next_pin: std::sync::atomic::AtomicU64,
+    pins: Mutex<Vec<PinEntry>>,
+    /// Number of active entries in `pins`; 0 skips locking on every allocation.
+    pin_count: AtomicUsize,
+    next_pin: AtomicU64,
     /// Stream pages were written since the last commit ordered them.
-    data_unsynced: std::sync::atomic::AtomicBool,
+    data_unsynced: AtomicBool,
 }
 
 pub(crate) struct CoreState {
@@ -108,17 +164,20 @@ impl Core {
         slot: Slot,
         arena_end: u64,
     ) -> Self {
+        let toc_capacity = AtomicU64::new(sb.toc_map.capacity_pages());
         Self {
             file,
             journal_path: sidecar_path(&path, "-journal"),
             wal_path: sidecar_path(&path, "-wal"),
-            data_unsynced: std::sync::atomic::AtomicBool::new(false),
+            data_unsynced: AtomicBool::new(false),
             path,
             codec,
             writable,
             sync_mode,
+            toc_capacity,
             pins: Mutex::new(Vec::new()),
-            next_pin: std::sync::atomic::AtomicU64::new(1),
+            pin_count: AtomicUsize::new(0),
+            next_pin: AtomicU64::new(1),
             state: Mutex::new(CoreState {
                 sb,
                 slot,
@@ -128,28 +187,35 @@ impl Core {
     }
 
     /// Pins page ranges; returns the id that unpins them.
-    pub(crate) fn pin(&self, ranges: &[(u64, u64)]) -> u64 {
-        let id = self
-            .next_pin
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Ok(mut pins) = self.pins.lock() {
-            pins.extend(ranges.iter().map(|(start, count)| (id, *start, *count)));
+    pub(crate) fn pin(&self, ranges: &[PageSpan]) -> PinId {
+        let id = PinId(self.next_pin.fetch_add(1, Ordering::Relaxed));
+        if !ranges.is_empty()
+            && let Ok(mut pins) = self.pins.lock()
+        {
+            pins.extend(ranges.iter().copied().map(|span| PinEntry { id, span }));
+            self.pin_count.store(pins.len(), Ordering::Release);
         }
         id
     }
 
-    pub(crate) fn unpin(&self, id: u64) {
+    pub(crate) fn unpin(&self, id: PinId) {
         if let Ok(mut pins) = self.pins.lock() {
-            pins.retain(|(pin, _, _)| *pin != id);
+            pins.retain(|entry| entry.id != id);
+            self.pin_count.store(pins.len(), Ordering::Release);
         }
     }
 
     /// Whether any page of `[start, start + count)` is pinned.
     pub(crate) fn is_pinned(&self, start: u64, count: u64) -> bool {
-        self.pins.lock().map_or(true, |pins| {
-            pins.iter()
-                .any(|(_, pinned, length)| *pinned < start + count && start < pinned + length)
-        })
+        if self.pin_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let Some(query) = PageSpan::new(start, count) else {
+            return false;
+        };
+        self.pins
+            .lock()
+            .map_or(true, |pins| pins.iter().any(|p| p.span.overlaps(query)))
     }
 
     pub(crate) fn state(&self) -> Result<MutexGuard<'_, CoreState>> {
@@ -177,18 +243,17 @@ impl Core {
     /// reach storage before the commit's log writes. The commit's own sync
     /// then makes both durable (`sys::order_file`).
     pub(crate) fn order_data(&self) -> Result<()> {
-        if self.data_unsynced.swap(false, std::sync::atomic::Ordering::AcqRel)
+        if self.data_unsynced.swap(false, Ordering::AcqRel)
             && let Err(error) = crate::sys::order_file(&self.file, self.sync_mode)
         {
-            self.data_unsynced.store(true, std::sync::atomic::Ordering::Release);
+            self.data_unsynced.store(true, Ordering::Release);
             return Err(error);
         }
         Ok(())
     }
 
     pub(crate) fn mark_data_written(&self) {
-        self.data_unsynced
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.data_unsynced.store(true, Ordering::Release);
     }
 
     pub(crate) fn sync(&self) -> Result<()> {
@@ -207,51 +272,76 @@ impl Core {
         Ok(())
     }
 
+    /// Extends the file to at least `pages` pages before a parallel write,
+    /// avoiding concurrent EOF-extension lock contention across worker threads.
+    pub(crate) fn ensure_file_pages(&self, pages: u64) -> Result<()> {
+        let needed = pages * PAGE_SIZE as u64;
+        if self.file_len()? < needed {
+            self.set_len_pages(pages)?;
+        }
+        Ok(())
+    }
+
     // ---- encrypted arena pages ---------------------------------------
 
-    /// Reads `raw.len() / PAGE_SIZE` arena pages from `start` into `raw` and
-    /// decrypts each in place: page `i`'s payload is then
-    /// `raw[i * PAGE_SIZE..][..PAYLOAD_LEN]`.
-    fn read_pages_in_place(&self, start: u64, raw: &mut [u8]) -> Result<()> {
-        self.pread(raw, start * PAGE_SIZE as u64)?;
-        self.codec
-            .open_pages(Domain::Arena, start, &ZERO_FILE_ID, raw)?;
+    /// Reads one arena page into `raw` and decrypts it in place.
+    fn read_one_page_in_place(&self, page_no: u64, raw: &mut PageBuf, opener: &mut Opener<'_>) -> Result<()> {
+        self.pread(raw, page_no * PAGE_SIZE as u64)?;
+        opener
+            .open(Domain::Arena, page_no, &ZERO_FILE_ID, raw)
+            .map_err(|_| PageFailed(page_no))?;
         Ok(())
     }
 
     /// Fills `out` with payload bytes of the pages from `start`, beginning
     /// `offset` bytes into them. `seal`, if given, takes each page's tag.
+    pub(crate) fn read_payload(
+        &self,
+        start: u64,
+        offset: u64,
+        out: &mut [u8],
+        seal: Option<&mut (dyn TagSink + '_)>,
+    ) -> Result<()> {
+        let mut opener = self.codec.opener();
+        let mut trailers = Vec::new();
+        self.read_payload_with(start, offset, out, seal, &mut opener, &mut trailers)
+    }
+
+    /// Like [`Self::read_payload`], reusing `opener` and `trailers` across calls.
     ///
     /// Each page is read apart with one vectored read per [`IO_PAGES`]
     /// pages: its payload straight to its place in `out`, its trailer to a
     /// side array, and then decrypted in place. Nothing is copied after the
     /// read except the first and last page when `out` wants only part of
     /// them; those go through a one-page buffer.
-    pub(crate) fn read_payload(
+    pub(crate) fn read_payload_with(
         &self,
         start: u64,
         offset: u64,
         out: &mut [u8],
         mut seal: Option<&mut (dyn TagSink + '_)>,
+        opener: &mut Opener<'_>,
+        trailers: &mut Vec<TrailerBuf>,
     ) -> Result<()> {
         let mut page = start + offset / PAYLOAD_LEN as u64;
         let skip = (offset % PAYLOAD_LEN as u64) as usize;
         let mut rest = out;
-        let mut partial = [0_u8; PAGE_SIZE];
+        let mut partial: PageBuf = [0_u8; PAGE_SIZE];
         if skip > 0 && !rest.is_empty() {
             let take = (PAYLOAD_LEN - skip).min(rest.len());
             let (head, tail) = std::mem::take(&mut rest).split_at_mut(take);
-            self.read_pages_in_place(page, &mut partial)?;
+            self.read_one_page_in_place(page, &mut partial, opener)?;
             head.copy_from_slice(&partial[skip..skip + take]);
             if let Some(seal) = seal.as_deref_mut() {
-                seal.add(trailer_tag(&partial[PAYLOAD_LEN..]));
+                seal.add(page_tag(&partial));
             }
             rest = tail;
             page += 1;
         }
-        let mut trailers =
-            vec![[0_u8; TRAILER_LEN]; rest.len().div_ceil(PAYLOAD_LEN).min(IO_PAGES)];
-        let mut opener = self.codec.opener();
+        let max_pages = rest.len().div_ceil(PAYLOAD_LEN).min(IO_PAGES);
+        if trailers.len() < max_pages {
+            trailers.resize(max_pages, [0_u8; crate::page_crypto::TRAILER_LEN]);
+        }
         while !rest.is_empty() {
             let take = rest.len().min(IO_PAGES * PAYLOAD_LEN);
             let (batch, tail) = std::mem::take(&mut rest).split_at_mut(take);
@@ -263,7 +353,7 @@ impl Core {
             for (payload, trailer) in whole
                 .chunks_exact_mut(PAYLOAD_LEN)
                 .chain((!end.is_empty()).then_some(&mut *tail_payload))
-                .zip(trailers.iter_mut())
+                .zip(trailers[..pages].iter_mut())
             {
                 slices.push(IoSliceMut::new(payload));
                 slices.push(IoSliceMut::new(trailer));
@@ -273,7 +363,7 @@ impl Core {
             for (index, (payload, trailer)) in whole
                 .chunks_exact_mut(PAYLOAD_LEN)
                 .chain((!end.is_empty()).then_some(&mut *tail_payload))
-                .zip(&trailers)
+                .zip(&trailers[..pages])
                 .enumerate()
             {
                 let page_no = page + index as u64;
@@ -294,35 +384,29 @@ impl Core {
     }
 
     /// Encrypts `data` into consecutive pages from `start`, the last one
-    /// zero padded, [`IO_PAGES`] at a time through one scratch buffer.
-    /// `seal` takes each page's tag.
-    pub(crate) fn write_payload(
+    /// zero padded, [`IO_PAGES`] at a time through `scratch`.
+    /// `tags` takes each page's tag.
+    pub(crate) fn write_payload_with(
         &self,
         start: u64,
         data: &[u8],
         tags: &mut dyn TagSink,
+        scratch: &mut Vec<PageBuf>,
     ) -> Result<()> {
         self.mark_data_written();
-        let pages = pages_for(data.len()) as usize;
-        let mut scratch = vec![0_u8; pages.min(IO_PAGES) * PAGE_SIZE];
+        let need = (pages_for(data.len()) as usize).min(IO_PAGES);
+        if scratch.len() < need {
+            scratch.resize(need, [0_u8; PAGE_SIZE]);
+        }
         for (first, batch) in (start..)
             .step_by(IO_PAGES)
             .zip(data.chunks(IO_PAGES * PAYLOAD_LEN))
         {
-            let raw = &mut scratch[..pages_for(batch.len()) as usize * PAGE_SIZE];
-            for (page, chunk) in raw
-                .chunks_exact_mut(PAGE_SIZE)
-                .zip(batch.chunks(PAYLOAD_LEN))
-            {
-                page[..chunk.len()].copy_from_slice(chunk);
-                page[chunk.len()..PAYLOAD_LEN].fill(0);
-            }
+            let count = pages_for(batch.len()) as usize;
+            let raw = &mut scratch[..count];
             self.codec
-                .seal_pages(Domain::Arena, first, &ZERO_FILE_ID, raw)?;
-            for page in raw.chunks_exact(PAGE_SIZE) {
-                tags.add(trailer_tag(&page[PAYLOAD_LEN..]));
-            }
-            self.pwrite(raw, first * PAGE_SIZE as u64)?;
+                .seal_payload_into(Domain::Arena, first, &ZERO_FILE_ID, batch, raw, tags)?;
+            self.pwrite(raw.as_bytes(), first * PAGE_SIZE as u64)?;
         }
         Ok(())
     }
@@ -335,22 +419,26 @@ impl Core {
     /// (never written: an index extent's spare room) stays blank, since it
     /// has no tag to check and must still read as blank at its new place.
     /// `seal`, if given, takes each resealed page's new tag.
-    pub(crate) fn move_pages(
+    pub(crate) fn move_pages_with(
         &self,
         from: u64,
         to: u64,
         count: u64,
         mut seal: Option<&mut Seal>,
+        scratch: &mut Vec<PageBuf>,
     ) -> Result<()> {
         self.mark_data_written();
-        let mut scratch = vec![0_u8; (count as usize).min(IO_PAGES) * PAGE_SIZE];
+        let need = (count as usize).min(IO_PAGES);
+        if scratch.len() < need {
+            scratch.resize(need, [0_u8; PAGE_SIZE]);
+        }
         let mut opener = self.codec.opener();
         let mut done = 0;
         while done < count {
             let run = (count - done).min(IO_PAGES as u64);
-            let raw = &mut scratch[..run as usize * PAGE_SIZE];
-            self.pread(raw, (from + done) * PAGE_SIZE as u64)?;
-            for (index, page) in raw.chunks_exact_mut(PAGE_SIZE).enumerate() {
+            let raw = &mut scratch[..run as usize];
+            self.pread(raw.as_mut_bytes(), (from + done) * PAGE_SIZE as u64)?;
+            for (index, page) in raw.iter_mut().enumerate() {
                 let (old, new) = (from + done + index as u64, to + done + index as u64);
                 if is_blank(page) {
                     page.fill(0);
@@ -359,12 +447,12 @@ impl Core {
                 opener
                     .open(Domain::Arena, old, &ZERO_FILE_ID, page)
                     .map_err(|_| PageFailed(old))?;
-                self.codec.seal(Domain::Arena, new, &ZERO_FILE_ID, page)?;
+                let tag = self.codec.seal(Domain::Arena, new, &ZERO_FILE_ID, page)?;
                 if let Some(seal) = seal.as_deref_mut() {
-                    seal.add(trailer_tag(&page[PAYLOAD_LEN..]));
+                    seal.add(&tag);
                 }
             }
-            self.pwrite(raw, (to + done) * PAGE_SIZE as u64)?;
+            self.pwrite(raw.as_bytes(), (to + done) * PAGE_SIZE as u64)?;
             done += run;
         }
         Ok(())
@@ -384,6 +472,8 @@ impl Core {
         let slot = state.slot.other();
         self.pwrite(&raw, slot.offset())?;
         self.sync()?;
+        self.toc_capacity
+            .store(sb.toc_map.capacity_pages(), Ordering::Release);
         state.sb = sb;
         state.slot = slot;
         Ok(())
@@ -392,19 +482,19 @@ impl Core {
     // ---- the index (TOC) pages ------------------------------------------
 
     pub(crate) fn toc_capacity_bytes(&self) -> Result<u64> {
-        Ok(self.state()?.sb.toc_map.capacity_pages() * PAGE_SIZE as u64)
+        Ok(self.toc_capacity.load(Ordering::Acquire) * PAGE_SIZE as u64)
     }
 
     /// One logical index page as SQLite sees it: the payload, with the 32
     /// reserved bytes read as zero. A blank (never written) page reads as
     /// all zero.
-    fn read_toc_page(&self, physical: u64, out: &mut [u8; PAGE_SIZE]) -> Result<()> {
+    fn read_toc_page(&self, physical: u64, out: &mut PageBuf, opener: &mut Opener<'_>) -> Result<()> {
         self.pread(out, physical * PAGE_SIZE as u64)?;
         if is_blank(out) {
             out.fill(0);
             return Ok(());
         }
-        self.codec
+        opener
             .open(Domain::Arena, physical, &ZERO_FILE_ID, out)
             .map_err(|_| Error::corrupt(format!("index page {physical} failed to authenticate")))?;
         out[PAYLOAD_LEN..].fill(0);
@@ -415,8 +505,21 @@ impl Core {
     /// the mapped capacity (SQLite's short read; the rest is zero filled).
     pub(crate) fn toc_read(&self, offset: u64, out: &mut [u8]) -> Result<bool> {
         let state = self.state()?;
+        let mut opener = self.codec.opener();
+        // Fast path: SQLite reads aligned whole 4 KiB pages directly into `out`.
+        if offset.is_multiple_of(PAGE_SIZE as u64) && out.len() == PAGE_SIZE {
+            let logical = offset / PAGE_SIZE as u64;
+            let Some(physical) = state.sb.toc_map.physical(logical) else {
+                out.fill(0);
+                return Ok(true);
+            };
+            drop(state);
+            let page: &mut PageBuf = out.try_into().unwrap();
+            self.read_toc_page(physical, page, &mut opener)?;
+            return Ok(false);
+        }
         let mut done = 0_usize;
-        let mut page = [0_u8; PAGE_SIZE];
+        let mut page: PageBuf = [0_u8; PAGE_SIZE];
         while done < out.len() {
             let at = offset + done as u64;
             let logical = at / PAGE_SIZE as u64;
@@ -426,8 +529,13 @@ impl Core {
                 out[done..].fill(0);
                 return Ok(true);
             };
-            self.read_toc_page(physical, &mut page)?;
-            out[done..done + take].copy_from_slice(&page[within..within + take]);
+            if within == 0 && take == PAGE_SIZE {
+                let dst: &mut PageBuf = (&mut out[done..done + PAGE_SIZE]).try_into().unwrap();
+                self.read_toc_page(physical, dst, &mut opener)?;
+            } else {
+                self.read_toc_page(physical, &mut page, &mut opener)?;
+                out[done..done + take].copy_from_slice(&page[within..within + take]);
+            }
             done += take;
         }
         Ok(false)
@@ -441,8 +549,24 @@ impl Core {
         if end_logical > state.sb.toc_map.capacity_pages() {
             self.grow_toc(&mut state, end_logical)?;
         }
+        // Fast path: SQLite writes aligned whole 4 KiB pages.
+        if offset.is_multiple_of(PAGE_SIZE as u64) && data.len() == PAGE_SIZE {
+            let logical = offset / PAGE_SIZE as u64;
+            let physical = state
+                .sb
+                .toc_map
+                .physical(logical)
+                .ok_or_else(|| Error::corrupt("index page outside its map"))?;
+            drop(state);
+            let mut page: PageBuf = [0_u8; PAGE_SIZE];
+            page[..PAYLOAD_LEN].copy_from_slice(&data[..PAYLOAD_LEN]);
+            self.codec
+                .seal(Domain::Arena, physical, &ZERO_FILE_ID, &mut page)?;
+            return self.pwrite(&page, physical * PAGE_SIZE as u64);
+        }
+        let mut opener = self.codec.opener();
         let mut done = 0_usize;
-        let mut page = [0_u8; PAGE_SIZE];
+        let mut page: PageBuf = [0_u8; PAGE_SIZE];
         while done < data.len() {
             let at = offset + done as u64;
             let logical = at / PAGE_SIZE as u64;
@@ -454,9 +578,12 @@ impl Core {
                 .physical(logical)
                 .ok_or_else(|| Error::corrupt("index page outside its map"))?;
             if take < PAGE_SIZE {
-                self.read_toc_page(physical, &mut page)?;
+                self.read_toc_page(physical, &mut page, &mut opener)?;
             }
-            page[within..within + take].copy_from_slice(&data[done..done + take]);
+            let copy_len = take.min(PAYLOAD_LEN.saturating_sub(within));
+            if copy_len > 0 {
+                page[within..within + copy_len].copy_from_slice(&data[done..done + copy_len]);
+            }
             self.codec
                 .seal(Domain::Arena, physical, &ZERO_FILE_ID, &mut page)?;
             self.pwrite(&page, physical * PAGE_SIZE as u64)?;
@@ -469,6 +596,9 @@ impl Core {
     /// index pages reach the file only at a checkpoint, so the space is
     /// taken at commit time, where it would have been without a log.
     pub(crate) fn reserve_toc(&self, pages: u64) -> Result<()> {
+        if pages <= self.toc_capacity.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let mut state = self.state()?;
         if pages > state.sb.toc_map.capacity_pages() {
             self.grow_toc(&mut state, pages)?;

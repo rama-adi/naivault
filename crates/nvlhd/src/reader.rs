@@ -11,15 +11,15 @@ use crate::codec::Codec;
 use crate::container::Container;
 use crate::error::{Error, Result};
 use crate::page_crypto::PAYLOAD_LEN;
-use crate::pages::Core;
-use crate::stream::{Extent, StreamInfo};
+use crate::pages::{Core, PageSpan, PinId};
+use crate::stream::{Extent, Layout, StreamInfo};
 
 /// Pages decrypted per read from disk.
 const READ_AHEAD_PAGES: u64 = 64;
 
 struct Pin {
     core: Arc<Core>,
-    id: u64,
+    id: PinId,
 }
 
 impl Drop for Pin {
@@ -47,13 +47,12 @@ impl Container {
     /// plain bytes of any codec. Range reads are not digest-checked (every
     /// page is still authenticated).
     pub fn open_stream(&self, object_id: &str, name: &str) -> Result<StreamReader<'_>> {
-        let info = self
-            .stream_info(object_id, name)?
+        let Layout { info, extents, .. } = self
+            .stream_layout(object_id, name)?
             .ok_or(Error::NotFound("stream"))?;
-        let extents = self.stream_extents(object_id, name)?;
         let ranges = extents
             .iter()
-            .map(|extent| (extent.start_page, extent.page_count))
+            .filter_map(|extent| PageSpan::new(extent.start_page, extent.page_count))
             .collect::<Vec<_>>();
         let pin = Pin {
             id: self.core.pin(&ranges),

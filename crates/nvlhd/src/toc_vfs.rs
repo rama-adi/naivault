@@ -18,7 +18,7 @@
 //!   (`lock.rs`), and only this process's one connection uses it.
 //! - Temporary files are refused: the connection runs `temp_store=MEMORY`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fs::{File, OpenOptions};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
@@ -29,7 +29,9 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::codec::{Seal, TagSink};
 use crate::error::{Error, Result};
-use crate::page_crypto::{Domain, PAGE_SIZE, PAYLOAD_LEN, trailer_tag};
+use crate::page_crypto::{
+    Domain, PAGE_SIZE, PAYLOAD_LEN, PageBuf, TAG_LEN, TagBuf, page_tag,
+};
 use crate::pages::{Core, Slot};
 use crate::superblock::crc32c;
 use crate::sys::{pread, pwrite, sync_dir, sync_file};
@@ -139,7 +141,7 @@ struct NvFile {
 
 enum FileKind {
     Main(Arc<Core>),
-    Sidecar(Box<Sidecar>),
+    Sidecar(Sidecar),
 }
 
 static IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
@@ -226,7 +228,7 @@ unsafe extern "C" fn x_open(
         let read_only = flags & ffi::SQLITE_OPEN_READONLY != 0 || !core.writable;
         let path = role.sidecar(&core).unwrap().to_path_buf();
         match Sidecar::open_at(core, &path, create, read_only) {
-            Ok(sidecar) => FileKind::Sidecar(Box::new(sidecar)),
+            Ok(sidecar) => FileKind::Sidecar(sidecar),
             Err(_) => return ffi::SQLITE_CANTOPEN,
         }
     } else {
@@ -234,7 +236,7 @@ unsafe extern "C" fn x_open(
     };
     let read_only = match &kind {
         FileKind::Main(core) => !core.writable,
-        FileKind::Sidecar(sidecar) => sidecar.read_only,
+        FileKind::Sidecar(sidecar) => sidecar.is_read_only(),
     };
     // SAFETY: as above; `kind` is reclaimed in x_close.
     unsafe {
@@ -451,7 +453,7 @@ unsafe extern "C" fn x_file_size(
             Ok(size) => size,
             Err(_) => return ffi::SQLITE_IOERR_FSTAT,
         },
-        FileKind::Sidecar(sidecar) => sidecar.data.len() as u64,
+        FileKind::Sidecar(sidecar) => sidecar.len() as u64,
     };
     // SAFETY: SQLite passes a valid out pointer.
     unsafe { *out = size as ffi::sqlite3_int64 };
@@ -495,7 +497,7 @@ unsafe extern "C" fn x_device_characteristics(_file: *mut ffi::sqlite3_file) -> 
 
 // ---- encrypted sidecar files --------------------------------------------
 
-const SIDECAR_MAGIC: [u8; 8] = *b"NVLHDJ\0\x02";
+const SIDECAR_MAGIC: [u8; 8] = *b"NVLHDJ\0\x01";
 
 /// The sidecar's plaintext header, at the start of physical page 0
 /// (`docs/format.md` §4.2).
@@ -559,45 +561,255 @@ impl Record {
     }
 }
 
+/// Crash-safe alternating record slot state machine: a flush never overwrites
+/// the slot holding the durable record.
+#[derive(Debug, Clone, Copy)]
+enum RecordState {
+    /// No record has been flushed yet.
+    Fresh,
+    /// The newest flushed record is durable on disk.
+    Synced(Record),
+    /// `pending` was written to disk but not yet synced; `durable` (if any)
+    /// stays untouched in the other slot.
+    Flushed {
+        durable: Option<Record>,
+        pending: Record,
+    },
+}
+
+impl RecordState {
+    fn next_record(self) -> Record {
+        match self {
+            Self::Fresh | Self::Flushed { durable: None, .. } => Record {
+                slot: Slot::First,
+                seq: 1,
+            },
+            Self::Synced(durable)
+            | Self::Flushed {
+                durable: Some(durable),
+                ..
+            } => durable.next(),
+        }
+    }
+
+    fn mark_flushed(&mut self, pending: Record) {
+        let durable = match *self {
+            Self::Fresh | Self::Flushed { durable: None, .. } => None,
+            Self::Synced(durable)
+            | Self::Flushed {
+                durable: Some(durable),
+                ..
+            } => Some(durable),
+        };
+        *self = Self::Flushed { durable, pending };
+    }
+
+    fn mark_synced(&mut self) {
+        if let Self::Flushed { pending, .. } = *self {
+            *self = Self::Synced(pending);
+        }
+    }
+}
+
+/// Full-chunk GCM tags and a running SHA-256 prefix over `tags[..sealed]`.
+/// Invariant: `sealed <= tags.len()`, maintained across every mutation.
+struct TagSeal {
+    tags: Vec<TagBuf>,
+    sealed: usize,
+    prefix: Seal,
+}
+
+impl TagSeal {
+    fn new() -> Self {
+        Self {
+            tags: Vec::new(),
+            sealed: 0,
+            prefix: Seal::new(),
+        }
+    }
+
+    fn from_loaded(tags: Vec<TagBuf>, prefix: Seal) -> Self {
+        let sealed = tags.len();
+        Self {
+            tags,
+            sealed,
+            prefix,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.tags.len()
+    }
+
+    fn truncate(&mut self, len: usize) {
+        if len < self.tags.len() {
+            self.tags.truncate(len);
+            if self.sealed > len {
+                self.sealed = 0;
+                self.prefix = Seal::new();
+            }
+        }
+    }
+
+    fn resize(&mut self, len: usize) {
+        if len < self.tags.len() {
+            self.truncate(len);
+        } else {
+            self.tags.resize(len, [0; TAG_LEN]);
+        }
+    }
+
+    fn set(&mut self, index: usize, tag: TagBuf) {
+        self.tags[index] = tag;
+        if index < self.sealed {
+            self.sealed = 0;
+            self.prefix = Seal::new();
+        }
+    }
+
+    fn finish_seal(&mut self) -> [u8; 32] {
+        if self.sealed < self.tags.len() {
+            self.prefix.add(self.tags[self.sealed..].as_bytes());
+            self.sealed = self.tags.len();
+        }
+        self.prefix.clone().finish()
+    }
+}
+
+/// Bitset of chunk indices modified in memory since the last flush.
+struct DirtyChunks {
+    words: Vec<u64>,
+    any: bool,
+}
+
+impl DirtyChunks {
+    fn new() -> Self {
+        Self {
+            words: Vec::new(),
+            any: false,
+        }
+    }
+
+    fn mark_range(&mut self, first: usize, last: usize) {
+        if first > last {
+            return;
+        }
+        let end_word = last / 64;
+        if end_word >= self.words.len() {
+            self.words.resize(end_word + 1, 0);
+        }
+        let first_word = first / 64;
+        let first_bit = first % 64;
+        let last_bit = last % 64;
+        if first_word == end_word {
+            let width = last_bit - first_bit + 1;
+            let mask = if width == 64 {
+                u64::MAX
+            } else {
+                ((1_u64 << width) - 1) << first_bit
+            };
+            self.words[first_word] |= mask;
+        } else {
+            self.words[first_word] |= u64::MAX << first_bit;
+            for word in &mut self.words[first_word + 1..end_word] {
+                *word = u64::MAX;
+            }
+            let mask = if last_bit == 63 {
+                u64::MAX
+            } else {
+                (1_u64 << (last_bit + 1)) - 1
+            };
+            self.words[end_word] |= mask;
+        }
+        self.any = true;
+    }
+
+    fn clear(&mut self) {
+        if self.any {
+            self.words.fill(0);
+            self.any = false;
+        }
+    }
+
+    /// Calls `f(first, last)` for each contiguous run of dirty chunks below
+    /// `limit`, clearing all bits.
+    fn drain_runs_below(
+        &mut self,
+        limit: usize,
+        mut f: impl FnMut(usize, usize) -> Result<()>,
+    ) -> Result<()> {
+        if !self.any {
+            return Ok(());
+        }
+        let mut run: Option<(usize, usize)> = None;
+        let max_words = limit.div_ceil(64).min(self.words.len());
+        for word_idx in 0..max_words {
+            let mut word = std::mem::take(&mut self.words[word_idx]);
+            let base = word_idx * 64;
+            if base + 64 > limit {
+                let keep = limit - base;
+                word &= (1_u64 << keep) - 1;
+            }
+            while word != 0 {
+                let tz = word.trailing_zeros() as usize;
+                let chunk = base + tz;
+                word &= word - 1;
+                match run {
+                    Some((first, last)) if chunk == last + 1 => run = Some((first, chunk)),
+                    Some((first, last)) => {
+                        f(first, last)?;
+                        run = Some((chunk, chunk));
+                    }
+                    None => run = Some((chunk, chunk)),
+                }
+            }
+        }
+        for word in &mut self.words[max_words..] {
+            *word = 0;
+        }
+        self.any = false;
+        if let Some((first, last)) = run {
+            f(first, last)?;
+        }
+        Ok(())
+    }
+}
+
+/// Verified state loaded from an existing sidecar file.
+struct LoadedSidecar {
+    id: [u8; 16],
+    data: Vec<u8>,
+    tags: TagSeal,
+    durable: Record,
+    disk_chunks: u64,
+}
+
 /// A write-ahead log or rollback journal as a byte stream over
 /// journal-domain pages (`docs/format.md` §4.2).
 ///
-/// The whole file is mirrored in memory (a log is checkpointed at about
-/// 16 MiB; a journal holds original copies of index pages). Writes land in
-/// memory and are encrypted to disk on `xSync` and `xClose`.
-///
-/// Crash safety rests on one rule: nothing the last synced commit record
-/// covers is overwritten until the next sync completes. SQLite only
-/// appends to the part of a log or journal it still needs: it rewrites a
-/// log from the start only after a checkpoint copied it into the index and
-/// synced, and a journal's header only after the commit. So the full
-/// chunks a record covers are not rewritten while they matter, its partial
-/// last chunk lives inside the record, and new records go to the other
-/// slot. A record counts only if every chunk it covers matches its seal,
-/// so a torn flush leaves the last synced state or the new one, never a
-/// mix.
-struct Sidecar {
+/// Read-only sidecars keep only their verified bytes, making writes and
+/// flushes unrepresentable; writable sidecars hold the file handle and
+/// incremental flush state.
+enum Sidecar {
+    ReadOnly(Vec<u8>),
+    Writable(Box<WritableSidecar>),
+}
+
+struct WritableSidecar {
     core: Arc<Core>,
     file: File,
     id: [u8; 16],
-    read_only: bool,
     data: Vec<u8>,
-    /// GCM tag of each full chunk as written to disk.
-    tags: Vec<[u8; 16]>,
-    /// A seal over `tags[..n]` that none of them changed since: a log only
-    /// grows between restarts, so each flush hashes just the new tags.
-    prefix: (usize, Seal),
-    /// Chunks changed in memory since the last flush.
-    dirty: BTreeSet<u64>,
+    tags: TagSeal,
+    dirty: DirtyChunks,
     /// Whether `data` differs from the newest record written.
     changed: bool,
     header_dirty: bool,
-    /// The newest record the last sync made durable.
-    durable: Record,
-    /// A record written since then, durable at the next sync.
-    unsynced: Option<Record>,
+    records: RecordState,
     /// Chunk pages the file holds.
     disk_chunks: u64,
+    /// Reusable page staging buffer for `flush`.
+    scratch: Vec<PageBuf>,
 }
 
 impl Sidecar {
@@ -617,150 +829,200 @@ impl Sidecar {
                 .truncate(false)
                 .open(path)?
         };
-        let mut sidecar = Self {
-            core,
-            file,
-            id: rand::random(),
-            read_only,
-            data: Vec::new(),
-            tags: Vec::new(),
-            prefix: (0, Seal::new()),
-            dirty: BTreeSet::new(),
-            changed: true,
-            header_dirty: true,
-            durable: Record {
-                slot: Slot::Second,
-                seq: 0,
+        let loaded = load_sidecar(&core, &file);
+        if read_only {
+            return Ok(Self::ReadOnly(loaded.map_or_else(Vec::new, |l| l.data)));
+        }
+        let sidecar = match loaded {
+            Some(loaded) => WritableSidecar {
+                core,
+                file,
+                id: loaded.id,
+                data: loaded.data,
+                tags: loaded.tags,
+                dirty: DirtyChunks::new(),
+                changed: false,
+                header_dirty: false,
+                records: RecordState::Synced(loaded.durable),
+                disk_chunks: loaded.disk_chunks,
+                scratch: Vec::new(),
             },
-            unsynced: None,
-            disk_chunks: 0,
+            None => WritableSidecar {
+                core,
+                file,
+                id: rand::random(),
+                data: Vec::new(),
+                tags: TagSeal::new(),
+                dirty: DirtyChunks::new(),
+                changed: true,
+                header_dirty: true,
+                records: RecordState::Fresh,
+                disk_chunks: 0,
+                scratch: Vec::new(),
+            },
         };
-        sidecar.load();
-        Ok(sidecar)
+        Ok(Self::Writable(Box::new(sidecar)))
     }
 
-    /// Reads an existing file into memory: the newest commit record whose
-    /// chunks all match its seal. Without one the file is empty,
-    /// and the next flush starts over under a new id, so nothing old can
-    /// authenticate again.
-    fn load(&mut self) {
-        let Ok(file_len) = self.file.metadata().map(|meta| meta.len()) else {
-            return;
-        };
-        let mut page = [0_u8; PAGE_SIZE];
-        let Ok(read) = pread(&self.file, &mut page, 0) else {
-            return;
-        };
-        let Ok((header, _)) = SidecarHeader::ref_from_prefix(&page[..read]) else {
-            return;
-        };
-        if header.magic != SIDECAR_MAGIC
-            || header.container_uuid != *self.core.codec.uuid()
-            || crc32c(&header.as_bytes()[..SIDECAR_CRC_AT]) != header.crc32c.get()
-        {
-            return;
+    fn is_read_only(&self) -> bool {
+        matches!(self, Self::ReadOnly(_))
+    }
+
+    fn data(&self) -> &[u8] {
+        match self {
+            Self::ReadOnly(data) => data,
+            Self::Writable(w) => &w.data,
         }
-        let id = header.sidecar_id;
-        let codec = &self.core.codec;
-        let mut records = Vec::new();
-        for slot in Slot::BOTH {
-            let mut page = [0_u8; PAGE_SIZE];
-            let at = record_page(slot);
-            if pread(&self.file, &mut page, at * PAGE_SIZE as u64).is_ok()
-                && codec.open(Domain::Journal, at, &id, &mut page).is_ok()
-            {
-                let (head, rest) = RecordHead::read_from_prefix(&page[..PAYLOAD_LEN]).unwrap();
-                records.push((
-                    Record {
-                        slot,
-                        seq: head.seq.get(),
-                    },
-                    head,
-                    rest.to_vec(),
-                ));
-            }
-        }
-        records.sort_by_key(|(record, ..)| std::cmp::Reverse(record.seq));
-        let on_disk = (file_len / PAGE_SIZE as u64).saturating_sub(SIDECAR_DATA_AT);
-        let wanted = records
-            .iter()
-            .map(|(_, head, _)| head.len.get() / CHUNK as u64)
-            .max()
-            .unwrap_or(0)
-            .min(on_disk);
-        // Each chunk's plaintext and tag, or None if it did not authenticate.
-        let mut raw = vec![0_u8; wanted as usize * PAGE_SIZE];
-        if pread(&self.file, &mut raw, SIDECAR_DATA_AT * PAGE_SIZE as u64).is_err() {
-            return;
-        }
-        let mut opener = codec.opener();
-        let chunks: Vec<Option<[u8; 16]>> = raw
-            .chunks_exact_mut(PAGE_SIZE)
-            .zip(SIDECAR_DATA_AT..)
-            .map(|(page, at)| {
-                let tag: [u8; 16] = trailer_tag(&page[PAYLOAD_LEN..]).try_into().unwrap();
-                opener
-                    .open(Domain::Journal, at, &id, page)
-                    .ok()
-                    .map(|()| tag)
-            })
-            .collect();
-        for (record, head, rest) in records {
-            let len = head.len.get() as usize;
-            let full = len / CHUNK;
-            let Some(tags) = chunks
-                .get(..full)
-                .and_then(|tags| tags.iter().copied().collect::<Option<Vec<_>>>())
-            else {
-                continue;
-            };
-            let mut seal = Seal::new();
-            for tag in &tags {
-                seal.add(tag);
-            }
-            if seal.clone().finish() != head.seal {
-                continue;
-            }
-            self.prefix = (tags.len(), seal);
-            let mut data = Vec::with_capacity(len);
-            for chunk in raw.chunks_exact(PAGE_SIZE).take(full) {
-                data.extend_from_slice(&chunk[..CHUNK]);
-            }
-            data.extend_from_slice(&rest[..len - full * CHUNK]);
-            self.id = id;
-            self.data = data;
-            self.tags = tags;
-            self.changed = false;
-            self.header_dirty = false;
-            self.durable = record;
-            self.disk_chunks = on_disk;
-            return;
-        }
+    }
+
+    fn len(&self) -> usize {
+        self.data().len()
     }
 
     fn read(&self, offset: u64, out: &mut [u8]) -> bool {
-        let start = (offset as usize).min(self.data.len());
-        let available = (self.data.len() - start).min(out.len());
-        out[..available].copy_from_slice(&self.data[start..start + available]);
+        let data = self.data();
+        let start = (offset as usize).min(data.len());
+        let available = (data.len() - start).min(out.len());
+        out[..available].copy_from_slice(&data[start..start + available]);
         out[available..].fill(0);
         available < out.len()
     }
 
     fn write(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
-        if self.read_only {
-            return Err(Error::ReadOnly);
+        match self {
+            Self::ReadOnly(_) => Err(Error::ReadOnly),
+            Self::Writable(w) => {
+                w.write(offset, bytes);
+                Ok(())
+            }
         }
+    }
+
+    fn truncate(&mut self, size: u64) {
+        if let Self::Writable(w) = self {
+            w.truncate(size);
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        match self {
+            Self::ReadOnly(_) => Ok(()),
+            Self::Writable(w) => w.flush(),
+        }
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        match self {
+            Self::ReadOnly(_) => Ok(()),
+            Self::Writable(w) => w.sync(),
+        }
+    }
+}
+
+/// Reads an existing sidecar file: the newest commit record whose chunks all
+/// match its seal. Without one, returns `None` and the next flush starts over
+/// under a new id so nothing old can authenticate again.
+fn load_sidecar(core: &Core, file: &File) -> Option<LoadedSidecar> {
+    let file_len = file.metadata().ok()?.len();
+    let mut header_page: PageBuf = [0_u8; PAGE_SIZE];
+    let read = pread(file, &mut header_page, 0).ok()?;
+    let (header, _) = SidecarHeader::ref_from_prefix(&header_page[..read]).ok()?;
+    if header.magic != SIDECAR_MAGIC
+        || header.container_uuid != *core.codec.uuid()
+        || crc32c(&header.as_bytes()[..SIDECAR_CRC_AT]) != header.crc32c.get()
+    {
+        return None;
+    }
+    let id = header.sidecar_id;
+    let codec = &core.codec;
+    let mut records = Vec::with_capacity(2);
+    for slot in Slot::BOTH {
+        let mut page: PageBuf = [0_u8; PAGE_SIZE];
+        let at = record_page(slot);
+        if pread(file, &mut page, at * PAGE_SIZE as u64).is_ok()
+            && codec.open(Domain::Journal, at, &id, &mut page).is_ok()
+        {
+            let (head, rest) = RecordHead::read_from_prefix(&page[..PAYLOAD_LEN]).unwrap();
+            records.push((
+                Record {
+                    slot,
+                    seq: head.seq.get(),
+                },
+                head,
+                rest.to_vec(),
+            ));
+        }
+    }
+    records.sort_by_key(|(record, ..)| std::cmp::Reverse(record.seq));
+    let on_disk = (file_len / PAGE_SIZE as u64).saturating_sub(SIDECAR_DATA_AT);
+    let wanted = records
+        .iter()
+        .map(|(_, head, _)| head.len.get() / CHUNK as u64)
+        .max()
+        .unwrap_or(0)
+        .min(on_disk);
+    let mut raw: Vec<PageBuf> = vec![[0_u8; PAGE_SIZE]; wanted as usize];
+    pread(file, raw.as_mut_bytes(), SIDECAR_DATA_AT * PAGE_SIZE as u64).ok()?;
+    let mut opener = codec.opener();
+    let chunks: Vec<Option<TagBuf>> = raw
+        .iter_mut()
+        .zip(SIDECAR_DATA_AT..)
+        .map(|(page, at)| {
+            let tag = *page_tag(page);
+            opener
+                .open(Domain::Journal, at, &id, page)
+                .ok()
+                .map(|()| tag)
+        })
+        .collect();
+    for (record, head, rest) in records {
+        let len = head.len.get() as usize;
+        let full = len / CHUNK;
+        let Some(tags) = chunks
+            .get(..full)
+            .and_then(|tags| tags.iter().copied().collect::<Option<Vec<_>>>())
+        else {
+            continue;
+        };
+        let mut seal = Seal::new();
+        seal.add(tags.as_bytes());
+        if seal.clone().finish() != head.seal {
+            continue;
+        }
+        let mut data = Vec::with_capacity(len);
+        for chunk in raw.iter().take(full) {
+            data.extend_from_slice(&chunk[..CHUNK]);
+        }
+        data.extend_from_slice(&rest[..len - full * CHUNK]);
+        return Some(LoadedSidecar {
+            id,
+            data,
+            tags: TagSeal::from_loaded(tags, seal),
+            durable: record,
+            disk_chunks: on_disk,
+        });
+    }
+    None
+}
+
+impl WritableSidecar {
+    fn write(&mut self, offset: u64, bytes: &[u8]) {
         let start = offset as usize;
         let end = start + bytes.len();
-        if end > self.data.len() {
-            self.data.resize(end, 0);
+        if start == self.data.len() {
+            self.data.extend_from_slice(bytes);
+        } else {
+            if end > self.data.len() {
+                self.data.resize(end, 0);
+            }
+            self.data[start..end].copy_from_slice(bytes);
         }
-        self.data[start..end].copy_from_slice(bytes);
-        let first = (start / CHUNK) as u64;
-        let last = (end.max(1) - 1) as u64 / CHUNK as u64;
-        self.dirty.extend(first..=last);
+        if !bytes.is_empty() {
+            let first = start / CHUNK;
+            let last = (end - 1) / CHUNK;
+            self.dirty.mark_range(first, last);
+        }
         self.changed = true;
-        Ok(())
     }
 
     fn truncate(&mut self, size: u64) {
@@ -768,105 +1030,95 @@ impl Sidecar {
         if size < self.data.len() {
             self.data.truncate(size);
             self.tags.truncate(size / CHUNK);
-            if self.prefix.0 > self.tags.len() {
-                self.prefix = (0, Seal::new());
-            }
             self.changed = true;
         }
+    }
+
+    /// Seals and writes the contiguous chunk run `first..=last` using `scratch`.
+    fn write_chunk_run(&mut self, first: usize, last: usize) -> Result<()> {
+        let count = last - first + 1;
+        if self.scratch.len() < count {
+            self.scratch.resize(count, [0_u8; PAGE_SIZE]);
+        }
+        let run = &mut self.scratch[..count];
+        let tags = &mut self.tags;
+        let src = &self.data[first * CHUNK..(last + 1) * CHUNK];
+        self.core.codec.seal_fixed_chunks_into::<CHUNK>(
+            Domain::Journal,
+            SIDECAR_DATA_AT + first as u64,
+            &self.id,
+            src,
+            run,
+            |offset, tag| tags.set(first + offset, tag),
+        )?;
+        pwrite(
+            &self.file,
+            run.as_bytes(),
+            (SIDECAR_DATA_AT + first as u64) * PAGE_SIZE as u64,
+        )?;
+        self.disk_chunks = self.disk_chunks.max((last + 1) as u64);
+        Ok(())
     }
 
     /// Encrypts the full chunks that changed, then a commit record for the
     /// whole file into the slot the last sync did not make durable.
     fn flush(&mut self) -> Result<()> {
-        if self.read_only || !(self.changed || self.header_dirty) {
+        if !(self.changed || self.header_dirty) {
             return Ok(());
         }
-        let codec = &self.core.codec;
         if self.header_dirty {
             let mut header = SidecarHeader {
                 magic: SIDECAR_MAGIC,
-                container_uuid: *codec.uuid(),
+                container_uuid: *self.core.codec.uuid(),
                 sidecar_id: self.id,
                 crc32c: 0.into(),
             };
             header.crc32c = crc32c(&header.as_bytes()[..SIDECAR_CRC_AT]).into();
-            let mut page = [0_u8; PAGE_SIZE];
+            let mut page: PageBuf = [0_u8; PAGE_SIZE];
             page[..size_of_val(&header)].copy_from_slice(header.as_bytes());
             pwrite(&self.file, &page, 0)?;
             self.header_dirty = false;
         }
-        // Full chunks that changed or were never written, sealed side by
-        // side in runs and written with one call each.
-        let full = (self.data.len() / CHUNK) as u64;
-        let dirty = std::mem::take(&mut self.dirty);
-        let written = self.tags.len() as u64;
-        let mut chunks = dirty
-            .into_iter()
-            .filter(|chunk| *chunk < written)
-            .chain(written..full)
-            .peekable();
-        if chunks
-            .peek()
-            .is_some_and(|first| (*first as usize) < self.prefix.0)
-        {
-            self.prefix = (0, Seal::new());
+        let full = self.data.len() / CHUNK;
+        let written = self.tags.len();
+        self.tags.resize(full);
+        // Any newly completed full chunks (`written..full`) must also be written.
+        if full > written {
+            self.dirty.mark_range(written, full - 1);
         }
-        self.tags.resize(full as usize, [0; 16]);
-        let mut run = Vec::new();
-        while let Some(first) = chunks.next() {
-            let mut last = first;
-            while chunks.next_if_eq(&(last + 1)).is_some() {
-                last += 1;
-            }
-            run.clear();
-            run.resize((last - first + 1) as usize * PAGE_SIZE, 0);
-            for (page, chunk) in run.chunks_exact_mut(PAGE_SIZE).zip(first..) {
-                let from = chunk as usize * CHUNK;
-                page[..CHUNK].copy_from_slice(&self.data[from..from + CHUNK]);
-            }
-            codec.seal_pages(Domain::Journal, SIDECAR_DATA_AT + first, &self.id, &mut run)?;
-            for (page, chunk) in run.chunks_exact(PAGE_SIZE).zip(first..) {
-                self.tags[chunk as usize] = trailer_tag(&page[PAYLOAD_LEN..]).try_into().unwrap();
-            }
-            pwrite(
-                &self.file,
-                &run,
-                (SIDECAR_DATA_AT + first) * PAGE_SIZE as u64,
-            )?;
-            self.disk_chunks = self.disk_chunks.max(last + 1);
+        let mut dirty = std::mem::replace(&mut self.dirty, DirtyChunks::new());
+        let result = dirty.drain_runs_below(full, |first, last| self.write_chunk_run(first, last));
+        self.dirty = dirty;
+        if result.is_err() {
+            self.dirty.clear();
+            return result;
         }
-        let (sealed, seal) = &mut self.prefix;
-        for tag in &self.tags[*sealed..] {
-            seal.add(tag);
-        }
-        *sealed = self.tags.len();
-        let record = self.durable.next();
+        let seal = self.tags.finish_seal();
+        let record = self.records.next_record();
         let head = RecordHead {
             seq: record.seq.into(),
             len: (self.data.len() as u64).into(),
-            seal: seal.clone().finish(),
+            seal,
         };
-        let mut page = [0_u8; PAGE_SIZE];
-        let tail = &self.data[full as usize * CHUNK..];
-        page[..size_of::<RecordHead>()].copy_from_slice(head.as_bytes());
-        page[size_of::<RecordHead>()..][..tail.len()].copy_from_slice(tail);
+        let mut page: PageBuf = [0_u8; PAGE_SIZE];
+        let tail = &self.data[full * CHUNK..];
+        let head_len = size_of::<RecordHead>();
+        page[..head_len].copy_from_slice(head.as_bytes());
+        page[head_len..head_len + tail.len()].copy_from_slice(tail);
         let at = record_page(record.slot);
-        codec.seal(Domain::Journal, at, &self.id, &mut page)?;
+        self.core
+            .codec
+            .seal(Domain::Journal, at, &self.id, &mut page)?;
         pwrite(&self.file, &page, at * PAGE_SIZE as u64)?;
-        self.unsynced = Some(record);
+        self.records.mark_flushed(record);
         self.changed = false;
         Ok(())
     }
 
     fn sync(&mut self) -> Result<()> {
         self.flush()?;
-        if self.read_only {
-            return Ok(());
-        }
         sync_file(&self.file, self.core.sync_mode)?;
-        if let Some(record) = self.unsynced.take() {
-            self.durable = record;
-        }
+        self.records.mark_synced();
         // Chunks past the durable record are no longer needed.
         let full = self.tags.len() as u64;
         if full < self.disk_chunks {
@@ -965,14 +1217,14 @@ mod tests {
             std::fs::write(&image_path, &image).unwrap();
             let loaded = Sidecar::open_at(core.clone(), &image_path, false, true).unwrap();
             assert!(
-                allowed.contains(&loaded.data.as_slice()),
+                allowed.contains(&loaded.data()),
                 "a torn flush loaded {} bytes, none of the allowed states",
-                loaded.data.len()
+                loaded.len()
             );
         }
         journal.sync().unwrap();
         let reloaded = Sidecar::open_at(core.clone(), &path, false, true).unwrap();
-        assert_eq!(reloaded.data, journal.data);
+        assert_eq!(reloaded.data(), journal.data());
     }
 
     #[test]
@@ -1030,5 +1282,31 @@ mod tests {
         );
         drop(journal);
         c.close().unwrap();
+    }
+
+    #[test]
+    fn dirty_chunks_coalesces_across_word_boundaries() {
+        let mut dirty = DirtyChunks::new();
+        dirty.mark_range(62, 65);
+        dirty.mark_range(127, 130);
+        dirty.mark_range(131, 195);
+        dirty.mark_range(500, 505); // above limit, must be excluded
+        let mut runs = Vec::new();
+        dirty
+            .drain_runs_below(200, |first, last| {
+                runs.push((first, last));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(runs, vec![(62, 65), (127, 195)]);
+        // Draining again yields nothing.
+        runs.clear();
+        dirty
+            .drain_runs_below(600, |first, last| {
+                runs.push((first, last));
+                Ok(())
+            })
+            .unwrap();
+        assert!(runs.is_empty());
     }
 }

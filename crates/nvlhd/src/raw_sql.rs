@@ -98,6 +98,24 @@ fn denied(error: rusqlite::Error, sql: &str) -> Error {
     }
 }
 
+/// Restores the connection's authorizer to `None` even if preparing or
+/// executing unwinds.
+struct AuthorizerGuard<'c>(&'c rusqlite::Connection);
+
+impl<'c> AuthorizerGuard<'c> {
+    fn install(conn: &'c rusqlite::Connection, f: fn(AuthContext<'_>) -> Authorization) -> Self {
+        conn.authorizer(Some(f));
+        Self(conn)
+    }
+}
+
+impl Drop for AuthorizerGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    }
+}
+
 impl Container {
     /// Runs a read-only query; `map` turns each row into a value.
     pub fn raw_query<T>(
@@ -107,9 +125,10 @@ impl Container {
         mut map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Vec<T>> {
         let conn = self.conn();
-        conn.authorizer(Some(authorize_read));
-        let prepared = conn.prepare(sql);
-        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        let prepared = {
+            let _guard = AuthorizerGuard::install(conn, authorize_read);
+            conn.prepare(sql)
+        };
         let mut stmt = prepared.map_err(|error| denied(error, sql))?;
         if !stmt.readonly() {
             return Err(Error::Denied(sql.chars().take(120).collect()));
@@ -125,9 +144,10 @@ impl Tx<'_> {
     /// Executes one statement that may write application tables.
     pub fn raw_execute(&mut self, sql: &str, params: impl Params) -> Result<usize> {
         let conn = self.conn();
-        conn.authorizer(Some(authorize_write));
-        let prepared = conn.prepare(sql);
-        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        let prepared = {
+            let _guard = AuthorizerGuard::install(conn, authorize_write);
+            conn.prepare(sql)
+        };
         let mut stmt = prepared.map_err(|error| denied(error, sql))?;
         Ok(stmt.execute(params)?)
     }
@@ -135,9 +155,10 @@ impl Tx<'_> {
     /// Executes several `;`-separated statements (no parameters).
     pub fn raw_execute_batch(&mut self, sql: &str) -> Result<()> {
         let conn = self.conn();
-        conn.authorizer(Some(authorize_write));
-        let result = conn.execute_batch(sql);
-        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        let result = {
+            let _guard = AuthorizerGuard::install(conn, authorize_write);
+            conn.execute_batch(sql)
+        };
         result.map_err(|error| denied(error, sql))
     }
 

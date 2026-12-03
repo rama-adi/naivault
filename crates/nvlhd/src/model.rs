@@ -1,5 +1,6 @@
 //! Objects, small metadata blobs, tags and collections.
 
+use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{OptionalExtension, params};
@@ -8,6 +9,32 @@ use crate::codec::{Codec, Encoded};
 use crate::container::{Container, Tx};
 use crate::error::{Error, Result};
 use crate::stream::Placement;
+
+/// Tables with a unique text `id` mapped to an integer primary key.
+#[derive(Clone, Copy)]
+pub(crate) enum KeyTable {
+    Object,
+    Tag,
+    Collection,
+}
+
+impl KeyTable {
+    fn sql(self) -> &'static str {
+        match self {
+            Self::Object => "SELECT oid FROM nvlhd_objects WHERE id = ?1",
+            Self::Tag => "SELECT tid FROM nvlhd_tags WHERE id = ?1",
+            Self::Collection => "SELECT cid FROM nvlhd_collections WHERE id = ?1",
+        }
+    }
+
+    fn what(self) -> &'static str {
+        match self {
+            Self::Object => "object",
+            Self::Tag => "tag",
+            Self::Collection => "collection",
+        }
+    }
+}
 
 pub fn unix_now() -> i64 {
     SystemTime::now()
@@ -18,7 +45,17 @@ pub fn unix_now() -> i64 {
 
 /// How tag text is compared: trimmed and lowercased.
 pub fn normalize(text: &str) -> String {
-    text.trim().to_lowercase()
+    normalize_cow(text).into_owned()
+}
+
+/// Zero-allocation fast path when `text` is already trimmed lowercase ASCII.
+pub(crate) fn normalize_cow(text: &str) -> Cow<'_, str> {
+    let trimmed = text.trim();
+    if trimmed.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(trimmed.to_lowercase())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,21 +189,23 @@ impl Tx<'_> {
 
     /// The id of the tag `(namespace, text)`, created if missing.
     pub fn tag(&mut self, namespace: &str, text: &str) -> Result<String> {
-        if let Some(id) = self.c.find_tag(namespace, text)? {
+        let norm = normalize_cow(text);
+        if let Some(id) = self.c.find_tag_norm(namespace, &norm)? {
             return Ok(id);
         }
         let id = uuid::Uuid::now_v7().to_string();
-        self.insert_tag_row(&id, namespace, text, unix_now())?;
+        self.insert_tag_row(&id, namespace, text, &norm, unix_now())?;
         Ok(id)
     }
 
     /// Inserts a tag with a given id unless `(namespace, text)` exists;
     /// returns the id in use.
     pub fn insert_tag(&mut self, tag: NewTag<'_>) -> Result<String> {
-        if let Some(id) = self.c.find_tag(tag.namespace, tag.text)? {
+        let norm = normalize_cow(tag.text);
+        if let Some(id) = self.c.find_tag_norm(tag.namespace, &norm)? {
             return Ok(id);
         }
-        self.insert_tag_row(tag.id, tag.namespace, tag.text, tag.created_at)?;
+        self.insert_tag_row(tag.id, tag.namespace, tag.text, &norm, tag.created_at)?;
         Ok(tag.id.to_owned())
     }
 
@@ -175,6 +214,7 @@ impl Tx<'_> {
         id: &str,
         namespace: &str,
         text: &str,
+        text_norm: &str,
         created_at: i64,
     ) -> Result<()> {
         self.conn()
@@ -182,7 +222,7 @@ impl Tx<'_> {
                 "INSERT INTO nvlhd_tags (id, namespace, text, text_norm, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?
-            .execute(params![id, namespace, text, normalize(text), created_at])?;
+            .execute(params![id, namespace, text, text_norm, created_at])?;
         Ok(())
     }
 
@@ -196,15 +236,18 @@ impl Tx<'_> {
         qualifier: Option<i64>,
     ) -> Result<()> {
         let oid = self.c.require_object(object_id)?;
-        let tid = self.c.require_key("nvlhd_tags", "tid", tag_id, "tag")?;
-        // The unique indexes (one for links without a qualifier) make a
-        // repeat an ignored conflict.
+        let tid = self.c.require_key(KeyTable::Tag, tag_id)?;
+        let (has_qualifier, qualifier) = match qualifier {
+            Some(q) => (1_i64, q),
+            None => (0_i64, 0_i64),
+        };
         let added = self
             .conn()
             .prepare_cached(
-                "INSERT OR IGNORE INTO nvlhd_object_tags (oid, tid, qualifier) VALUES (?1, ?2, ?3)",
+                "INSERT OR IGNORE INTO nvlhd_object_tags (oid, tid, has_qualifier, qualifier)
+                 VALUES (?1, ?2, ?3, ?4)",
             )?
-            .execute(params![oid, tid, qualifier])?;
+            .execute(params![oid, tid, has_qualifier, qualifier])?;
         if added > 0 {
             self.touched(object_id);
         }
@@ -288,9 +331,7 @@ impl Tx<'_> {
     /// it was not a member yet.
     pub fn add_to_collection(&mut self, object_id: &str, collection_id: &str) -> Result<bool> {
         let oid = self.c.require_object(object_id)?;
-        let cid = self
-            .c
-            .require_key("nvlhd_collections", "cid", collection_id, "collection")?;
+        let cid = self.c.require_key(KeyTable::Collection, collection_id)?;
         let added = self
             .conn()
             .prepare_cached(
@@ -323,30 +364,24 @@ impl Tx<'_> {
 
 impl Container {
     /// The integer key of the row whose text `id` is `id`.
-    fn key(&self, table: &str, key: &str, id: &str) -> Result<Option<i64>> {
+    fn key(&self, table: KeyTable, id: &str) -> Result<Option<i64>> {
         Ok(self
             .conn()
-            .prepare_cached(&format!("SELECT {key} FROM {table} WHERE id = ?1"))?
+            .prepare_cached(table.sql())?
             .query_row(params![id], |row| row.get(0))
             .optional()?)
     }
 
-    pub(crate) fn require_key(
-        &self,
-        table: &str,
-        key: &str,
-        id: &str,
-        what: &'static str,
-    ) -> Result<i64> {
-        self.key(table, key, id)?.ok_or(Error::NotFound(what))
+    pub(crate) fn require_key(&self, table: KeyTable, id: &str) -> Result<i64> {
+        self.key(table, id)?.ok_or(Error::NotFound(table.what()))
     }
 
     pub(crate) fn object_key(&self, id: &str) -> Result<Option<i64>> {
-        self.key("nvlhd_objects", "oid", id)
+        self.key(KeyTable::Object, id)
     }
 
     pub(crate) fn require_object(&self, id: &str) -> Result<i64> {
-        self.require_key("nvlhd_objects", "oid", id, "object")
+        self.require_key(KeyTable::Object, id)
     }
 
     /// Distinct ids of the tags an object links to, sorted.
@@ -418,12 +453,17 @@ impl Container {
             .transpose()
     }
 
-    pub fn find_tag(&self, namespace: &str, text: &str) -> Result<Option<String>> {
+    fn find_tag_norm(&self, namespace: &str, text_norm: &str) -> Result<Option<String>> {
         Ok(self
             .conn()
             .prepare_cached("SELECT id FROM nvlhd_tags WHERE namespace = ?1 AND text_norm = ?2")?
-            .query_row(params![namespace, normalize(text)], |row| row.get(0))
+            .query_row(params![namespace, text_norm], |row| row.get(0))
             .optional()?)
+    }
+
+    pub fn find_tag(&self, namespace: &str, text: &str) -> Result<Option<String>> {
+        let norm = normalize_cow(text);
+        self.find_tag_norm(namespace, &norm)
     }
 
     pub fn tag_info(&self, id: &str) -> Result<Option<TagInfo>> {
@@ -444,7 +484,7 @@ impl Container {
     /// `(tag id, qualifier)` links of one object.
     pub fn object_tag_ids(&self, object_id: &str) -> Result<Vec<(String, Option<i64>)>> {
         let mut stmt = self.conn().prepare_cached(
-            "SELECT t.id, ot.qualifier
+            "SELECT t.id, CASE WHEN ot.has_qualifier = 1 THEN ot.qualifier ELSE NULL END
              FROM nvlhd_objects o
              JOIN nvlhd_object_tags ot ON ot.oid = o.oid
              JOIN nvlhd_tags t ON t.tid = ot.tid

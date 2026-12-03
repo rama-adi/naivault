@@ -1,13 +1,13 @@
 //! Streams: an object's named byte sequences (an image, a thumbnail), stored
 //! encoded in arena pages and described by `nvlhd_streams` + `nvlhd_extents`.
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use crate::allocator::{Alloc, SMALL_LIMIT};
 use crate::codec::{Codec, Encoded, Seal, TagSink, digest_alongside};
 use crate::container::{Container, Tx};
 use crate::error::{Error, Result};
-use crate::page_crypto::PAYLOAD_LEN;
+use crate::page_crypto::{PAYLOAD_LEN, PageBuf, TrailerBuf};
 use crate::pages::{Core, IO_PAGES, pages_for};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,7 +91,7 @@ impl Tx<'_> {
         policy: Alloc,
     ) -> Result<()> {
         let oid = self.c.require_object(object_id)?;
-        self.delete_stream(object_id, name)?;
+        self.delete_stream_by_oid(oid, name)?;
         let pages = pages_for(data.bytes().len());
         let placement = if !data.bytes().is_empty() && data.bytes().len() < SMALL_LIMIT {
             Placement::Small
@@ -104,9 +104,11 @@ impl Tx<'_> {
         };
         let bytes = data.bytes();
         let layout = extent_list(&extents);
+        let core = &self.c.core;
+        let scratch = &mut self.scratch;
         // The content digest is hashed while the pages are sealed and written.
         let (digest, seal) =
-            digest_alongside(bytes, || write_extents(&self.c.core, &layout, bytes))?;
+            digest_alongside(bytes, || write_extents(core, &layout, bytes, scratch))?;
         let conn = self.conn();
         conn.prepare_cached(
             "INSERT INTO nvlhd_streams
@@ -139,18 +141,40 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Removes a stream; its pages are freed when the transaction commits.
-    pub fn delete_stream(&mut self, object_id: &str, name: &str) -> Result<bool> {
-        let Some(layout) = self.c.stream_layout(object_id, name)? else {
+    fn delete_stream_by_oid(&mut self, oid: i64, name: &str) -> Result<bool> {
+        let found: Option<(i64, i64)> = self
+            .conn()
+            .prepare_cached("SELECT sid, placement FROM nvlhd_streams WHERE oid = ?1 AND name = ?2")?
+            .query_row(params![oid, name], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let Some((sid, placement)) = found else {
             return Ok(false);
         };
-        for extent in &layout.extents {
-            self.free_stream_pages(layout.info.placement, extent.start_page, extent.page_count);
+        let placement = Placement::from_code(placement)?;
+        let extents = {
+            let mut stmt = self.conn().prepare_cached(
+                "SELECT start_page, page_count FROM nvlhd_extents WHERE sid = ?1",
+            )?;
+            stmt.query_map(params![sid], |row| {
+                Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        for (start, count) in extents {
+            self.free_stream_pages(placement, start, count);
         }
         self.conn()
             .prepare_cached("DELETE FROM nvlhd_streams WHERE sid = ?1")?
-            .execute(params![layout.sid])?;
+            .execute(params![sid])?;
         Ok(true)
+    }
+
+    /// Removes a stream; its pages are freed when the transaction commits.
+    pub fn delete_stream(&mut self, object_id: &str, name: &str) -> Result<bool> {
+        let Some(oid) = self.c.object_key(object_id)? else {
+            return Ok(false);
+        };
+        self.delete_stream_by_oid(oid, name)
     }
 
     /// Moves an extent-placed stream to lower free addresses (compaction):
@@ -185,9 +209,13 @@ impl Tx<'_> {
         let mut seal = Seal::new();
         while let (Some((from_start, from_left)), Some((to_start, to_left))) = (from, to) {
             let run = from_left.min(to_left);
-            self.c
-                .core
-                .move_pages(from_start, to_start, run, Some(&mut seal))?;
+            self.c.core.move_pages_with(
+                from_start,
+                to_start,
+                run,
+                Some(&mut seal),
+                &mut self.scratch,
+            )?;
             from = if run == from_left {
                 old.next()
             } else {
@@ -215,9 +243,9 @@ impl Tx<'_> {
 
 /// Moves at least this many bytes per thread when a read or write is
 /// split.
-const PARALLEL_SPAN: usize = 2 << 20;
+const PARALLEL_SPAN: usize = 1 << 20;
 /// At most this many threads per read or write.
-const PARALLEL_THREADS: usize = 4;
+const PARALLEL_THREADS: usize = 8;
 
 /// How many threads a read or write of `len` bytes is split over.
 fn threads_for(len: usize) -> usize {
@@ -301,16 +329,26 @@ impl Buffer for &mut [u8] {
     }
 }
 
-/// Reads and opens `group`'s pieces into `out`, in order.
+/// Reads and opens `group`'s pieces into `out`, in order, reusing one
+/// opener and trailer buffer across every piece.
 fn read_group(
     core: &Core,
     group: Vec<Piece>,
     mut out: &mut [u8],
     mut tags: Option<&mut (dyn TagSink + '_)>,
 ) -> Result<()> {
+    let mut opener = core.codec.opener();
+    let mut trailers: Vec<TrailerBuf> = Vec::new();
     for piece in group {
         let (head, tail) = std::mem::take(&mut out).split_at_mut(piece.len);
-        core.read_payload(piece.start_page, piece.offset, head, tags.as_deref_mut())?;
+        core.read_payload_with(
+            piece.start_page,
+            piece.offset,
+            head,
+            tags.as_deref_mut(),
+            &mut opener,
+            &mut trailers,
+        )?;
         out = tail;
     }
     Ok(())
@@ -334,16 +372,26 @@ fn extent_list(ranges: &[(u64, u64)]) -> Vec<Extent> {
 }
 
 /// Seals and writes `bytes` into `extents` (in logical order); returns the
-/// stream's seal. Large writes are split over threads.
-fn write_extents(core: &Core, extents: &[Extent], bytes: &[u8]) -> Result<[u8; 32]> {
+/// stream's seal. Large writes are split over threads, with one reusable
+/// scratch buffer per thread.
+fn write_extents(
+    core: &Core,
+    extents: &[Extent],
+    bytes: &[u8],
+    scratch: &mut Vec<PageBuf>,
+) -> Result<[u8; 32]> {
     let pieces = pieces(extents, 0, bytes.len())?;
-    let write_group = |group: Vec<Piece>, mut bytes: &[u8], tags: &mut dyn TagSink| {
+    let write_group = |group: Vec<Piece>,
+                       mut bytes: &[u8],
+                       tags: &mut dyn TagSink,
+                       scratch: &mut Vec<PageBuf>| {
         for piece in group {
             let (head, tail) = bytes.split_at(piece.len);
-            core.write_payload(
+            core.write_payload_with(
                 piece.start_page + piece.offset / PAYLOAD_LEN as u64,
                 head,
                 tags,
+                scratch,
             )?;
             bytes = tail;
         }
@@ -352,11 +400,19 @@ fn write_extents(core: &Core, extents: &[Extent], bytes: &[u8]) -> Result<[u8; 3
     let mut seal = Seal::new();
     let threads = threads_for(bytes.len());
     if threads < 2 {
-        write_group(pieces, bytes, &mut seal)?;
+        write_group(pieces, bytes, &mut seal, scratch)?;
     } else {
+        if let Some(end_page) = extents
+            .iter()
+            .map(|e| e.start_page + e.page_count)
+            .max()
+        {
+            core.ensure_file_pages(end_page)?;
+        }
         let groups = share_out(pieces, bytes, threads);
         for part in on_threads(groups, |(group, bytes), tags| {
-            write_group(group, bytes, tags)
+            let mut local_scratch = Vec::new();
+            write_group(group, bytes, tags, &mut local_scratch)
         })? {
             seal.add(&part);
         }
@@ -462,6 +518,14 @@ impl Container {
     /// and their tags must match the stream's seal: the pages are exactly
     /// the ones its last write committed.
     pub fn read_stream_encoded(&self, object_id: &str, name: &str) -> Result<Encoded> {
+        Ok(self.read_stream_with_info(object_id, name)?.0)
+    }
+
+    pub(crate) fn read_stream_with_info(
+        &self,
+        object_id: &str,
+        name: &str,
+    ) -> Result<(Encoded, StreamInfo)> {
         let Layout {
             info,
             seal,
@@ -477,7 +541,8 @@ impl Container {
         if read.finish().as_slice() != seal {
             return Err(Error::corrupt("stream pages do not match its seal"));
         }
-        Encoded::stored(bytes, info.codec, info.plain_size)
+        let encoded = Encoded::stored(bytes, info.codec, info.plain_size)?;
+        Ok((encoded, info))
     }
 
     /// Fills `out` with the stored bytes from `offset` on; `seal`, if

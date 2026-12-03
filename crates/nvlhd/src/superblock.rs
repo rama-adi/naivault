@@ -297,11 +297,12 @@ impl TocMap {
         Self::new(extents)
     }
 
-    /// The same map with extent `index` moved to `start`.
-    pub(crate) fn moved(&self, index: usize, start: u64) -> Self {
+    /// The same map with extent `index` moved to `start`, or `None` if
+    /// `index` is out of bounds.
+    pub(crate) fn moved(&self, index: usize, start: u64) -> Option<Self> {
         let mut map = self.clone();
-        map.extents[index].0 = start;
-        map
+        map.extents.get_mut(index)?.0 = start;
+        Some(map)
     }
 }
 

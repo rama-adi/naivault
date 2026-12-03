@@ -11,8 +11,8 @@ use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 use crate::lock::{self, LockToken};
-use crate::page_crypto::{KEY_LEN, PAGE_SIZE, PageCodec};
-use crate::pages::{ARENA_START, Core, Slot, SyncMode};
+use crate::page_crypto::{KEY_LEN, PAGE_SIZE, PageBuf, PageCodec};
+use crate::pages::{ARENA_START, Core, PageSpan, Slot, SyncMode};
 use crate::query::ReadCache;
 use crate::superblock::{FEATURE_INCOMPLETE, KdfParams, KeySlot, Superblock, TocMap};
 use crate::sys::sync_dir;
@@ -391,13 +391,18 @@ impl Container {
         if self.in_write.replace(true) {
             return Err(Error::Invalid("nested write transaction"));
         }
-        let result = self.write_inner(body);
-        self.in_write.set(false);
-        result
+        struct WriteGuard<'a>(&'a Cell<bool>);
+        impl Drop for WriteGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let _guard = WriteGuard(&self.in_write);
+        self.write_inner(body)
     }
 
     fn write_inner<T>(&self, body: impl FnOnce(&mut Tx<'_>) -> Result<T>) -> Result<T> {
-        self.conn().execute_batch("BEGIN IMMEDIATE")?;
+        self.conn().prepare_cached("BEGIN IMMEDIATE")?.execute([])?;
         let mut tx = Tx::new(self);
         let outcome = body(&mut tx).and_then(|value| {
             tx.release_freed()?;
@@ -409,7 +414,10 @@ impl Container {
             Ok(value) => self
                 .reserve_index()
                 .and_then(|()| self.core.order_data())
-                .and_then(|()| Ok(self.conn().execute_batch("COMMIT")?))
+                .and_then(|()| {
+                    self.conn().prepare_cached("COMMIT")?.execute([])?;
+                    Ok(())
+                })
                 .map(|()| value),
             Err(error) => Err(error),
         };
@@ -420,7 +428,10 @@ impl Container {
             }
             Err(error) => {
                 if !self.conn().is_autocommit() {
-                    let _ = self.conn().execute_batch("ROLLBACK");
+                    let _ = self
+                        .conn()
+                        .prepare_cached("ROLLBACK")
+                        .and_then(|mut s| s.execute([]));
                 }
                 // Rows changed by the transaction are gone; drop the cache
                 // rather than trust it.
@@ -435,27 +446,31 @@ impl Container {
     fn reserve_index(&self) -> Result<()> {
         let pages: i64 = self
             .conn()
-            .query_row("PRAGMA page_count", [], |row| row.get(0))?;
+            .prepare_cached("PRAGMA page_count")?
+            .query_row([], |row| row.get(0))?;
         self.core.reserve_toc(pages as u64)
     }
 
     /// After a rollback: pages a transaction took from the arena end are
     /// referenced by nothing. Give them back to the free list.
-    fn return_arena_pages(&self, ranges: &[(u64, u64)]) {
+    fn return_arena_pages(&self, ranges: &[PageSpan]) {
         if ranges.is_empty() {
             return;
         }
         let returned = (|| -> Result<()> {
-            self.conn().execute_batch("BEGIN IMMEDIATE")?;
-            for (start, count) in ranges {
-                crate::allocator::insert_free(self.conn(), *start, *count)?;
+            self.conn().prepare_cached("BEGIN IMMEDIATE")?.execute([])?;
+            for &span in ranges {
+                crate::allocator::insert_free(self.conn(), span)?;
             }
-            self.conn().execute_batch("COMMIT")?;
+            self.conn().prepare_cached("COMMIT")?.execute([])?;
             Ok(())
         })();
         if returned.is_err() {
             if !self.conn().is_autocommit() {
-                let _ = self.conn().execute_batch("ROLLBACK");
+                let _ = self
+                    .conn()
+                    .prepare_cached("ROLLBACK")
+                    .and_then(|mut s| s.execute([]));
             }
             self.leaked_pages.set(true);
         }
@@ -508,17 +523,13 @@ impl Container {
 
     // ---- settings ----------------------------------------------------------
 
-    pub(crate) fn setting(&self, table: &str, key: &str) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .conn()
-            .prepare_cached(&format!("SELECT value FROM {table} WHERE key = ?1"))?
-            .query_row(params![key], |row| row.get(0))
-            .optional()?)
-    }
-
     /// An application setting (`nvlhd_app_settings`).
     pub fn app_setting(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        self.setting("nvlhd_app_settings", key)
+        Ok(self
+            .conn()
+            .prepare_cached("SELECT value FROM nvlhd_app_settings WHERE key = ?1")?
+            .query_row(params![key], |row| row.get(0))
+            .optional()?)
     }
 
     pub fn app_setting_str(&self, key: &str) -> Result<Option<String>> {
@@ -570,10 +581,13 @@ pub struct Tx<'c> {
     pub(crate) c: &'c Container,
     /// Pages freed by this transaction, released to `nvlhd_free` only when
     /// it is about to commit, so it never reuses them itself.
-    pub(crate) freed: Vec<(u64, u64)>,
-    pub(crate) small_freed: Vec<(u64, u64)>,
+    pub(crate) freed: Vec<PageSpan>,
+    pub(crate) small_freed: Vec<PageSpan>,
     /// Pages taken from the arena end, returned if the transaction fails.
-    pub(crate) arena_taken: Vec<(u64, u64)>,
+    pub(crate) arena_taken: Vec<PageSpan>,
+    /// Reusable page staging buffer for stream writes and page moves in this
+    /// transaction.
+    pub(crate) scratch: Vec<PageBuf>,
     pub(crate) cache_patch: CachePatch,
 }
 
@@ -598,6 +612,7 @@ impl<'c> Tx<'c> {
             freed: Vec::new(),
             small_freed: Vec::new(),
             arena_taken: Vec::new(),
+            scratch: Vec::new(),
             cache_patch: CachePatch::Objects(HashSet::new()),
         }
     }

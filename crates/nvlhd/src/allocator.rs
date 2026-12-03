@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::container::Tx;
 use crate::error::{Error, Result};
+use crate::pages::PageSpan;
 use crate::stream::Placement;
 
 /// Streams below this size go into small-object segments.
@@ -25,28 +26,84 @@ pub enum Alloc {
     LowestBelow(u64),
 }
 
-/// Adds a free range, merging it with its neighbours.
-pub(crate) fn insert_free(conn: &Connection, start: u64, count: u64) -> Result<()> {
-    insert_range(conn, "nvlhd_free", start, count, None)
+/// Which free-range table an operation targets, using static SQL statements
+/// so no table name can be misspelled or formatted at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FreeTable {
+    Main,
+    Small,
 }
 
-/// Inserts `[start, start+count)` into a free-range table, merging with
-/// adjacent ranges (only within `[bound.0, bound.1)` when bounded).
+impl FreeTable {
+    fn prev_sql(self) -> &'static str {
+        match self {
+            Self::Main => {
+                "SELECT start_page, page_count FROM nvlhd_free
+                 WHERE start_page < ?1 ORDER BY start_page DESC LIMIT 1"
+            }
+            Self::Small => {
+                "SELECT start_page, page_count FROM nvlhd_small_free
+                 WHERE start_page < ?1 ORDER BY start_page DESC LIMIT 1"
+            }
+        }
+    }
+
+    fn next_sql(self) -> &'static str {
+        match self {
+            Self::Main => {
+                "SELECT start_page, page_count FROM nvlhd_free
+                 WHERE start_page >= ?1 ORDER BY start_page LIMIT 1"
+            }
+            Self::Small => {
+                "SELECT start_page, page_count FROM nvlhd_small_free
+                 WHERE start_page >= ?1 ORDER BY start_page LIMIT 1"
+            }
+        }
+    }
+
+    fn insert_sql(self) -> &'static str {
+        match self {
+            Self::Main => "INSERT INTO nvlhd_free (start_page, page_count) VALUES (?1, ?2)",
+            Self::Small => "INSERT INTO nvlhd_small_free (start_page, page_count) VALUES (?1, ?2)",
+        }
+    }
+
+    fn delete_sql(self) -> &'static str {
+        match self {
+            Self::Main => "DELETE FROM nvlhd_free WHERE start_page = ?1",
+            Self::Small => "DELETE FROM nvlhd_small_free WHERE start_page = ?1",
+        }
+    }
+
+    fn update_front_sql(self) -> &'static str {
+        match self {
+            Self::Main => {
+                "UPDATE nvlhd_free SET start_page = ?2, page_count = ?3 WHERE start_page = ?1"
+            }
+            Self::Small => {
+                "UPDATE nvlhd_small_free SET start_page = ?2, page_count = ?3 WHERE start_page = ?1"
+            }
+        }
+    }
+}
+
+/// Adds a free range, merging it with its neighbours.
+pub(crate) fn insert_free(conn: &Connection, span: PageSpan) -> Result<()> {
+    insert_range(conn, FreeTable::Main, span, None)
+}
+
+/// Inserts `span` into a free-range table, merging with adjacent ranges
+/// (only within `bound` when bounded to a small-object segment).
 fn insert_range(
     conn: &Connection,
-    table: &str,
-    mut start: u64,
-    mut count: u64,
-    bound: Option<(u64, u64)>,
+    table: FreeTable,
+    span: PageSpan,
+    bound: Option<PageSpan>,
 ) -> Result<()> {
-    if count == 0 {
-        return Ok(());
-    }
+    let mut start = span.start();
+    let mut count = span.count();
     let prev: Option<(i64, i64)> = conn
-        .prepare_cached(&format!(
-            "SELECT start_page, page_count FROM {table}
-             WHERE start_page < ?1 ORDER BY start_page DESC LIMIT 1"
-        ))?
+        .prepare_cached(table.prev_sql())?
         .query_row(params![start as i64], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
     if let Some((prev_start, prev_count)) = prev {
@@ -56,17 +113,14 @@ fn insert_range(
                 "freeing pages {start}+{count} that are already free"
             )));
         }
-        if prev_start + prev_count == start && bound.is_none_or(|(low, _)| prev_start >= low) {
+        if prev_start + prev_count == start && bound.is_none_or(|b| prev_start >= b.start()) {
             delete_range(conn, table, prev_start)?;
             start = prev_start;
             count += prev_count;
         }
     }
     let next: Option<(i64, i64)> = conn
-        .prepare_cached(&format!(
-            "SELECT start_page, page_count FROM {table}
-             WHERE start_page >= ?1 ORDER BY start_page LIMIT 1"
-        ))?
+        .prepare_cached(table.next_sql())?
         .query_row(params![start as i64], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
     if let Some((next_start, next_count)) = next {
@@ -76,33 +130,63 @@ fn insert_range(
                 "freeing pages {start}+{count} that are already free"
             )));
         }
-        if next_start == start + count && bound.is_none_or(|(_, high)| next_start < high) {
+        if next_start == start + count && bound.is_none_or(|b| next_start < b.end()) {
             delete_range(conn, table, next_start)?;
             count += next_count;
         }
     }
-    conn.prepare_cached(&format!(
-        "INSERT INTO {table} (start_page, page_count) VALUES (?1, ?2)"
-    ))?
-    .execute(params![start as i64, count as i64])?;
+    conn.prepare_cached(table.insert_sql())?
+        .execute(params![start as i64, count as i64])?;
     Ok(())
 }
 
-fn delete_range(conn: &Connection, table: &str, start: u64) -> Result<()> {
-    conn.prepare_cached(&format!("DELETE FROM {table} WHERE start_page = ?1"))?
+fn delete_range(conn: &Connection, table: FreeTable, start: u64) -> Result<()> {
+    conn.prepare_cached(table.delete_sql())?
         .execute(params![start as i64])?;
     Ok(())
 }
 
 /// Takes `take` pages from the front of the free range at `start`.
-fn take_front(conn: &Connection, table: &str, start: u64, count: u64, take: u64) -> Result<()> {
-    delete_range(conn, table, start)?;
+fn take_front(conn: &Connection, table: FreeTable, start: u64, count: u64, take: u64) -> Result<()> {
     if take < count {
-        conn.prepare_cached(&format!(
-            "INSERT INTO {table} (start_page, page_count) VALUES (?1, ?2)"
-        ))?
-        .execute(params![(start + take) as i64, (count - take) as i64])?;
+        conn.prepare_cached(table.update_front_sql())?
+            .execute(params![
+                start as i64,
+                (start + take) as i64,
+                (count - take) as i64
+            ])?;
+    } else {
+        delete_range(conn, table, start)?;
     }
+    Ok(())
+}
+
+/// Sorts `spans` by start page and coalesces adjacent spans in place; returns
+/// `Corrupt` if any two spans overlap.
+fn coalesce_spans(spans: &mut Vec<PageSpan>) -> Result<()> {
+    if spans.len() < 2 {
+        return Ok(());
+    }
+    spans.sort_unstable_by_key(|span| span.start());
+    let mut write = 0;
+    for read in 1..spans.len() {
+        let current = spans[write];
+        let next = spans[read];
+        if next.start() < current.end() {
+            return Err(Error::corrupt(format!(
+                "freeing overlapping pages {}+{}",
+                next.start(),
+                next.count()
+            )));
+        }
+        if let Some(merged) = current.try_merge(next) {
+            spans[write] = merged;
+        } else {
+            write += 1;
+            spans[write] = next;
+        }
+    }
+    spans.truncate(write + 1);
     Ok(())
 }
 
@@ -121,7 +205,7 @@ impl Tx<'_> {
                     params![pages as i64],
                 )?;
                 if let Some((start, count)) = fit {
-                    take_front(conn, "nvlhd_free", start, count, pages)?;
+                    take_front(conn, FreeTable::Main, start, count, pages)?;
                     return Ok(vec![(start, pages)]);
                 }
                 Ok(vec![(self.take_arena_end(pages)?, pages)])
@@ -141,7 +225,7 @@ impl Tx<'_> {
                         break;
                     };
                     let take = count.min(needed);
-                    take_front(conn, "nvlhd_free", start, count, take)?;
+                    take_front(conn, FreeTable::Main, start, count, take)?;
                     push_extent(&mut extents, start, take);
                     needed -= take;
                 }
@@ -173,7 +257,9 @@ impl Tx<'_> {
 
     fn take_arena_end(&mut self, pages: u64) -> Result<u64> {
         let start = self.c.core.take_arena_end(pages)?;
-        self.arena_taken.push((start, pages));
+        if let Some(span) = PageSpan::new(start, pages) {
+            self.arena_taken.push(span);
+        }
         Ok(start)
     }
 
@@ -187,7 +273,7 @@ impl Tx<'_> {
             params![pages as i64],
         )?;
         if let Some((start, count)) = fit {
-            take_front(conn, "nvlhd_small_free", start, count, pages)?;
+            take_front(conn, FreeTable::Small, start, count, pages)?;
             return Ok(start);
         }
         let segment = SEGMENT_PAGES.max(pages);
@@ -197,10 +283,8 @@ impl Tx<'_> {
         )?
         .execute(params![start as i64, segment as i64])?;
         if segment > pages {
-            conn.prepare_cached(
-                "INSERT INTO nvlhd_small_free (start_page, page_count) VALUES (?1, ?2)",
-            )?
-            .execute(params![(start + pages) as i64, (segment - pages) as i64])?;
+            conn.prepare_cached(FreeTable::Small.insert_sql())?
+                .execute(params![(start + pages) as i64, (segment - pages) as i64])?;
         }
         Ok(start)
     }
@@ -214,49 +298,88 @@ impl Tx<'_> {
     }
 
     pub(crate) fn free(&mut self, start: u64, count: u64) {
-        self.freed.push((start, count));
+        if let Some(span) = PageSpan::new(start, count) {
+            self.freed.push(span);
+        }
     }
 
     pub(crate) fn free_small(&mut self, start: u64, count: u64) {
-        self.small_freed.push((start, count));
+        if let Some(span) = PageSpan::new(start, count) {
+            self.small_freed.push(span);
+        }
     }
 
     /// Hands the transaction's freed pages to the free lists, just before
-    /// it commits. A segment that ends up empty goes back to `nvlhd_free`.
+    /// it commits. Frees are sorted and coalesced per segment / arena in
+    /// memory first so bulk deletes touch each B-tree once per contiguous run.
+    /// A segment that ends up empty goes back to `nvlhd_free`.
     pub(crate) fn release_freed(&mut self) -> Result<()> {
         let conn = self.conn();
-        for (start, count) in std::mem::take(&mut self.small_freed) {
-            let segment: (i64, i64) = conn
-                .prepare_cached(
-                    "SELECT start_page, page_count FROM nvlhd_small_segments
-                     WHERE start_page <= ?1 ORDER BY start_page DESC LIMIT 1",
-                )?
-                .query_row(params![start as i64], |row| Ok((row.get(0)?, row.get(1)?)))
-                .optional()?
-                .ok_or_else(|| Error::corrupt("small object outside any segment"))?;
-            let (seg_start, seg_count) = (segment.0 as u64, segment.1 as u64);
-            if start + count > seg_start + seg_count {
-                return Err(Error::corrupt("small object outside its segment"));
-            }
-            insert_range(
-                conn,
-                "nvlhd_small_free",
-                start,
-                count,
-                Some((seg_start, seg_start + seg_count)),
-            )?;
-            let whole: Option<i64> = conn
-                .prepare_cached("SELECT page_count FROM nvlhd_small_free WHERE start_page = ?1")?
-                .query_row(params![seg_start as i64], |row| row.get(0))
-                .optional()?;
-            if whole == Some(seg_count as i64) {
-                delete_range(conn, "nvlhd_small_free", seg_start)?;
-                delete_range(conn, "nvlhd_small_segments", seg_start)?;
-                self.freed.push((seg_start, seg_count));
+        let mut small_freed = std::mem::take(&mut self.small_freed);
+        if !small_freed.is_empty() {
+            small_freed.sort_unstable_by_key(|span| span.start());
+            let mut idx = 0;
+            while idx < small_freed.len() {
+                let first = small_freed[idx];
+                let segment: (i64, i64) = conn
+                    .prepare_cached(
+                        "SELECT start_page, page_count FROM nvlhd_small_segments
+                         WHERE start_page <= ?1 ORDER BY start_page DESC LIMIT 1",
+                    )?
+                    .query_row(params![first.start() as i64], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .optional()?
+                    .ok_or_else(|| Error::corrupt("small object outside any segment"))?;
+                let seg = PageSpan::new(segment.0 as u64, segment.1 as u64)
+                    .ok_or_else(|| Error::corrupt("empty small-object segment"))?;
+                if first.end() > seg.end() {
+                    return Err(Error::corrupt("small object outside its segment"));
+                }
+                // Gather and coalesce all frees belonging to this segment.
+                let mut current = first;
+                idx += 1;
+                while idx < small_freed.len() && small_freed[idx].start() < seg.end() {
+                    let next = small_freed[idx];
+                    if next.end() > seg.end() {
+                        return Err(Error::corrupt("small object outside its segment"));
+                    }
+                    if next.start() < current.end() {
+                        return Err(Error::corrupt(format!(
+                            "freeing overlapping small pages {}+{}",
+                            next.start(),
+                            next.count()
+                        )));
+                    }
+                    if let Some(merged) = current.try_merge(next) {
+                        current = merged;
+                    } else {
+                        insert_range(conn, FreeTable::Small, current, Some(seg))?;
+                        current = next;
+                    }
+                    idx += 1;
+                }
+                insert_range(conn, FreeTable::Small, current, Some(seg))?;
+                let whole: Option<i64> = conn
+                    .prepare_cached(
+                        "SELECT page_count FROM nvlhd_small_free WHERE start_page = ?1",
+                    )?
+                    .query_row(params![seg.start() as i64], |row| row.get(0))
+                    .optional()?;
+                if whole == Some(seg.count() as i64) {
+                    delete_range(conn, FreeTable::Small, seg.start())?;
+                    conn.prepare_cached("DELETE FROM nvlhd_small_segments WHERE start_page = ?1")?
+                        .execute(params![seg.start() as i64])?;
+                    self.freed.push(seg);
+                }
             }
         }
-        for (start, count) in std::mem::take(&mut self.freed) {
-            insert_free(conn, start, count)?;
+        let mut freed = std::mem::take(&mut self.freed);
+        if !freed.is_empty() {
+            coalesce_spans(&mut freed)?;
+            for span in freed {
+                insert_free(conn, span)?;
+            }
         }
         Ok(())
     }

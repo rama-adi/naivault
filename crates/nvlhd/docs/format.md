@@ -12,7 +12,7 @@ All multi-byte integers in binary structures are **little-endian** (`LE`).
 | --- | --- | --- |
 | `MAGIC` | `4E 56 4C 48 44 0D 0A 1A` | `"NVLHD\r\n\x1a"` (CRLF detects text corruption; `\x1a` stops DOS text dumps) |
 | `FORMAT_VERSION` | `1` | Container binary format version |
-| `TOC_SCHEMA_VERSION` | `2` | Internal `nvlhd_*` SQLite schema version (`PRAGMA user_version`) |
+| `TOC_SCHEMA_VERSION` | `1` | Internal `nvlhd_*` SQLite schema version (`PRAGMA user_version`) |
 | `PAGE_SIZE` | `4096` bytes | Physical page size |
 | `TRAILER_LEN` | `32` bytes | Per-page AES-256-GCM trailer (`12` nonce + `16` tag + `4` epoch) |
 | `PAYLOAD_LEN` | `4064` bytes | Plaintext capacity per physical page (`PAGE_SIZE - TRAILER_LEN`) |
@@ -175,7 +175,7 @@ Two sidecar files can exist next to the container, both in the format below:
 
 | Physical Page | Contents |
 | --- | --- |
-| Page `0` | **Plaintext header** (44 bytes, zero-padded to 4,096):<br>`0..8`: magic `"NVLHDJ\0\x02"`<br>`8..24`: `container_uuid` (`[u8; 16]`)<br>`24..40`: random `sidecar_id` (`[u8; 16]`, used as `file_id` in AAD)<br>`40..44`: `crc32c` over `0..40` |
+| Page `0` | **Plaintext header** (44 bytes, zero-padded to 4,096):<br>`0..8`: magic `"NVLHDJ\0\x01"`<br>`8..24`: `container_uuid` (`[u8; 16]`)<br>`24..40`: random `sidecar_id` (`[u8; 16]`, used as `file_id` in AAD)<br>`40..44`: `crc32c` over `0..40` |
 | Pages `1`, `2` | **Commit records** (two slots), each: `seq: u64 LE` at `0..8`, `len: u64 LE` (the file's length in bytes) at `8..16`, `seal: [u8; 32]` at `16..48`, then the file's partial last chunk (`len % 4000` bytes), zero-padded |
 | Page `k + 3` | **Data chunk `k`:** bytes `[k*4000 .. (k+1)*4000]` of the file (the rest of the payload zeroed), present for every full chunk |
 
@@ -195,7 +195,7 @@ A write transaction that wrote stream pages syncs the container before `COMMIT`,
 
 ---
 
-## 5. Internal Index Schema (`PRAGMA user_version = 2`)
+## 5. Internal Index Schema (`PRAGMA user_version = 1`)
 
 Tables with the `nvlhd_` prefix (matched case-insensitively) are owned by `nvlhd` and protected from application writes by a SQLite authorizer callback.
 
@@ -203,7 +203,7 @@ Rows refer to each other by integer keys (`oid`, `sid`, `tid`, `cid`). The text 
 
 `text_norm` holds the trimmed, lowercased tag text (`nvlhd::normalize`). Tags are unique per `(namespace, text_norm)`; collection titles are not unique. `nvlhd_settings` holds `nvlhd`'s own settings (none in this version).
 
-A unique index treats NULLs as distinct, so `nvlhd_idx_object_tags` alone would accept a link without a qualifier twice; the partial index `nvlhd_idx_object_tags_plain` makes those unique too.
+`nvlhd_object_tags` stores `Option<i64>` qualifiers as `(has_qualifier, qualifier)` (`(0, 0)` for `None`, `(1, q)` for `Some(q)`), so the table is `WITHOUT ROWID` with one composite primary key and one reverse index (`tid, oid`) rather than separate rowid/partial-unique B-trees.
 
 Each stream row carries two hashes:
 - `digest`: BLAKE3-256 of the stored (encoded) bytes (`nvlhd::content_digest`), computed when the stream is written, alongside writing it and on every core for large streams. Applications can compare content with it; `check(deep)` verifies it.
@@ -228,7 +228,7 @@ CREATE TABLE nvlhd_meta (
     plain_size INTEGER NOT NULL,
     value      BLOB NOT NULL,
     PRIMARY KEY (oid, name)
-);
+) WITHOUT ROWID;
 
 CREATE TABLE nvlhd_streams (
     sid         INTEGER PRIMARY KEY,
@@ -281,15 +281,12 @@ CREATE TABLE nvlhd_tags (
     UNIQUE (namespace, text_norm)
 );
 CREATE TABLE nvlhd_object_tags (
-    oid       INTEGER NOT NULL REFERENCES nvlhd_objects(oid) ON DELETE CASCADE,
-    tid       INTEGER NOT NULL REFERENCES nvlhd_tags(tid) ON DELETE CASCADE,
-    qualifier INTEGER NULL
-);
-CREATE UNIQUE INDEX nvlhd_idx_object_tags ON nvlhd_object_tags(oid, tid, qualifier);
--- A unique index treats NULLs as distinct: this one makes a link without a
--- qualifier unique as well.
-CREATE UNIQUE INDEX nvlhd_idx_object_tags_plain
-    ON nvlhd_object_tags(oid, tid) WHERE qualifier IS NULL;
+    oid           INTEGER NOT NULL REFERENCES nvlhd_objects(oid) ON DELETE CASCADE,
+    tid           INTEGER NOT NULL REFERENCES nvlhd_tags(tid) ON DELETE CASCADE,
+    has_qualifier INTEGER NOT NULL CHECK (has_qualifier IN (0, 1)),
+    qualifier     INTEGER NOT NULL,
+    PRIMARY KEY (oid, tid, has_qualifier, qualifier)
+) WITHOUT ROWID;
 CREATE INDEX nvlhd_idx_object_tags_tag ON nvlhd_object_tags(tid, oid);
 ```
 

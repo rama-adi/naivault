@@ -147,25 +147,37 @@ impl Vault {
             Ok(rows
                 .into_iter()
                 .map(|(id, created_at)| {
-                    let primary_caption = primary_caption(cache, &id).map(|tag| tag.text.clone());
+                    let mut first_tag: Option<&str> = None;
+                    let mut first_generic: Option<&str> = None;
                     // Clients filter with a case-insensitive substring search,
-                    // so precompute one lowercase blob per row.
+                    // so precompute one lowercase blob per row in a single pass.
                     let mut search_text = String::new();
-                    for text in cache
-                        .object_tags(&id)
-                        .map(|tag| &tag.lower)
-                        .chain(cache.object_collections(&id).map(|c| &c.lower))
-                    {
+                    for tag in cache.object_tags(&id) {
+                        if first_tag.is_none() {
+                            first_tag = Some(tag.text.as_str());
+                        }
+                        if first_generic.is_none() && tag.namespace == "generic" {
+                            first_generic = Some(tag.text.as_str());
+                        }
                         if !search_text.is_empty() {
                             search_text.push('\n');
                         }
-                        search_text.push_str(text);
+                        search_text.push_str(&tag.lower);
+                    }
+                    let primary_caption = first_generic.or(first_tag).map(str::to_owned);
+                    let mut categories = Vec::new();
+                    for collection in cache.object_collections(&id) {
+                        if !search_text.is_empty() {
+                            search_text.push('\n');
+                        }
+                        search_text.push_str(&collection.lower);
+                        categories.push(category_record(collection));
                     }
                     ThumbnailSummaryRecord {
                         created_at,
                         primary_caption,
                         search_text,
-                        categories: cache.object_collections(&id).map(category_record).collect(),
+                        categories,
                         id,
                     }
                 })
@@ -217,10 +229,11 @@ impl Vault {
     }
 
     pub fn load_thumbnail(&self, image_id: &str) -> Result<Option<Vec<u8>>> {
-        if self.c.stream_info(image_id, THUMB_STREAM)?.is_none() {
-            return Ok(None);
+        match self.c.read_stream(image_id, THUMB_STREAM) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(nvlhd::Error::NotFound(_)) => Ok(None),
+            Err(error) => Err(error.into()),
         }
-        Ok(Some(self.c.read_stream(image_id, THUMB_STREAM)?))
     }
 
     /// `(mime type, bytes, created_at)` of the full image.

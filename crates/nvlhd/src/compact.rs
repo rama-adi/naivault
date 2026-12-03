@@ -4,10 +4,13 @@
 //! under their new position; digests do not change.
 
 use rusqlite::{OptionalExtension, params};
+use zerocopy::IntoBytes;
 
-use crate::codec::Seal;
+use crate::codec::{Seal, TagSink};
 use crate::container::{Container, Tx};
 use crate::error::{Error, Result};
+use crate::page_crypto::{Domain, PAGE_SIZE, PageBuf, PageFailed, ZERO_FILE_ID};
+use crate::pages::{IO_PAGES, PageSpan};
 use crate::recover::trim_tail;
 use crate::stream::{StreamInfo, info_from_row};
 
@@ -91,6 +94,7 @@ impl Container {
         // Index pages still in the log reach their extents first.
         crate::toc::checkpoint(self.conn())?;
         let mut moved = 0;
+        let mut scratch: Vec<PageBuf> = Vec::new();
         loop {
             let toc_map = self.core.state()?.sb.toc_map.clone();
             let Some((index, (start, count), target)) = toc_map
@@ -112,8 +116,8 @@ impl Container {
                 tx.conn()
                     .prepare_cached("DELETE FROM nvlhd_free WHERE start_page = ?1")?
                     .execute(params![target.0 as i64])?;
-                if target.1 > count {
-                    crate::allocator::insert_free(tx.conn(), target.0 + count, target.1 - count)?;
+                if let Some(remainder) = PageSpan::new(target.0 + count, target.1 - count) {
+                    crate::allocator::insert_free(tx.conn(), remainder)?;
                 }
                 Ok(())
             })?;
@@ -128,11 +132,13 @@ impl Container {
                     )));
                 }
                 self.core
-                    .move_pages(start, target.0, count, None)
+                    .move_pages_with(start, target.0, count, None, &mut scratch)
                     .and_then(|()| self.core.sync())
                     .map_err(Flip::Unused)?;
                 let mut sb = state.sb.clone();
-                sb.toc_map = sb.toc_map.moved(index, target.0);
+                sb.toc_map = sb.toc_map.moved(index, target.0).ok_or_else(|| {
+                    Flip::Unused(Error::corrupt("index map changed during compaction"))
+                })?;
                 self.core
                     .commit_superblock(&mut state, sb)
                     .map_err(Flip::Unknown)
@@ -246,31 +252,71 @@ impl Tx<'_> {
         let conn = self.conn();
         conn.prepare_cached("DELETE FROM nvlhd_free WHERE start_page = ?1")?
             .execute(params![target as i64])?;
-        if available > count {
-            crate::allocator::insert_free(conn, target + count, available - count)?;
+        if let Some(remainder) = PageSpan::new(target + count, available - count) {
+            crate::allocator::insert_free(conn, remainder)?;
         }
         // Copy only the slots in use; free space inside needs no bytes.
-        // A small stream is one slot, so each move reseals one stream.
-        let slots: Vec<(i64, i64, i64)> = {
+        // Group adjacent occupied slots into contiguous runs so each run is
+        // moved with one `pread` and one `pwrite`.
+        let slots: Vec<(i64, u64, u64)> = {
             let mut stmt = conn.prepare_cached(
                 "SELECT e.sid, e.start_page, e.page_count FROM nvlhd_extents e
                  JOIN nvlhd_streams s ON s.sid = e.sid
-                 WHERE s.placement = 1 AND e.start_page >= ?1 AND e.start_page < ?2",
+                 WHERE s.placement = 1 AND e.start_page >= ?1 AND e.start_page < ?2
+                 ORDER BY e.start_page",
             )?;
             stmt.query_map(params![start as i64, (start + count) as i64], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                Ok((
+                    row.get(0)?,
+                    row.get::<_, i64>(1)? as u64,
+                    row.get::<_, i64>(2)? as u64,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?
         };
+        let core = &self.c.core;
+        if !slots.is_empty() {
+            core.mark_data_written();
+        }
         let mut reseal =
             conn.prepare_cached("UPDATE nvlhd_streams SET seal = ?2 WHERE sid = ?1")?;
-        for (sid, slot, pages) in slots {
-            let offset = slot as u64 - start;
-            let mut seal = Seal::new();
-            self.c
-                .core
-                .move_pages(slot as u64, target + offset, pages as u64, Some(&mut seal))?;
-            reseal.execute(params![sid, seal.finish().as_slice()])?;
+        let mut opener = core.codec.opener();
+        let mut idx = 0;
+        while idx < slots.len() {
+            let run_start = slots[idx].1;
+            let mut run_end = run_start + slots[idx].2;
+            let mut end_idx = idx + 1;
+            while end_idx < slots.len()
+                && slots[end_idx].1 == run_end
+                && (run_end + slots[end_idx].2 - run_start) as usize <= IO_PAGES
+            {
+                run_end += slots[end_idx].2;
+                end_idx += 1;
+            }
+            let run_pages = (run_end - run_start) as usize;
+            if self.scratch.len() < run_pages {
+                self.scratch.resize(run_pages, [0_u8; PAGE_SIZE]);
+            }
+            let raw = &mut self.scratch[..run_pages];
+            core.pread(raw.as_mut_bytes(), run_start * PAGE_SIZE as u64)?;
+            for &(sid, slot, pages) in &slots[idx..end_idx] {
+                let rel = (slot - run_start) as usize;
+                let dst_slot = target + (slot - start);
+                let mut seal = Seal::new();
+                for (i, page) in raw[rel..rel + pages as usize].iter_mut().enumerate() {
+                    let old_page = slot + i as u64;
+                    let new_page = dst_slot + i as u64;
+                    opener
+                        .open(Domain::Arena, old_page, &ZERO_FILE_ID, page)
+                        .map_err(|_| PageFailed(old_page))?;
+                    let tag = core.codec.seal(Domain::Arena, new_page, &ZERO_FILE_ID, page)?;
+                    seal.add(&tag);
+                }
+                reseal.execute(params![sid, seal.finish().as_slice()])?;
+            }
+            let dst_run = target + (run_start - start);
+            core.pwrite(raw.as_bytes(), dst_run * PAGE_SIZE as u64)?;
+            idx = end_idx;
         }
         let shift = start as i64 - target as i64;
         for sql in [

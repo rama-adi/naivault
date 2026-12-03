@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 use crate::error::{Error, Result};
 
-pub const TOC_SCHEMA_VERSION: i64 = 2;
+pub const TOC_SCHEMA_VERSION: i64 = 1;
 
 /// Index pages logged between checkpoints.
 const LOG_PAGES: i64 = 4096;
@@ -125,7 +125,7 @@ CREATE TABLE nvlhd_meta (
     plain_size INTEGER NOT NULL,
     value      BLOB NOT NULL,
     PRIMARY KEY (oid, name)
-);
+) WITHOUT ROWID;
 
 CREATE TABLE nvlhd_streams (
     sid         INTEGER PRIMARY KEY,
@@ -178,14 +178,11 @@ CREATE TABLE nvlhd_tags (
     UNIQUE (namespace, text_norm)
 );
 CREATE TABLE nvlhd_object_tags (
-    oid       INTEGER NOT NULL REFERENCES nvlhd_objects(oid) ON DELETE CASCADE,
-    tid       INTEGER NOT NULL REFERENCES nvlhd_tags(tid) ON DELETE CASCADE,
-    qualifier INTEGER NULL
-);
-CREATE UNIQUE INDEX nvlhd_idx_object_tags ON nvlhd_object_tags(oid, tid, qualifier);
--- A unique index treats NULLs as distinct: this one makes a link without a
--- qualifier unique as well.
-CREATE UNIQUE INDEX nvlhd_idx_object_tags_plain
-    ON nvlhd_object_tags(oid, tid) WHERE qualifier IS NULL;
+    oid           INTEGER NOT NULL REFERENCES nvlhd_objects(oid) ON DELETE CASCADE,
+    tid           INTEGER NOT NULL REFERENCES nvlhd_tags(tid) ON DELETE CASCADE,
+    has_qualifier INTEGER NOT NULL CHECK (has_qualifier IN (0, 1)),
+    qualifier     INTEGER NOT NULL,
+    PRIMARY KEY (oid, tid, has_qualifier, qualifier)
+) WITHOUT ROWID;
 CREATE INDEX nvlhd_idx_object_tags_tag ON nvlhd_object_tags(tid, oid);
 ";

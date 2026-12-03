@@ -152,11 +152,11 @@ impl Vault {
     pub fn update_thumbnail(&self, image_id: &str, thumbnail_bytes: &[u8]) -> Result<bool> {
         let encoded = self.configured_compression()?.encode(thumbnail_bytes)?;
         Ok(self.c.write(|tx| {
-            if tx.container().object(image_id)?.is_none() {
-                return Ok(false);
+            match tx.put_stream(image_id, THUMB_STREAM, &encoded) {
+                Ok(()) => Ok(true),
+                Err(nvlhd::Error::NotFound("object")) => Ok(false),
+                Err(error) => Err(error),
             }
-            tx.put_stream(image_id, THUMB_STREAM, &encoded)?;
-            Ok(true)
         })?)
     }
 

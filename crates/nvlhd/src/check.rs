@@ -155,11 +155,10 @@ impl Container {
             for (object, name) in streams {
                 report.streams_checked += 1;
                 // Reads check the seal; the content digest is checked here.
-                match self.read_stream_encoded(&object, &name) {
+                match self.read_stream_with_info(&object, &name) {
                     Err(error) => report.problems.push(format!("{object}/{name}: {error}")),
-                    Ok(encoded) => {
-                        let recorded = self.stream_info(&object, &name)?.map(|info| info.digest);
-                        if recorded != Some(crate::codec::content_digest(encoded.bytes())) {
+                    Ok((encoded, info)) => {
+                        if info.digest != crate::codec::content_digest(encoded.bytes()) {
                             report
                                 .problems
                                 .push(format!("{object}/{name}: digest mismatch"));

@@ -97,10 +97,11 @@ let nas = Container::open(
 )?;
 ```
 
-> **Tips:**
+> **Recommended — set an `app_id` for custom apps:** If your application adds custom SQL tables, custom key-slot authenticators, or app-specific stream/metadata conventions, stamp every container with your own 16-byte `app_id` (`CreateOptions { app_id: nvlhd::app_id_from_str("MY-APP-V1")?, .. }`) and require it on open (`OpenOptions { expected_app_id: Some(...), .. }`). That way different apps using `.nvlhd` never accidentally open each other's containers (`Error::AppIdMismatch` before any KDF runs), while generic `nvlhd` tools (`peek`, `check`, `compact`, `repair`) still recognize the file.
+>
+> **Other tips:**
 > - On macOS/Apple platforms, set `sync: SyncMode::Full` in `CreateOptions` / `OpenOptions` for `F_FULLFSYNC` durability across power loss.
-> - Stamp your app's containers with `CreateOptions { app_id: nvlhd::app_id_from_str("MY-APP-V1")?, .. }` and verify with `OpenOptions { expected_app_id: Some(...), .. }` (`Error::AppIdMismatch` on mismatch).
-> - Use `NewKey::RawKey` / `NewKey::Custom` and `Unlock::RawKey` / `Unlock::Custom` (with up to 16 mixed key slots via `add_password_slot`, `add_raw_key_slot`, `add_custom_slot`, `remove_key_slot`) for recovery keys, OS keychains, FIDO2/YubiKey, or Touch ID — see [`examples/custom_auth.rs`](../examples/custom_auth.rs).
+> - Use LUKS-style mixed key slots (`Password`, `RawKey`, `Custom`) to combine passwords, recovery keys, OS keychains, and hardware tokens on one container — see [§7 LUKS-style key slots](#luks-style-key-slots--custom-authentication) and [`examples/custom_auth.rs`](../examples/custom_auth.rs).
 
 A writable open takes an exclusive OS lock. A read-only open takes a shared lock, so several processes can read the same container while nobody is writing it. Within one process, a file can be open through only one `Container` at a time; a second open returns `Error::Locked`.
 
@@ -286,7 +287,7 @@ Only the full reads (`read_stream`, `read_stream_encoded`) check the stream's se
 
 ## 6. Custom Application Tables & Settings
 
-You can store your own SQLite tables and key-value settings in the same encrypted index:
+You can store your own SQLite tables and key-value settings in the same encrypted index. When extending `nvlhd` with your own schema or app-specific behavior, it is strongly recommended to stamp a unique `app_id` at creation (`CreateOptions::app_id`) and enforce `OpenOptions::expected_app_id` on open so containers from different applications are cleanly differentiated:
 
 ```rust
 use nvlhd::rusqlite::params;
@@ -335,14 +336,51 @@ let theme = c.app_setting_str("ui_theme")?;
 
 ## 7. Maintenance & Operations
 
-### Change or remove the password
+### LUKS-style key slots & custom authentication
 
-Re-wraps the vault key in the superblock without re-encrypting any data pages. Because the vault key itself does not change, an older copy of the file still opens with the old password. Removing the password stores the key in the file in plaintext.
+Like LUKS, a locked container encrypts all pages under one random `vault_key` and supports up to **16 mixed key slots** in its superblock wrapping that key. Adding or revoking a slot only updates the superblock—no data pages are rewritten:
+
+- **`Password` slots** — Argon2id-derived KEK (`add_password_slot`, `Unlock::Password`).
+- **`RawKey` slots** — direct 32-byte KEK with a 16-byte tag and no KDF cost, ideal for recovery keys, OS keychains, or DPAPI (`add_raw_key_slot`, `Unlock::RawKey`).
+- **`Custom` slots** — 16-byte authenticator tag + up to 48 bytes of public metadata (e.g. FIDO2 `hmac-secret` challenge, credential ID, ephemeral X25519 pubkey, or KMS key ID), unlocked via a caller-supplied resolver (`add_custom_slot`, `Unlock::Custom`).
+
+Each slot has a stable `SlotId` (revoking one slot never shifts another slot's ID), and removing the last remaining slot is refused so a locked container cannot be orphaned.
+
+```rust
+use nvlhd::{KdfParams, Unlock, Zeroizing, slot_tag_from_str};
+
+// Enroll a 32-byte recovery key and a custom FIDO2/hardware-token slot alongside a password:
+let recovery_id = c.add_raw_key_slot(&recovery_kek, slot_tag_from_str("recovery-v1")?)?;
+let hw_id = c.add_custom_slot(&hw_kek, slot_tag_from_str("fido2-hmac-v1")?, challenge)?;
+
+// Inspect available slots before unlocking (no secrets exposed):
+let header = nvlhd::Container::peek("vault.nvlhd")?;
+// header.slots lists each SlotId, kind, tag, and custom metadata.
+
+// Unlock targeting a specific custom slot:
+let c = nvlhd::Container::open(
+    "vault.nvlhd",
+    Unlock::Custom {
+        slot_id: Some(hw_id),
+        resolve: &|slot| Ok(Some(Zeroizing::new(derive_from_token(slot.metadata)))),
+    },
+    nvlhd::OpenOptions::default(),
+)?;
+
+// Revoke a compromised credential by its stable SlotId:
+c.remove_key_slot(recovery_id)?;
+```
+
+See [`examples/custom_auth.rs`](../examples/custom_auth.rs) for a complete runnable walkthrough.
+
+### Replace all slots or remove the password
+
+`set_key` replaces every key slot with a single password or open slot without re-encrypting any data pages. Because the vault key itself does not change, an older copy of the file still opens with its old credentials. Removing the password stores the key in the file in plaintext.
 
 ```rust
 use nvlhd::KdfParams;
 
-// Set or change password
+// Replace all slots with one password
 c.set_key(Some("new passphrase"), KdfParams::default())?;
 
 // Remove password (convert to Open mode)

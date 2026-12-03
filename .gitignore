@@ -6,7 +6,7 @@ out
 *.log*
 NaiVaultSwift
 *.naivl
-!tests/fixtures/swift-vaults/*.naivl
+!crates/naivault-vault/tests/fixtures/swift-vaults/*.naivl
 test-results/
 *.tsbuildinfo
 
@@ -15,7 +15,6 @@ test-results/
 
 # Rust/native build output
 target/
-native/**/target/
-native/**/*.node
+apps/desktop/addon/*.node
 
 .claude/worktrees/

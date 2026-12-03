@@ -25,7 +25,7 @@ tokens + the owner token. Replaces the red "v1 LAN transport uses HTTP" warning 
   as a failed attempt (rate limiting, §4).
 - Keys: HKDF-SHA256(K, info) → `c2s` (AES-256-GCM), `s2c` (AES-256-GCM), `confirm_c`, `confirm_s`.
 - SPAKE2 runs in Rust on BOTH sides: the server in naivault-core, the client through new napi functions in
-  `native/naivault-node` (the Electron main process can load the addon; see `src/main/naivault/native-module.ts`).
+  `crates/naivault-node` (the Electron main process can load the addon; see `apps/desktop/src/main/naivault/native-module.ts`).
   Expose a minimal API, e.g. `spake2Start(secret: Buffer, identityA, identityB) → { handle, msg }`,
   `spake2Finish(handle, peerMsg) → key: Buffer` (handle = opaque object, consumed once).
 
@@ -70,7 +70,7 @@ tokens + the owner token. Replaces the red "v1 LAN transport uses HTTP" warning 
   stored for that server; stores `{deviceId, deviceKey}` encrypted with Electron `safeStorage`, keyed by the
   server's vault identity (find how recents / remote vault entries are stored and add it there).
   A device name is sent at pairing (computer name).
-- Headless CLI (`native/naivault-cli`): `--pairing` flag (and/or an interactive prompt), show the current code in
+- Headless CLI (`apps/cli`): `--pairing` flag (and/or an interactive prompt), show the current code in
   the TUI dashboard and in `--no-tui` logs when it rotates; list/remove paired devices is optional for the CLI.
 
 ## 7. UI copy (server-access-card), replacing the red warning

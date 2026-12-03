@@ -1,0 +1,73 @@
+appId: com.electron.app
+productName: naivault
+directories:
+  buildResources: build
+files:
+  - out/**
+  # The e2e fault-injection harness is only reachable in unpackaged test runs.
+  - '!out/main/harness-*.js'
+  - package.json
+  - addon/index.js
+  - addon/package.json
+  # Only the per-platform addon the loader requires.
+  - addon/naivault_node.*.node
+  - resources/**
+asarUnpack:
+  - addon/naivault_node.*.node
+  - resources/**
+# The UI is English-only; Chromium's other 50+ UI locales are ~45 MB of dead weight.
+electronLanguages:
+  - en
+# Packaged builds encrypt Chromium's cookie store with the OS keychain, which covers the
+# embedded NovelAI login kept in the persist:novelai partition. One-way: existing cookies
+# are encrypted on write, and turning the fuse off again would make the store unreadable.
+# Dev runs use the stock Electron binary, whose cookies stay unencrypted.
+electronFuses:
+  enableCookieEncryption: true
+  # Flipping a fuse rewrites Electron Framework and invalidates its signature. Unsigned
+  # builds (no identity, so electron-builder skips signing) must be ad-hoc re-signed, or
+  # Apple Silicon kills the app at launch with "Code Signature Invalid". A real identity
+  # still signs over this afterwards.
+  resetAdHocDarwinSignature: true
+win:
+  executableName: naivault
+nsis:
+  artifactName: ${name}-${version}-setup.${ext}
+  shortcutName: ${productName}
+  uninstallDisplayName: ${productName}
+  createDesktopShortcut: always
+mac:
+  # No paid Apple Developer account: skip identity signing (auto-discovery would otherwise
+  # grab an "Apple Development" cert and fail). The fuse step ad-hoc signs the bundle, which
+  # is all Apple Silicon needs to launch it locally. To ship notarized builds, set a
+  # Developer ID here (or via CSC_NAME) and enable notarize.
+  identity: null
+  entitlementsInherit: build/entitlements.mac.plist
+  extendInfo:
+    - NSCameraUsageDescription: Application requests access to the device's camera.
+    - NSMicrophoneUsageDescription: Application requests access to the device's microphone.
+    - NSDocumentsFolderUsageDescription: Application requests access to the user's Documents folder.
+    - NSDownloadsFolderUsageDescription: Application requests access to the user's Downloads folder.
+    # macOS 15+ gates multicast behind Local Network privacy; without these the
+    # mDNS scan and announcement are silently dropped in packaged builds.
+    - NSLocalNetworkUsageDescription: NaiVault finds and shares vaults with devices on your local network.
+    - NSBonjourServices:
+        - _naivault._tcp
+  notarize: false
+dmg:
+  artifactName: ${name}-${version}.${ext}
+linux:
+  target:
+    - AppImage
+    - snap
+    - deb
+  maintainer: electronjs.org
+  category: Utility
+appImage:
+  artifactName: ${name}-${version}.${ext}
+npmRebuild: false
+publish:
+  provider: generic
+  url: https://example.com/auto-updates
+electronDownload:
+  mirror: https://npmmirror.com/mirrors/electron/

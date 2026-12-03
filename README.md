@@ -1,40 +1,46 @@
 # naivault
 
-An Electron application with React and TypeScript. Ships as two products:
+NaiVault keeps NovelAI images in an encrypted single-file vault. The vault engine is Rust and is
+shared by every app built on it:
 
-- **Desktop app** — Electron + React UI over a Rust vault engine.
-- **Headless server** (`naivault-headless`) — serve a `.naivl` vault over LAN from a terminal, no Electron required.
+- **Desktop app** (`apps/desktop`): Electron + React UI over the Rust engine (via an N-API addon).
+- **Headless server** (`naivault-headless`): serves a vault over LAN from a terminal, no Electron
+  required.
+- **Mobile app** (planned): will live in `apps/mobile` and bind the same crates.
 
-## Recommended IDE Setup
+## Repository Layout
 
-- [VSCode](https://code.visualstudio.com/) + [ESLint](https://marketplace.visualstudio.com/items?itemName=dbaeumer.vscode-eslint) + [Prettier](https://marketplace.visualstudio.com/items?itemName=esbenp.prettier-vscode)
+```
+crates/                 Rust workspace (Cargo.toml at the repo root)
+  nvlhd/                single-file encrypted container SDK
+  naivault-vault/       NaiVault data model on NVLHD, plus the legacy .naivl upgrade
+  naivault-core/        HTTP server, LAN discovery, pairing transport
+  naivault-node/        N-API bindings used by the desktop app
+apps/
+  desktop/              Electron app: src/{main,preload,renderer,shared}, tests, packaging
+    addon/              JS loader + typings for the N-API addon (built into here)
+  cli/                  naivault-headless: serve a vault over LAN from a terminal
+docs/                   design notes and protocol docs
+tools/oxlint/           repo-wide lint plugin
+```
+
+Anything an app needs that is not UI belongs in a crate, so a new app gets it by binding the
+crates rather than porting code. Bindings for a platform live next to the others in `crates/`
+(e.g. a future `naivault-ffi` for iOS/Android).
 
 ## Project Setup
 
-### Install
-
 ```bash
-$ pnpm install
+pnpm install         # installs the pnpm workspace (apps/*)
+pnpm dev             # runs the desktop app (builds the addon first)
+pnpm build:mac       # or build:win / build:linux
+pnpm test:rust       # cargo test --workspace
+pnpm test:desktop    # builds the addon, runs main/preload unit tests
+pnpm typecheck
 ```
 
-### Development
-
-```bash
-$ pnpm dev
-```
-
-### Build
-
-```bash
-# For windows
-$ pnpm build:win
-
-# For macOS
-$ pnpm build:mac
-
-# For Linux
-$ pnpm build:linux
-```
+Inside `apps/desktop`, the app's own scripts (`test:e2e`, `test:smoke`, `native:build`, ...) run
+with `pnpm <script>` as before.
 
 ## Headless Server CLI
 
@@ -42,7 +48,7 @@ $ pnpm build:linux
 
 ```bash
 # Build the CLI into dist/
-$ pnpm dist:native
+$ pnpm build:cli
 
 # Interactive: asks for vault path, client access level, and port
 $ ./dist/naivault-headless
@@ -53,14 +59,14 @@ $ ./dist/naivault-headless ~/vaults/main.naivl --acl read --port auto --no-tui
 
 Options:
 
-| Flag | Meaning |
-| --- | --- |
-| `[PATH]` | Path to the `.naivl` vault file (asked for if omitted) |
+| Flag                        | Meaning                                                                            |
+| --------------------------- | ---------------------------------------------------------------------------------- |
+| `[PATH]`                    | Path to the `.naivl` vault file (asked for if omitted)                             |
 | `--acl <none\|read\|write>` | Default access granted to connected clients (default `read`, asked for if omitted) |
-| `--port <auto\|NUMBER>` | Fixed port or OS-picked free port (default `auto`, asked for if omitted) |
-| `--password <PW>` | Master password, only needed for password-protected vault files |
-| `--loopback` | Bind 127.0.0.1 only; disables LAN discovery |
-| `--no-tui` | Plain log output instead of the dashboard |
+| `--port <auto\|NUMBER>`     | Fixed port or OS-picked free port (default `auto`, asked for if omitted)           |
+| `--password <PW>`           | Master password, only needed for password-protected vault files                    |
+| `--loopback`                | Bind 127.0.0.1 only; disables LAN discovery                                        |
+| `--no-tui`                  | Plain log output instead of the dashboard                                          |
 
 In the TUI, press `q` to stop serving and release the ports. SIGTERM works the same way.
 
@@ -80,13 +86,3 @@ LAN-visible servers announce themselves over mDNS (Bonjour); the dashboard shows
 the exact name under `discover`, e.g. `Ramas-MacBook - main.naivl [a1b2c3]`. The
 desktop app's scan list shows the same announcement as
 `computer (ip)` / `file.naivl (password protected)`.
-
-## Rust Workspace
-
-The native code is a Cargo workspace under `native/`:
-
-- `naivault-core` — encrypted SQLite store, thumbnails, HTTP server, LAN discovery (no Node/Electron dependencies)
-- `naivault-node` — N-API wrapper consumed by Electron via `pnpm native:build`
-- `naivault-cli` — the `naivault-headless` binary
-
-Run Rust tests with `pnpm native:test`.

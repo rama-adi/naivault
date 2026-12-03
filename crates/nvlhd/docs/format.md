@@ -24,9 +24,9 @@ All multi-byte integers in binary structures are **little-endian** (`LE`).
 ```text
 container.nvlhd   (array of 4,096-byte physical pages)
 +--------------------------------------------------+ page 0       (offset 0)
-| Superblock slot A (plaintext, 1736 B + zero pad) |
+| Superblock slot A (plaintext, 3784 B + zero pad) |
 +--------------------------------------------------+ page 1       (offset 4096)
-| Superblock slot B (plaintext, 1736 B + zero pad) |
+| Superblock slot B (plaintext, 3784 B + zero pad) |
 +--------------------------------------------------+ pages 2..15  (reserved, zeroed)
 +--------------------------------------------------+ page 16      (offset 65536, ARENA_START)
 | Encrypted arena:                                 |
@@ -43,39 +43,47 @@ container.nvlhd   (array of 4,096-byte physical pages)
 
 Pages 0 and 1 hold two alternating superblock slots. A writer always encodes into the **inactive** slot with `generation = current.generation + 1`, writes all 4,096 bytes, and syncs the file.
 
-### 2.1 Binary Layout (1,736 bytes used, zero-padded to 4,096)
+### 2.1 Binary Layout (3,784 bytes used, zero-padded to 4,096)
 
 | Offset | Size | Field | Type / Notes |
 | ---: | ---: | --- | --- |
 | `0` | 8 | `magic` | `[u8; 8]`, must equal `"NVLHD\r\n\x1a"` |
 | `8` | 4 | `format_version` | `u32`, must equal `1` |
-| `12` | 4 | `superblock_len` | `u32`, `1736` (bytes covered, `crc32c` included) |
+| `12` | 4 | `superblock_len` | `u32`, `3784` (bytes covered, `crc32c` included) |
 | `16` | 8 | `required_features` | `u64` bitmask (unknown set bit → refuse to open; bit 0 `0x1`: `INCOMPLETE`) |
 | `24` | 8 | `compat_features` | `u64` bitmask (reserved `0`; unknown bits may be ignored) |
 | `32` | 16 | `container_uuid` | `[u8; 16]`, random UUID v4 generated at creation, bound into page AAD |
-| `48` | 8 | `generation` | `u64`, monotonically increasing; starts at `1` |
-| `56` | 4 | `key_epoch` | `u32`, starts at `1`, incremented on every writable open |
-| `60` | 1 | `clean` | `u8`, `0` while open for writing, `1` after clean close |
-| `61` | 1 | `key_slot_kind` | `u8`, `0` = Open, `1` = Password |
-| `62` | 2 | `reserved` | `[u8; 2]`, written as `0` (not checked on read) |
-| `64` | 96 | `key_slot` | Key material (see §2.2) |
-| `160` | 4 | `toc_count` | `u32`, active entries in `toc_map` (`0..=128`) |
-| `164` | 1536 | `toc_map` | 128 × `(start_page: u64, page_count: u32)` = 12 bytes each; entries `toc_count..128` are zero |
-| `1700` | 32 | `auth` | HMAC-SHA256 over bytes `0..1700` using `sb_hmac_key` (§3.1) |
-| `1732` | 4 | `crc32c` | Castagnoli CRC32C (polynomial `0x82F63B78`) over bytes `0..1732` |
+| `48` | 16 | `app_id` | `[u8; 16]`, authenticated application identifier (`[0; 16]` for generic NVLHD) |
+| `64` | 8 | `generation` | `u64`, monotonically increasing; starts at `1` |
+| `72` | 4 | `key_epoch` | `u32`, starts at `1`, incremented on every writable open |
+| `76` | 1 | `clean` | `u8`, `0` while open for writing, `1` after clean close |
+| `77` | 1 | `key_mode` | `u8`, `0` = Open, `1` = Locked |
+| `78` | 1 | `key_slot_count` | `u8`, `1` for Open; `1..=16` for Locked |
+| `79` | 1 | `reserved` | `u8`, written as `0` |
+| `80` | 4 | `next_slot_id` | `u32`, monotonically increasing next `SlotId` (starts at `1`) |
+| `84` | 4 | `wal_pages` | `u32`, embedded WAL extent page count (`0` when unused) |
+| `88` | 8 | `wal_start` | `u64`, embedded WAL extent start page (`0` when unused) |
+| `96` | 2112 | `key_slots` | Up to 16 × 132-byte key slots (see §2.2); unused entries zeroed |
+| `2208` | 4 | `toc_count` | `u32`, active entries in `toc_map` (`0..=128`) |
+| `2212` | 1536 | `toc_map` | 128 × `(start_page: u64, page_count: u32)` = 12 bytes each; entries `toc_count..128` are zero |
+| `3748` | 32 | `auth` | HMAC-SHA256 over bytes `0..3748` using `sb_hmac_key` (§3.1) |
+| `3780` | 4 | `crc32c` | Castagnoli CRC32C (polynomial `0x82F63B78`) over bytes `0..3780` |
 
-### 2.2 Key Slot (`offset 64`, 96 bytes)
+### 2.2 Key Slots (`offset 96`, up to 16 × 132 bytes)
 
-- **`key_slot_kind == 0` (Open):**
-  - `0..32`: raw 32-byte `vault_key`
-  - `32..96`: zero-padded
-- **`key_slot_kind == 1` (Password):**
-  - `0..4`: `memory_cost_kib` (`u32`, default `65536` = 64 MiB)
-  - `4..8`: `time_cost` (`u32`, default `3`)
-  - `8..12`: `parallelism` (`u32`, default `1`)
-  - `12..28`: `salt` (`[u8; 16]`)
-  - `28..88`: `wrapped` (`[u8; 60]`): `nonce (12) || ciphertext (32) || tag (16)`, where `ciphertext || tag` is `AES-256-GCM(key=KEK, nonce=nonce, aad="", plaintext=vault_key)`
-  - `88..96`: zero-padded
+Each 132-byte `RawKeySlot` has a uniform header:
+- `0..4`: `slot_id` (`u32 LE`, non-zero stable identifier)
+- `4`: `kind` (`0` = Open, `1` = Password, `2` = RawKey, `3` = Custom)
+- `5`: `meta_len` (`u8`, active metadata length `0..=48` for `Custom`; `0` otherwise)
+- `6..8`: `reserved` (`[u8; 2]`, zeroed)
+- `8..68`: `wrapped` (`[u8; 60]`): for `Open`, raw 32-byte `vault_key` + 28 zero bytes; for locked kinds, `nonce (12) || ciphertext (32) || tag (16)` where `ciphertext || tag` is `AES-256-GCM(key=KEK, nonce=nonce, aad="", plaintext=vault_key)`
+- `68..132`: `params` (`[u8; 64]`):
+  - **`kind == 0` (Open, `key_mode == 0`, `key_slot_count == 1`):** zeroed.
+  - **`kind == 1` (Password, `key_mode == 1`):** `memory_cost_kib (u32)`, `time_cost (u32)`, `parallelism (u32)`, `salt ([u8; 16])`, 36 zero bytes. `KEK = Argon2id v0x13(password, salt, ...)`.
+  - **`kind == 2` (RawKey, `key_mode == 1`):** `tag ([u8; 16])` (caller label, e.g. `"recovery-key"`), 48 zero bytes. `KEK` is the caller-supplied 32-byte key directly.
+  - **`kind == 3` (Custom, `key_mode == 1`):** `tag ([u8; 16])` (authenticator type, e.g. `"fido2-hmac-v1"`), `metadata ([u8; 48])` (first `meta_len` bytes hold public parameters such as challenge/credential ID/ephemeral pubkey). `KEK` is supplied by the caller's `Unlock::Custom` resolver.
+
+Open and locked slots cannot be mixed, and a locked container always has `1..=16` active slots (removing the last remaining slot is refused).
 
 ### 2.3 Slot Selection & Verification Algorithm
 
@@ -83,17 +91,16 @@ Pages 0 and 1 hold two alternating superblock slots. A writer always encodes int
 2. Decode each slot, rejecting it if:
    - `magic` does not match (`NotContainer`),
    - `format_version != 1` (`Unsupported`),
-   - `superblock_len != 1736` or `crc32c(slot[0..1732]) != slot[1732..1736]` (`Corrupt`),
+   - `superblock_len != 3784` or `crc32c(slot[0..3780]) != slot[3780..3784]` (`Corrupt`),
    - any unknown `required_features` bit is set (`Unsupported`),
-   - `key_slot_kind` is not `0` or `1` (`Unsupported`),
+   - `key_mode` is not `0` or `1`, or any active slot's `kind` is unknown (`Unsupported`),
    - `toc_count > 128` (`Corrupt`).
 3. Choose the decoded slot with the highest `generation`. If neither slot decodes, return `NotContainer` when neither has `magic`, otherwise the error of the slot that failed.
-4. If `INCOMPLETE` is set and caller did not set `allow_incomplete`, refuse with `Incomplete`.
-5. Unlock `vault_key`:
-   - If `Open`: read `vault_key` directly (`PasswordNotExpected` if a password was supplied).
-   - If `Password`: `MissingPassword` if none was supplied; otherwise derive `KEK = Argon2id v0x13(password, salt, memory_cost_kib, time_cost, parallelism, out_len=32)` and AES-256-GCM unwrap `wrapped` (a wrong password fails authentication with `Crypto`).
-6. Derive `sb_hmac_key` (§3.1) and verify `HMAC-SHA256(sb_hmac_key, slot[0..1700]) == slot[1700..1732]` in constant time. A mismatch fails the open with `Corrupt`; there is no fallback to the other slot.
-7. When opening for writing, write a new slot with `key_epoch + 1` and `clean = 0` before any arena page is written.
+4. If `expected_app_id` was provided and does not match `app_id`, refuse with `AppIdMismatch`.
+5. If `INCOMPLETE` is set and caller did not set `allow_incomplete`, refuse with `Incomplete`.
+6. Unlock `vault_key` from the matching slot (`Open`, `Password`, `RawKey`, or `Custom` resolver).
+7. Derive `sb_hmac_key` (§3.1) and verify `HMAC-SHA256(sb_hmac_key, slot[0..3748]) == slot[3748..3780]` in constant time. A mismatch fails the open with `Corrupt`; there is no fallback to the other slot.
+8. When opening for writing, write a new slot with `key_epoch + 1` and `clean = 0` before any arena page is written.
 
 ---
 
@@ -151,21 +158,21 @@ Every arena page (`page_number >= 16`) and every encrypted sidecar page (after p
 ### 4.1 SQLite Configuration
 
 The embedded index is a standard SQLite database opened through the `"nvlhd"` VFS with:
-- `PRAGMA locking_mode = EXCLUSIVE` (set first, see below)
+- `PRAGMA locking_mode = NORMAL` (coordinated in-process via in-memory `xShmMap` / `xShmLock` / `xLock`, so concurrent in-process `Reader` connections read WAL snapshots with zero `-shm` files on disk)
 - `PRAGMA foreign_keys = ON`
 - `PRAGMA temp_store = MEMORY`
-- `PRAGMA cache_size = -16384` (~16 MiB)
+- `PRAGMA cache_size = -16384` (~16 MiB for writer; `-8192` for concurrent readers)
 - When writable: `PRAGMA synchronous = FULL`, `PRAGMA wal_autocheckpoint = 4096`, `PRAGMA journal_size_limit = 4194304` and `PRAGMA journal_mode = WAL`
 - At creation: `PRAGMA page_size = 4096` and `SQLITE_FCNTL_RESERVE_BYTES = 32`, then the schema, then `journal_mode = WAL`
 - The VFS reports `SQLITE_IOCAP_SAFE_APPEND` and `SQLITE_IOCAP_POWERSAFE_OVERWRITE` (see §4.2)
 
-Logical SQLite page `L` maps to physical arena page `P` through `superblock.toc_map` in order (a binary search over the running page counts). `xFileSize` reports `sum(page_count) * 4096` (mapped capacity); SQLite uses its own in-header page count to ignore spare mapped pages.
+Logical SQLite page `L` maps to physical arena page `P` through `superblock.toc_map` in order (a binary search over the running page counts). `xFileSize` reports `sum(page_count) * 4096` (mapped capacity); SQLite uses its own in-header page count to ignore spare mapped pages. Main-database `xWrite` pages are staged in a write-combining buffer and flushed in sorted contiguous runs on `xSync` (reducing checkpoint write syscalls/RPCs).
 
-**Journal modes:** while the container is open for writing, the index runs in write-ahead-log mode (§4.2). Closing checkpoints the log and switches back to `journal_mode = DELETE`, so a closed index is an ordinary rollback-mode database that read-only opens use as is. After a crash the index is still in log mode, and the next open (read-only or writable) reads the log. A new index switches to log mode only after its schema exists, because the switch writes page 1 and so fixes the page size and reserved bytes. `locking_mode = EXCLUSIVE` must be set before the first read: without it, log mode needs a shared-memory `-shm` file, which the VFS does not provide. With it, SQLite keeps the log's index in its own memory.
+**Journal modes:** while the container is open for writing, the index runs in write-ahead-log mode (§4.2), backed either by a `<container>-wal` sidecar (`WalLocation::Sidecar`) or an embedded arena extent inside the container (`WalLocation::Embedded`, tracked by `wal_start`/`wal_pages` in the superblock). Closing checkpoints the log, switches back to `journal_mode = DELETE`, and reclaims any embedded WAL extent, so a closed index is an ordinary single-file rollback-mode database.
 
 **Growing the map:** before a write transaction commits, `nvlhd` makes sure the map holds the index's new page count. When SQLite writes past the mapped capacity, or a commit will need more, `nvlhd` takes `max(pages needed, 256, capacity / 8)` pages at the arena end and zeroes them so they read as blank. If they directly follow the last `toc_map` entry, it extends that entry; otherwise it appends a new one. It then commits the new map to the inactive superblock slot. If all 128 entries are in use, the write fails with `SQLITE_FULL`.
 
-**Locks and temporary files:** The VFS's `xLock` is a no-op because the container file is locked as a whole when it opens; `locking_mode = EXCLUSIVE` tells SQLite it may keep its locks for the connection's life. The VFS refuses temporary files, which is why the connection runs with `temp_store = MEMORY`.
+**Locks and temporary files:** The container file is locked as a whole when opened (`LockStrategy::OsLock` or cooperative `LockStrategy::LockFile` for network mounts). Inside the owning process, the VFS coordinates concurrent `Reader` connections via in-memory `xLock` and `xShm*` (no `-shm` file). Temporary files are refused (`temp_store = MEMORY`).
 
 ### 4.2 Sidecar Files (`<container>-wal`, `<container>-journal`)
 
@@ -204,6 +211,8 @@ Rows refer to each other by integer keys (`oid`, `sid`, `tid`, `cid`). The text 
 `text_norm` holds the trimmed, lowercased tag text (`nvlhd::normalize`). Tags are unique per `(namespace, text_norm)`; collection titles are not unique. `nvlhd_settings` holds `nvlhd`'s own settings (none in this version).
 
 `nvlhd_object_tags` stores `Option<i64>` qualifiers as `(has_qualifier, qualifier)` (`(0, 0)` for `None`, `(1, q)` for `Some(q)`), so the table is `WITHOUT ROWID` with one composite primary key and one reverse index (`tid, oid`) rather than separate rowid/partial-unique B-trees.
+
+Stream `codec` codes: `0` = `None`, `1` = `Zstd` (level 3), `2` = `ZstdMax` (level 19), `3` = `ZstdSeekable` (independent 256 KiB zstd frames followed by a standard zstd seekable skippable-frame table).
 
 Each stream row carries two hashes:
 - `digest`: BLAKE3-256 of the stored (encoded) bytes (`nvlhd::content_digest`), computed when the stream is written, alongside writing it and on every core for large streams. Applications can compare content with it; `check(deep)` verifies it.

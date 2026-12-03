@@ -1,13 +1,15 @@
 //! The container file as an array of encrypted 4 KiB pages, and the state
-//! every layer above shares: the current superblock, the arena end, and the
-//! index extent map the VFS translates through.
+//! every layer above shares: the current superblock, the arena end, the
+//! index extent map, staged write-combining buffers, and in-process WAL/SHM
+//! state for concurrent readers.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::IoSliceMut;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use zerocopy::IntoBytes;
 
@@ -19,6 +21,7 @@ use crate::page_crypto::{
 };
 use crate::superblock::Superblock;
 use crate::sys::{pread, pread_vectored, pwrite, sync_file};
+use crate::toc_vfs::{DbLockState, ShmState, Sidecar};
 
 /// A non-empty contiguous run of physical pages `[start, start + count)`.
 /// Zero-length spans are unrepresentable.
@@ -74,6 +77,11 @@ pub const ARENA_START: u64 = 16;
 pub(crate) const IO_PAGES: usize = 256;
 /// Smallest index extent added when the index grows.
 const MIN_TOC_GROWTH: u64 = 256;
+/// Initial embedded WAL extent size (16.5 MiB = 4,224 pages, covering a full
+/// 4,096-page WAL autocheckpoint plus header and record slots).
+pub(crate) const INITIAL_EMBEDDED_WAL_PAGES: u64 = 4224;
+/// Pages read ahead on a cold TOC read in [`IoProfile::Network`] mode (128 KiB).
+const NETWORK_TOC_READAHEAD: usize = 32;
 
 /// How hard `sync` pushes data to stable storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -85,6 +93,52 @@ pub enum SyncMode {
     Full,
 }
 
+/// Tunes I/O batching, read-ahead, locking defaults, and generation fencing
+/// for either local flash/disk or a network-mounted filesystem (SMB/NFS/FUSE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IoProfile {
+    /// Local SSD / NVMe: vectored `preadv` (on Unix), 256 KiB stream read-ahead.
+    #[default]
+    Local,
+    /// Network drive (SMB / NFS / FUSE / NAS): contiguous single-RPC reads,
+    /// 1 MiB stream read-ahead, coarse TOC read-ahead, and superblock
+    /// generation fencing before commits.
+    Network,
+}
+
+impl IoProfile {
+    /// Default read-ahead window (in pages) for [`crate::StreamReader`].
+    pub(crate) fn stream_read_ahead_pages(self) -> u64 {
+        match self {
+            Self::Local => 64,
+            Self::Network => 256,
+        }
+    }
+
+    /// Whether `read_payload` should use one contiguous `pread` per batch
+    /// instead of scatter-gather `preadv` (always true on Windows, where
+    /// `preadv` falls back to one `ReadFile` per slice).
+    pub(crate) fn use_contiguous_reads(self) -> bool {
+        cfg!(windows) || matches!(self, Self::Network)
+    }
+}
+
+/// Where SQLite's write-ahead log lives while the container is open for writing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WalLocation {
+    /// Separate encrypted `<container>-wal` sidecar file next to the container.
+    #[default]
+    Sidecar,
+    /// Embedded inside an arena extent of the container file itself: strictly
+    /// single-file even while open for writing (ideal for SMB/NFS/cloud-sync).
+    Embedded,
+}
+
+struct TocReadahead {
+    start_phys: u64,
+    pages: Vec<PageBuf>,
+}
+
 pub(crate) struct Core {
     pub(crate) file: File,
     pub(crate) path: PathBuf,
@@ -93,19 +147,36 @@ pub(crate) struct Core {
     pub(crate) codec: PageCodec,
     pub(crate) writable: bool,
     pub(crate) sync_mode: SyncMode,
+    pub(crate) io_profile: IoProfile,
+    pub(crate) wal_location: WalLocation,
     state: Mutex<CoreState>,
     /// Mirrors `state.sb.toc_map.capacity_pages()` so commit-time checks
     /// and `xFileSize` avoid acquiring the state lock on the fast path.
     toc_capacity: AtomicU64,
+    /// Cached physical file length in pages, avoiding repeated `fstat` RPCs
+    /// on network mounts.
+    known_file_pages: AtomicU64,
+    /// Staged sealed TOC pages buffered for write-combining during checkpoints.
+    /// Flushed in sorted contiguous runs on `sync` or when full.
+    toc_staged: Mutex<BTreeMap<u64, PageBuf>>,
+    /// Coarse read-ahead window for `toc_read` under [`IoProfile::Network`].
+    toc_readahead: Mutex<Option<TocReadahead>>,
     /// Page ranges open stream readers still read (reader pins,
-    /// `docs/architecture.md` §6): the
-    /// allocator never hands them out, even once they are freed.
+    /// `docs/architecture.md` §6): the allocator never hands them out.
     pins: Mutex<Vec<PinEntry>>,
     /// Number of active entries in `pins`; 0 skips locking on every allocation.
     pin_count: AtomicUsize,
     next_pin: AtomicU64,
     /// Stream pages were written since the last commit ordered them.
     data_unsynced: AtomicBool,
+    /// Active in-process WAL shared by the writer and all concurrent [`crate::Reader`]s.
+    pub(crate) shared_wal: Mutex<Option<Arc<RwLock<Sidecar>>>>,
+    /// In-memory WAL-index shared-memory regions and locks for concurrent readers.
+    pub(crate) shm: Mutex<ShmState>,
+    /// In-process main-DB lock table for multi-connection WAL mode.
+    pub(crate) db_locks: Mutex<DbLockState>,
+    /// Number of live [`crate::Reader`] handles attached to this `Core`.
+    pub(crate) active_readers: AtomicUsize,
 }
 
 pub(crate) struct CoreState {
@@ -160,9 +231,12 @@ impl Core {
         codec: PageCodec,
         writable: bool,
         sync_mode: SyncMode,
+        io_profile: IoProfile,
+        wal_location: WalLocation,
         sb: Superblock,
         slot: Slot,
         arena_end: u64,
+        file_pages: u64,
     ) -> Self {
         let toc_capacity = AtomicU64::new(sb.toc_map.capacity_pages());
         Self {
@@ -174,10 +248,19 @@ impl Core {
             codec,
             writable,
             sync_mode,
+            io_profile,
+            wal_location,
             toc_capacity,
+            known_file_pages: AtomicU64::new(file_pages),
+            toc_staged: Mutex::new(BTreeMap::new()),
+            toc_readahead: Mutex::new(None),
             pins: Mutex::new(Vec::new()),
             pin_count: AtomicUsize::new(0),
             next_pin: AtomicU64::new(1),
+            shared_wal: Mutex::new(None),
+            shm: Mutex::new(ShmState::new()),
+            db_locks: Mutex::new(DbLockState::new()),
+            active_readers: AtomicUsize::new(0),
             state: Mutex::new(CoreState {
                 sb,
                 slot,
@@ -236,13 +319,17 @@ impl Core {
         if !self.writable {
             return Err(Error::ReadOnly);
         }
-        pwrite(&self.file, buf, offset)
+        pwrite(&self.file, buf, offset)?;
+        let end_page = (offset + buf.len() as u64).div_ceil(PAGE_SIZE as u64);
+        self.known_file_pages.fetch_max(end_page, Ordering::Release);
+        Ok(())
     }
 
     /// Before a commit: if stream pages were written since, makes them
     /// reach storage before the commit's log writes. The commit's own sync
     /// then makes both durable (`sys::order_file`).
     pub(crate) fn order_data(&self) -> Result<()> {
+        self.flush_toc_staged()?;
         if self.data_unsynced.swap(false, Ordering::AcqRel)
             && let Err(error) = crate::sys::order_file(&self.file, self.sync_mode)
         {
@@ -257,11 +344,15 @@ impl Core {
     }
 
     pub(crate) fn sync(&self) -> Result<()> {
+        self.flush_toc_staged()?;
         sync_file(&self.file, self.sync_mode)
     }
 
     pub(crate) fn file_len(&self) -> Result<u64> {
-        Ok(self.file.metadata()?.len())
+        let len = self.file.metadata()?.len();
+        self.known_file_pages
+            .store(len.div_ceil(PAGE_SIZE as u64), Ordering::Release);
+        Ok(len)
     }
 
     pub(crate) fn set_len_pages(&self, pages: u64) -> Result<()> {
@@ -269,12 +360,17 @@ impl Core {
             return Err(Error::ReadOnly);
         }
         self.file.set_len(pages * PAGE_SIZE as u64)?;
+        self.known_file_pages.store(pages, Ordering::Release);
         Ok(())
     }
 
     /// Extends the file to at least `pages` pages before a parallel write,
-    /// avoiding concurrent EOF-extension lock contention across worker threads.
+    /// avoiding concurrent EOF-extension lock contention across worker threads
+    /// and avoiding `fstat` RPCs when the cached file length already covers it.
     pub(crate) fn ensure_file_pages(&self, pages: u64) -> Result<()> {
+        if self.known_file_pages.load(Ordering::Acquire) >= pages {
+            return Ok(());
+        }
         let needed = pages * PAGE_SIZE as u64;
         if self.file_len()? < needed {
             self.set_len_pages(pages)?;
@@ -285,7 +381,12 @@ impl Core {
     // ---- encrypted arena pages ---------------------------------------
 
     /// Reads one arena page into `raw` and decrypts it in place.
-    fn read_one_page_in_place(&self, page_no: u64, raw: &mut PageBuf, opener: &mut Opener<'_>) -> Result<()> {
+    fn read_one_page_in_place(
+        &self,
+        page_no: u64,
+        raw: &mut PageBuf,
+        opener: &mut Opener<'_>,
+    ) -> Result<()> {
         self.pread(raw, page_no * PAGE_SIZE as u64)?;
         opener
             .open(Domain::Arena, page_no, &ZERO_FILE_ID, raw)
@@ -309,12 +410,65 @@ impl Core {
 
     /// Like [`Self::read_payload`], reusing `opener` and `trailers` across calls.
     ///
-    /// Each page is read apart with one vectored read per [`IO_PAGES`]
-    /// pages: its payload straight to its place in `out`, its trailer to a
-    /// side array, and then decrypted in place. Nothing is copied after the
-    /// read except the first and last page when `out` wants only part of
-    /// them; those go through a one-page buffer.
+    /// On Unix with [`IoProfile::Local`], uses vectored `preadv` to place
+    /// payloads directly into `out` and trailers into `trailers`. On Windows
+    /// or [`IoProfile::Network`], reads contiguous batches with a single
+    /// `pread` RPC and decrypts/copies in memory to avoid 512 tiny RPCs per MiB.
     pub(crate) fn read_payload_with(
+        &self,
+        start: u64,
+        offset: u64,
+        out: &mut [u8],
+        seal: Option<&mut (dyn TagSink + '_)>,
+        opener: &mut Opener<'_>,
+        trailers: &mut Vec<TrailerBuf>,
+    ) -> Result<()> {
+        if self.io_profile.use_contiguous_reads() {
+            return self.read_payload_contiguous(start, offset, out, seal, opener);
+        }
+        self.read_payload_vectored(start, offset, out, seal, opener, trailers)
+    }
+
+    fn read_payload_contiguous(
+        &self,
+        start: u64,
+        offset: u64,
+        out: &mut [u8],
+        mut seal: Option<&mut (dyn TagSink + '_)>,
+        opener: &mut Opener<'_>,
+    ) -> Result<()> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let mut page = start + offset / PAYLOAD_LEN as u64;
+        let mut skip = (offset % PAYLOAD_LEN as u64) as usize;
+        let mut rest = out;
+        let total_pages = (skip + rest.len()).div_ceil(PAYLOAD_LEN);
+        let mut scratch: Vec<PageBuf> = vec![[0_u8; PAGE_SIZE]; total_pages.min(IO_PAGES)];
+        while !rest.is_empty() {
+            let batch_pages = (skip + rest.len()).div_ceil(PAYLOAD_LEN).min(IO_PAGES);
+            let raw = &mut scratch[..batch_pages];
+            self.pread(raw.as_mut_bytes(), page * PAGE_SIZE as u64)?;
+            for (index, page_buf) in raw.iter_mut().enumerate() {
+                let page_no = page + index as u64;
+                opener
+                    .open(Domain::Arena, page_no, &ZERO_FILE_ID, page_buf)
+                    .map_err(|_| PageFailed(page_no))?;
+                if let Some(seal) = seal.as_deref_mut() {
+                    seal.add(page_tag(page_buf));
+                }
+                let take = (PAYLOAD_LEN - skip).min(rest.len());
+                let (head, tail) = std::mem::take(&mut rest).split_at_mut(take);
+                head.copy_from_slice(&page_buf[skip..skip + take]);
+                rest = tail;
+                skip = 0;
+            }
+            page += batch_pages as u64;
+        }
+        Ok(())
+    }
+
+    fn read_payload_vectored(
         &self,
         start: u64,
         offset: u64,
@@ -414,11 +568,6 @@ impl Core {
     /// Re-encrypts pages under their new page numbers (their AAD binds the
     /// position): `count` pages from `from` to `to`, front to back in
     /// batches, so a move to lower pages may overlap its source.
-    ///
-    /// Each page is opened and resealed in place in one buffer. A blank page
-    /// (never written: an index extent's spare room) stays blank, since it
-    /// has no tag to check and must still read as blank at its new place.
-    /// `seal`, if given, takes each resealed page's new tag.
     pub(crate) fn move_pages_with(
         &self,
         from: u64,
@@ -458,7 +607,31 @@ impl Core {
         Ok(())
     }
 
-    // ---- superblock ----------------------------------------------------
+    // ---- superblock & fencing ------------------------------------------
+
+    /// Verifies that the active superblock slot on disk still matches `state`
+    /// (generation fencing against another host taking over a network share).
+    fn verify_fence(&self, state: &CoreState) -> Result<()> {
+        if self.io_profile != IoProfile::Network {
+            return Ok(());
+        }
+        let mut raw = [0_u8; PAGE_SIZE];
+        self.pread(&mut raw, state.slot.offset())?;
+        let disk = Superblock::decode(&raw)?;
+        if disk.container_uuid != state.sb.container_uuid
+            || disk.generation != state.sb.generation
+        {
+            return Err(Error::Locked);
+        }
+        // Also check the other slot has not overtaken us.
+        self.pread(&mut raw, state.slot.other().offset())?;
+        if let Ok(other) = Superblock::decode(&raw)
+            && other.generation > state.sb.generation
+        {
+            return Err(Error::Locked);
+        }
+        Ok(())
+    }
 
     /// Writes `sb` (with the next generation) to the slot not in use, then
     /// syncs. The caller holds the state lock.
@@ -467,6 +640,7 @@ impl Core {
         state: &mut CoreState,
         mut sb: Superblock,
     ) -> Result<()> {
+        self.verify_fence(state)?;
         sb.generation = state.sb.generation + 1;
         let raw = sb.encode(self.codec.vault_key())?;
         let slot = state.slot.other();
@@ -479,17 +653,149 @@ impl Core {
         Ok(())
     }
 
-    // ---- the index (TOC) pages ------------------------------------------
+    // ---- embedded WAL extent management --------------------------------
+
+    /// Ensures the superblock has an embedded WAL extent of at least `min_pages`
+    /// pages, growing at the arena end if needed. Returns the current extent.
+    pub(crate) fn ensure_wal_extent(&self, min_pages: u64) -> Result<PageSpan> {
+        let mut state = self.state()?;
+        if let Some(existing) = state.sb.wal_extent
+            && existing.count() >= min_pages
+        {
+            return Ok(existing);
+        }
+        let needed = min_pages.max(INITIAL_EMBEDDED_WAL_PAGES);
+        let new_extent = if let Some(existing) = state.sb.wal_extent
+            && existing.end() == state.arena_end
+        {
+            let grow = needed - existing.count();
+            self.zero_pages(state.arena_end, grow)?;
+            state.arena_end += grow;
+            PageSpan::new(existing.start(), needed).expect("non-zero wal pages")
+        } else {
+            let start = state.arena_end;
+            self.zero_pages(start, needed)?;
+            state.arena_end = start + needed;
+            PageSpan::new(start, needed).expect("non-zero wal pages")
+        };
+        let mut sb = state.sb.clone();
+        sb.wal_extent = Some(new_extent);
+        self.commit_superblock(&mut state, sb)?;
+        Ok(new_extent)
+    }
+
+    /// Clears `wal_extent` in the superblock and returns the freed span (if any)
+    /// so it can be released to `nvlhd_free` or trimmed at close.
+    pub(crate) fn take_wal_extent(&self) -> Result<Option<PageSpan>> {
+        let mut state = self.state()?;
+        let Some(extent) = state.sb.wal_extent else {
+            return Ok(None);
+        };
+        let mut sb = state.sb.clone();
+        sb.wal_extent = None;
+        self.commit_superblock(&mut state, sb)?;
+        Ok(Some(extent))
+    }
+
+    pub(crate) fn wal_extent(&self) -> Result<Option<PageSpan>> {
+        Ok(self.state()?.sb.wal_extent)
+    }
+
+    // ---- the index (TOC) pages with write-combining & network read-ahead
 
     pub(crate) fn toc_capacity_bytes(&self) -> Result<u64> {
         Ok(self.toc_capacity.load(Ordering::Acquire) * PAGE_SIZE as u64)
     }
 
+    /// Flushes all staged sealed TOC pages to disk in sorted contiguous runs.
+    pub(crate) fn flush_toc_staged(&self) -> Result<()> {
+        let staged = {
+            let mut map = self
+                .toc_staged
+                .lock()
+                .map_err(|_| Error::corrupt("toc staging lock poisoned"))?;
+            if map.is_empty() {
+                return Ok(());
+            }
+            std::mem::take(&mut *map)
+        };
+        let mut run_start = 0_u64;
+        let mut run: Vec<PageBuf> = Vec::new();
+        for (physical, page) in staged {
+            if !run.is_empty()
+                && (physical != run_start + run.len() as u64 || run.len() >= IO_PAGES)
+            {
+                self.pwrite(run.as_bytes(), run_start * PAGE_SIZE as u64)?;
+                run.clear();
+            }
+            if run.is_empty() {
+                run_start = physical;
+            }
+            run.push(page);
+        }
+        if !run.is_empty() {
+            self.pwrite(run.as_bytes(), run_start * PAGE_SIZE as u64)?;
+        }
+        Ok(())
+    }
+
+    fn invalidate_toc_readahead(&self) {
+        if let Ok(mut ra) = self.toc_readahead.lock() {
+            *ra = None;
+        }
+    }
+
+    /// Reads one raw (still-sealed) TOC page from staged buffer, read-ahead
+    /// window, or disk.
+    fn fetch_raw_toc_page(
+        &self,
+        physical: u64,
+        contiguous_run: u64,
+        out: &mut PageBuf,
+    ) -> Result<()> {
+        if let Ok(staged) = self.toc_staged.lock()
+            && let Some(page) = staged.get(&physical)
+        {
+            *out = *page;
+            return Ok(());
+        }
+        if self.io_profile == IoProfile::Network {
+            let mut ra = self
+                .toc_readahead
+                .lock()
+                .map_err(|_| Error::corrupt("toc readahead lock poisoned"))?;
+            if let Some(window) = ra.as_ref()
+                && physical >= window.start_phys
+                && physical < window.start_phys + window.pages.len() as u64
+            {
+                *out = window.pages[(physical - window.start_phys) as usize];
+                return Ok(());
+            }
+            let count = (contiguous_run as usize).clamp(1, NETWORK_TOC_READAHEAD);
+            let mut pages: Vec<PageBuf> = vec![[0_u8; PAGE_SIZE]; count];
+            self.pread(pages.as_mut_bytes(), physical * PAGE_SIZE as u64)?;
+            *out = pages[0];
+            *ra = Some(TocReadahead {
+                start_phys: physical,
+                pages,
+            });
+            return Ok(());
+        }
+        self.pread(out, physical * PAGE_SIZE as u64)?;
+        Ok(())
+    }
+
     /// One logical index page as SQLite sees it: the payload, with the 32
     /// reserved bytes read as zero. A blank (never written) page reads as
     /// all zero.
-    fn read_toc_page(&self, physical: u64, out: &mut PageBuf, opener: &mut Opener<'_>) -> Result<()> {
-        self.pread(out, physical * PAGE_SIZE as u64)?;
+    fn read_toc_page(
+        &self,
+        physical: u64,
+        contiguous_run: u64,
+        out: &mut PageBuf,
+        opener: &mut Opener<'_>,
+    ) -> Result<()> {
+        self.fetch_raw_toc_page(physical, contiguous_run, out)?;
         if is_blank(out) {
             out.fill(0);
             return Ok(());
@@ -509,13 +815,13 @@ impl Core {
         // Fast path: SQLite reads aligned whole 4 KiB pages directly into `out`.
         if offset.is_multiple_of(PAGE_SIZE as u64) && out.len() == PAGE_SIZE {
             let logical = offset / PAGE_SIZE as u64;
-            let Some(physical) = state.sb.toc_map.physical(logical) else {
+            let Some((physical, run)) = state.sb.toc_map.physical_run(logical) else {
                 out.fill(0);
                 return Ok(true);
             };
             drop(state);
             let page: &mut PageBuf = out.try_into().unwrap();
-            self.read_toc_page(physical, page, &mut opener)?;
+            self.read_toc_page(physical, run, page, &mut opener)?;
             return Ok(false);
         }
         let mut done = 0_usize;
@@ -525,15 +831,15 @@ impl Core {
             let logical = at / PAGE_SIZE as u64;
             let within = (at % PAGE_SIZE as u64) as usize;
             let take = (PAGE_SIZE - within).min(out.len() - done);
-            let Some(physical) = state.sb.toc_map.physical(logical) else {
+            let Some((physical, run)) = state.sb.toc_map.physical_run(logical) else {
                 out[done..].fill(0);
                 return Ok(true);
             };
             if within == 0 && take == PAGE_SIZE {
                 let dst: &mut PageBuf = (&mut out[done..done + PAGE_SIZE]).try_into().unwrap();
-                self.read_toc_page(physical, dst, &mut opener)?;
+                self.read_toc_page(physical, run, dst, &mut opener)?;
             } else {
-                self.read_toc_page(physical, &mut page, &mut opener)?;
+                self.read_toc_page(physical, run, &mut page, &mut opener)?;
                 out[done..done + take].copy_from_slice(&page[within..within + take]);
             }
             done += take;
@@ -541,8 +847,28 @@ impl Core {
         Ok(false)
     }
 
+    fn stage_toc_page(&self, physical: u64, page: PageBuf) -> Result<()> {
+        if !self.writable {
+            return Err(Error::ReadOnly);
+        }
+        self.invalidate_toc_readahead();
+        let should_flush = {
+            let mut staged = self
+                .toc_staged
+                .lock()
+                .map_err(|_| Error::corrupt("toc staging lock poisoned"))?;
+            staged.insert(physical, page);
+            staged.len() >= IO_PAGES
+        };
+        if should_flush {
+            self.flush_toc_staged()?;
+        }
+        Ok(())
+    }
+
     /// `xWrite` of the main database file. Grows the index map first when
-    /// the write runs past it (`docs/format.md` §4.1).
+    /// the write runs past it (`docs/format.md` §4.1), and stages sealed
+    /// pages for write-combining until sync or batch limit.
     pub(crate) fn toc_write(&self, offset: u64, data: &[u8]) -> Result<()> {
         let end_logical = (offset + data.len() as u64).div_ceil(PAGE_SIZE as u64);
         let mut state = self.state()?;
@@ -562,7 +888,7 @@ impl Core {
             page[..PAYLOAD_LEN].copy_from_slice(&data[..PAYLOAD_LEN]);
             self.codec
                 .seal(Domain::Arena, physical, &ZERO_FILE_ID, &mut page)?;
-            return self.pwrite(&page, physical * PAGE_SIZE as u64);
+            return self.stage_toc_page(physical, page);
         }
         let mut opener = self.codec.opener();
         let mut done = 0_usize;
@@ -572,13 +898,13 @@ impl Core {
             let logical = at / PAGE_SIZE as u64;
             let within = (at % PAGE_SIZE as u64) as usize;
             let take = (PAGE_SIZE - within).min(data.len() - done);
-            let physical = state
+            let (physical, run) = state
                 .sb
                 .toc_map
-                .physical(logical)
+                .physical_run(logical)
                 .ok_or_else(|| Error::corrupt("index page outside its map"))?;
             if take < PAGE_SIZE {
-                self.read_toc_page(physical, &mut page, &mut opener)?;
+                self.read_toc_page(physical, run, &mut page, &mut opener)?;
             }
             let copy_len = take.min(PAYLOAD_LEN.saturating_sub(within));
             if copy_len > 0 {
@@ -586,7 +912,7 @@ impl Core {
             }
             self.codec
                 .seal(Domain::Arena, physical, &ZERO_FILE_ID, &mut page)?;
-            self.pwrite(&page, physical * PAGE_SIZE as u64)?;
+            self.stage_toc_page(physical, page)?;
             done += take;
         }
         Ok(())
@@ -627,7 +953,7 @@ impl Core {
     }
 
     pub(crate) fn zero_pages(&self, start: u64, count: u64) -> Result<()> {
-        let file_pages = self.file_len()?.div_ceil(PAGE_SIZE as u64);
+        let file_pages = self.known_file_pages.load(Ordering::Acquire);
         let end = start + count;
         if start < file_pages {
             let zeros = vec![0_u8; 256 * PAGE_SIZE];

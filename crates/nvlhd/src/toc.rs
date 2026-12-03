@@ -13,17 +13,15 @@ const LOG_PAGES: i64 = 4096;
 
 /// Connection settings for the index. `temp_store=MEMORY` keeps every
 /// temporary file off disk (the VFS refuses them); the index is megabytes.
+/// `locking_mode = NORMAL` with the VFS's in-memory SHM lets concurrent
+/// in-process [`crate::Reader`] connections read WAL snapshots while the
+/// writer commits.
 pub(crate) fn configure(conn: &Connection, writable: bool) -> Result<()> {
-    // The container is locked as a whole while open (`lock.rs`), so
-    // SQLite may hold its locks for the connection's life. With that it
-    // keeps the write-ahead log's index in its own memory (no `-shm`
-    // file) and skips re-reading the header per read. It must come first:
-    // log mode without shared memory needs it before the first read, and
-    // `cache_size` reads the schema.
-    conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+    conn.pragma_update(None, "locking_mode", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "cache_size", -16384)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     if writable {
         // FULL: every commit syncs the log before `commit` returns, so a
         // committed free can never be undone after its pages are reused.
@@ -43,6 +41,17 @@ pub(crate) fn configure(conn: &Connection, writable: bool) -> Result<()> {
             use_wal(conn)?;
         }
     }
+    conn.set_prepared_statement_cache_capacity(64);
+    Ok(())
+}
+
+/// Configures a concurrent read-only connection attached to the same `Core`.
+pub(crate) fn configure_reader(conn: &Connection) -> Result<()> {
+    conn.pragma_update(None, "locking_mode", "NORMAL")?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "cache_size", -8192)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.set_prepared_statement_cache_capacity(64);
     Ok(())
 }

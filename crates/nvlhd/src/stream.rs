@@ -1,10 +1,15 @@
 //! Streams: an object's named byte sequences (an image, a thumbnail), stored
 //! encoded in arena pages and described by `nvlhd_streams` + `nvlhd_extents`.
 
-use rusqlite::{OptionalExtension, params};
+use std::io::Read;
+
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::allocator::{Alloc, SMALL_LIMIT};
-use crate::codec::{Codec, Encoded, Seal, TagSink, digest_alongside};
+use crate::codec::{
+    Codec, Encoded, SEEKABLE_FRAME_SIZE, Seal, TagSink, ZSTD_LEVEL, append_seek_table,
+    digest_alongside,
+};
 use crate::container::{Container, Tx};
 use crate::error::{Error, Result};
 use crate::page_crypto::{PAYLOAD_LEN, PageBuf, TrailerBuf};
@@ -126,6 +131,242 @@ impl Tx<'_> {
             seal.as_slice(),
         ])?;
         self.insert_extents(conn.last_insert_rowid(), &extents)
+    }
+
+    /// Streams bytes from `reader` into the object's stream `name` using
+    /// constant (~2 MiB) memory, compressing on the fly with `codec`, hashing
+    /// BLAKE3, and sealing pages in batches. Suitable for multi-gigabyte
+    /// payloads that should not be buffered in RAM.
+    pub fn put_stream_reader(
+        &mut self,
+        object_id: &str,
+        name: &str,
+        codec: Codec,
+        policy: Alloc,
+        mut reader: impl Read,
+    ) -> Result<StreamInfo> {
+        const BATCH_BYTES: usize = IO_PAGES * PAYLOAD_LEN;
+        let oid = self.c.require_object(object_id)?;
+        self.delete_stream_by_oid(oid, name)?;
+
+        let mut hasher = blake3::Hasher::new();
+        let mut seal = Seal::new();
+        let mut extents: Vec<(u64, u64)> = Vec::new();
+        let mut stored_size = 0_u64;
+        let mut plain_size = 0_u64;
+        let mut pending = Vec::with_capacity(BATCH_BYTES);
+
+        let flush_batch = |tx: &mut Tx<'_>,
+                           chunk: &[u8],
+                           extents: &mut Vec<(u64, u64)>,
+                           hasher: &mut blake3::Hasher,
+                           seal: &mut Seal,
+                           stored_size: &mut u64|
+         -> Result<()> {
+            let pages = pages_for(chunk.len());
+            let allocs = tx.alloc(pages, policy)?;
+            let batch_layout = extent_list(&allocs);
+            hasher.update(chunk);
+            let mut offset = 0_usize;
+            for ext in &batch_layout {
+                let take = ((ext.page_count as usize) * PAYLOAD_LEN).min(chunk.len() - offset);
+                tx.c.core.write_payload_with(
+                    ext.start_page,
+                    &chunk[offset..offset + take],
+                    seal,
+                    &mut tx.scratch,
+                )?;
+                offset += take;
+            }
+            for (start, count) in allocs {
+                push_merged_extent(extents, start, count);
+            }
+            *stored_size += chunk.len() as u64;
+            Ok(())
+        };
+
+        let push_stored = |tx: &mut Tx<'_>,
+                               mut data: &[u8],
+                               pending: &mut Vec<u8>,
+                               extents: &mut Vec<(u64, u64)>,
+                               hasher: &mut blake3::Hasher,
+                               seal: &mut Seal,
+                               stored_size: &mut u64|
+         -> Result<()> {
+            while !data.is_empty() {
+                let space = BATCH_BYTES - pending.len();
+                let take = space.min(data.len());
+                pending.extend_from_slice(&data[..take]);
+                data = &data[take..];
+                if pending.len() == BATCH_BYTES {
+                    flush_batch(tx, pending, extents, hasher, seal, stored_size)?;
+                    pending.clear();
+                }
+            }
+            Ok(())
+        };
+
+        match codec {
+            Codec::None => {
+                let mut buf = vec![0_u8; 64 * 1024];
+                loop {
+                    let n = reader.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    plain_size += n as u64;
+                    push_stored(
+                        self,
+                        &buf[..n],
+                        &mut pending,
+                        &mut extents,
+                        &mut hasher,
+                        &mut seal,
+                        &mut stored_size,
+                    )?;
+                }
+            }
+            Codec::Zstd | Codec::ZstdMax => {
+                struct CountingReader<'r, R> {
+                    inner: &'r mut R,
+                    count: &'r mut u64,
+                }
+                impl<R: Read> Read for CountingReader<'_, R> {
+                    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                        let n = self.inner.read(buf)?;
+                        *self.count += n as u64;
+                        Ok(n)
+                    }
+                }
+                let level = codec.level().unwrap_or(ZSTD_LEVEL);
+                let mut encoder = zstd::stream::read::Encoder::new(
+                    CountingReader {
+                        inner: &mut reader,
+                        count: &mut plain_size,
+                    },
+                    level,
+                )
+                .map_err(|_| Error::Invalid("compression failed"))?;
+                let mut buf = vec![0_u8; 64 * 1024];
+                loop {
+                    let n = encoder.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    push_stored(
+                        self,
+                        &buf[..n],
+                        &mut pending,
+                        &mut extents,
+                        &mut hasher,
+                        &mut seal,
+                        &mut stored_size,
+                    )?;
+                }
+            }
+            Codec::ZstdSeekable => {
+                let mut frame_buf = vec![0_u8; SEEKABLE_FRAME_SIZE];
+                let mut entries: Vec<(u32, u32)> = Vec::new();
+                loop {
+                    let mut filled = 0;
+                    while filled < SEEKABLE_FRAME_SIZE {
+                        let n = reader.read(&mut frame_buf[filled..])?;
+                        if n == 0 {
+                            break;
+                        }
+                        filled += n;
+                    }
+                    if filled == 0 {
+                        break;
+                    }
+                    plain_size += filled as u64;
+                    let compressed = zstd::bulk::compress(&frame_buf[..filled], ZSTD_LEVEL)
+                        .map_err(|_| Error::Invalid("compression failed"))?;
+                    let comp_len = u32::try_from(compressed.len())
+                        .map_err(|_| Error::Invalid("compressed frame too large"))?;
+                    entries.push((comp_len, filled as u32));
+                    push_stored(
+                        self,
+                        &compressed,
+                        &mut pending,
+                        &mut extents,
+                        &mut hasher,
+                        &mut seal,
+                        &mut stored_size,
+                    )?;
+                }
+                if plain_size > 0 {
+                    let mut table = Vec::with_capacity(entries.len() * 8 + 17);
+                    append_seek_table(&mut table, &entries)?;
+                    push_stored(
+                        self,
+                        &table,
+                        &mut pending,
+                        &mut extents,
+                        &mut hasher,
+                        &mut seal,
+                        &mut stored_size,
+                    )?;
+                }
+            }
+        }
+
+        let placement = if extents.is_empty() && !pending.is_empty() && pending.len() < SMALL_LIMIT
+        {
+            let pages = pages_for(pending.len());
+            let start = self.alloc_small(pages)?;
+            hasher.update(&pending);
+            self.c
+                .core
+                .write_payload_with(start, &pending, &mut seal, &mut self.scratch)?;
+            extents.push((start, pages));
+            stored_size += pending.len() as u64;
+            Placement::Small
+        } else {
+            if !pending.is_empty() {
+                flush_batch(
+                    self,
+                    &pending,
+                    &mut extents,
+                    &mut hasher,
+                    &mut seal,
+                    &mut stored_size,
+                )?;
+            }
+            Placement::Extents
+        };
+
+        let digest = *hasher.finalize().as_bytes();
+        let seal_bytes = seal.finish();
+        let actual_codec = if stored_size == 0 && plain_size == 0 {
+            Codec::None
+        } else {
+            codec
+        };
+        let conn = self.conn();
+        conn.prepare_cached(
+            "INSERT INTO nvlhd_streams
+                (oid, name, placement, codec, plain_size, stored_size, digest, seal)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?
+        .execute(params![
+            oid,
+            name,
+            placement.code(),
+            actual_codec.code(),
+            plain_size as i64,
+            stored_size as i64,
+            digest.as_slice(),
+            seal_bytes.as_slice(),
+        ])?;
+        self.insert_extents(conn.last_insert_rowid(), &extents)?;
+        Ok(StreamInfo {
+            placement,
+            codec: actual_codec,
+            plain_size,
+            stored_size,
+            digest,
+        })
     }
 
     fn insert_extents(&mut self, sid: i64, extents: &[(u64, u64)]) -> Result<()> {
@@ -461,50 +702,183 @@ fn pieces(extents: &[Extent], offset: u64, len: usize) -> Result<Vec<Piece>> {
     Ok(pieces)
 }
 
+fn push_merged_extent(extents: &mut Vec<(u64, u64)>, start: u64, count: u64) {
+    match extents.last_mut() {
+        Some((last_start, last_count)) if *last_start + *last_count == start => {
+            *last_count += count;
+        }
+        _ => extents.push((start, count)),
+    }
+}
+
+pub(crate) fn stream_layout_on(
+    conn: &Connection,
+    object_id: &str,
+    name: &str,
+) -> Result<Option<Layout>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT s.sid, s.placement, s.codec, s.plain_size, s.stored_size, s.digest,
+                s.seal, e.logical_page, e.start_page, e.page_count
+         FROM nvlhd_objects o
+         JOIN nvlhd_streams s ON s.oid = o.oid
+         LEFT JOIN nvlhd_extents e ON e.sid = s.sid
+         WHERE o.id = ?1 AND s.name = ?2
+         ORDER BY e.logical_page",
+    )?;
+    let mut rows = stmt.query(params![object_id, name])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let mut layout = Layout {
+        sid: row.get(0)?,
+        info: info_from_row(row, 1)?,
+        seal: row.get(6)?,
+        extents: Vec::with_capacity(1),
+    };
+    let mut row = Some(row);
+    while let Some(current) = row {
+        if let Some(logical_page) = current.get::<_, Option<i64>>(7)? {
+            layout.extents.push(Extent {
+                logical_page: logical_page as u64,
+                start_page: current.get::<_, i64>(8)? as u64,
+                page_count: current.get::<_, i64>(9)? as u64,
+            });
+        }
+        row = rows.next()?;
+    }
+    Ok(Some(layout))
+}
+
+pub(crate) fn stream_info_on(
+    conn: &Connection,
+    object_id: &str,
+    name: &str,
+) -> Result<Option<StreamInfo>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT s.placement, s.codec, s.plain_size, s.stored_size, s.digest
+         FROM nvlhd_objects o JOIN nvlhd_streams s ON s.oid = o.oid
+         WHERE o.id = ?1 AND s.name = ?2",
+    )?;
+    let mut rows = stmt.query(params![object_id, name])?;
+    rows.next()?.map(|row| info_from_row(row, 0)).transpose()
+}
+
+pub(crate) fn fill_from_extents_on(
+    core: &Core,
+    extents: &[Extent],
+    offset: u64,
+    out: &mut [u8],
+    seal: Option<&mut Seal>,
+) -> Result<()> {
+    let pieces = pieces(extents, offset, out.len())?;
+    let threads = threads_for(out.len());
+    if threads < 2 {
+        return read_group(core, pieces, out, seal.map(|seal| seal as &mut dyn TagSink));
+    }
+    let groups = share_out(pieces, out, threads);
+    let tags = on_threads(groups, |(group, out), tags| {
+        read_group(core, group, out, Some(tags))
+    })?;
+    if let Some(seal) = seal {
+        for part in tags {
+            seal.add(&part);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn read_stream_with_info_on(
+    conn: &Connection,
+    core: &Core,
+    object_id: &str,
+    name: &str,
+) -> Result<(Encoded, StreamInfo)> {
+    let Layout {
+        info,
+        seal,
+        extents,
+        ..
+    } = stream_layout_on(conn, object_id, name)?.ok_or(Error::NotFound("stream"))?;
+    let size = usize::try_from(info.stored_size).map_err(|_| Error::corrupt("stream size"))?;
+    let mut bytes = vec![0_u8; size];
+    let mut read = Seal::new();
+    fill_from_extents_on(core, &extents, 0, &mut bytes, Some(&mut read))?;
+    if read.finish().as_slice() != seal {
+        return Err(Error::corrupt("stream pages do not match its seal"));
+    }
+    let encoded = Encoded::stored(bytes, info.codec, info.plain_size)?;
+    Ok((encoded, info))
+}
+
+pub(crate) fn read_stream_into_on(
+    conn: &Connection,
+    core: &Core,
+    object_id: &str,
+    name: &str,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let Layout {
+        info,
+        seal,
+        extents,
+        ..
+    } = stream_layout_on(conn, object_id, name)?.ok_or(Error::NotFound("stream"))?;
+    let size = usize::try_from(info.stored_size).map_err(|_| Error::corrupt("stream size"))?;
+    if info.codec == Codec::None {
+        out.clear();
+        out.resize(size, 0);
+        let mut read = Seal::new();
+        fill_from_extents_on(core, &extents, 0, out, Some(&mut read))?;
+        if read.finish().as_slice() != seal {
+            out.clear();
+            return Err(Error::corrupt("stream pages do not match its seal"));
+        }
+        return Ok(());
+    }
+    let mut stored = vec![0_u8; size];
+    let mut read = Seal::new();
+    fill_from_extents_on(core, &extents, 0, &mut stored, Some(&mut read))?;
+    if read.finish().as_slice() != seal {
+        return Err(Error::corrupt("stream pages do not match its seal"));
+    }
+    let decoded = Encoded::stored(stored, info.codec, info.plain_size)?.decode()?;
+    out.clear();
+    out.extend_from_slice(&decoded);
+    Ok(())
+}
+
+pub(crate) fn read_stream_range_into_on(
+    conn: &Connection,
+    core: &Core,
+    object_id: &str,
+    name: &str,
+    offset: u64,
+    len: u64,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let Layout { info, extents, .. } =
+        stream_layout_on(conn, object_id, name)?.ok_or(Error::NotFound("stream"))?;
+    out.clear();
+    let end = offset.saturating_add(len).min(info.stored_size);
+    if offset >= end {
+        return Ok(());
+    }
+    out.resize((end - offset) as usize, 0);
+    if let Err(error) = fill_from_extents_on(core, &extents, offset, out, None) {
+        out.clear();
+        return Err(error);
+    }
+    Ok(())
+}
+
 impl Container {
     /// A stream's key, row and extents (in logical order).
     pub(crate) fn stream_layout(&self, object_id: &str, name: &str) -> Result<Option<Layout>> {
-        let mut stmt = self.conn().prepare_cached(
-            "SELECT s.sid, s.placement, s.codec, s.plain_size, s.stored_size, s.digest,
-                    s.seal, e.logical_page, e.start_page, e.page_count
-             FROM nvlhd_objects o
-             JOIN nvlhd_streams s ON s.oid = o.oid
-             LEFT JOIN nvlhd_extents e ON e.sid = s.sid
-             WHERE o.id = ?1 AND s.name = ?2
-             ORDER BY e.logical_page",
-        )?;
-        let mut rows = stmt.query(params![object_id, name])?;
-        let Some(row) = rows.next()? else {
-            return Ok(None);
-        };
-        let mut layout = Layout {
-            sid: row.get(0)?,
-            info: info_from_row(row, 1)?,
-            seal: row.get(6)?,
-            extents: Vec::with_capacity(1),
-        };
-        let mut row = Some(row);
-        while let Some(current) = row {
-            if let Some(logical_page) = current.get::<_, Option<i64>>(7)? {
-                layout.extents.push(Extent {
-                    logical_page: logical_page as u64,
-                    start_page: current.get::<_, i64>(8)? as u64,
-                    page_count: current.get::<_, i64>(9)? as u64,
-                });
-            }
-            row = rows.next()?;
-        }
-        Ok(Some(layout))
+        stream_layout_on(self.conn(), object_id, name)
     }
 
     pub fn stream_info(&self, object_id: &str, name: &str) -> Result<Option<StreamInfo>> {
-        let mut stmt = self.conn().prepare_cached(
-            "SELECT s.placement, s.codec, s.plain_size, s.stored_size, s.digest
-             FROM nvlhd_objects o JOIN nvlhd_streams s ON s.oid = o.oid
-             WHERE o.id = ?1 AND s.name = ?2",
-        )?;
-        let mut rows = stmt.query(params![object_id, name])?;
-        rows.next()?.map(|row| info_from_row(row, 0)).transpose()
+        stream_info_on(self.conn(), object_id, name)
     }
 
     pub fn stream_extents(&self, object_id: &str, name: &str) -> Result<Vec<Extent>> {
@@ -526,57 +900,18 @@ impl Container {
         object_id: &str,
         name: &str,
     ) -> Result<(Encoded, StreamInfo)> {
-        let Layout {
-            info,
-            seal,
-            extents,
-            ..
-        } = self
-            .stream_layout(object_id, name)?
-            .ok_or(Error::NotFound("stream"))?;
-        let size = usize::try_from(info.stored_size).map_err(|_| Error::corrupt("stream size"))?;
-        let mut bytes = vec![0_u8; size];
-        let mut read = Seal::new();
-        self.fill_from_extents(&extents, 0, &mut bytes, Some(&mut read))?;
-        if read.finish().as_slice() != seal {
-            return Err(Error::corrupt("stream pages do not match its seal"));
-        }
-        let encoded = Encoded::stored(bytes, info.codec, info.plain_size)?;
-        Ok((encoded, info))
-    }
-
-    /// Fills `out` with the stored bytes from `offset` on; `seal`, if
-    /// given, takes each page's tag in order. Large reads are split by
-    /// pages across a few threads: pages decrypt independently, and AES is
-    /// the bound once SHA-256 is out of the read path.
-    pub(crate) fn fill_from_extents(
-        &self,
-        extents: &[Extent],
-        offset: u64,
-        out: &mut [u8],
-        seal: Option<&mut Seal>,
-    ) -> Result<()> {
-        let pieces = pieces(extents, offset, out.len())?;
-        let core: &Core = &self.core;
-        let threads = threads_for(out.len());
-        if threads < 2 {
-            return read_group(core, pieces, out, seal.map(|seal| seal as &mut dyn TagSink));
-        }
-        let groups = share_out(pieces, out, threads);
-        let tags = on_threads(groups, |(group, out), tags| {
-            read_group(core, group, out, Some(tags))
-        })?;
-        if let Some(seal) = seal {
-            for part in tags {
-                seal.add(&part);
-            }
-        }
-        Ok(())
+        read_stream_with_info_on(self.conn(), &self.core, object_id, name)
     }
 
     /// The stream's decoded bytes.
     pub fn read_stream(&self, object_id: &str, name: &str) -> Result<Vec<u8>> {
         self.read_stream_encoded(object_id, name)?.decode()
+    }
+
+    /// Reads the stream's decoded bytes into `out`, reusing its allocation
+    /// (zero extra allocation for [`Codec::None`]).
+    pub fn read_stream_into(&self, object_id: &str, name: &str, out: &mut Vec<u8>) -> Result<()> {
+        read_stream_into_on(self.conn(), &self.core, object_id, name, out)
     }
 
     /// `len` stored bytes from `offset`, reading only the pages that hold
@@ -588,15 +923,20 @@ impl Container {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>> {
-        let Layout { info, extents, .. } = self
-            .stream_layout(object_id, name)?
-            .ok_or(Error::NotFound("stream"))?;
-        let end = offset.saturating_add(len).min(info.stored_size);
-        if offset >= end {
-            return Ok(Vec::new());
-        }
-        let mut out = vec![0_u8; (end - offset) as usize];
-        self.fill_from_extents(&extents, offset, &mut out, None)?;
+        let mut out = Vec::new();
+        self.read_stream_range_into(object_id, name, offset, len, &mut out)?;
         Ok(out)
+    }
+
+    /// Like [`Self::read_stream_range`], reusing `out`'s allocation.
+    pub fn read_stream_range_into(
+        &self,
+        object_id: &str,
+        name: &str,
+        offset: u64,
+        len: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        read_stream_range_into_on(self.conn(), &self.core, object_id, name, offset, len, out)
     }
 }

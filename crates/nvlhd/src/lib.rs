@@ -48,17 +48,27 @@ mod toc_vfs;
 
 pub use allocator::{Alloc, SEGMENT_PAGES, SMALL_LIMIT};
 pub use check::CheckReport;
-pub use codec::{Codec, Encoded, ZSTD_LEVEL, ZSTD_MAX_LEVEL, content_digest};
+pub use codec::{
+    Codec, Encoded, SEEKABLE_FRAME_SIZE, ZSTD_LEVEL, ZSTD_MAX_LEVEL, content_digest,
+};
 pub use compact::{CompactStats, PositionedStream};
 pub use container::{
-    APP_SCHEMA_VERSION_KEY, Container, CreateOptions, Header, NewKey, OpenOptions, Tx, Unlock,
+    APP_SCHEMA_VERSION_KEY, Container, ContainerStats, CreateOptions, CustomKeyResolver, Header,
+    NewKey, OpenOptions, Reader, Tx, Unlock,
 };
 pub use error::{Error, Result};
+pub use lock::LockStrategy;
 pub use model::{CollectionInfo, NewObject, NewTag, ObjectInfo, TagInfo, normalize, unix_now};
-pub use page_crypto::{PAGE_SIZE, PAYLOAD_LEN};
-pub use pages::SyncMode;
+pub use page_crypto::{KEY_LEN, PAGE_SIZE, PAYLOAD_LEN};
+pub use pages::{IoProfile, SyncMode, WalLocation};
 pub use query::{CachedCollection, CachedTag, Query, QueryPage, ReadCache, Sort};
-pub use reader::StreamReader;
+pub use raw_sql::{RawExecStmt, RawQueryStmt};
+pub use reader::{SeekableStreamReader, StreamReader, ZstdSeekReader};
 pub use rusqlite;
 pub use stream::{Extent, Placement, StreamInfo};
-pub use superblock::{KdfParams, KeySlot, MAGIC, SALT_LEN, derive_kek};
+pub use superblock::{
+    APP_ID_LEN, CustomSlotRef, KdfParams, KeySlot, MAGIC, MAX_CUSTOM_META_LEN, MAX_KEY_SLOTS,
+    SALT_LEN, SLOT_TAG_LEN, SlotId, SlotInfo, SlotKind, app_id_from_str, derive_kek,
+    slot_tag_from_str,
+};
+pub use zeroize::Zeroizing;

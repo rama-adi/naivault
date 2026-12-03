@@ -1,27 +1,25 @@
 //! SQLite VFS that stores the embedded index inside the container
 //! (`docs/format.md` §4, `docs/architecture.md` §4).
-//! Most of the crate's `unsafe` lives here; the rest is raw file I/O in
-//! `sys.rs` and a Windows file-identity call in `lock.rs`.
 //!
 //! - **Main database:** logical pages map through the superblock's index
-//!   extent map to arena pages, sealed with the page codec. SQLite runs with
-//!   `page_size = 4096` and 32 reserved bytes, so each SQLite page fills one
-//!   physical page and the trailer lives in the reserved bytes. `xFileSize`
-//!   reports the mapped capacity; SQLite trusts the in-header size.
-//! - **Write-ahead log:** while the container is open for writing, commits
-//!   append to `<container>-wal`, which a checkpoint copies into the index
-//!   and which closing deletes. A rollback journal, `<container>-journal`,
-//!   exists only while the index is out of log mode (creating it, closing).
-//!   Both are [`Sidecar`]s: journal-domain page streams under a random
-//!   per-file id.
-//! - Locks are no-ops: the container is locked as a whole when it opens
-//!   (`lock.rs`), and only this process's one connection uses it.
-//! - Temporary files are refused: the connection runs `temp_store=MEMORY`.
+//!   extent map to arena pages, sealed with the page codec. Writes are staged
+//!   for write-combining during checkpoints and flushed in sorted contiguous
+//!   runs on `xSync`.
+//! - **Write-ahead log:** backed either by a `<container>-wal` sidecar file
+//!   (`WalLocation::Sidecar`) or an embedded arena extent inside the container
+//!   itself (`WalLocation::Embedded`, single-file even while open). One shared
+//!   in-memory WAL handle inside [`Core`] serves the writer and all concurrent
+//!   in-process [`crate::Reader`] connections.
+//! - **In-memory SHM & locks:** `xShmMap`/`xShmLock`/`xShmBarrier`/`xShmUnmap`
+//!   and `xLock`/`xUnlock` coordinate multiple SQLite connections within this
+//!   process with zero `-shm` files on disk.
+//! - Temporary files are refused: connections run with `temp_store = MEMORY`.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fs::{File, OpenOptions};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
 use rusqlite::ffi;
 use zerocopy::little_endian::{U32, U64};
@@ -32,7 +30,7 @@ use crate::error::{Error, Result};
 use crate::page_crypto::{
     Domain, PAGE_SIZE, PAYLOAD_LEN, PageBuf, TAG_LEN, TagBuf, page_tag,
 };
-use crate::pages::{Core, Slot};
+use crate::pages::{Core, PageSpan, Slot, WalLocation};
 use crate::superblock::crc32c;
 use crate::sys::{pread, pwrite, sync_dir, sync_file};
 
@@ -42,7 +40,9 @@ const JOURNAL_SUFFIX: &str = "-journal";
 const WAL_SUFFIX: &str = "-wal";
 const MAX_PATHNAME: c_int = 512;
 
-/// Open containers by the database name their connection uses.
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Open containers by the database name their connections use.
 static REGISTRY: LazyLock<Mutex<HashMap<String, Arc<Core>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -66,6 +66,168 @@ pub(crate) fn unregister(name: &str) {
 
 fn lookup(name: &str) -> Option<Arc<Core>> {
     REGISTRY.lock().ok()?.get(name).cloned()
+}
+
+// ---- in-process SQLite main-DB lock table & SHM state --------------------
+
+pub(crate) struct DbLockState {
+    holders: HashMap<u64, c_int>,
+}
+
+impl DbLockState {
+    pub(crate) fn new() -> Self {
+        Self {
+            holders: HashMap::new(),
+        }
+    }
+
+    fn lock(&mut self, conn_id: u64, level: c_int) -> c_int {
+        let current = self.holders.get(&conn_id).copied().unwrap_or(ffi::SQLITE_LOCK_NONE);
+        if level <= current {
+            return ffi::SQLITE_OK;
+        }
+        let conflict = self.holders.iter().any(|(&other, &other_lvl)| {
+            if other == conn_id {
+                return false;
+            }
+            match level {
+                ffi::SQLITE_LOCK_SHARED => other_lvl >= ffi::SQLITE_LOCK_PENDING,
+                ffi::SQLITE_LOCK_RESERVED => other_lvl >= ffi::SQLITE_LOCK_RESERVED,
+                ffi::SQLITE_LOCK_PENDING => other_lvl >= ffi::SQLITE_LOCK_PENDING,
+                ffi::SQLITE_LOCK_EXCLUSIVE => other_lvl >= ffi::SQLITE_LOCK_SHARED,
+                _ => false,
+            }
+        });
+        if conflict {
+            return ffi::SQLITE_BUSY;
+        }
+        self.holders.insert(conn_id, level);
+        ffi::SQLITE_OK
+    }
+
+    fn unlock(&mut self, conn_id: u64, level: c_int) -> c_int {
+        if level <= ffi::SQLITE_LOCK_NONE {
+            self.holders.remove(&conn_id);
+        } else if let Some(cur) = self.holders.get_mut(&conn_id)
+            && *cur > level
+        {
+            *cur = level;
+        }
+        ffi::SQLITE_OK
+    }
+
+    fn check_reserved(&self, conn_id: u64) -> bool {
+        self.holders
+            .iter()
+            .any(|(&other, &lvl)| other != conn_id && lvl >= ffi::SQLITE_LOCK_RESERVED)
+    }
+
+    fn release(&mut self, conn_id: u64) {
+        self.holders.remove(&conn_id);
+    }
+}
+
+const SHM_NLOCK: usize = 8;
+
+#[derive(Default)]
+struct ShmLockSlot {
+    exclusive: Option<u64>,
+    shared: Vec<u64>,
+}
+
+/// In-memory WAL-index shared-memory regions (`xShmMap`) and 8 lock slots
+/// (`xShmLock`), shared by all SQLite connections in this process with zero
+/// `-shm` files on disk.
+pub(crate) struct ShmState {
+    /// Each region lives behind its own `Box<[u8]>` so pointers handed to
+    /// SQLite remain stable even when new regions are appended.
+    regions: Vec<Box<[u8]>>,
+    locks: [ShmLockSlot; SHM_NLOCK],
+    mapped_conns: Vec<u64>,
+}
+
+impl ShmState {
+    pub(crate) fn new() -> Self {
+        Self {
+            regions: Vec::new(),
+            locks: std::array::from_fn(|_| ShmLockSlot::default()),
+            mapped_conns: Vec::new(),
+        }
+    }
+
+    fn map(
+        &mut self,
+        conn_id: u64,
+        region: usize,
+        size: usize,
+        extend: bool,
+    ) -> Option<*mut u8> {
+        if !self.mapped_conns.contains(&conn_id) {
+            self.mapped_conns.push(conn_id);
+        }
+        if region >= self.regions.len() {
+            if !extend {
+                return None;
+            }
+            while self.regions.len() <= region {
+                self.regions.push(vec![0_u8; size].into_boxed_slice());
+            }
+        }
+        Some(self.regions[region].as_mut_ptr())
+    }
+
+    fn lock(&mut self, conn_id: u64, offset: usize, n: usize, flags: c_int) -> c_int {
+        if offset + n > SHM_NLOCK {
+            return ffi::SQLITE_IOERR_SHMLOCK;
+        }
+        let is_lock = flags & ffi::SQLITE_SHM_LOCK != 0;
+        let is_exclusive = flags & ffi::SQLITE_SHM_EXCLUSIVE != 0;
+        if is_lock {
+            for slot in &self.locks[offset..offset + n] {
+                if is_exclusive {
+                    let busy = slot.exclusive.is_some_and(|owner| owner != conn_id)
+                        || slot.shared.iter().any(|&owner| owner != conn_id);
+                    if busy {
+                        return ffi::SQLITE_BUSY;
+                    }
+                } else if slot.exclusive.is_some_and(|owner| owner != conn_id) {
+                    return ffi::SQLITE_BUSY;
+                }
+            }
+            for slot in &mut self.locks[offset..offset + n] {
+                if is_exclusive {
+                    slot.shared.retain(|&owner| owner != conn_id);
+                    slot.exclusive = Some(conn_id);
+                } else if !slot.shared.contains(&conn_id) {
+                    slot.shared.push(conn_id);
+                }
+            }
+        } else {
+            for slot in &mut self.locks[offset..offset + n] {
+                if is_exclusive {
+                    if slot.exclusive == Some(conn_id) {
+                        slot.exclusive = None;
+                    }
+                } else {
+                    slot.shared.retain(|&owner| owner != conn_id);
+                }
+            }
+        }
+        ffi::SQLITE_OK
+    }
+
+    fn unmap(&mut self, conn_id: u64, delete_flag: bool) {
+        for slot in &mut self.locks {
+            if slot.exclusive == Some(conn_id) {
+                slot.exclusive = None;
+            }
+            slot.shared.retain(|&owner| owner != conn_id);
+        }
+        self.mapped_conns.retain(|&owner| owner != conn_id);
+        if delete_flag && self.mapped_conns.is_empty() {
+            self.regions.clear();
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -140,12 +302,22 @@ struct NvFile {
 }
 
 enum FileKind {
-    Main(Arc<Core>),
-    Sidecar(Sidecar),
+    Main {
+        core: Arc<Core>,
+        conn_id: u64,
+        read_only: bool,
+    },
+    /// Rollback journal: private to one connection.
+    Journal(Sidecar),
+    /// Write-ahead log: shared across the writer and all concurrent in-process readers.
+    SharedWal {
+        wal: Arc<RwLock<Sidecar>>,
+        read_only: bool,
+    },
 }
 
 static IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
-    iVersion: 1,
+    iVersion: 2,
     xClose: Some(x_close),
     xRead: Some(x_read),
     xWrite: Some(x_write),
@@ -153,15 +325,15 @@ static IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
     xSync: Some(x_sync),
     xFileSize: Some(x_file_size),
     xLock: Some(x_lock),
-    xUnlock: Some(x_lock),
+    xUnlock: Some(x_unlock),
     xCheckReservedLock: Some(x_check_reserved_lock),
     xFileControl: Some(x_file_control),
     xSectorSize: Some(x_sector_size),
     xDeviceCharacteristics: Some(x_device_characteristics),
-    xShmMap: None,
-    xShmLock: None,
-    xShmBarrier: None,
-    xShmUnmap: None,
+    xShmMap: Some(x_shm_map),
+    xShmLock: Some(x_shm_lock),
+    xShmBarrier: Some(x_shm_barrier),
+    xShmUnmap: Some(x_shm_unmap),
     xFetch: None,
     xUnfetch: None,
 };
@@ -192,14 +364,28 @@ enum Role {
     Wal,
 }
 
-impl Role {
-    fn sidecar(self, core: &Core) -> Option<&std::path::Path> {
-        match self {
-            Role::Main => None,
-            Role::Journal => Some(&core.journal_path),
-            Role::Wal => Some(&core.wal_path),
-        }
+fn open_or_get_shared_wal(
+    core: Arc<Core>,
+    create: bool,
+    read_only: bool,
+) -> Result<Arc<RwLock<Sidecar>>> {
+    let mut slot = core
+        .shared_wal
+        .lock()
+        .map_err(|_| Error::corrupt("shared wal lock poisoned"))?;
+    if let Some(existing) = slot.as_ref() {
+        return Ok(existing.clone());
     }
+    let use_embedded = core.wal_location == WalLocation::Embedded
+        || core.wal_extent()?.is_some();
+    let sidecar = if use_embedded {
+        Sidecar::open_embedded(core.clone(), create, read_only)?
+    } else {
+        Sidecar::open_at(core.clone(), &core.wal_path, create, read_only)?
+    };
+    let shared = Arc::new(RwLock::new(sidecar));
+    *slot = Some(shared.clone());
+    Ok(shared)
 }
 
 unsafe extern "C" fn x_open(
@@ -219,24 +405,36 @@ unsafe extern "C" fn x_open(
     let Some((core, role)) = c_str(name).and_then(resolve) else {
         return ffi::SQLITE_CANTOPEN;
     };
-    let sidecar = (flags & ffi::SQLITE_OPEN_MAIN_JOURNAL != 0 && role == Role::Journal)
-        || (flags & ffi::SQLITE_OPEN_WAL != 0 && role == Role::Wal);
+    let read_only_flag = flags & ffi::SQLITE_OPEN_READONLY != 0 || !core.writable;
+    let create = flags & ffi::SQLITE_OPEN_CREATE != 0;
     let kind = if flags & ffi::SQLITE_OPEN_MAIN_DB != 0 && role == Role::Main {
-        FileKind::Main(core)
-    } else if sidecar {
-        let create = flags & ffi::SQLITE_OPEN_CREATE != 0;
-        let read_only = flags & ffi::SQLITE_OPEN_READONLY != 0 || !core.writable;
-        let path = role.sidecar(&core).unwrap().to_path_buf();
-        match Sidecar::open_at(core, &path, create, read_only) {
-            Ok(sidecar) => FileKind::Sidecar(sidecar),
+        let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+        FileKind::Main {
+            core,
+            conn_id,
+            read_only: read_only_flag,
+        }
+    } else if flags & ffi::SQLITE_OPEN_MAIN_JOURNAL != 0 && role == Role::Journal {
+        let path = core.journal_path.clone();
+        match Sidecar::open_at(core, &path, create, read_only_flag) {
+            Ok(sidecar) => FileKind::Journal(sidecar),
+            Err(_) => return ffi::SQLITE_CANTOPEN,
+        }
+    } else if flags & ffi::SQLITE_OPEN_WAL != 0 && role == Role::Wal {
+        match open_or_get_shared_wal(core, create, read_only_flag) {
+            Ok(wal) => FileKind::SharedWal {
+                wal,
+                read_only: read_only_flag,
+            },
             Err(_) => return ffi::SQLITE_CANTOPEN,
         }
     } else {
         return ffi::SQLITE_CANTOPEN;
     };
     let read_only = match &kind {
-        FileKind::Main(core) => !core.writable,
-        FileKind::Sidecar(sidecar) => sidecar.is_read_only(),
+        FileKind::Main { read_only, .. } => *read_only,
+        FileKind::Journal(sidecar) => sidecar.is_read_only(),
+        FileKind::SharedWal { read_only, .. } => *read_only,
     };
     // SAFETY: as above; `kind` is reclaimed in x_close.
     unsafe {
@@ -261,20 +459,65 @@ unsafe extern "C" fn x_delete(
     let Some((core, role)) = c_str(name).and_then(resolve) else {
         return ffi::SQLITE_IOERR_DELETE;
     };
-    let Some(path) = role.sidecar(&core) else {
-        return ffi::SQLITE_IOERR_DELETE;
-    };
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return ffi::SQLITE_IOERR_DELETE_NOENT;
+    match role {
+        Role::Main => ffi::SQLITE_IOERR_DELETE,
+        Role::Journal => {
+            match std::fs::remove_file(&core.journal_path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return ffi::SQLITE_IOERR_DELETE_NOENT;
+                }
+                Err(_) => return ffi::SQLITE_IOERR_DELETE,
+            }
+            if sync_dir_flag != 0 && sync_dir(&core.journal_path, core.sync_mode).is_err() {
+                return ffi::SQLITE_IOERR_DIR_FSYNC;
+            }
+            ffi::SQLITE_OK
         }
-        Err(_) => return ffi::SQLITE_IOERR_DELETE,
+        Role::Wal => {
+            if let Ok(mut slot) = core.shared_wal.lock() {
+                *slot = None;
+            }
+            if let Ok(Some(extent)) = core.wal_extent() {
+                // Zero page 0 of the embedded WAL extent so it loads as empty.
+                let zero = [0_u8; PAGE_SIZE];
+                if core.pwrite(&zero, extent.start() * PAGE_SIZE as u64).is_err() {
+                    return ffi::SQLITE_IOERR_DELETE;
+                }
+                if core.sync().is_err() {
+                    return ffi::SQLITE_IOERR_DELETE;
+                }
+                return ffi::SQLITE_OK;
+            }
+            match std::fs::remove_file(&core.wal_path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return ffi::SQLITE_IOERR_DELETE_NOENT;
+                }
+                Err(_) => return ffi::SQLITE_IOERR_DELETE,
+            }
+            if sync_dir_flag != 0 && sync_dir(&core.wal_path, core.sync_mode).is_err() {
+                return ffi::SQLITE_IOERR_DIR_FSYNC;
+            }
+            ffi::SQLITE_OK
+        }
     }
-    if sync_dir_flag != 0 && sync_dir(&core.journal_path, core.sync_mode).is_err() {
-        return ffi::SQLITE_IOERR_DIR_FSYNC;
-    }
-    ffi::SQLITE_OK
+}
+
+fn embedded_wal_exists(core: &Core) -> bool {
+    let Ok(Some(extent)) = core.wal_extent() else {
+        return false;
+    };
+    let mut page: PageBuf = [0_u8; PAGE_SIZE];
+    let Ok(read) = core.pread(&mut page, extent.start() * PAGE_SIZE as u64) else {
+        return false;
+    };
+    let Ok((header, _)) = SidecarHeader::ref_from_prefix(&page[..read]) else {
+        return false;
+    };
+    header.magic == SIDECAR_MAGIC
+        && header.container_uuid == *core.codec.uuid()
+        && crc32c(&header.as_bytes()[..SIDECAR_CRC_AT]) == header.crc32c.get()
 }
 
 unsafe extern "C" fn x_access(
@@ -284,12 +527,27 @@ unsafe extern "C" fn x_access(
     out: *mut c_int,
 ) -> c_int {
     let exists = match c_str(name).and_then(resolve) {
-        Some((core, role)) => match role.sidecar(&core) {
-            Some(path) => std::fs::metadata(path)
-                .map(|meta| meta.len() > 0)
-                .unwrap_or(false),
-            None => true,
-        },
+        Some((_, Role::Main)) => true,
+        Some((core, Role::Journal)) => std::fs::metadata(&core.journal_path)
+            .map(|meta| meta.len() > 0)
+            .unwrap_or(false),
+        Some((core, Role::Wal)) => {
+            if let Ok(slot) = core.shared_wal.lock()
+                && let Some(wal) = slot.as_ref()
+                && let Ok(guard) = wal.read()
+                && guard.len() > 0
+            {
+                true
+            } else if core.wal_location == WalLocation::Embedded
+                || core.wal_extent().ok().flatten().is_some()
+            {
+                embedded_wal_exists(&core)
+            } else {
+                std::fs::metadata(&core.wal_path)
+                    .map(|meta| meta.len() > 0)
+                    .unwrap_or(false)
+            }
+        }
         None => false,
     };
     // SAFETY: SQLite passes a valid out pointer.
@@ -365,7 +623,7 @@ unsafe extern "C" fn x_get_last_error(
 
 fn kind<'a>(file: *mut ffi::sqlite3_file) -> &'a mut FileKind {
     // SAFETY: SQLite only calls io methods on files x_open set up, so `kind`
-    // points to a live FileKind; SQLite never calls one file concurrently.
+    // points to a live FileKind; SQLite never calls one file handle concurrently.
     unsafe { &mut *(*file.cast::<NvFile>()).kind }
 }
 
@@ -376,11 +634,35 @@ unsafe extern "C" fn x_close(file: *mut ffi::sqlite3_file) -> c_int {
     // SAFETY: as above.
     unsafe { (*nv).kind = std::ptr::null_mut() };
     match *kind {
-        FileKind::Main(_) => ffi::SQLITE_OK,
-        FileKind::Sidecar(mut sidecar) => match sidecar.flush() {
+        FileKind::Main {
+            core,
+            conn_id,
+            read_only,
+        } => {
+            if let Ok(mut locks) = core.db_locks.lock() {
+                locks.release(conn_id);
+            }
+            if let Ok(mut shm) = core.shm.lock() {
+                shm.unmap(conn_id, false);
+            }
+            if !read_only && core.flush_toc_staged().is_err() {
+                return ffi::SQLITE_IOERR_CLOSE;
+            }
+            ffi::SQLITE_OK
+        }
+        FileKind::Journal(mut sidecar) => match sidecar.flush() {
             Ok(()) => ffi::SQLITE_OK,
             Err(_) => ffi::SQLITE_IOERR_CLOSE,
         },
+        FileKind::SharedWal { wal, read_only } => {
+            if read_only {
+                return ffi::SQLITE_OK;
+            }
+            match wal.write().ok().map(|mut w| w.flush()) {
+                Some(Ok(())) => ffi::SQLITE_OK,
+                _ => ffi::SQLITE_IOERR_CLOSE,
+            }
+        }
     }
 }
 
@@ -393,8 +675,12 @@ unsafe extern "C" fn x_read(
     // SAFETY: SQLite passes a buffer of `amount` writable bytes.
     let out = unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), amount as usize) };
     let result = match kind(file) {
-        FileKind::Main(core) => core.toc_read(offset as u64, out),
-        FileKind::Sidecar(sidecar) => Ok(sidecar.read(offset as u64, out)),
+        FileKind::Main { core, .. } => core.toc_read(offset as u64, out),
+        FileKind::Journal(sidecar) => Ok(sidecar.read(offset as u64, out)),
+        FileKind::SharedWal { wal, .. } => match wal.read() {
+            Ok(sidecar) => Ok(sidecar.read(offset as u64, out)),
+            Err(_) => Err(Error::corrupt("shared wal lock poisoned")),
+        },
     };
     match result {
         Ok(false) => ffi::SQLITE_OK,
@@ -412,8 +698,24 @@ unsafe extern "C" fn x_write(
     // SAFETY: SQLite passes `amount` readable bytes.
     let data = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), amount as usize) };
     let result = match kind(file) {
-        FileKind::Main(core) => core.toc_write(offset as u64, data),
-        FileKind::Sidecar(sidecar) => sidecar.write(offset as u64, data),
+        FileKind::Main { core, read_only, .. } => {
+            if *read_only {
+                Err(Error::ReadOnly)
+            } else {
+                core.toc_write(offset as u64, data)
+            }
+        }
+        FileKind::Journal(sidecar) => sidecar.write(offset as u64, data),
+        FileKind::SharedWal { wal, read_only } => {
+            if *read_only {
+                Err(Error::ReadOnly)
+            } else {
+                match wal.write() {
+                    Ok(mut sidecar) => sidecar.write(offset as u64, data),
+                    Err(_) => Err(Error::corrupt("shared wal lock poisoned")),
+                }
+            }
+        }
     };
     match result {
         Ok(()) => ffi::SQLITE_OK,
@@ -425,18 +727,39 @@ unsafe extern "C" fn x_write(
 unsafe extern "C" fn x_truncate(file: *mut ffi::sqlite3_file, size: ffi::sqlite3_int64) -> c_int {
     match kind(file) {
         // Mapped pages stay mapped; only compaction returns index space.
-        FileKind::Main(_) => ffi::SQLITE_OK,
-        FileKind::Sidecar(sidecar) => {
+        FileKind::Main { .. } => ffi::SQLITE_OK,
+        FileKind::Journal(sidecar) => {
             sidecar.truncate(size as u64);
             ffi::SQLITE_OK
+        }
+        FileKind::SharedWal { wal, read_only } => {
+            if *read_only {
+                return ffi::SQLITE_IOERR_TRUNCATE;
+            }
+            if let Ok(mut sidecar) = wal.write() {
+                sidecar.truncate(size as u64);
+                ffi::SQLITE_OK
+            } else {
+                ffi::SQLITE_IOERR_TRUNCATE
+            }
         }
     }
 }
 
 unsafe extern "C" fn x_sync(file: *mut ffi::sqlite3_file, _flags: c_int) -> c_int {
     let result = match kind(file) {
-        FileKind::Main(core) => core.sync(),
-        FileKind::Sidecar(sidecar) => sidecar.sync(),
+        FileKind::Main { core, .. } => core.sync(),
+        FileKind::Journal(sidecar) => sidecar.sync(),
+        FileKind::SharedWal { wal, read_only } => {
+            if *read_only {
+                Ok(())
+            } else {
+                match wal.write() {
+                    Ok(mut sidecar) => sidecar.sync(),
+                    Err(_) => Err(Error::corrupt("shared wal lock poisoned")),
+                }
+            }
+        }
     };
     match result {
         Ok(()) => ffi::SQLITE_OK,
@@ -449,27 +772,104 @@ unsafe extern "C" fn x_file_size(
     out: *mut ffi::sqlite3_int64,
 ) -> c_int {
     let size = match kind(file) {
-        FileKind::Main(core) => match core.toc_capacity_bytes() {
+        FileKind::Main { core, .. } => match core.toc_capacity_bytes() {
             Ok(size) => size,
             Err(_) => return ffi::SQLITE_IOERR_FSTAT,
         },
-        FileKind::Sidecar(sidecar) => sidecar.len() as u64,
+        FileKind::Journal(sidecar) => sidecar.len() as u64,
+        FileKind::SharedWal { wal, .. } => match wal.read() {
+            Ok(sidecar) => sidecar.len() as u64,
+            Err(_) => return ffi::SQLITE_IOERR_FSTAT,
+        },
     };
     // SAFETY: SQLite passes a valid out pointer.
     unsafe { *out = size as ffi::sqlite3_int64 };
     ffi::SQLITE_OK
 }
 
-unsafe extern "C" fn x_lock(_file: *mut ffi::sqlite3_file, _level: c_int) -> c_int {
-    ffi::SQLITE_OK
+unsafe extern "C" fn x_lock(file: *mut ffi::sqlite3_file, level: c_int) -> c_int {
+    match kind(file) {
+        FileKind::Main { core, conn_id, .. } => core
+            .db_locks
+            .lock()
+            .map_or(ffi::SQLITE_IOERR_LOCK, |mut l| l.lock(*conn_id, level)),
+        _ => ffi::SQLITE_OK,
+    }
+}
+
+unsafe extern "C" fn x_unlock(file: *mut ffi::sqlite3_file, level: c_int) -> c_int {
+    match kind(file) {
+        FileKind::Main { core, conn_id, .. } => core
+            .db_locks
+            .lock()
+            .map_or(ffi::SQLITE_IOERR_UNLOCK, |mut l| l.unlock(*conn_id, level)),
+        _ => ffi::SQLITE_OK,
+    }
 }
 
 unsafe extern "C" fn x_check_reserved_lock(
-    _file: *mut ffi::sqlite3_file,
+    file: *mut ffi::sqlite3_file,
     out: *mut c_int,
 ) -> c_int {
+    let reserved = match kind(file) {
+        FileKind::Main { core, conn_id, .. } => core
+            .db_locks
+            .lock()
+            .map(|l| l.check_reserved(*conn_id))
+            .unwrap_or(false),
+        _ => false,
+    };
     // SAFETY: SQLite passes a valid out pointer.
-    unsafe { *out = 0 };
+    unsafe { *out = c_int::from(reserved) };
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn x_shm_map(
+    file: *mut ffi::sqlite3_file,
+    region: c_int,
+    size: c_int,
+    is_write: c_int,
+    out: *mut *mut c_void,
+) -> c_int {
+    let FileKind::Main { core, conn_id, .. } = kind(file) else {
+        return ffi::SQLITE_IOERR_SHMMAP;
+    };
+    let Ok(mut shm) = core.shm.lock() else {
+        return ffi::SQLITE_IOERR_SHMMAP;
+    };
+    let ptr = shm
+        .map(*conn_id, region as usize, size as usize, is_write != 0)
+        .map_or(std::ptr::null_mut(), |p| p.cast::<c_void>());
+    // SAFETY: SQLite passes a valid out pointer.
+    unsafe { *out = ptr };
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn x_shm_lock(
+    file: *mut ffi::sqlite3_file,
+    offset: c_int,
+    n: c_int,
+    flags: c_int,
+) -> c_int {
+    let FileKind::Main { core, conn_id, .. } = kind(file) else {
+        return ffi::SQLITE_IOERR_SHMLOCK;
+    };
+    core.shm.lock().map_or(ffi::SQLITE_IOERR_SHMLOCK, |mut shm| {
+        shm.lock(*conn_id, offset as usize, n as usize, flags)
+    })
+}
+
+unsafe extern "C" fn x_shm_barrier(_file: *mut ffi::sqlite3_file) {
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
+unsafe extern "C" fn x_shm_unmap(file: *mut ffi::sqlite3_file, delete_flag: c_int) -> c_int {
+    let FileKind::Main { core, conn_id, .. } = kind(file) else {
+        return ffi::SQLITE_OK;
+    };
+    if let Ok(mut shm) = core.shm.lock() {
+        shm.unmap(*conn_id, delete_flag != 0);
+    }
     ffi::SQLITE_OK
 }
 
@@ -490,12 +890,12 @@ unsafe extern "C" fn x_sector_size(_file: *mut ffi::sqlite3_file) -> c_int {
 /// - `SAFE_APPEND`: SQLite trusts a rollback journal's size instead of
 ///   writing and syncing a record count.
 /// - `POWERSAFE_OVERWRITE`: SQLite does not pad log commits to a sector
-///   boundary with copies of the last frame.
+///   boundary with copies of its last frame.
 unsafe extern "C" fn x_device_characteristics(_file: *mut ffi::sqlite3_file) -> c_int {
     ffi::SQLITE_IOCAP_SAFE_APPEND | ffi::SQLITE_IOCAP_POWERSAFE_OVERWRITE
 }
 
-// ---- encrypted sidecar files --------------------------------------------
+// ---- encrypted sidecar / embedded WAL storage ---------------------------
 
 const SIDECAR_MAGIC: [u8; 8] = *b"NVLHDJ\0\x01";
 
@@ -565,12 +965,8 @@ impl Record {
 /// the slot holding the durable record.
 #[derive(Debug, Clone, Copy)]
 enum RecordState {
-    /// No record has been flushed yet.
     Fresh,
-    /// The newest flushed record is durable on disk.
     Synced(Record),
-    /// `pending` was written to disk but not yet synced; `durable` (if any)
-    /// stays untouched in the other slot.
     Flushed {
         durable: Option<Record>,
         pending: Record,
@@ -775,7 +1171,70 @@ impl DirtyChunks {
     }
 }
 
-/// Verified state loaded from an existing sidecar file.
+/// Physical storage backing a [`Sidecar`]: either a separate sidecar file on
+/// disk or an embedded arena extent inside `core.file`.
+enum SidecarBacking {
+    File(File),
+    Embedded(PageSpan),
+}
+
+impl SidecarBacking {
+    fn pread_pages(&self, core: &Core, page_index: u64, buf: &mut [u8]) -> Result<usize> {
+        match self {
+            Self::File(file) => pread(file, buf, page_index * PAGE_SIZE as u64),
+            Self::Embedded(span) => {
+                if page_index >= span.count() {
+                    buf.fill(0);
+                    return Ok(0);
+                }
+                let avail_pages = span.count() - page_index;
+                let max_bytes = (avail_pages as usize).saturating_mul(PAGE_SIZE).min(buf.len());
+                let read = core.pread(&mut buf[..max_bytes], (span.start() + page_index) * PAGE_SIZE as u64)?;
+                buf[read..].fill(0);
+                Ok(read)
+            }
+        }
+    }
+
+    fn total_pages(&self) -> Result<u64> {
+        match self {
+            Self::File(file) => Ok(file.metadata()?.len() / PAGE_SIZE as u64),
+            Self::Embedded(span) => Ok(span.count()),
+        }
+    }
+
+    fn pwrite_pages(&mut self, core: &Core, page_index: u64, buf: &[u8]) -> Result<()> {
+        match self {
+            Self::File(file) => pwrite(file, buf, page_index * PAGE_SIZE as u64),
+            Self::Embedded(span) => {
+                let end_page = page_index + buf.len().div_ceil(PAGE_SIZE) as u64;
+                if end_page > span.count() {
+                    *span = core.ensure_wal_extent(end_page)?;
+                }
+                core.pwrite(buf, (span.start() + page_index) * PAGE_SIZE as u64)
+            }
+        }
+    }
+
+    fn sync(&self, core: &Core) -> Result<()> {
+        match self {
+            Self::File(file) => sync_file(file, core.sync_mode),
+            Self::Embedded(_) => core.sync(),
+        }
+    }
+
+    fn trim_pages(&self, pages: u64) -> Result<()> {
+        match self {
+            Self::File(file) => {
+                file.set_len(pages * PAGE_SIZE as u64)?;
+                Ok(())
+            }
+            Self::Embedded(_) => Ok(()),
+        }
+    }
+}
+
+/// Verified state loaded from an existing sidecar or embedded WAL.
 struct LoadedSidecar {
     id: [u8; 16],
     data: Vec<u8>,
@@ -788,27 +1247,24 @@ struct LoadedSidecar {
 /// journal-domain pages (`docs/format.md` §4.2).
 ///
 /// Read-only sidecars keep only their verified bytes, making writes and
-/// flushes unrepresentable; writable sidecars hold the file handle and
+/// flushes unrepresentable; writable sidecars hold the backing storage and
 /// incremental flush state.
-enum Sidecar {
+pub(crate) enum Sidecar {
     ReadOnly(Vec<u8>),
     Writable(Box<WritableSidecar>),
 }
 
-struct WritableSidecar {
+pub(crate) struct WritableSidecar {
     core: Arc<Core>,
-    file: File,
+    backing: SidecarBacking,
     id: [u8; 16],
     data: Vec<u8>,
     tags: TagSeal,
     dirty: DirtyChunks,
-    /// Whether `data` differs from the newest record written.
     changed: bool,
     header_dirty: bool,
     records: RecordState,
-    /// Chunk pages the file holds.
     disk_chunks: u64,
-    /// Reusable page staging buffer for `flush`.
     scratch: Vec<PageBuf>,
 }
 
@@ -820,7 +1276,13 @@ impl Sidecar {
         read_only: bool,
     ) -> Result<Self> {
         let file = if read_only {
-            File::open(path)?
+            match File::open(path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Self::ReadOnly(Vec::new()));
+                }
+                Err(error) => return Err(error.into()),
+            }
         } else {
             OpenOptions::new()
                 .read(true)
@@ -829,14 +1291,29 @@ impl Sidecar {
                 .truncate(false)
                 .open(path)?
         };
-        let loaded = load_sidecar(&core, &file);
+        let backing = SidecarBacking::File(file);
+        Self::from_backing(core, backing, read_only)
+    }
+
+    fn open_embedded(core: Arc<Core>, create: bool, read_only: bool) -> Result<Self> {
+        let extent = match core.wal_extent()? {
+            Some(span) => span,
+            None if create && !read_only => core.ensure_wal_extent(SIDECAR_DATA_AT + 1)?,
+            None => return Ok(Self::ReadOnly(Vec::new())),
+        };
+        let backing = SidecarBacking::Embedded(extent);
+        Self::from_backing(core, backing, read_only)
+    }
+
+    fn from_backing(core: Arc<Core>, backing: SidecarBacking, read_only: bool) -> Result<Self> {
+        let loaded = load_sidecar(&core, &backing);
         if read_only {
             return Ok(Self::ReadOnly(loaded.map_or_else(Vec::new, |l| l.data)));
         }
         let sidecar = match loaded {
             Some(loaded) => WritableSidecar {
                 core,
-                file,
+                backing,
                 id: loaded.id,
                 data: loaded.data,
                 tags: loaded.tags,
@@ -849,7 +1326,7 @@ impl Sidecar {
             },
             None => WritableSidecar {
                 core,
-                file,
+                backing,
                 id: rand::random(),
                 data: Vec::new(),
                 tags: TagSeal::new(),
@@ -868,14 +1345,14 @@ impl Sidecar {
         matches!(self, Self::ReadOnly(_))
     }
 
-    fn data(&self) -> &[u8] {
+    pub(crate) fn data(&self) -> &[u8] {
         match self {
             Self::ReadOnly(data) => data,
             Self::Writable(w) => &w.data,
         }
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.data().len()
     }
 
@@ -919,13 +1396,10 @@ impl Sidecar {
     }
 }
 
-/// Reads an existing sidecar file: the newest commit record whose chunks all
-/// match its seal. Without one, returns `None` and the next flush starts over
-/// under a new id so nothing old can authenticate again.
-fn load_sidecar(core: &Core, file: &File) -> Option<LoadedSidecar> {
-    let file_len = file.metadata().ok()?.len();
+fn load_sidecar(core: &Core, backing: &SidecarBacking) -> Option<LoadedSidecar> {
+    let total_pages = backing.total_pages().ok()?;
     let mut header_page: PageBuf = [0_u8; PAGE_SIZE];
-    let read = pread(file, &mut header_page, 0).ok()?;
+    let read = backing.pread_pages(core, 0, &mut header_page).ok()?;
     let (header, _) = SidecarHeader::ref_from_prefix(&header_page[..read]).ok()?;
     if header.magic != SIDECAR_MAGIC
         || header.container_uuid != *core.codec.uuid()
@@ -939,7 +1413,7 @@ fn load_sidecar(core: &Core, file: &File) -> Option<LoadedSidecar> {
     for slot in Slot::BOTH {
         let mut page: PageBuf = [0_u8; PAGE_SIZE];
         let at = record_page(slot);
-        if pread(file, &mut page, at * PAGE_SIZE as u64).is_ok()
+        if backing.pread_pages(core, at, &mut page).is_ok()
             && codec.open(Domain::Journal, at, &id, &mut page).is_ok()
         {
             let (head, rest) = RecordHead::read_from_prefix(&page[..PAYLOAD_LEN]).unwrap();
@@ -954,7 +1428,7 @@ fn load_sidecar(core: &Core, file: &File) -> Option<LoadedSidecar> {
         }
     }
     records.sort_by_key(|(record, ..)| std::cmp::Reverse(record.seq));
-    let on_disk = (file_len / PAGE_SIZE as u64).saturating_sub(SIDECAR_DATA_AT);
+    let on_disk = total_pages.saturating_sub(SIDECAR_DATA_AT);
     let wanted = records
         .iter()
         .map(|(_, head, _)| head.len.get() / CHUNK as u64)
@@ -962,7 +1436,9 @@ fn load_sidecar(core: &Core, file: &File) -> Option<LoadedSidecar> {
         .unwrap_or(0)
         .min(on_disk);
     let mut raw: Vec<PageBuf> = vec![[0_u8; PAGE_SIZE]; wanted as usize];
-    pread(file, raw.as_mut_bytes(), SIDECAR_DATA_AT * PAGE_SIZE as u64).ok()?;
+    backing
+        .pread_pages(core, SIDECAR_DATA_AT, raw.as_mut_bytes())
+        .ok()?;
     let mut opener = codec.opener();
     let chunks: Vec<Option<TagBuf>> = raw
         .iter_mut()
@@ -1034,7 +1510,6 @@ impl WritableSidecar {
         }
     }
 
-    /// Seals and writes the contiguous chunk run `first..=last` using `scratch`.
     fn write_chunk_run(&mut self, first: usize, last: usize) -> Result<()> {
         let count = last - first + 1;
         if self.scratch.len() < count {
@@ -1051,17 +1526,12 @@ impl WritableSidecar {
             run,
             |offset, tag| tags.set(first + offset, tag),
         )?;
-        pwrite(
-            &self.file,
-            run.as_bytes(),
-            (SIDECAR_DATA_AT + first as u64) * PAGE_SIZE as u64,
-        )?;
+        self.backing
+            .pwrite_pages(&self.core, SIDECAR_DATA_AT + first as u64, run.as_bytes())?;
         self.disk_chunks = self.disk_chunks.max((last + 1) as u64);
         Ok(())
     }
 
-    /// Encrypts the full chunks that changed, then a commit record for the
-    /// whole file into the slot the last sync did not make durable.
     fn flush(&mut self) -> Result<()> {
         if !(self.changed || self.header_dirty) {
             return Ok(());
@@ -1076,13 +1546,12 @@ impl WritableSidecar {
             header.crc32c = crc32c(&header.as_bytes()[..SIDECAR_CRC_AT]).into();
             let mut page: PageBuf = [0_u8; PAGE_SIZE];
             page[..size_of_val(&header)].copy_from_slice(header.as_bytes());
-            pwrite(&self.file, &page, 0)?;
+            self.backing.pwrite_pages(&self.core, 0, &page)?;
             self.header_dirty = false;
         }
         let full = self.data.len() / CHUNK;
         let written = self.tags.len();
         self.tags.resize(full);
-        // Any newly completed full chunks (`written..full`) must also be written.
         if full > written {
             self.dirty.mark_range(written, full - 1);
         }
@@ -1109,7 +1578,7 @@ impl WritableSidecar {
         self.core
             .codec
             .seal(Domain::Journal, at, &self.id, &mut page)?;
-        pwrite(&self.file, &page, at * PAGE_SIZE as u64)?;
+        self.backing.pwrite_pages(&self.core, at, &page)?;
         self.records.mark_flushed(record);
         self.changed = false;
         Ok(())
@@ -1117,13 +1586,11 @@ impl WritableSidecar {
 
     fn sync(&mut self) -> Result<()> {
         self.flush()?;
-        sync_file(&self.file, self.core.sync_mode)?;
+        self.backing.sync(&self.core)?;
         self.records.mark_synced();
-        // Chunks past the durable record are no longer needed.
         let full = self.tags.len() as u64;
         if full < self.disk_chunks {
-            self.file
-                .set_len((SIDECAR_DATA_AT + full) * PAGE_SIZE as u64)?;
+            self.backing.trim_pages(SIDECAR_DATA_AT + full)?;
             self.disk_chunks = full;
         }
         Ok(())
@@ -1170,10 +1637,6 @@ mod tests {
             .collect()
     }
 
-    /// Runs `change` as one unsynced flush on a synced journal, then loads
-    /// every disk image a crash during that flush could leave: each page
-    /// it wrote is old, new or torn in half. Every image must load as one
-    /// of `allowed`.
     fn tear(
         core: &Arc<Core>,
         dir: &std::path::Path,
@@ -1240,12 +1703,10 @@ mod tests {
         let mut journal =
             Sidecar::open_at(core.clone(), &dir.path().join("journal"), true, false).unwrap();
 
-        // A transaction's first sync, ending inside a chunk.
         let first = pattern(3 * CHUNK + 1234, 1);
         journal.write(0, &first).unwrap();
         journal.sync().unwrap();
 
-        // A spill: appends after the sync, rewriting that partial chunk.
         let mut grown = first.clone();
         grown.extend_from_slice(&pattern(3 * CHUNK + 777, 2));
         tear(
@@ -1256,7 +1717,6 @@ mod tests {
             &[&first, &grown],
         );
 
-        // Commit: the header is zeroed in place.
         let mut zeroed = grown.clone();
         zeroed[..28].fill(0);
         tear(
@@ -1267,8 +1727,6 @@ mod tests {
             &[&grown, &zeroed, &[]],
         );
 
-        // The next transaction overwrites it from the start, shorter (as a
-        // log does after a checkpoint).
         let next = pattern(CHUNK + 5, 3);
         tear(
             &core,
@@ -1290,7 +1748,7 @@ mod tests {
         dirty.mark_range(62, 65);
         dirty.mark_range(127, 130);
         dirty.mark_range(131, 195);
-        dirty.mark_range(500, 505); // above limit, must be excluded
+        dirty.mark_range(500, 505);
         let mut runs = Vec::new();
         dirty
             .drain_runs_below(200, |first, last| {
@@ -1299,7 +1757,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(runs, vec![(62, 65), (127, 195)]);
-        // Draining again yields nothing.
         runs.clear();
         dirty
             .drain_runs_below(600, |first, last| {

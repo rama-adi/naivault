@@ -397,54 +397,20 @@ impl Container {
     }
 
     pub fn object(&self, id: &str) -> Result<Option<ObjectInfo>> {
-        Ok(self
-            .conn()
-            .prepare_cached("SELECT id, kind, created_at FROM nvlhd_objects WHERE id = ?1")?
-            .query_row(params![id], |row| {
-                Ok(ObjectInfo {
-                    id: row.get(0)?,
-                    kind: row.get(1)?,
-                    created_at: row.get(2)?,
-                })
-            })
-            .optional()?)
+        object_on(self.conn(), id)
     }
 
     pub fn object_count(&self) -> Result<u64> {
-        let count: i64 = self
-            .conn()
-            .prepare_cached("SELECT COUNT(*) FROM nvlhd_objects")?
-            .query_row([], |row| row.get(0))?;
-        Ok(count as u64)
+        object_count_on(self.conn())
     }
 
     /// Every object id, oldest first.
     pub fn object_ids(&self) -> Result<Vec<String>> {
-        let mut stmt = self
-            .conn()
-            .prepare_cached("SELECT id FROM nvlhd_objects ORDER BY created_at, id")?;
-        let ids = stmt
-            .query_map([], |row| row.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(ids)
+        object_ids_on(self.conn())
     }
 
     pub fn meta_encoded(&self, object_id: &str, name: &str) -> Result<Option<Encoded>> {
-        let row: Option<(i64, i64, Vec<u8>)> = self
-            .conn()
-            .prepare_cached(
-                "SELECT m.codec, m.plain_size, m.value
-                 FROM nvlhd_objects o JOIN nvlhd_meta m ON m.oid = o.oid
-                 WHERE o.id = ?1 AND m.name = ?2",
-            )?
-            .query_row(params![object_id, name], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .optional()?;
-        row.map(|(codec, plain_size, value)| {
-            Encoded::stored(value, Codec::from_code(codec)?, plain_size as u64)
-        })
-        .transpose()
+        meta_encoded_on(self.conn(), object_id, name)
     }
 
     pub fn meta(&self, object_id: &str, name: &str) -> Result<Option<Vec<u8>>> {
@@ -454,11 +420,7 @@ impl Container {
     }
 
     fn find_tag_norm(&self, namespace: &str, text_norm: &str) -> Result<Option<String>> {
-        Ok(self
-            .conn()
-            .prepare_cached("SELECT id FROM nvlhd_tags WHERE namespace = ?1 AND text_norm = ?2")?
-            .query_row(params![namespace, text_norm], |row| row.get(0))
-            .optional()?)
+        find_tag_norm_on(self.conn(), namespace, text_norm)
     }
 
     pub fn find_tag(&self, namespace: &str, text: &str) -> Result<Option<String>> {
@@ -467,68 +429,150 @@ impl Container {
     }
 
     pub fn tag_info(&self, id: &str) -> Result<Option<TagInfo>> {
-        Ok(self
-            .conn()
-            .prepare_cached("SELECT id, namespace, text, created_at FROM nvlhd_tags WHERE id = ?1")?
-            .query_row(params![id], |row| {
-                Ok(TagInfo {
-                    id: row.get(0)?,
-                    namespace: row.get(1)?,
-                    text: row.get(2)?,
-                    created_at: row.get(3)?,
-                })
-            })
-            .optional()?)
+        tag_info_on(self.conn(), id)
     }
 
     /// `(tag id, qualifier)` links of one object.
     pub fn object_tag_ids(&self, object_id: &str) -> Result<Vec<(String, Option<i64>)>> {
-        let mut stmt = self.conn().prepare_cached(
-            "SELECT t.id, CASE WHEN ot.has_qualifier = 1 THEN ot.qualifier ELSE NULL END
-             FROM nvlhd_objects o
-             JOIN nvlhd_object_tags ot ON ot.oid = o.oid
-             JOIN nvlhd_tags t ON t.tid = ot.tid
-             WHERE o.id = ?1",
-        )?;
-        let rows = stmt
-            .query_map(params![object_id], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        object_tag_ids_on(self.conn(), object_id)
     }
 
     /// Every collection with its member count, newest first.
     pub fn collections(&self) -> Result<Vec<CollectionInfo>> {
-        let mut stmt = self.conn().prepare_cached(
-            "SELECT c.id, c.title, c.created_at,
-                    (SELECT COUNT(*) FROM nvlhd_collection_objects co WHERE co.cid = c.cid)
-             FROM nvlhd_collections c
-             ORDER BY c.created_at DESC, c.cid DESC",
-        )?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(CollectionInfo {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    created_at: row.get(2)?,
-                    object_count: row.get::<_, i64>(3)? as u64,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        collections_on(self.conn())
     }
 
     /// Collection ids an object belongs to.
     pub fn object_collection_ids(&self, object_id: &str) -> Result<Vec<String>> {
-        let mut stmt = self.conn().prepare_cached(
-            "SELECT c.id
-             FROM nvlhd_objects o
-             JOIN nvlhd_collection_objects co ON co.oid = o.oid
-             JOIN nvlhd_collections c ON c.cid = co.cid
-             WHERE o.id = ?1",
-        )?;
-        let rows = stmt
-            .query_map(params![object_id], |row| row.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        object_collection_ids_on(self.conn(), object_id)
     }
+}
+
+pub(crate) fn object_on(conn: &rusqlite::Connection, id: &str) -> Result<Option<ObjectInfo>> {
+    Ok(conn
+        .prepare_cached("SELECT id, kind, created_at FROM nvlhd_objects WHERE id = ?1")?
+        .query_row(params![id], |row| {
+            Ok(ObjectInfo {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                created_at: row.get(2)?,
+            })
+        })
+        .optional()?)
+}
+
+pub(crate) fn object_count_on(conn: &rusqlite::Connection) -> Result<u64> {
+    let count: i64 = conn
+        .prepare_cached("SELECT COUNT(*) FROM nvlhd_objects")?
+        .query_row([], |row| row.get(0))?;
+    Ok(count as u64)
+}
+
+pub(crate) fn object_ids_on(conn: &rusqlite::Connection) -> Result<Vec<String>> {
+    let mut stmt =
+        conn.prepare_cached("SELECT id FROM nvlhd_objects ORDER BY created_at, id")?;
+    let ids = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
+}
+
+pub(crate) fn meta_encoded_on(
+    conn: &rusqlite::Connection,
+    object_id: &str,
+    name: &str,
+) -> Result<Option<Encoded>> {
+    let row: Option<(i64, i64, Vec<u8>)> = conn
+        .prepare_cached(
+            "SELECT m.codec, m.plain_size, m.value
+             FROM nvlhd_objects o JOIN nvlhd_meta m ON m.oid = o.oid
+             WHERE o.id = ?1 AND m.name = ?2",
+        )?
+        .query_row(params![object_id, name], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()?;
+    row.map(|(codec, plain_size, value)| {
+        Encoded::stored(value, Codec::from_code(codec)?, plain_size as u64)
+    })
+    .transpose()
+}
+
+pub(crate) fn find_tag_norm_on(
+    conn: &rusqlite::Connection,
+    namespace: &str,
+    text_norm: &str,
+) -> Result<Option<String>> {
+    Ok(conn
+        .prepare_cached("SELECT id FROM nvlhd_tags WHERE namespace = ?1 AND text_norm = ?2")?
+        .query_row(params![namespace, text_norm], |row| row.get(0))
+        .optional()?)
+}
+
+pub(crate) fn tag_info_on(conn: &rusqlite::Connection, id: &str) -> Result<Option<TagInfo>> {
+    Ok(conn
+        .prepare_cached("SELECT id, namespace, text, created_at FROM nvlhd_tags WHERE id = ?1")?
+        .query_row(params![id], |row| {
+            Ok(TagInfo {
+                id: row.get(0)?,
+                namespace: row.get(1)?,
+                text: row.get(2)?,
+                created_at: row.get(3)?,
+            })
+        })
+        .optional()?)
+}
+
+pub(crate) fn object_tag_ids_on(
+    conn: &rusqlite::Connection,
+    object_id: &str,
+) -> Result<Vec<(String, Option<i64>)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT t.id, CASE WHEN ot.has_qualifier = 1 THEN ot.qualifier ELSE NULL END
+         FROM nvlhd_objects o
+         JOIN nvlhd_object_tags ot ON ot.oid = o.oid
+         JOIN nvlhd_tags t ON t.tid = ot.tid
+         WHERE o.id = ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![object_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn collections_on(conn: &rusqlite::Connection) -> Result<Vec<CollectionInfo>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT c.id, c.title, c.created_at,
+                (SELECT COUNT(*) FROM nvlhd_collection_objects co WHERE co.cid = c.cid)
+         FROM nvlhd_collections c
+         ORDER BY c.created_at DESC, c.cid DESC",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(CollectionInfo {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                created_at: row.get(2)?,
+                object_count: row.get::<_, i64>(3)? as u64,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn object_collection_ids_on(
+    conn: &rusqlite::Connection,
+    object_id: &str,
+) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT c.id
+         FROM nvlhd_objects o
+         JOIN nvlhd_collection_objects co ON co.oid = o.oid
+         JOIN nvlhd_collections c ON c.cid = co.cid
+         WHERE o.id = ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![object_id], |row| row.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }

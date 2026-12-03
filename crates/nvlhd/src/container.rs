@@ -1,52 +1,92 @@
-//! Opening, creating and closing a container; the write transaction.
+//! Opening, creating and closing a container; the write transaction;
+//! concurrent in-process [`Reader`] handles; stats and online backups.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions as FsOpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Params, Row, params};
 use zeroize::Zeroizing;
 
+use crate::codec::Encoded;
 use crate::error::{Error, Result};
-use crate::lock::{self, LockToken};
+use crate::lock::{self, LockStrategy, LockToken};
+use crate::model::{CollectionInfo, ObjectInfo, TagInfo, normalize_cow};
 use crate::page_crypto::{KEY_LEN, PAGE_SIZE, PageBuf, PageCodec};
-use crate::pages::{ARENA_START, Core, PageSpan, Slot, SyncMode};
+use crate::pages::{ARENA_START, Core, IoProfile, PageSpan, Slot, SyncMode, WalLocation};
 use crate::query::ReadCache;
-use crate::superblock::{FEATURE_INCOMPLETE, KdfParams, KeySlot, Superblock, TocMap};
+use crate::raw_sql::RawQueryStmt;
+use crate::reader::{StreamReader, open_stream_from_layout};
+use crate::stream::{
+    Extent, StreamInfo, read_stream_into_on, read_stream_range_into_on, read_stream_with_info_on,
+    stream_info_on, stream_layout_on,
+};
+use crate::superblock::{
+    APP_ID_LEN, CustomSlotRef, FEATURE_INCOMPLETE, KdfParams, KeySlot, KeySlots, SLOT_TAG_LEN,
+    SlotId, SlotInfo, Superblock, TocMap,
+};
 use crate::sys::sync_dir;
 use crate::{recover, toc, toc_vfs};
 
+/// Type alias for custom KEK resolution closures used by [`Unlock::Custom`].
+pub type CustomKeyResolver<'a> =
+    &'a dyn Fn(&CustomSlotRef<'_>) -> Result<Option<Zeroizing<[u8; KEY_LEN]>>>;
+
 /// How to unlock an existing container.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub enum Unlock<'a> {
     Open,
     Password(&'a str),
+    /// Direct 32-byte KEK (recovery key, OS keychain, DPAPI) with no KDF step.
+    RawKey(&'a [u8; KEY_LEN]),
+    /// Custom external authentication (FIDO2/YubiKey, Touch ID, Windows Hello,
+    /// KMS, X25519). If `slot_id` is `Some`, only that slot is offered to `resolve`.
+    Custom {
+        slot_id: Option<SlotId>,
+        resolve: CustomKeyResolver<'a>,
+    },
+}
+
+impl std::fmt::Debug for Unlock<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Open => f.write_str("Unlock::Open"),
+            Self::Password(_) => f.write_str("Unlock::Password(..)"),
+            Self::RawKey(_) => f.write_str("Unlock::RawKey(..)"),
+            Self::Custom { slot_id, .. } => write!(f, "Unlock::Custom(slot_id={slot_id:?})"),
+        }
+    }
 }
 
 impl<'a> Unlock<'a> {
     pub fn from_option(password: Option<&'a str>) -> Self {
         password.map_or(Self::Open, Self::Password)
     }
-
-    fn password(self) -> Option<&'a str> {
-        match self {
-            Self::Open => None,
-            Self::Password(password) => Some(password),
-        }
-    }
 }
 
-/// The key of a new container.
+/// The initial key of a new container.
 pub enum NewKey<'a> {
     /// A fresh vault key, stored unwrapped.
     Open,
     /// A fresh vault key wrapped under the password.
     Password { password: &'a str, kdf: KdfParams },
+    /// A fresh vault key wrapped directly under a 32-byte KEK (no KDF).
+    RawKey {
+        kek: &'a [u8; KEY_LEN],
+        tag: [u8; SLOT_TAG_LEN],
+    },
+    /// A fresh vault key wrapped under a custom-auth 32-byte KEK with public
+    /// `tag` and up to 48 bytes of `metadata`.
+    Custom {
+        kek: &'a [u8; KEY_LEN],
+        tag: [u8; SLOT_TAG_LEN],
+        metadata: &'a [u8],
+    },
     /// An existing vault key and slot, e.g. carried over from another store.
-    /// An open slot must hold `vault_key`; a password slot must wrap it
-    /// (which only the password can show).
+    /// An open slot must hold `vault_key`; a locked slot must wrap it.
     Existing {
         vault_key: Zeroizing<[u8; KEY_LEN]>,
         slot: KeySlot,
@@ -59,7 +99,35 @@ pub struct OpenOptions {
     /// Open a container whose `INCOMPLETE` feature is set (resuming a
     /// conversion). Otherwise such a container is refused.
     pub allow_incomplete: bool,
+    /// When `Some`, refuse containers whose superblock `app_id` differs
+    /// (`Error::AppIdMismatch`) before running any key derivation.
+    pub expected_app_id: Option<[u8; APP_ID_LEN]>,
     pub sync: SyncMode,
+    /// I/O tuning profile (`Local` vs `Network` for SMB/NFS/FUSE drives).
+    pub io: IoProfile,
+    /// Override locking strategy; defaults to `LockFile` for `IoProfile::Network`
+    /// and `OsLock` for `IoProfile::Local`.
+    pub lock: Option<LockStrategy>,
+    /// Override WAL placement; defaults to `Embedded` when an embedded WAL
+    /// extent is already present or `io == IoProfile::Network`, else `Sidecar`.
+    pub wal: Option<WalLocation>,
+}
+
+impl OpenOptions {
+    fn lock_strategy(self) -> LockStrategy {
+        self.lock.unwrap_or(match self.io {
+            IoProfile::Local => LockStrategy::OsLock,
+            IoProfile::Network => LockStrategy::LockFile,
+        })
+    }
+
+    fn wal_location(self, has_embedded: bool) -> WalLocation {
+        self.wal.unwrap_or(if has_embedded || self.io == IoProfile::Network {
+            WalLocation::Embedded
+        } else {
+            WalLocation::Sidecar
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -67,23 +135,74 @@ pub struct CreateOptions {
     /// Mark the container `INCOMPLETE` until [`Container::set_incomplete`]
     /// clears it.
     pub incomplete: bool,
+    /// Authenticated 16-byte application identifier (`[0; 16]` for generic NVLHD).
+    /// See [`crate::app_id_from_str`].
+    pub app_id: [u8; APP_ID_LEN],
     pub sync: SyncMode,
+    /// I/O tuning profile (`Local` vs `Network` for SMB/NFS/FUSE drives).
+    pub io: IoProfile,
+    /// Override locking strategy; defaults to `LockFile` for `IoProfile::Network`
+    /// and `OsLock` for `IoProfile::Local`.
+    pub lock: Option<LockStrategy>,
+    /// Where the write-ahead log lives while open for writing (`Sidecar` or
+    /// single-file `Embedded`).
+    pub wal: WalLocation,
+}
+
+impl CreateOptions {
+    fn lock_strategy(self) -> LockStrategy {
+        self.lock.unwrap_or(match self.io {
+            IoProfile::Local => LockStrategy::OsLock,
+            IoProfile::Network => LockStrategy::LockFile,
+        })
+    }
 }
 
 /// What the plaintext superblock says, readable without the key.
 #[derive(Debug, Clone)]
 pub struct Header {
+    pub app_id: [u8; APP_ID_LEN],
     pub password: bool,
     pub kdf: Option<KdfParams>,
+    pub key_slot_count: u8,
+    pub slots: Vec<SlotInfo>,
     pub incomplete: bool,
     pub clean: bool,
+}
+
+/// Space utilization and fragmentation snapshot returned by
+/// [`Container::stats`] and [`Reader::stats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContainerStats {
+    pub file_size: u64,
+    pub arena_pages: u64,
+    pub toc_mapped_pages: u64,
+    pub toc_used_pages: u64,
+    pub stream_pages: u64,
+    pub small_segment_pages: u64,
+    pub small_free_pages: u64,
+    pub free_pages: u64,
+    pub object_count: u64,
+    pub stream_count: u64,
+    pub wal_bytes: u64,
+}
+
+impl ContainerStats {
+    /// Fraction of allocated arena space that is currently free (`0.0..=1.0`),
+    /// useful for deciding when to trigger [`Container::compact`].
+    pub fn fragmentation_ratio(&self) -> f64 {
+        if self.arena_pages == 0 {
+            return 0.0;
+        }
+        (self.free_pages + self.small_free_pages) as f64 / self.arena_pages as f64
+    }
 }
 
 pub struct Container {
     conn: Option<Connection>,
     pub(crate) core: Arc<Core>,
     db_name: String,
-    _lock: Arc<LockToken>,
+    lock: Arc<LockToken>,
     pub(crate) cache: RefCell<Option<ReadCache>>,
     in_write: Cell<bool>,
     /// A rolled-back write left pages this session could not return to the
@@ -118,17 +237,69 @@ fn read_superblocks(file: &File) -> Result<(Superblock, Slot, Vec<u8>)> {
     }
 }
 
+fn stats_on(core: &Core, conn: &Connection) -> Result<ContainerStats> {
+    let file_size = core.file_len()?;
+    let (arena_end, toc_mapped_pages) = {
+        let state = core.state()?;
+        (state.arena_end, state.sb.toc_map.capacity_pages())
+    };
+    let toc_used_pages: i64 = conn
+        .prepare_cached("PRAGMA page_count")?
+        .query_row([], |row| row.get(0))?;
+    let stream_pages: i64 = conn
+        .prepare_cached(
+            "SELECT COALESCE(SUM(e.page_count), 0)
+             FROM nvlhd_extents e JOIN nvlhd_streams s ON s.sid = e.sid
+             WHERE s.placement = 0",
+        )?
+        .query_row([], |row| row.get(0))?;
+    let small_segment_pages: i64 = conn
+        .prepare_cached("SELECT COALESCE(SUM(page_count), 0) FROM nvlhd_small_segments")?
+        .query_row([], |row| row.get(0))?;
+    let small_free_pages: i64 = conn
+        .prepare_cached("SELECT COALESCE(SUM(page_count), 0) FROM nvlhd_small_free")?
+        .query_row([], |row| row.get(0))?;
+    let free_pages: i64 = conn
+        .prepare_cached("SELECT COALESCE(SUM(page_count), 0) FROM nvlhd_free")?
+        .query_row([], |row| row.get(0))?;
+    let object_count: i64 = conn
+        .prepare_cached("SELECT COUNT(*) FROM nvlhd_objects")?
+        .query_row([], |row| row.get(0))?;
+    let stream_count: i64 = conn
+        .prepare_cached("SELECT COUNT(*) FROM nvlhd_streams")?
+        .query_row([], |row| row.get(0))?;
+    let wal_bytes = core
+        .shared_wal
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().and_then(|w| w.read().ok().map(|s| s.len() as u64)))
+        .unwrap_or(0);
+    Ok(ContainerStats {
+        file_size,
+        arena_pages: arena_end.saturating_sub(ARENA_START),
+        toc_mapped_pages,
+        toc_used_pages: toc_used_pages.max(0) as u64,
+        stream_pages: stream_pages.max(0) as u64,
+        small_segment_pages: small_segment_pages.max(0) as u64,
+        small_free_pages: small_free_pages.max(0) as u64,
+        free_pages: free_pages.max(0) as u64,
+        object_count: object_count.max(0) as u64,
+        stream_count: stream_count.max(0) as u64,
+        wal_bytes,
+    })
+}
+
 impl Container {
-    /// Reads the plaintext superblock: lock mode and completeness.
+    /// Reads the plaintext superblock: app_id, key slots, and flags.
     pub fn peek(path: impl AsRef<Path>) -> Result<Header> {
         let file = File::open(path)?;
         let (sb, _, _) = read_superblocks(&file)?;
         Ok(Header {
-            password: sb.key_slot.is_password(),
-            kdf: match sb.key_slot {
-                KeySlot::Password { kdf, .. } => Some(kdf),
-                KeySlot::Open { .. } => None,
-            },
+            app_id: sb.app_id,
+            password: sb.key_slots.is_locked(),
+            kdf: sb.key_slots.primary_kdf(),
+            key_slot_count: sb.key_slots.len() as u8,
+            slots: sb.key_slots.infos(),
             incomplete: sb.required_features & FEATURE_INCOMPLETE != 0,
             clean: sb.clean,
         })
@@ -159,8 +330,17 @@ impl Container {
                 let slot = KeySlot::wrap(&key, password, kdf)?;
                 (key, slot)
             }
+            NewKey::RawKey { kek, tag } => {
+                let key = Zeroizing::new(rand::random::<[u8; KEY_LEN]>());
+                let slot = KeySlot::wrap_raw_key(&key, kek, tag)?;
+                (key, slot)
+            }
+            NewKey::Custom { kek, tag, metadata } => {
+                let key = Zeroizing::new(rand::random::<[u8; KEY_LEN]>());
+                let slot = KeySlot::wrap_custom(&key, kek, tag, metadata)?;
+                (key, slot)
+            }
             NewKey::Existing { vault_key, slot } => {
-                // An open slot stores the key itself: it must be this one.
                 if let KeySlot::Open { vault_key: stored } = &slot
                     && **stored != *vault_key
                 {
@@ -174,7 +354,14 @@ impl Container {
             .write(true)
             .create_new(true)
             .open(&path)?;
-        let lock = lock::acquire(&file, true)?;
+        let lock_strategy = options.lock_strategy();
+        let lock = match lock::acquire(&file, &path, true, lock_strategy) {
+            Ok(lock) => lock,
+            Err(error) => {
+                let _ = std::fs::remove_file(&path);
+                return Err(error);
+            }
+        };
         let sb = Superblock {
             required_features: if options.incomplete {
                 FEATURE_INCOMPLETE
@@ -183,11 +370,18 @@ impl Container {
             },
             compat_features: 0,
             container_uuid: *uuid::Uuid::new_v4().as_bytes(),
+            app_id: options.app_id,
             generation: 1,
             key_epoch: 1,
             clean: false,
-            key_slot,
+            key_slots: KeySlots::from_single(key_slot),
+            wal_extent: None,
             toc_map: TocMap::default(),
+        };
+        let wal_location = if options.io == IoProfile::Network {
+            WalLocation::Embedded
+        } else {
+            options.wal
         };
         let created = (|| {
             let raw = sb.encode(&vault_key)?;
@@ -203,8 +397,11 @@ impl Container {
                 codec,
                 true,
                 options.sync,
+                options.io,
+                wal_location,
                 sb,
                 Slot::First,
+                ARENA_START,
                 ARENA_START,
             ));
             let container = Self::attach(core, lock, true)?;
@@ -228,15 +425,21 @@ impl Container {
             .write(writable)
             .open(&path)?;
         let (sb, slot, raw) = read_superblocks(&file)?;
+        if let Some(expected) = options.expected_app_id
+            && sb.app_id != expected
+        {
+            return Err(Error::AppIdMismatch);
+        }
         if sb.required_features & FEATURE_INCOMPLETE != 0 && !options.allow_incomplete {
             return Err(Error::Incomplete);
         }
-        let vault_key = sb.key_slot.unlock(unlock.password())?;
+        let vault_key = sb.key_slots.unlock(unlock)?;
         Superblock::verify(&raw, &vault_key)?;
-        let lock = lock::acquire(&file, writable)?;
+        let lock = lock::acquire(&file, &path, writable, options.lock_strategy())?;
         let was_clean = sb.clean;
         let file_pages = file.metadata()?.len().div_ceil(PAGE_SIZE as u64);
         let toc_end = sb.toc_map.end_page();
+        let wal_end = sb.wal_extent.map_or(0, PageSpan::end);
         let write_epoch = if writable {
             sb.key_epoch
                 .checked_add(1)
@@ -244,6 +447,7 @@ impl Container {
         } else {
             sb.key_epoch
         };
+        let wal_location = options.wal_location(sb.wal_extent.is_some());
         let codec = PageCodec::new(sb.container_uuid, &vault_key, write_epoch)?;
         let core = Arc::new(Core::new(
             file,
@@ -251,9 +455,12 @@ impl Container {
             codec,
             writable,
             options.sync,
+            options.io,
+            wal_location,
             sb.clone(),
             slot,
-            file_pages.max(toc_end).max(ARENA_START),
+            file_pages.max(toc_end).max(wal_end).max(ARENA_START),
+            file_pages,
         ));
         if writable {
             let mut state = core.state()?;
@@ -294,13 +501,32 @@ impl Container {
             conn: Some(conn),
             core,
             db_name,
-            _lock: lock,
+            lock,
             cache: RefCell::new(None),
             in_write: Cell::new(false),
             leaked_pages: Cell::new(false),
         };
         toc::configure(container.conn(), writable)?;
         Ok(container)
+    }
+
+    /// Spawns a concurrent in-process read-only handle (`Send`) sharing this
+    /// container's encrypted page layer and in-memory WAL/SHM. Readers see
+    /// consistent snapshots concurrently while this container writes.
+    ///
+    /// All spawned [`Reader`]s must be dropped before calling [`Container::close`].
+    pub fn reader(&self) -> Result<Reader> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags_and_vfs(&self.db_name, flags, toc_vfs::VFS_NAME)?;
+        toc::configure_reader(&conn)?;
+        self.core.active_readers.fetch_add(1, Ordering::AcqRel);
+        Ok(Reader {
+            conn: Some(conn),
+            core: self.core.clone(),
+            _lock: self.lock.clone(),
+            owns_vfs_name: None,
+            attached_to_writer: true,
+        })
     }
 
     pub(crate) fn conn(&self) -> &Connection {
@@ -317,6 +543,11 @@ impl Container {
         self.core.writable
     }
 
+    /// Space utilization and fragmentation statistics.
+    pub fn stats(&self) -> Result<ContainerStats> {
+        stats_on(&self.core, self.conn())
+    }
+
     /// SHA-256 of `prefix || vault key`: a stable, non-secret identifier
     /// for applications (e.g. an id for the vault), the same for every copy
     /// and unchanged by [`Container::set_key`].
@@ -328,7 +559,22 @@ impl Container {
     }
 
     pub fn is_password_protected(&self) -> Result<bool> {
-        Ok(self.core.state()?.sb.key_slot.is_password())
+        Ok(self.core.state()?.sb.key_slots.is_locked())
+    }
+
+    /// Authenticated 16-byte application identifier recorded in the superblock.
+    pub fn app_id(&self) -> Result<[u8; APP_ID_LEN]> {
+        Ok(self.core.state()?.sb.app_id)
+    }
+
+    /// Number of active key slots (1 for open; 1..=16 for locked containers).
+    pub fn key_slot_count(&self) -> Result<usize> {
+        Ok(self.core.state()?.sb.key_slots.len())
+    }
+
+    /// Public descriptors of every active key slot.
+    pub fn key_slots(&self) -> Result<Vec<SlotInfo>> {
+        Ok(self.core.state()?.sb.key_slots.infos())
     }
 
     pub fn is_incomplete(&self) -> Result<bool> {
@@ -348,7 +594,7 @@ impl Container {
         self.core.commit_superblock(&mut state, sb)
     }
 
-    /// Replaces the key slot (new password, or switching lock mode). The
+    /// Replaces all key slots with a single password or open slot. The
     /// vault key itself does not change, so no page is rewritten.
     pub fn set_key(&self, password: Option<&str>, kdf: KdfParams) -> Result<()> {
         self.require_writable()?;
@@ -359,8 +605,144 @@ impl Container {
         };
         let mut state = self.core.state()?;
         let mut sb = state.sb.clone();
-        sb.key_slot = slot;
+        sb.key_slots = KeySlots::from_single(slot);
         self.core.commit_superblock(&mut state, sb)
+    }
+
+    /// Adds an additional password slot to a locked container, returning its
+    /// stable [`SlotId`].
+    pub fn add_password_slot(&self, password: &str, kdf: KdfParams) -> Result<SlotId> {
+        self.require_writable()?;
+        let vault_key = *self.core.codec.vault_key();
+        let mut state = self.core.state()?;
+        let mut sb = state.sb.clone();
+        let id = sb.key_slots.add_password(&vault_key, password, kdf)?;
+        self.core.commit_superblock(&mut state, sb)?;
+        Ok(id)
+    }
+
+    /// Adds a direct 32-byte KEK slot (recovery key, OS keychain, DPAPI) to a
+    /// locked container, returning its stable [`SlotId`].
+    pub fn add_raw_key_slot(
+        &self,
+        kek: &[u8; KEY_LEN],
+        tag: [u8; SLOT_TAG_LEN],
+    ) -> Result<SlotId> {
+        self.require_writable()?;
+        let vault_key = *self.core.codec.vault_key();
+        let mut state = self.core.state()?;
+        let mut sb = state.sb.clone();
+        let id = sb.key_slots.add_raw_key(&vault_key, kek, tag)?;
+        self.core.commit_superblock(&mut state, sb)?;
+        Ok(id)
+    }
+
+    /// Adds a custom-auth key slot (FIDO2/YubiKey, Touch ID, Windows Hello,
+    /// KMS, X25519) wrapping the vault key under `kek` with public `tag` and up
+    /// to 48 bytes of `metadata`. Returns its stable [`SlotId`].
+    pub fn add_custom_slot(
+        &self,
+        kek: &[u8; KEY_LEN],
+        tag: [u8; SLOT_TAG_LEN],
+        metadata: &[u8],
+    ) -> Result<SlotId> {
+        self.require_writable()?;
+        let vault_key = *self.core.codec.vault_key();
+        let mut state = self.core.state()?;
+        let mut sb = state.sb.clone();
+        let id = sb.key_slots.add_custom(&vault_key, kek, tag, metadata)?;
+        self.core.commit_superblock(&mut state, sb)?;
+        Ok(id)
+    }
+
+    /// Removes the key slot with `slot_id`. Refuses to remove the last remaining
+    /// slot so a locked container can never be permanently orphaned.
+    pub fn remove_key_slot(&self, slot_id: SlotId) -> Result<()> {
+        self.require_writable()?;
+        let mut state = self.core.state()?;
+        let mut sb = state.sb.clone();
+        sb.key_slots.remove(slot_id)?;
+        self.core.commit_superblock(&mut state, sb)
+    }
+
+    /// Writes a self-contained, consistent, clean single-file snapshot of this
+    /// container to `dest` (which must not already exist) without closing the
+    /// container.
+    pub fn backup_to(&self, dest: impl AsRef<Path>) -> Result<()> {
+        let dest = dest.as_ref();
+        if self.in_write.get() {
+            return Err(Error::Invalid("cannot back up inside a write transaction"));
+        }
+        if self.core.writable {
+            toc::checkpoint(self.conn())?;
+            self.core.sync()?;
+        }
+        let sb_snapshot = {
+            let state = self.core.state()?;
+            let mut sb = state.sb.clone();
+            sb.clean = true;
+            sb.wal_extent = None;
+            sb
+        };
+        let total_len = self.core.file_len()?;
+        let out = FsOpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dest)?;
+        let copied = (|| -> Result<()> {
+            let raw_sb = sb_snapshot.encode(self.core.codec.vault_key())?;
+            crate::sys::pwrite(&out, &raw_sb, 0)?;
+            let zeros = vec![0_u8; (ARENA_START as usize - 1) * PAGE_SIZE];
+            crate::sys::pwrite(&out, &zeros, PAGE_SIZE as u64)?;
+            let arena_offset = ARENA_START * PAGE_SIZE as u64;
+            if total_len > arena_offset {
+                let mut buf = vec![0_u8; 256 * PAGE_SIZE];
+                let mut pos = arena_offset;
+                while pos < total_len {
+                    let take = ((total_len - pos) as usize).min(buf.len());
+                    let read = self.core.pread(&mut buf[..take], pos)?;
+                    crate::sys::pwrite(&out, &buf[..take], pos)?;
+                    if read < take {
+                        break;
+                    }
+                    pos += take as u64;
+                }
+            }
+            // Rewrite SQLite page 1's header from WAL (2, 2) to rollback (1, 1)
+            // in the backup so it opens as a clean single-file container.
+            if let Some(phys0) = sb_snapshot.toc_map.physical(0) {
+                let mut page: PageBuf = [0_u8; PAGE_SIZE];
+                crate::sys::pread(&out, &mut page, phys0 * PAGE_SIZE as u64)?;
+                if !crate::page_crypto::is_blank(&page) {
+                    self.core.codec.open(
+                        crate::page_crypto::Domain::Arena,
+                        phys0,
+                        &crate::page_crypto::ZERO_FILE_ID,
+                        &mut page,
+                    )?;
+                    if page[18] == 2 && page[19] == 2 {
+                        page[18] = 1;
+                        page[19] = 1;
+                        self.core.codec.seal(
+                            crate::page_crypto::Domain::Arena,
+                            phys0,
+                            &crate::page_crypto::ZERO_FILE_ID,
+                            &mut page,
+                        )?;
+                        crate::sys::pwrite(&out, &page, phys0 * PAGE_SIZE as u64)?;
+                    }
+                }
+            }
+            out.set_len(total_len.max(arena_offset))?;
+            crate::sys::sync_file(&out, self.core.sync_mode)?;
+            sync_dir(dest, self.core.sync_mode)?;
+            Ok(())
+        })();
+        if copied.is_err() {
+            let _ = std::fs::remove_file(dest);
+        }
+        copied
     }
 
     /// Test hook: sets an index pragma (e.g. a tiny `cache_size` so a
@@ -484,6 +866,11 @@ impl Container {
     }
 
     fn close_inner(&mut self) -> Result<()> {
+        if self.core.active_readers.load(Ordering::Acquire) > 0 {
+            return Err(Error::Invalid(
+                "cannot close container while concurrent readers are still open",
+            ));
+        }
         let Some(conn) = self.conn.take() else {
             return Ok(());
         };
@@ -492,10 +879,26 @@ impl Container {
         // pages reach the file (and grow its map) only then, so trimming
         // after it sees the final layout.
         let unlogged = if writable {
-            toc::end_wal(&conn)
+            toc::end_wal(&conn).and_then(|()| self.core.flush_toc_staged())
         } else {
             Ok(())
         };
+        // Return any embedded WAL extent to the free list before trimming.
+        if writable
+            && unlogged.is_ok()
+            && let Ok(Some(wal_span)) = self.core.take_wal_extent()
+        {
+            let freed = (|| -> Result<()> {
+                conn.execute_batch("BEGIN IMMEDIATE")?;
+                crate::allocator::insert_free(&conn, wal_span)?;
+                conn.execute_batch("COMMIT")?;
+                Ok(())
+            })();
+            if freed.is_err() {
+                let _ = conn.execute_batch("ROLLBACK");
+                self.leaked_pages.set(true);
+            }
+        }
         let mut trimmed = Ok(());
         if writable && unlogged.is_ok() && !self.leaked_pages.get() {
             trimmed = recover::trim_tail(&self.core, &conn);
@@ -516,6 +919,7 @@ impl Container {
             let mut state = self.core.state()?;
             let mut sb = state.sb.clone();
             sb.clean = true;
+            sb.wal_extent = None;
             self.core.commit_superblock(&mut state, sb)?;
         }
         Ok(())
@@ -525,11 +929,7 @@ impl Container {
 
     /// An application setting (`nvlhd_app_settings`).
     pub fn app_setting(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .conn()
-            .prepare_cached("SELECT value FROM nvlhd_app_settings WHERE key = ?1")?
-            .query_row(params![key], |row| row.get(0))
-            .optional()?)
+        app_setting_on(self.conn(), key)
     }
 
     pub fn app_setting_str(&self, key: &str) -> Result<Option<String>> {
@@ -568,11 +968,244 @@ impl Container {
     }
 }
 
+pub(crate) fn app_setting_on(conn: &Connection, key: &str) -> Result<Option<Vec<u8>>> {
+    Ok(conn
+        .prepare_cached("SELECT value FROM nvlhd_app_settings WHERE key = ?1")?
+        .query_row(params![key], |row| row.get(0))
+        .optional()?)
+}
+
 pub const APP_SCHEMA_VERSION_KEY: &str = "app_schema_version";
 
 impl Drop for Container {
     fn drop(&mut self) {
         let _ = self.close_inner();
+    }
+}
+
+/// A compile-time read-only, `Send` handle to a container.
+///
+/// Created either concurrently from an open [`Container::reader`] (sharing its
+/// in-memory WAL/SHM to read consistent snapshots while the writer commits on
+/// another thread), or standalone via [`Reader::open_read_only`]. Write
+/// operations do not exist on this type.
+pub struct Reader {
+    conn: Option<Connection>,
+    core: Arc<Core>,
+    _lock: Arc<LockToken>,
+    owns_vfs_name: Option<String>,
+    attached_to_writer: bool,
+}
+
+// Compile-time guarantee: both `Reader` and `StreamReader` can move across threads.
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<Reader>();
+    assert_send::<StreamReader>();
+};
+
+impl Reader {
+    /// Opens an existing container strictly read-only. Write operations are
+    /// unrepresentable on the returned [`Reader`].
+    pub fn open_read_only(
+        path: impl AsRef<Path>,
+        unlock: Unlock<'_>,
+        mut options: OpenOptions,
+    ) -> Result<Self> {
+        options.read_only = true;
+        let path: PathBuf = path.as_ref().to_path_buf();
+        let file = FsOpenOptions::new().read(true).write(false).open(&path)?;
+        let (sb, slot, raw) = read_superblocks(&file)?;
+        if let Some(expected) = options.expected_app_id
+            && sb.app_id != expected
+        {
+            return Err(Error::AppIdMismatch);
+        }
+        if sb.required_features & FEATURE_INCOMPLETE != 0 && !options.allow_incomplete {
+            return Err(Error::Incomplete);
+        }
+        let vault_key = sb.key_slots.unlock(unlock)?;
+        Superblock::verify(&raw, &vault_key)?;
+        let lock = lock::acquire(&file, &path, false, options.lock_strategy())?;
+        let file_pages = file.metadata()?.len().div_ceil(PAGE_SIZE as u64);
+        let toc_end = sb.toc_map.end_page();
+        let wal_end = sb.wal_extent.map_or(0, PageSpan::end);
+        let wal_location = options.wal_location(sb.wal_extent.is_some());
+        let codec = PageCodec::new(sb.container_uuid, &vault_key, sb.key_epoch)?;
+        let core = Arc::new(Core::new(
+            file,
+            path,
+            codec,
+            false,
+            options.sync,
+            options.io,
+            wal_location,
+            sb,
+            slot,
+            file_pages.max(toc_end).max(wal_end).max(ARENA_START),
+            file_pages,
+        ));
+        let db_name = toc_vfs::register(core.clone())?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = match Connection::open_with_flags_and_vfs(&db_name, flags, toc_vfs::VFS_NAME) {
+            Ok(conn) => conn,
+            Err(error) => {
+                toc_vfs::unregister(&db_name);
+                return Err(error.into());
+            }
+        };
+        toc::configure_reader(&conn)?;
+        toc::check_version(&conn)?;
+        Ok(Self {
+            conn: Some(conn),
+            core,
+            _lock: lock,
+            owns_vfs_name: Some(db_name),
+            attached_to_writer: false,
+        })
+    }
+
+    fn conn(&self) -> &Connection {
+        self.conn.as_ref().expect("reader connection open until drop")
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.core.path
+    }
+
+    pub fn stats(&self) -> Result<ContainerStats> {
+        stats_on(&self.core, self.conn())
+    }
+
+    pub fn object(&self, id: &str) -> Result<Option<ObjectInfo>> {
+        crate::model::object_on(self.conn(), id)
+    }
+
+    pub fn object_count(&self) -> Result<u64> {
+        crate::model::object_count_on(self.conn())
+    }
+
+    pub fn object_ids(&self) -> Result<Vec<String>> {
+        crate::model::object_ids_on(self.conn())
+    }
+
+    pub fn meta_encoded(&self, object_id: &str, name: &str) -> Result<Option<Encoded>> {
+        crate::model::meta_encoded_on(self.conn(), object_id, name)
+    }
+
+    pub fn meta(&self, object_id: &str, name: &str) -> Result<Option<Vec<u8>>> {
+        self.meta_encoded(object_id, name)?
+            .map(Encoded::decode)
+            .transpose()
+    }
+
+    pub fn stream_info(&self, object_id: &str, name: &str) -> Result<Option<StreamInfo>> {
+        stream_info_on(self.conn(), object_id, name)
+    }
+
+    pub fn stream_extents(&self, object_id: &str, name: &str) -> Result<Vec<Extent>> {
+        Ok(stream_layout_on(self.conn(), object_id, name)?
+            .map(|layout| layout.extents)
+            .unwrap_or_default())
+    }
+
+    pub fn read_stream_encoded(&self, object_id: &str, name: &str) -> Result<Encoded> {
+        Ok(read_stream_with_info_on(self.conn(), &self.core, object_id, name)?.0)
+    }
+
+    pub fn read_stream(&self, object_id: &str, name: &str) -> Result<Vec<u8>> {
+        self.read_stream_encoded(object_id, name)?.decode()
+    }
+
+    pub fn read_stream_into(&self, object_id: &str, name: &str, out: &mut Vec<u8>) -> Result<()> {
+        read_stream_into_on(self.conn(), &self.core, object_id, name, out)
+    }
+
+    pub fn read_stream_range(
+        &self,
+        object_id: &str,
+        name: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.read_stream_range_into(object_id, name, offset, len, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn read_stream_range_into(
+        &self,
+        object_id: &str,
+        name: &str,
+        offset: u64,
+        len: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        read_stream_range_into_on(self.conn(), &self.core, object_id, name, offset, len, out)
+    }
+
+    pub fn open_stream(&self, object_id: &str, name: &str) -> Result<StreamReader> {
+        let layout = stream_layout_on(self.conn(), object_id, name)?
+            .ok_or(Error::NotFound("stream"))?;
+        Ok(open_stream_from_layout(self.core.clone(), layout))
+    }
+
+    pub fn find_tag(&self, namespace: &str, text: &str) -> Result<Option<String>> {
+        let norm = normalize_cow(text);
+        crate::model::find_tag_norm_on(self.conn(), namespace, &norm)
+    }
+
+    pub fn tag_info(&self, id: &str) -> Result<Option<TagInfo>> {
+        crate::model::tag_info_on(self.conn(), id)
+    }
+
+    pub fn object_tag_ids(&self, object_id: &str) -> Result<Vec<(String, Option<i64>)>> {
+        crate::model::object_tag_ids_on(self.conn(), object_id)
+    }
+
+    pub fn collections(&self) -> Result<Vec<CollectionInfo>> {
+        crate::model::collections_on(self.conn())
+    }
+
+    pub fn object_collection_ids(&self, object_id: &str) -> Result<Vec<String>> {
+        crate::model::object_collection_ids_on(self.conn(), object_id)
+    }
+
+    pub fn app_setting(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        app_setting_on(self.conn(), key)
+    }
+
+    pub fn app_setting_str(&self, key: &str) -> Result<Option<String>> {
+        self.app_setting(key)?
+            .map(|value| String::from_utf8(value).map_err(|_| Error::corrupt("setting utf8")))
+            .transpose()
+    }
+
+    pub fn prepare_raw_query(&self, sql: &str) -> Result<RawQueryStmt<'_>> {
+        crate::raw_sql::prepare_read(self.conn(), sql)
+    }
+
+    pub fn raw_query<T>(
+        &self,
+        sql: &str,
+        params: impl Params,
+        map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
+        self.prepare_raw_query(sql)?.query(params, map)
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            let _ = conn.close();
+        }
+        if let Some(name) = self.owns_vfs_name.take() {
+            toc_vfs::unregister(&name);
+        }
+        if self.attached_to_writer {
+            self.core.active_readers.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 

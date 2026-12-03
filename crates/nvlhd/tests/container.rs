@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use nvlhd::{
-    Alloc, Codec, Container, CreateOptions, Encoded, Error, KdfParams, NewKey, NewObject,
-    OpenOptions, PAGE_SIZE, Sort, Unlock,
+    Alloc, Codec, Container, CreateOptions, Encoded, Error, IoProfile, KEY_LEN, KdfParams,
+    LockStrategy, NewKey, NewObject, OpenOptions, PAGE_SIZE, Reader, SlotKind, Sort, Unlock,
+    WalLocation, Zeroizing, app_id_from_str, slot_tag_from_str,
 };
 use rand::{Rng, SeedableRng};
 
@@ -1023,4 +1024,466 @@ fn full_reads_refuse_an_older_page_put_back() {
         bytes(1, 10_000)[..100]
     );
     assert!(!c.check(true).unwrap().is_clean());
+}
+
+#[test]
+fn concurrent_readers_and_detached_stream_readers_work_across_threads() {
+    use std::io::{Read, Seek, SeekFrom};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("concurrent.nvlhd");
+    let c = create(&path);
+    let initial = bytes(77, 300_000);
+    c.write(|tx| {
+        tx.create_object(NewObject {
+            id: Some("seed"),
+            kind: "blob",
+            created_at: 1,
+        })?;
+        tx.put_stream("seed", "data", &Encoded::raw(initial.clone()))
+    })
+    .unwrap();
+
+    // Spawn a detached StreamReader on a background thread while the writer
+    // deletes and rewrites the stream.
+    let mut detached = c.open_stream("seed", "data").unwrap().with_read_ahead_pages(16);
+    let stream_thread = std::thread::spawn(move || {
+        detached.seek(SeekFrom::Start(50_000)).unwrap();
+        let mut out = vec![0_u8; 100_000];
+        detached.read_exact(&mut out).unwrap();
+        out
+    });
+
+    // Spawn two concurrent SQLite Readers on background threads while the
+    // writer commits 100 new objects.
+    let r1 = c.reader().unwrap();
+    let r2 = c.reader().unwrap();
+    let t1 = std::thread::spawn(move || {
+        let mut max_seen = 0_u64;
+        for _ in 0..40 {
+            let count = r1.object_count().unwrap();
+            assert!(count >= 1);
+            max_seen = max_seen.max(count);
+            std::thread::yield_now();
+        }
+        (r1, max_seen)
+    });
+    let t2 = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        for _ in 0..20 {
+            if r2.stream_info("seed", "data").unwrap().is_some() {
+                let _ = r2.read_stream_into("seed", "data", &mut buf);
+            }
+            std::thread::yield_now();
+        }
+        r2
+    });
+
+    for i in 0..40 {
+        c.write(|tx| {
+            let id = format!("obj-{i:03}");
+            tx.create_object(NewObject {
+                id: Some(&id),
+                kind: "blob",
+                created_at: 10 + i as i64,
+            })?;
+            tx.put_stream(&id, "thumb", &Encoded::raw(bytes(i as u64, 8_000)))
+        })
+        .unwrap();
+    }
+    // Rewrite "seed" while detached reader pinned its old pages.
+    c.write(|tx| tx.put_stream("seed", "data", &Encoded::raw(bytes(88, 300_000))))
+        .unwrap();
+
+    let got_slice = stream_thread.join().unwrap();
+    assert_eq!(got_slice, initial[50_000..150_000]);
+    let (r1, _max_seen) = t1.join().unwrap();
+    let r2 = t2.join().unwrap();
+    // Both readers see the latest committed count.
+    assert_eq!(r1.object_count().unwrap(), 41);
+    assert_eq!(r2.object_count().unwrap(), 41);
+
+    // Drop concurrent readers, then close cleanly and reopen standalone Reader.
+    drop(r1);
+    drop(r2);
+    assert_clean(&c);
+    c.close().unwrap();
+
+    let ro = Reader::open_read_only(&path, Unlock::Open, OpenOptions::default()).unwrap();
+    assert_eq!(ro.object_count().unwrap(), 41);
+    assert_eq!(ro.read_stream("seed", "data").unwrap(), bytes(88, 300_000));
+}
+
+#[test]
+fn streaming_writes_seekable_zstd_and_buffer_reusing_reads() {
+    use std::io::{Cursor, Read, Seek, SeekFrom};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streaming.nvlhd");
+    let c = create(&path);
+
+    // Multi-frame (> 256 KiB * 3) compressible payload for ZstdSeekable + streaming writes.
+    let mut big_plain = Vec::with_capacity(900_000);
+    for i in 0..900_000_usize {
+        big_plain.push(((i / 17) ^ (i % 7)) as u8);
+    }
+    let small_plain = b"hello small streaming payload!".repeat(100);
+
+    c.write(|tx| {
+        tx.create_object(NewObject {
+            id: Some("doc"),
+            kind: "application/octet-stream",
+            created_at: 1,
+        })?;
+        let raw_info = tx.put_stream_reader(
+            "doc",
+            "raw",
+            Codec::None,
+            Alloc::BestFit,
+            Cursor::new(&big_plain),
+        )?;
+        assert_eq!(raw_info.plain_size, big_plain.len() as u64);
+        assert_eq!(raw_info.stored_size, big_plain.len() as u64);
+
+        let zstd_info = tx.put_stream_reader(
+            "doc",
+            "zstd",
+            Codec::Zstd,
+            Alloc::BestFit,
+            Cursor::new(&big_plain),
+        )?;
+        assert_eq!(zstd_info.plain_size, big_plain.len() as u64);
+        assert!(zstd_info.stored_size < big_plain.len() as u64);
+
+        let seek_info = tx.put_stream_reader(
+            "doc",
+            "seekable",
+            Codec::ZstdSeekable,
+            Alloc::BestFit,
+            Cursor::new(&big_plain),
+        )?;
+        assert_eq!(seek_info.codec, Codec::ZstdSeekable);
+        assert_eq!(seek_info.plain_size, big_plain.len() as u64);
+        assert!(seek_info.stored_size < big_plain.len() as u64);
+
+        let small_info = tx.put_stream_reader(
+            "doc",
+            "small",
+            Codec::None,
+            Alloc::BestFit,
+            Cursor::new(&small_plain),
+        )?;
+        assert_eq!(small_info.placement, nvlhd::Placement::Small);
+        Ok(())
+    })
+    .unwrap();
+
+    // Full reads & buffer-reusing reads.
+    let mut reuse = Vec::new();
+    c.read_stream_into("doc", "raw", &mut reuse).unwrap();
+    assert_eq!(reuse, big_plain);
+    c.read_stream_into("doc", "zstd", &mut reuse).unwrap();
+    assert_eq!(reuse, big_plain);
+    c.read_stream_into("doc", "seekable", &mut reuse).unwrap();
+    assert_eq!(reuse, big_plain);
+    c.read_stream_into("doc", "small", &mut reuse).unwrap();
+    assert_eq!(reuse, small_plain);
+
+    c.read_stream_range_into("doc", "raw", 123_456, 5_000, &mut reuse)
+        .unwrap();
+    assert_eq!(reuse, big_plain[123_456..128_456]);
+
+    // Single-frame Zstd refuses decoded_seekable.
+    assert!(matches!(
+        c.open_stream("doc", "zstd").unwrap().decoded_seekable(),
+        Err(Error::Invalid(_))
+    ));
+
+    // ZstdSeekable supports random-access seeks across frame boundaries.
+    let mut seekable = c.open_stream("doc", "seekable").unwrap().decoded_seekable().unwrap();
+    assert_eq!(seekable.len(), big_plain.len() as u64);
+    for (pos, len) in [
+        (0_u64, 1000_usize),
+        (262_000, 4000), // crosses 256 KiB frame boundary
+        (600_000, 32_768),
+        (899_000, 1000),
+        (10_000, 2048), // backward seek
+    ] {
+        seekable.seek(SeekFrom::Start(pos)).unwrap();
+        let mut buf = vec![0_u8; len];
+        seekable.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, big_plain[pos as usize..pos as usize + len]);
+    }
+    seekable.seek(SeekFrom::End(-500)).unwrap();
+    let mut tail = vec![0_u8; 500];
+    seekable.read_exact(&mut tail).unwrap();
+    assert_eq!(tail, big_plain[big_plain.len() - 500..]);
+    drop(seekable);
+
+    assert_clean(&c);
+    c.close().unwrap();
+}
+
+#[test]
+fn multi_key_slots_custom_auth_app_id_and_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys.nvlhd");
+    let app_id = app_id_from_str("ACME-VAULT-1").unwrap();
+    let other_app = app_id_from_str("OTHER-APP").unwrap();
+    let c = Container::create(
+        &path,
+        NewKey::Password {
+            password: "primary-pw",
+            kdf: FAST_KDF,
+        },
+        CreateOptions {
+            app_id,
+            ..CreateOptions::default()
+        },
+    )
+    .unwrap();
+    let fp = c.key_fingerprint(b"vault");
+    assert_eq!(c.app_id().unwrap(), app_id);
+    assert_eq!(c.key_slot_count().unwrap(), 1);
+    let primary_slot_id = c.key_slots().unwrap()[0].id;
+
+    // Add a second password slot, a raw 32-byte recovery key slot, and a
+    // custom-auth (e.g. FIDO2 hmac-secret / Touch ID) slot with metadata.
+    let pw2_id = c.add_password_slot("backup-pw", FAST_KDF).unwrap();
+    let recovery_kek = [0x42_u8; KEY_LEN];
+    let recovery_tag = slot_tag_from_str("recovery-key").unwrap();
+    let recovery_id = c.add_raw_key_slot(&recovery_kek, recovery_tag).unwrap();
+
+    let hw_tag = slot_tag_from_str("fido2-hmac-v1").unwrap();
+    let hw_salt = b"cred-id-7890:challenge-salt";
+    let hw_kek = nvlhd::content_digest(hw_salt);
+    let custom_id = c.add_custom_slot(&hw_kek, hw_tag, hw_salt).unwrap();
+
+    assert_eq!(c.key_slot_count().unwrap(), 4);
+    c.close().unwrap();
+
+    // Peek exposes app_id and all slot descriptors without secrets.
+    let header = Container::peek(&path).unwrap();
+    assert_eq!(header.app_id, app_id);
+    assert!(header.password);
+    assert_eq!(header.key_slot_count, 4);
+    assert_eq!(header.slots.len(), 4);
+    assert!(matches!(header.slots[2].kind, SlotKind::RawKey { tag } if tag == recovery_tag));
+    assert!(
+        matches!(&header.slots[3].kind, SlotKind::Custom { tag, metadata } if *tag == hw_tag && metadata == hw_salt)
+    );
+
+    // Wrong expected_app_id is rejected before running Argon2id.
+    assert!(matches!(
+        Container::open(
+            &path,
+            Unlock::Password("primary-pw"),
+            OpenOptions {
+                expected_app_id: Some(other_app),
+                ..OpenOptions::default()
+            },
+        ),
+        Err(Error::AppIdMismatch)
+    ));
+
+    // Unlock via RawKey (instant, no KDF).
+    let c = Container::open(
+        &path,
+        Unlock::RawKey(&recovery_kek),
+        OpenOptions {
+            expected_app_id: Some(app_id),
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(c.key_fingerprint(b"vault"), fp);
+    c.close().unwrap();
+
+    // Unlock via Custom resolver targeting custom_id, revoke earlier slots by
+    // stable SlotId, and verify removing the last remaining slot is refused.
+    let c = Container::open(
+        &path,
+        Unlock::Custom {
+            slot_id: Some(custom_id),
+            resolve: &|slot| {
+                assert_eq!(slot.id, custom_id);
+                assert_eq!(*slot.tag, hw_tag);
+                Ok(Some(Zeroizing::new(nvlhd::content_digest(slot.metadata))))
+            },
+        },
+        OpenOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(c.key_fingerprint(b"vault"), fp);
+    c.remove_key_slot(primary_slot_id).unwrap();
+    c.remove_key_slot(pw2_id).unwrap();
+    c.remove_key_slot(recovery_id).unwrap();
+    assert_eq!(c.key_slot_count().unwrap(), 1);
+    assert!(matches!(c.remove_key_slot(custom_id), Err(Error::Invalid(_))));
+    c.close().unwrap();
+
+    // Revoked credentials no longer unlock; custom slot still works.
+    assert!(matches!(
+        Container::open(&path, Unlock::Password("primary-pw"), OpenOptions::default()),
+        Err(Error::Crypto)
+    ));
+    assert!(matches!(
+        Container::open(&path, Unlock::RawKey(&recovery_kek), OpenOptions::default()),
+        Err(Error::Crypto)
+    ));
+    let c = Container::open(
+        &path,
+        Unlock::Custom {
+            slot_id: None,
+            resolve: &|slot| Ok(Some(Zeroizing::new(nvlhd::content_digest(slot.metadata)))),
+        },
+        OpenOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(c.key_fingerprint(b"vault"), fp);
+    c.close().unwrap();
+}
+
+#[test]
+fn embedded_single_file_wal_and_network_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nas.nvlhd");
+    let c = Container::create(
+        &path,
+        NewKey::Open,
+        CreateOptions {
+            io: IoProfile::Network,
+            wal: WalLocation::Embedded,
+            ..CreateOptions::default()
+        },
+    )
+    .unwrap();
+
+    // LockFile is active while open, and NO -wal sidecar file exists on disk.
+    assert!(dir.path().join("nas.nvlhd.lock").exists());
+    assert!(!dir.path().join("nas.nvlhd-wal").exists());
+
+    // Second open using LockFile is refused.
+    assert!(matches!(
+        Container::open(
+            &path,
+            Unlock::Open,
+            OpenOptions {
+                io: IoProfile::Network,
+                lock: Some(LockStrategy::LockFile),
+                ..OpenOptions::default()
+            },
+        ),
+        Err(Error::Locked)
+    ));
+
+    let payload = bytes(123, 500_000);
+    c.write(|tx| {
+        for i in 0..30 {
+            let id = format!("n-{i:02}");
+            tx.create_object(NewObject {
+                id: Some(&id),
+                kind: "image/png",
+                created_at: i as i64,
+            })?;
+            tx.put_stream(&id, "img", &Encoded::raw(payload.clone()))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    // Still strictly single-file (no -wal sidecar)!
+    assert!(!dir.path().join("nas.nvlhd-wal").exists());
+    assert_eq!(c.read_stream("n-15", "img").unwrap(), payload);
+    assert_clean(&c);
+    c.close().unwrap();
+
+    // Lockfile removed on close, clean superblock, and embedded WAL reclaimed.
+    assert!(!dir.path().join("nas.nvlhd.lock").exists());
+    assert!(!dir.path().join("nas.nvlhd-wal").exists());
+    assert!(Container::peek(&path).unwrap().clean);
+
+    // Reopen in Network profile and verify every stream and TOC read-ahead.
+    let c = Container::open(
+        &path,
+        Unlock::Open,
+        OpenOptions {
+            io: IoProfile::Network,
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(c.object_count().unwrap(), 30);
+    assert_eq!(c.read_stream("n-29", "img").unwrap(), payload);
+    assert_clean(&c);
+    c.close().unwrap();
+}
+
+#[test]
+fn stats_backup_and_prepared_raw_sql() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ops.nvlhd");
+    let backup = dir.path().join("ops.backup.nvlhd");
+    let c = create(&path);
+
+    c.write(|tx| {
+        tx.raw_execute_batch("CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER NOT NULL)")?;
+        let mut insert = tx.prepare_raw_execute("INSERT INTO kv (k, v) VALUES (?1, ?2)")?;
+        for i in 0..20 {
+            insert.execute(nvlhd::rusqlite::params![format!("k{i}"), i])?;
+        }
+        drop(insert);
+        // Prepared raw statements still enforce the authorizer.
+        assert!(matches!(
+            tx.prepare_raw_execute("DELETE FROM nvlhd_objects"),
+            Err(Error::Denied(_))
+        ));
+        for i in 0..20 {
+            let id = format!("o{i}");
+            tx.create_object(NewObject {
+                id: Some(&id),
+                kind: "blob",
+                created_at: i,
+            })?;
+            tx.put_stream(&id, "data", &Encoded::raw(bytes(i as u64, 100_000)))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // Prepared raw query reused across calls.
+    let mut query = c.prepare_raw_query("SELECT v FROM kv WHERE k = ?1").unwrap();
+    assert_eq!(query.query(["k7"], |row| row.get::<_, i64>(0)).unwrap(), vec![7]);
+    assert_eq!(query.query(["k19"], |row| row.get::<_, i64>(0)).unwrap(), vec![19]);
+    drop(query);
+
+    // Delete half and inspect stats before and after compaction.
+    c.write(|tx| {
+        for i in (0..20).step_by(2) {
+            tx.delete_object(&format!("o{i}"))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let before_stats = c.stats().unwrap();
+    assert_eq!(before_stats.object_count, 10);
+    assert!(before_stats.free_pages > 0);
+    assert!(before_stats.fragmentation_ratio() > 0.2);
+
+    // Online backup while open (without closing `c`).
+    c.backup_to(&backup).unwrap();
+    assert!(Container::peek(&backup).unwrap().clean);
+
+    let b_ro = Reader::open_read_only(&backup, Unlock::Open, OpenOptions::default()).unwrap();
+    assert_eq!(b_ro.object_count().unwrap(), 10);
+    assert_eq!(b_ro.read_stream("o1", "data").unwrap(), bytes(1, 100_000));
+    drop(b_ro);
+
+    let b_rw = open(&backup);
+    assert_clean(&b_rw);
+    b_rw.close().unwrap();
+
+    // Compact shrinks fragmentation.
+    c.compact(|_| {}).unwrap();
+    let after_stats = c.stats().unwrap();
+    assert!(after_stats.fragmentation_ratio() < before_stats.fragmentation_ratio());
+    assert_clean(&c);
+    c.close().unwrap();
 }

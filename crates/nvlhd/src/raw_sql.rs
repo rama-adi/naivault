@@ -116,40 +116,83 @@ impl Drop for AuthorizerGuard<'_> {
     }
 }
 
-impl Container {
-    /// Runs a read-only query; `map` turns each row into a value.
-    pub fn raw_query<T>(
-        &self,
-        sql: &str,
+/// A prepared read-only SQL statement authorized once at prepare time so it
+/// can be executed repeatedly without re-parsing or re-authorizing.
+pub struct RawQueryStmt<'c> {
+    stmt: rusqlite::Statement<'c>,
+}
+
+impl RawQueryStmt<'_> {
+    pub fn query<T>(
+        &mut self,
         params: impl Params,
         mut map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Vec<T>> {
-        let conn = self.conn();
-        let prepared = {
-            let _guard = AuthorizerGuard::install(conn, authorize_read);
-            conn.prepare(sql)
-        };
-        let mut stmt = prepared.map_err(|error| denied(error, sql))?;
-        if !stmt.readonly() {
-            return Err(Error::Denied(sql.chars().take(120).collect()));
-        }
-        let rows = stmt
+        let rows = self
+            .stmt
             .query_map(params, |row| map(row))?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 }
 
+/// A prepared write SQL statement authorized once against application tables
+/// so it can be executed repeatedly inside a [`Tx`].
+pub struct RawExecStmt<'c> {
+    stmt: rusqlite::Statement<'c>,
+}
+
+impl RawExecStmt<'_> {
+    pub fn execute(&mut self, params: impl Params) -> Result<usize> {
+        Ok(self.stmt.execute(params)?)
+    }
+}
+
+pub(crate) fn prepare_read<'c>(conn: &'c rusqlite::Connection, sql: &str) -> Result<RawQueryStmt<'c>> {
+    let prepared = {
+        let _guard = AuthorizerGuard::install(conn, authorize_read);
+        conn.prepare(sql)
+    };
+    let stmt = prepared.map_err(|error| denied(error, sql))?;
+    if !stmt.readonly() {
+        return Err(Error::Denied(sql.chars().take(120).collect()));
+    }
+    Ok(RawQueryStmt { stmt })
+}
+
+impl Container {
+    /// Prepares a read-only SQL statement once for repeated execution.
+    pub fn prepare_raw_query(&self, sql: &str) -> Result<RawQueryStmt<'_>> {
+        prepare_read(self.conn(), sql)
+    }
+
+    /// Runs a read-only query; `map` turns each row into a value.
+    pub fn raw_query<T>(
+        &self,
+        sql: &str,
+        params: impl Params,
+        map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
+        self.prepare_raw_query(sql)?.query(params, map)
+    }
+}
+
 impl Tx<'_> {
-    /// Executes one statement that may write application tables.
-    pub fn raw_execute(&mut self, sql: &str, params: impl Params) -> Result<usize> {
+    /// Prepares a write statement against application tables once for repeated
+    /// execution inside this transaction.
+    pub fn prepare_raw_execute(&self, sql: &str) -> Result<RawExecStmt<'_>> {
         let conn = self.conn();
         let prepared = {
             let _guard = AuthorizerGuard::install(conn, authorize_write);
             conn.prepare(sql)
         };
-        let mut stmt = prepared.map_err(|error| denied(error, sql))?;
-        Ok(stmt.execute(params)?)
+        let stmt = prepared.map_err(|error| denied(error, sql))?;
+        Ok(RawExecStmt { stmt })
+    }
+
+    /// Executes one statement that may write application tables.
+    pub fn raw_execute(&mut self, sql: &str, params: impl Params) -> Result<usize> {
+        self.prepare_raw_execute(sql)?.execute(params)
     }
 
     /// Executes several `;`-separated statements (no parameters).

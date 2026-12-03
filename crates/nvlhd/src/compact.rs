@@ -93,6 +93,7 @@ impl Container {
         self.require_writable()?;
         // Index pages still in the log reach their extents first.
         crate::toc::checkpoint(self.conn())?;
+        self.core.flush_toc_staged()?;
         let mut moved = 0;
         let mut scratch: Vec<PageBuf> = Vec::new();
         loop {

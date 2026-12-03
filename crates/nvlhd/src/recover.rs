@@ -23,12 +23,22 @@ pub(crate) struct Used {
 /// streams and small-object segments.
 pub(crate) fn used_ranges(core: &Core, conn: &Connection) -> Result<Vec<Used>> {
     let mut used = Vec::new();
-    for (start, count) in core.state()?.sb.toc_map.extents() {
-        used.push(Used {
-            start: *start,
-            count: u64::from(*count),
-            what: "index".to_owned(),
-        });
+    {
+        let state = core.state()?;
+        for (start, count) in state.sb.toc_map.extents() {
+            used.push(Used {
+                start: *start,
+                count: u64::from(*count),
+                what: "index".to_owned(),
+            });
+        }
+        if let Some(wal) = state.sb.wal_extent {
+            used.push(Used {
+                start: wal.start(),
+                count: wal.count(),
+                what: "embedded wal".to_owned(),
+            });
+        }
     }
     let mut stmt = conn.prepare(
         "SELECT e.start_page, e.page_count, o.id || '/' || s.name
@@ -127,8 +137,14 @@ fn gaps(used: &[(u64, u64)], low: u64, high: u64) -> Result<Vec<(u64, u64)>> {
 pub(crate) fn settle_arena_end(c: &Container) -> Result<()> {
     let conn = c.conn();
     let mut end = ARENA_START;
-    for (start, count) in c.core.state()?.sb.toc_map.extents() {
-        end = end.max(start + u64::from(*count));
+    {
+        let state = c.core.state()?;
+        for (start, count) in state.sb.toc_map.extents() {
+            end = end.max(start + u64::from(*count));
+        }
+        if let Some(wal) = state.sb.wal_extent {
+            end = end.max(wal.end());
+        }
     }
     for table in ["nvlhd_extents", "nvlhd_small_segments", "nvlhd_free"] {
         let max: Option<i64> = conn.query_row(

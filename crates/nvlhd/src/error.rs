@@ -14,6 +14,8 @@ pub enum Error {
     Crypto,
     #[error("not an NVLHD container")]
     NotContainer,
+    #[error("container belongs to another application")]
+    AppIdMismatch,
     #[error("unsupported NVLHD container: {0}")]
     Unsupported(&'static str),
     #[error("corrupt container: {0}")]

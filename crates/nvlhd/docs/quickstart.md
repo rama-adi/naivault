@@ -4,7 +4,7 @@ A practical, step-by-step guide to using `nvlhd` in your Rust application, from 
 
 - Want to understand how `nvlhd` works under the hood? Read [`architecture.md`](architecture.md).
 - Need exact byte offsets, crypto details, or SQL DDL? Read [`format.md`](format.md).
-- Prefer running code? See [`examples/basic.rs`](../examples/basic.rs) and [`examples/app_tables.rs`](../examples/app_tables.rs) (`cargo run --example basic`).
+- Prefer running code? See [`examples/basic.rs`](../examples/basic.rs), [`examples/app_tables.rs`](../examples/app_tables.rs), and [`examples/custom_auth.rs`](../examples/custom_auth.rs) (`cargo run --example basic`).
 
 ---
 
@@ -78,19 +78,29 @@ let c = Container::open(
     OpenOptions::default(),
 )?;
 
-// Read-only open (writes return Error::ReadOnly)
-let ro = Container::open(
+// Read-only open (compile-time read-only `Reader`, or `OpenOptions { read_only: true, .. }`)
+let ro = nvlhd::Reader::open_read_only(
     "vault.nvlhd",
     Unlock::from_option(Some("correct horse battery staple")),
+    OpenOptions::default(),
+)?;
+
+// Network / SMB / NFS / cloud-sync friendly open (single-file embedded WAL,
+// lockfile locking, contiguous reads, generation fencing):
+let nas = Container::open(
+    "vault.nvlhd",
+    Unlock::Password("correct horse battery staple"),
     OpenOptions {
-        read_only: true,
-        allow_incomplete: false,
-        sync: SyncMode::Normal,
+        io: nvlhd::IoProfile::Network,
+        ..OpenOptions::default()
     },
 )?;
 ```
 
-> **Tip:** On macOS/Apple platforms, set `sync: SyncMode::Full` in `CreateOptions` / `OpenOptions` if you want `F_FULLFSYNC` durability across power loss.
+> **Tips:**
+> - On macOS/Apple platforms, set `sync: SyncMode::Full` in `CreateOptions` / `OpenOptions` for `F_FULLFSYNC` durability across power loss.
+> - Stamp your app's containers with `CreateOptions { app_id: nvlhd::app_id_from_str("MY-APP-V1")?, .. }` and verify with `OpenOptions { expected_app_id: Some(...), .. }` (`Error::AppIdMismatch` on mismatch).
+> - Use `NewKey::RawKey` / `NewKey::Custom` and `Unlock::RawKey` / `Unlock::Custom` (with up to 16 mixed key slots via `add_password_slot`, `add_raw_key_slot`, `add_custom_slot`, `remove_key_slot`) for recovery keys, OS keychains, FIDO2/YubiKey, or Touch ID — see [`examples/custom_auth.rs`](../examples/custom_auth.rs).
 
 A writable open takes an exclusive OS lock. A read-only open takes a shared lock, so several processes can read the same container while nobody is writing it. Within one process, a file can be open through only one `Container` at a time; a second open returns `Error::Locked`.
 
@@ -385,6 +395,7 @@ c.repair()?;
 | Error | Typical meaning |
 | --- | --- |
 | `Error::NotContainer` | Neither superblock slot starts with the `NVLHD` magic bytes |
+| `Error::AppIdMismatch` | Container's `app_id` did not match `OpenOptions::expected_app_id` |
 | `Error::Unsupported(&'static str)` | Newer format version, unknown required feature or key slot kind, newer index or application schema, or the index extent map is full |
 | `Error::MissingPassword` | Container is password-protected and `Unlock::Open` was passed |
 | `Error::PasswordNotExpected` | Container is `Open` and `Unlock::Password` was passed |
@@ -400,9 +411,9 @@ c.repair()?;
 
 Lookups that may legitimately miss return `Option` instead of `NotFound`: `c.object(id)`, `c.meta(..)`, `c.stream_info(..)`, `c.find_tag(..)`, `c.app_setting(..)`.
 
-### Multi-threaded usage
+### Multi-threaded usage & concurrent readers
 
-`Container` owns a `rusqlite::Connection` and is `Send` but `!Sync`. To share a container across threads:
-
-1. Wrap it in `Arc<Mutex<Container>>`.
-2. Keep the lock hold time short: run `Encoded::encode(...)` on worker threads **before** locking the mutex, and batch writes into a single `c.write(...)` call.
+- **Concurrent reads alongside writes:** Call `let reader = c.reader()?;` to spawn a `Send`, compile-time read-only `Reader` handle. Readers share the container's in-memory WAL/SHM and can run queries and stream reads concurrently on background threads while `Container` writes. Drop all spawned `Reader`s before calling `c.close()`.
+- **Detached streaming:** `c.open_stream(&id, name)?` (and `reader.open_stream(&id, name)?`) returns a `'static + Send` `StreamReader` (plus `.decoded()` and `.decoded_seekable()` for `Codec::ZstdSeekable`). Move it freely to HTTP or media worker threads; its extents stay pinned until it drops.
+- **Large payloads without RAM spikes:** Use `tx.put_stream_reader(&id, name, codec, Alloc::BestFit, reader)?` to stream multi-gigabyte inputs with ~2 MiB RAM, and `read_stream_into` / `read_stream_range_into` to reuse read buffers.
+- **Sharing the writer:** `Container` is `Send` but `!Sync`. If multiple threads need to write, wrap `Container` in `Arc<Mutex<Container>>`, run `Encoded::encode(...)` before locking, and batch writes into a single `c.write(...)` call.

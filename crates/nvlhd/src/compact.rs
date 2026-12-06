@@ -13,7 +13,7 @@ use crate::ids::ObjectIdBuf;
 use crate::page_crypto::{Domain, PAGE_SIZE, PageBuf, PageFailed, ZERO_FILE_ID};
 use crate::pages::{IO_PAGES, PageSpan};
 use crate::recover::trim_tail;
-use crate::stream::{StreamInfo, info_from_row};
+use crate::stream::{StreamInfo, info_columns, info_from_row};
 use crate::tx::Tx;
 
 /// How moving an index extent failed.
@@ -51,15 +51,15 @@ impl Container {
         from_page: u64,
         limit: usize,
     ) -> Result<Vec<PositionedStream>> {
-        let mut stmt = self.conn().prepare_cached(
-            "SELECT o.id, s.name, e.start_page,
-                    s.placement, s.codec, s.plain_size, s.stored_size, s.digest
-             FROM nvlhd_extents e
+        let mut stmt = self.conn().prepare_cached(concat!(
+            "SELECT o.id, s.name, e.start_page, ",
+            info_columns!(),
+            " FROM nvlhd_extents e
              JOIN nvlhd_streams s ON s.sid = e.sid
              JOIN nvlhd_objects o ON o.oid = s.oid
              WHERE s.placement = 0 AND e.logical_page = 0 AND e.start_page >= ?1
-             ORDER BY e.start_page LIMIT ?2",
-        )?;
+             ORDER BY e.start_page LIMIT ?2"
+        ))?;
         let mut rows = stmt.query(params![from_page as i64, limit as i64])?;
         let mut streams = Vec::new();
         while let Some(row) = rows.next()? {

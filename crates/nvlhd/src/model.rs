@@ -318,7 +318,7 @@ impl Tx<'_> {
                 name,
                 value.codec().code(),
                 value.plain_size() as i64,
-                value.bytes()
+                value.as_bytes()
             ])?;
         Ok(())
     }
@@ -615,7 +615,7 @@ pub(crate) fn meta_encoded_on(
         })
         .optional()?;
     row.map(|(codec, plain_size, value)| {
-        Encoded::from_parts(Codec::from_code(codec)?, value, plain_size as u64)
+        Encoded::from_parts(Codec::from_code(codec)?, value, plain_size as u64, None)
     })
     .transpose()
 }

@@ -169,7 +169,7 @@ fn legacy_codec(code: i64) -> Result<Codec> {
 fn encoded(payload: StoredPayload) -> Result<Encoded> {
     let size = plain_size(&payload)?;
     let codec = legacy_codec(payload.codec)?;
-    Ok(Encoded::from_parts(codec, payload.bytes, size)?)
+    Ok(Encoded::from_parts(codec, payload.bytes, size, None)?)
 }
 
 /// Upgrades a `.naivl` step by step; see the module docs.

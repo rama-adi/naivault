@@ -222,9 +222,12 @@ Rows refer to each other by integer keys (`oid`, `sid`, `tid`, `cid`). The text 
 
 Stream `codec` codes: `0` = `None`, `1` = `Zstd` (level 3), `2` = `ZstdMax` (level 19), `3` = `ZstdSeekable` (independent 256 KiB zstd frames followed by a standard zstd seekable skippable-frame table).
 
-Each stream row carries two hashes:
-- `digest`: BLAKE3-256 of the stored (encoded) bytes (`nvlhd::content_digest`), computed when the stream is written, alongside writing it and on every core for large streams. Applications can compare content with it; `check(deep)` verifies it.
-- `seal`: SHA-256 over the 16-byte GCM tags of the stream's pages, in logical page order. A tag authenticates its page's bytes, page number, epoch and container, so the seal pins the exact pages the stream's last write produced. Full reads verify it, which catches an older but valid page put back in place, while hashing 16 bytes per page instead of 4,064. Moving a stream (compaction) reseals its pages and so rewrites `seal`; `digest` does not change.
+Each stream row carries three hashes:
+- `digest`: BLAKE3-256 of the stored (encoded) bytes (`nvlhd::content_digest`), computed when the stream is written, alongside writing it and on every core for large streams. `check(deep)`, `StreamRef::verify` and a `StreamReader` read in order verify it.
+- `seal`: SHA-256 over the 16-byte GCM tags of the stream's pages, in logical page order. A tag authenticates its page's bytes, page number, epoch and container, so the seal pins the exact pages the stream's last write produced. Full reads, `verify` and in-order `StreamReader`s verify it, which catches an older but valid page put back in place, while hashing 16 bytes per page instead of 4,064. Moving a stream (compaction) reseals its pages and so rewrites `seal`; `digest` does not change.
+- `content_hash`: BLAKE3-256 of the plain (decoded) bytes, the same for the same content whatever the codec, so applications can find content they already stored (`nvlhd_idx_streams_hash`). `NULL` only when the stream was written from already-encoded bytes without a known hash. It is not verified on read: the `digest` and `seal` already pin the stored bytes it was derived from.
+
+`content_type` is the media type the writer gave the stream (`NULL` if none); `written_at` is when it was written, in Unix seconds (or the time the writer gave). Equal content is never shared between streams: each stream has pages of its own.
 
 ```sql
 CREATE TABLE nvlhd_settings (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
@@ -257,8 +260,13 @@ CREATE TABLE nvlhd_streams (
     stored_size INTEGER NOT NULL,
     digest      BLOB NOT NULL,
     seal        BLOB NOT NULL,
+    content_hash BLOB,
+    content_type TEXT,
+    written_at  INTEGER NOT NULL,
     UNIQUE (oid, name)
 );
+CREATE INDEX nvlhd_idx_streams_hash ON nvlhd_streams(content_hash)
+    WHERE content_hash IS NOT NULL;
 
 CREATE TABLE nvlhd_extents (
     sid          INTEGER NOT NULL REFERENCES nvlhd_streams(sid) ON DELETE CASCADE,

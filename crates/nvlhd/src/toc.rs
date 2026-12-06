@@ -146,8 +146,13 @@ CREATE TABLE nvlhd_streams (
     stored_size INTEGER NOT NULL,
     digest      BLOB NOT NULL,
     seal        BLOB NOT NULL,
+    content_hash BLOB,
+    content_type TEXT,
+    written_at  INTEGER NOT NULL,
     UNIQUE (oid, name)
 );
+CREATE INDEX nvlhd_idx_streams_hash ON nvlhd_streams(content_hash)
+    WHERE content_hash IS NOT NULL;
 
 CREATE TABLE nvlhd_extents (
     sid          INTEGER NOT NULL REFERENCES nvlhd_streams(sid) ON DELETE CASCADE,

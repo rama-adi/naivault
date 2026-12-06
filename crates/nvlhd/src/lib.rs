@@ -85,12 +85,13 @@ pub use query::{
 };
 pub use raw_sql::{RawExec, RawQuery};
 pub use read::{
-    CacheGuard, ReadOps, StreamEntry, StreamOrder, StreamQuery, StreamRef, StreamTotals,
+    CacheGuard, ReadOps, STREAM_PAGE_SIZE, StreamCursor, StreamEntry, StreamOrder, StreamPage,
+    StreamQuery, StreamRef, StreamTotals,
 };
 pub use reader::StreamReader;
 pub use rusqlite;
-pub use stream::{Placement, StreamInfo, StreamWrite};
 pub use keys::{Enroller, FnUnlocker, Kek, RecoveryKey, Unlocker, unlock_fn};
+pub use stream::{Expect, Placement, StreamInfo, StreamWrite, StreamWriter};
 pub use superblock::{CustomSlotRef, KdfParams, KeySlot, KeySpec, SlotId, SlotInfo, SlotKind};
 pub use time::Timestamp;
 pub use tx::Tx;

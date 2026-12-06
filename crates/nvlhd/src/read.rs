@@ -2,7 +2,9 @@
 //! [`Tx`] (which sees its own writes).
 
 use std::cell::{Ref, RefCell};
-use std::ops::Deref;
+use std::fmt;
+use std::io;
+use std::ops::{Bound, ControlFlow, Deref, RangeBounds};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -14,7 +16,7 @@ use zeroize::Zeroizing;
 use crate::check::{CheckDepth, CheckReport};
 use crate::codec::{Codec, Encoded};
 use crate::container::{Container, ContainerStats, Reader, header_of, schema_version_on, stats_on};
-use crate::error::{Error, Result};
+use crate::error::{Entity, Error, Result};
 use crate::ids::{CollectionIdBuf, ObjectId, ObjectIdBuf, TagId, TagIdBuf};
 use crate::model::{self, CollectionInfo, ObjectInfo, TagInfo, TagLink, normalize_cow};
 use crate::options::Header;
@@ -23,7 +25,7 @@ use crate::pages::Core;
 use crate::query::{Query, ReadCache};
 use crate::raw_sql::RawQuery;
 use crate::reader::StreamReader;
-use crate::stream::{self, StreamInfo};
+use crate::stream::{self, INFO_COLUMNS, StreamInfo};
 use crate::tx::Tx;
 
 mod sealed {
@@ -227,7 +229,7 @@ pub trait ReadOps: Source + Sized {
 
     // ---- streams ------------------------------------------------------
 
-    /// One stream of an object, to read or open.
+    /// One stream of an object, to read, open or verify.
     fn stream<'a>(&'a self, object: &'a ObjectId, name: &'a str) -> StreamRef<'a> {
         StreamRef {
             parts: self.parts(),
@@ -236,17 +238,10 @@ pub trait ReadOps: Source + Sized {
         }
     }
 
-    /// A listing of streams across objects.
+    /// A listing of streams across objects: by name, codec or content
+    /// hash, paged or visited one at a time.
     fn streams(&self) -> StreamQuery<'_> {
-        StreamQuery {
-            parts: self.parts(),
-            object: None,
-            names: Vec::new(),
-            codec: None,
-            not_codec: None,
-            order: StreamOrder::Object,
-            limit: None,
-        }
+        StreamQuery::new(self.parts())
     }
 
     // ---- tags and collections -----------------------------------------
@@ -345,8 +340,10 @@ pub trait ReadOps: Source + Sized {
 /// One stream of an object, from [`ReadOps::stream`]. Missing streams read
 /// as `None`.
 ///
-/// Whole reads check every page and the stream's seal: the pages are
-/// exactly the ones its last write committed.
+/// Whole reads ([`Self::read`], [`Self::read_into`],
+/// [`Self::read_encoded`]) and [`Self::verify`] check every page and the
+/// stream's seal: the pages are exactly the ones its last write
+/// committed. [`Self::read_range`] authenticates the pages it reads.
 #[derive(Clone, Copy)]
 pub struct StreamRef<'a> {
     parts: Parts<'a>,
@@ -354,16 +351,50 @@ pub struct StreamRef<'a> {
     name: &'a str,
 }
 
+impl fmt::Debug for StreamRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamRef")
+            .field("object", &self.object)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An I/O error from a [`StreamReader`] as an [`Error`], unwrapping the
+/// [`Error`] it carries.
+fn from_io(error: io::Error) -> Error {
+    match error.downcast::<Error>() {
+        Ok(error) => error,
+        Err(error) => Error::Io(error),
+    }
+}
+
 impl StreamRef<'_> {
+    /// The stream's codec, sizes, hashes and attributes; `None` if it does
+    /// not exist.
+    ///
+    /// # Errors
+    ///
+    /// An index error.
     pub fn info(&self) -> Result<Option<StreamInfo>> {
         stream::stream_info_on(self.parts.conn, self.object, self.name)
     }
 
+    /// Whether the stream exists.
+    ///
+    /// # Errors
+    ///
+    /// An index error.
     pub fn exists(&self) -> Result<bool> {
         Ok(self.info()?.is_some())
     }
 
     /// The plain (decoded) bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] if a page fails to authenticate, the pages do not
+    /// match the seal or the bytes fail to decode.
     pub fn read(&self) -> Result<Option<Vec<u8>>> {
         self.read_encoded()?.map(Encoded::decode).transpose()
     }
@@ -371,6 +402,10 @@ impl StreamRef<'_> {
     /// The plain bytes into `out`, reusing its allocation (no other
     /// allocation for [`Codec::None`]). Returns whether the stream exists;
     /// `out` is left empty if not.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::read`].
     pub fn read_into(&self, out: &mut Vec<u8>) -> Result<bool> {
         stream::read_stream_into_on(
             self.parts.conn,
@@ -382,6 +417,10 @@ impl StreamRef<'_> {
     }
 
     /// The bytes as stored, still encoded.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::read`].
     pub fn read_encoded(&self) -> Result<Option<Encoded>> {
         Ok(
             stream::read_stream_on(self.parts.conn, self.parts.core, self.object, self.name)?
@@ -389,8 +428,73 @@ impl StreamRef<'_> {
         )
     }
 
-    /// A `Read + Seek` reader over the plain bytes that holds no borrow of
-    /// the container: see [`StreamReader`].
+    /// The plain bytes in `range`, clamped to the stream: an HTTP `Range`
+    /// request's body. A range starting at or past the end is empty.
+    ///
+    /// ```no_run
+    /// # use nvlhd::prelude::*;
+    /// # fn f(c: &Container, id: &ObjectId) -> nvlhd::Result<()> {
+    /// let head = c.stream(id, "video").read_range(..1024)?;
+    /// let tail = c.stream(id, "video").read_range(1_000_000..)?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// The pages read are authenticated; the seal is not checked (see
+    /// [`Self::verify`]). Cost per codec as for [`StreamReader::read_at`]:
+    /// for [`Codec::Zstd`] everything before the range is decompressed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] if a page fails to authenticate or the bytes
+    /// fail to decode.
+    pub fn read_range(&self, range: impl RangeBounds<u64>) -> Result<Option<Vec<u8>>> {
+        let Some(reader) = self.open()? else {
+            return Ok(None);
+        };
+        let len = reader.len();
+        let start = match range.start_bound() {
+            Bound::Included(&start) => start,
+            Bound::Excluded(&start) => start.saturating_add(1),
+            Bound::Unbounded => 0,
+        }
+        .min(len);
+        let end = match range.end_bound() {
+            Bound::Included(&end) => end.saturating_add(1),
+            Bound::Excluded(&end) => end,
+            Bound::Unbounded => len,
+        }
+        .clamp(start, len);
+        let size = usize::try_from(end - start).map_err(|_| Error::Invalid("range too large"))?;
+        let mut out = vec![0_u8; size];
+        reader.read_exact_at(&mut out, start).map_err(from_io)?;
+        Ok(Some(out))
+    }
+
+    /// Reads the whole stream in constant memory and checks it against its
+    /// seal and content digest: that every page authenticates, that the
+    /// pages are the ones its last write committed, and that the stored
+    /// bytes are the ones written.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] (`Entity::Stream`) if the stream does not
+    /// exist, [`Error::Corrupt`] if it does not check out.
+    pub fn verify(&self) -> Result<()> {
+        if stream::verify_stream_on(self.parts.conn, self.parts.core, self.object, self.name)? {
+            Ok(())
+        } else {
+            Err(Error::NotFound(Entity::Stream))
+        }
+    }
+
+    /// A `Read + BufRead + Seek` reader over the plain bytes that holds no
+    /// borrow of the container, and checks the whole stream when read in
+    /// order: see [`StreamReader`].
+    ///
+    /// # Errors
+    ///
+    /// An index error, or [`Error::Corrupt`] if a seekable stream's seek
+    /// table is damaged.
     pub fn open(&self) -> Result<Option<StreamReader>> {
         stream::stream_layout_on(self.parts.conn, self.object, self.name)?
             .map(|layout| StreamReader::open(self.parts.core.clone(), layout))
@@ -399,7 +503,8 @@ impl StreamRef<'_> {
 }
 
 /// The order of a [`StreamQuery`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum StreamOrder {
     /// By object, oldest object first, then by name.
     #[default]
@@ -409,37 +514,136 @@ pub enum StreamOrder {
     Position,
 }
 
-/// A stream an object has, from [`StreamQuery::fetch`].
+/// A stream an object has, from a [`StreamQuery`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StreamEntry {
+    /// The object the stream belongs to.
     pub object: ObjectIdBuf,
+    /// The stream's name.
     pub name: String,
+    /// What it holds and how it is stored.
     pub info: StreamInfo,
 }
 
 /// Sums over the streams a [`StreamQuery`] matches.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StreamTotals {
+    /// Matching streams.
     pub streams: u64,
     /// Objects with at least one matching stream.
     pub objects: u64,
+    /// Their plain sizes, summed.
     pub plain_bytes: u64,
+    /// Their stored sizes, summed.
     pub stored_bytes: u64,
 }
 
-/// A listing of streams, from [`ReadOps::streams`]. Filters combine.
+/// Where a [`StreamPage`] ended: pass it to [`StreamQuery::after`] for the
+/// next page. Only valid for a listing in the same [`StreamOrder`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StreamCursor {
+    order: StreamOrder,
+    first_page: Option<u64>,
+    oid: i64,
+    name: String,
+}
+
+/// One page of a listing, from [`StreamQuery::page`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StreamPage {
+    /// The streams on this page.
+    pub entries: Vec<StreamEntry>,
+    /// Where to continue, or `None` on the last page.
+    pub next: Option<StreamCursor>,
+}
+
+/// Streams a [`StreamQuery::page`] holds when no [`StreamQuery::limit`] is
+/// set.
+pub const STREAM_PAGE_SIZE: usize = 1000;
+
+/// A listing of streams, from [`ReadOps::streams`]. Filters combine; run
+/// it with [`Self::fetch`], [`Self::first`], [`Self::page`],
+/// [`Self::for_each`] or [`Self::totals`].
+///
+/// ```no_run
+/// # use nvlhd::prelude::*;
+/// # use std::ops::ControlFlow;
+/// # fn f(c: &Container) -> nvlhd::Result<()> {
+/// // Page through every thumbnail, 500 at a time.
+/// let mut query = c.streams().name_prefix("thumb").limit(500);
+/// loop {
+///     let page = query.page()?;
+///     for entry in &page.entries { /* ... */ }
+///     let Some(next) = page.next else { break };
+///     query = query.after(&next);
+/// }
+/// // Or visit millions of streams without collecting them.
+/// let mut stored = 0;
+/// c.streams().for_each(|entry| {
+///     stored += entry.info.stored_size;
+///     ControlFlow::Continue(())
+/// })?;
+/// # Ok(()) }
+/// ```
 #[must_use]
 pub struct StreamQuery<'a> {
     parts: Parts<'a>,
     object: Option<ObjectIdBuf>,
     names: Vec<String>,
+    name_prefix: Option<String>,
     codec: Option<Codec>,
     not_codec: Option<Codec>,
+    content_hash: Option<[u8; 32]>,
+    content_type: Option<String>,
     order: StreamOrder,
+    after: Option<StreamCursor>,
     limit: Option<usize>,
 }
 
-impl StreamQuery<'_> {
+impl fmt::Debug for StreamQuery<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamQuery")
+            .field("object", &self.object)
+            .field("names", &self.names)
+            .field("name_prefix", &self.name_prefix)
+            .field("codec", &self.codec)
+            .field("not_codec", &self.not_codec)
+            .field("content_hash", &self.content_hash)
+            .field("content_type", &self.content_type)
+            .field("order", &self.order)
+            .field("after", &self.after)
+            .field("limit", &self.limit)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A matching row: the entry, and its keys for a cursor.
+struct Found {
+    entry: StreamEntry,
+    oid: i64,
+    first_page: Option<u64>,
+}
+
+impl<'a> StreamQuery<'a> {
+    pub(crate) fn new(parts: Parts<'a>) -> Self {
+        Self {
+            parts,
+            object: None,
+            names: Vec::new(),
+            name_prefix: None,
+            codec: None,
+            not_codec: None,
+            content_hash: None,
+            content_type: None,
+            order: StreamOrder::Object,
+            after: None,
+            limit: None,
+        }
+    }
+
     /// Only this object's streams.
     pub fn object(mut self, id: &ObjectId) -> Self {
         self.object = Some(id.to_owned());
@@ -449,6 +653,12 @@ impl StreamQuery<'_> {
     /// Only streams with this name; called again, with any of the names.
     pub fn named(mut self, name: &str) -> Self {
         self.names.push(name.to_owned());
+        self
+    }
+
+    /// Only streams whose name starts with `prefix` (e.g. `"thumb/"`).
+    pub fn name_prefix(mut self, prefix: &str) -> Self {
+        self.name_prefix = Some(prefix.to_owned());
         self
     }
 
@@ -464,18 +674,53 @@ impl StreamQuery<'_> {
         self
     }
 
+    /// Only streams whose plain bytes have this
+    /// [content hash](StreamInfo::content_hash), through an index: has
+    /// this content been imported already?
+    ///
+    /// ```no_run
+    /// # use nvlhd::prelude::*;
+    /// # fn f(c: &Container, upload: &[u8]) -> nvlhd::Result<()> {
+    /// let hash = nvlhd::content_digest(upload);
+    /// if let Some(existing) = c.streams().content_hash(&hash).first()? {
+    ///     println!("already have it as {}/{}", existing.object, existing.name);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn content_hash(mut self, hash: &[u8; 32]) -> Self {
+        self.content_hash = Some(*hash);
+        self
+    }
+
+    /// Only streams written with this
+    /// [content type](StreamInfo::content_type).
+    pub fn content_type(mut self, content_type: &str) -> Self {
+        self.content_type = Some(content_type.to_owned());
+        self
+    }
+
+    /// The order to list in (default [`StreamOrder::Object`]).
     pub fn order(mut self, order: StreamOrder) -> Self {
         self.order = order;
         self
     }
 
-    /// At most `limit` streams.
+    /// Only streams after `cursor`, from [`StreamPage::next`]. Set the
+    /// same filters and order as the listing it came from.
+    pub fn after(mut self, cursor: &StreamCursor) -> Self {
+        self.after = Some(cursor.clone());
+        self
+    }
+
+    /// At most `limit` streams; the size of each [`Self::page`].
     pub fn limit(mut self, limit: usize) -> Self {
         self.limit = Some(limit);
         self
     }
 
-    fn filter(&self) -> (String, Vec<Value>) {
+    /// The `WHERE` clause and its values; with the cursor's condition if
+    /// `paged`.
+    fn filter(&self, paged: bool) -> Result<(String, Vec<Value>)> {
         let mut clauses = vec!["1".to_owned()];
         let mut values = Vec::new();
         if let Some(object) = &self.object {
@@ -489,6 +734,11 @@ impl StreamQuery<'_> {
             ));
             values.extend(self.names.iter().cloned().map(Value::Text));
         }
+        if let Some(prefix) = &self.name_prefix {
+            clauses.push("substr(s.name, 1, ?) = ?".to_owned());
+            values.push(Value::Integer(prefix.chars().count() as i64));
+            values.push(Value::Text(prefix.clone()));
+        }
         if let Some(codec) = self.codec {
             clauses.push("s.codec = ?".to_owned());
             values.push(Value::Integer(codec.code()));
@@ -497,22 +747,57 @@ impl StreamQuery<'_> {
             clauses.push("s.codec != ?".to_owned());
             values.push(Value::Integer(codec.code()));
         }
-        (clauses.join(" AND "), values)
+        if let Some(hash) = &self.content_hash {
+            clauses.push("s.content_hash = ?".to_owned());
+            values.push(Value::Blob(hash.to_vec()));
+        }
+        if let Some(content_type) = &self.content_type {
+            clauses.push("s.content_type = ?".to_owned());
+            values.push(Value::Text(content_type.clone()));
+        }
+        if let Some(cursor) = self.after.as_ref().filter(|_| paged) {
+            if cursor.order != self.order {
+                return Err(Error::Invalid(
+                    "stream cursor from a listing in another order",
+                ));
+            }
+            let key = [Value::Integer(cursor.oid), Value::Text(cursor.name.clone())];
+            match (self.order, cursor.first_page) {
+                (StreamOrder::Object, _) => clauses.push("(s.oid, s.name) > (?, ?)".to_owned()),
+                (StreamOrder::Position, Some(page)) => {
+                    clauses.push(
+                        "(e.start_page IS NULL OR e.start_page > ?
+                          OR (e.start_page = ? AND (s.oid, s.name) > (?, ?)))"
+                            .to_owned(),
+                    );
+                    values.push(Value::Integer(page as i64));
+                    values.push(Value::Integer(page as i64));
+                }
+                (StreamOrder::Position, None) => {
+                    clauses.push("(e.start_page IS NULL AND (s.oid, s.name) > (?, ?))".to_owned());
+                }
+            }
+            values.extend(key);
+        }
+        Ok((clauses.join(" AND "), values))
     }
 
-    /// The matching streams.
-    pub fn fetch(&self) -> Result<Vec<StreamEntry>> {
-        let (clause, mut values) = self.filter();
+    /// Runs the listing, handing each row to `visit` until it breaks.
+    fn run(
+        &self,
+        limit: Option<usize>,
+        mut visit: impl FnMut(Found) -> ControlFlow<()>,
+    ) -> Result<()> {
+        let (clause, mut values) = self.filter(true)?;
         let order = match self.order {
-            StreamOrder::Object => "o.oid, s.name",
-            StreamOrder::Position => "e.start_page IS NULL, e.start_page, o.oid, s.name",
+            StreamOrder::Object => "s.oid, s.name",
+            StreamOrder::Position => "e.start_page IS NULL, e.start_page, s.oid, s.name",
         };
         values.push(Value::Integer(
-            self.limit
-                .map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX)),
+            limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX)),
         ));
         let sql = format!(
-            "SELECT o.id, s.name, s.placement, s.codec, s.plain_size, s.stored_size, s.digest
+            "SELECT o.id, s.name, s.oid, e.start_page, {INFO_COLUMNS}
              FROM nvlhd_streams s
              JOIN nvlhd_objects o ON o.oid = s.oid
              LEFT JOIN nvlhd_extents e ON e.sid = s.sid AND e.logical_page = 0
@@ -520,21 +805,103 @@ impl StreamQuery<'_> {
         );
         let mut stmt = self.parts.conn.prepare_cached(&sql)?;
         let mut rows = stmt.query(params_from_iter(values.iter()))?;
-        let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            out.push(StreamEntry {
-                object: row.get(0)?,
-                name: row.get(1)?,
-                info: stream::info_from_row(row, 2)?,
-            });
+            let found = Found {
+                entry: StreamEntry {
+                    object: row.get(0)?,
+                    name: row.get(1)?,
+                    info: stream::info_from_row(row, 4)?,
+                },
+                oid: row.get(2)?,
+                first_page: row.get::<_, Option<i64>>(3)?.map(|page| page as u64),
+            };
+            if visit(found).is_break() {
+                break;
+            }
         }
+        Ok(())
+    }
+
+    /// The matching streams, up to the limit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a cursor from a listing in another order, or
+    /// an index error.
+    pub fn fetch(&self) -> Result<Vec<StreamEntry>> {
+        let mut out = Vec::new();
+        self.run(self.limit, |row| {
+            out.push(row.entry);
+            ControlFlow::Continue(())
+        })?;
         Ok(out)
     }
 
-    /// Counts and sizes over every matching stream (the limit does not
-    /// apply).
+    /// The first matching stream.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::fetch`].
+    pub fn first(&self) -> Result<Option<StreamEntry>> {
+        let mut first = None;
+        self.run(Some(1), |row| {
+            first = Some(row.entry);
+            ControlFlow::Break(())
+        })?;
+        Ok(first)
+    }
+
+    /// One page of [`Self::limit`] streams ([`STREAM_PAGE_SIZE`] if none is
+    /// set, at least 1), and the cursor to the next page if there is one.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::fetch`].
+    pub fn page(&self) -> Result<StreamPage> {
+        let size = self.limit.unwrap_or(STREAM_PAGE_SIZE).max(1);
+        let mut entries = Vec::new();
+        let mut last = None;
+        let mut more = false;
+        self.run(Some(size + 1), |row| {
+            if entries.len() == size {
+                more = true;
+                return ControlFlow::Break(());
+            }
+            last = Some((row.oid, row.first_page));
+            entries.push(row.entry);
+            ControlFlow::Continue(())
+        })?;
+        let next = match (more, last, entries.last()) {
+            (true, Some((oid, first_page)), Some(entry)) => Some(StreamCursor {
+                order: self.order,
+                first_page,
+                oid,
+                name: entry.name.clone(),
+            }),
+            _ => None,
+        };
+        Ok(StreamPage { entries, next })
+    }
+
+    /// Hands each matching stream (up to the limit) to `visit`, one row at
+    /// a time, until it returns [`ControlFlow::Break`]: for listings too
+    /// large to collect.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::fetch`].
+    pub fn for_each(&self, mut visit: impl FnMut(StreamEntry) -> ControlFlow<()>) -> Result<()> {
+        self.run(self.limit, |row| visit(row.entry))
+    }
+
+    /// Counts and sizes over every matching stream (the limit and cursor
+    /// do not apply).
+    ///
+    /// # Errors
+    ///
+    /// An index error.
     pub fn totals(&self) -> Result<StreamTotals> {
-        let (clause, values) = self.filter();
+        let (clause, values) = self.filter(false)?;
         let sql = format!(
             "SELECT COUNT(*), COUNT(DISTINCT s.oid),
                     COALESCE(SUM(s.plain_size), 0), COALESCE(SUM(s.stored_size), 0)

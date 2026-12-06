@@ -246,7 +246,7 @@ fn maintenance_that_writes_needs_a_writable_container() {
     // Checks, stats and backups only read.
     assert_clean(&c);
     c.stats().unwrap();
-    c.backup().to_path(dir.path().join("copy.nvlhd")).unwrap();
+    c.backup().to(dir.path().join("copy.nvlhd")).unwrap();
 }
 
 // ---- stats --------------------------------------------------------------------
@@ -496,7 +496,7 @@ fn a_read_only_container_with_a_log_to_replay_is_not_backed_up() {
     let c = Container::options().read_only().open(&path).unwrap();
     assert!(c.object(id("logged")).unwrap().is_some());
     let dest = dir.path().join("copy.nvlhd");
-    assert!(matches!(c.backup().to_path(&dest), Err(Error::ReadOnly)));
+    assert!(matches!(c.backup().to(&dest), Err(Error::ReadOnly)));
     assert!(matches!(
         c.backup().to_writer(std::io::sink()),
         Err(Error::ReadOnly)
@@ -506,7 +506,7 @@ fn a_read_only_container_with_a_log_to_replay_is_not_backed_up() {
 
     // Writable, the log is checkpointed and the copy has the commit.
     let c = open(&path);
-    c.backup().to_path(&dest).unwrap();
+    c.backup().to(&dest).unwrap();
     let copy = Container::options().read_only().open(&dest).unwrap();
     assert_eq!(read(&copy, "logged", "image"), bytes(100_000, 100_000));
     assert_clean(&copy);
@@ -568,7 +568,7 @@ fn backups_report_progress_and_match_byte_for_byte() {
             reports.push(*p);
             ControlFlow::Continue(())
         })
-        .to_path(&dest)
+        .to(&dest)
         .unwrap();
     assert_eq!(size, std::fs::metadata(&dest).unwrap().len());
     assert_progress(&reports);
@@ -609,7 +609,7 @@ fn a_backup_never_overwrites_and_a_cancelled_one_leaves_nothing() {
     let dest = dir.path().join("copy.nvlhd");
 
     std::fs::write(&dest, b"precious").unwrap();
-    let error = c.backup().to_path(&dest).unwrap_err();
+    let error = c.backup().to(&dest).unwrap_err();
     assert!(
         matches!(&error, Error::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists),
         "{error:?}"
@@ -629,7 +629,7 @@ fn a_backup_never_overwrites_and_a_cancelled_one_leaves_nothing() {
                 ControlFlow::Break(())
             }
         })
-        .to_path(&dest);
+        .to(&dest);
     assert!(matches!(cancelled, Err(Error::Cancelled)));
     assert_eq!(files_in(dir.path()), ["src.nvlhd"]);
 
@@ -664,7 +664,7 @@ fn a_backup_of_a_container_with_an_embedded_log_is_clean() {
     assert!(c.stats().unwrap().wal_pages > 0);
 
     let dest = dir.path().join("copy.nvlhd");
-    c.backup().to_path(&dest).unwrap();
+    c.backup().to(&dest).unwrap();
     assert!(Container::peek(&dest).unwrap().clean);
     let copy = Container::options().read_only().open(&dest).unwrap();
     assert_clean(&copy);
@@ -685,7 +685,7 @@ fn a_backup_of_a_container_with_an_embedded_log_is_clean() {
     let rekeyed = dir.path().join("rekeyed.nvlhd");
     c.backup()
         .rekey(&[KeySpec::password_with("new", FAST_KDF)])
-        .to_path(&rekeyed)
+        .to(&rekeyed)
         .unwrap();
     let copy = Container::options()
         .password("new")
@@ -744,7 +744,7 @@ fn a_rekeyed_copy_opens_with_the_new_keys_only() {
             KeySpec::password_with("new", FAST_KDF),
             KeySpec::raw_key(&recovery, RECOVERY),
         ])
-        .to_path(&dest)
+        .to(&dest)
         .unwrap();
     assert_progress(&reports);
     assert_eq!(files_in(dir.path()), ["new.nvlhd", "old.nvlhd"]);
@@ -796,7 +796,7 @@ fn nothing_sealed_under_the_old_key_survives_a_rekey() {
     let dest = dir.path().join("new.nvlhd");
     c.backup()
         .rekey(&[KeySpec::password_with("new", FAST_KDF)])
-        .to_path(&dest)
+        .to(&dest)
         .unwrap();
     drop(c);
 
@@ -832,7 +832,7 @@ fn a_rekey_needs_a_key_and_a_free_destination() {
     let c = protected(&dir.path().join("old.nvlhd"));
     let dest = dir.path().join("new.nvlhd");
     assert!(matches!(
-        c.backup().rekey(&[]).to_path(&dest),
+        c.backup().rekey(&[]).to(&dest),
         Err(Error::Invalid(_))
     ));
     assert!(!dest.exists());
@@ -841,7 +841,7 @@ fn a_rekey_needs_a_key_and_a_free_destination() {
     let error = c
         .backup()
         .rekey(&[KeySpec::password_with("new", FAST_KDF)])
-        .to_path(&dest)
+        .to(&dest)
         .unwrap_err();
     assert!(
         matches!(&error, Error::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists),
@@ -860,7 +860,7 @@ fn a_rekey_needs_a_key_and_a_free_destination() {
                 ControlFlow::Continue(())
             }
         })
-        .to_path(&dest);
+        .to(&dest);
     assert!(matches!(cancelled, Err(Error::Cancelled)));
     assert_eq!(files_in(dir.path()), ["old.nvlhd"]);
 }
@@ -882,7 +882,7 @@ fn a_rekey_carries_a_damaged_stream_as_damaged() {
     let dest = dir.path().join("new.nvlhd");
     c.backup()
         .rekey(&[KeySpec::password_with("new", FAST_KDF)])
-        .to_path(&dest)
+        .to(&dest)
         .unwrap();
     let copy = Container::options().password("new").open(&dest).unwrap();
     let report = copy.check(CheckDepth::Deep).unwrap();

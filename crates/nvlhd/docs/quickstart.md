@@ -34,7 +34,7 @@ use nvlhd::prelude::*;
 
 ## 2. Creating, Peeking, and Opening a Container
 
-Every create and open goes through `Container::options()`, a builder that collects credentials and settings and ends in `.create(path)`, `.open(path)` or `.open_or_create(path)`.
+Every create and open goes through `Container::options()`, a builder that collects credentials and settings and ends in `.create(path)`, `.open(path)` or `.open_or_create(path)`. Each takes a path or any other storage ([below](#where-the-container-lives-storage)).
 
 Credentials work both ways where they can: `.password(pw)`, `.recovery_key(&key)`, `.raw_key(&kek, tag)` and `.enroll(&token)` each add a key slot when creating, and are tried **in the order given** when opening. `.protect(KeySpec)` and `.unprotected()` only create; `.unlock_with(&unlocker)`, `.slot(id)` and `.read_only()` only open. A setting that cannot apply to the call is an `Error::Invalid`, never silently ignored.
 
@@ -142,11 +142,137 @@ Opening an unprotected container without credentials just works; passing a passw
 > - On macOS/Apple platforms, pass `.sync(SyncMode::Full)` for `F_FULLFSYNC` durability across power loss.
 > - Mix up to 16 key slots (passwords, recovery keys, OS keychains, hardware tokens) on one container — see [§7 Key slots](#key-slots--custom-authentication) and [`examples/custom_auth.rs`](../examples/custom_auth.rs).
 
-A writable open takes an exclusive OS lock. A read-only open takes a shared lock, so several processes can read the same container while nobody is writing it. Within one process, a file can be open through only one `Container` at a time; a second open returns `Error::Locked`.
+A writable open takes an exclusive OS lock (for a path; see [storage](#where-the-container-lives-storage)). A read-only open takes a shared lock, so several processes can read the same container while nobody is writing it. Within one process, a file can be open through only one `Container` at a time; a second open returns `Error::Locked`.
 
 ### Closing cleanly
 
 Prefer calling `c.close()?` at the end of a session. `Drop` also closes the container, but ignores errors. `close()` returns any I/O error, truncates trailing free space, and marks the superblock `clean = 1` so the next open skips free-list reconciliation. If a rolled-back write could not return its pages or a `-wal` is left behind, the container stays unclean and the next writable open reconciles it. Readers pooled by a `ReadPool` or `Shared` (§8) that are idle close first, automatically. If a `Reader` is still open (one from `c.reader()`, or a pooled one in use on another thread), `close()` flushes and closes the index but leaves the file as after a crash, and returns `Error::ReadersOpen`; the next open recovers it. `Shared::close()` waits for reads in progress, so it always closes cleanly.
+
+### Where the container lives: storage
+
+`create`, `open`, `open_or_create`, `Container::peek`, `Container::is_container`, `Container::remove` and `backup().to(..)` take any `impl IntoStorage`: a path, a `FileStorage`, a `MemoryStorage`, your own `Storage`, or an `Arc<dyn Storage>`. A path is a `FileStorage` with the defaults for the `.io(..)` profile.
+
+```rust
+use nvlhd::prelude::*;
+use nvlhd::{FileStorage, LockStrategy, MemoryStorage};
+
+# let dir = tempfile::tempdir()?;
+# let path = dir.path().join("vault.nvlhd");
+// A path: the container is that file, with `-wal`, `-journal` (and, for
+// LockStrategy::LockFile, `.lock`) files next to it while it is open.
+let c = Container::options().unprotected().create(&path)?;
+assert_eq!(c.path(), Some(path.as_path()));
+c.close()?;
+
+// The same file, locked with a lock file instead of an OS lock.
+let c = Container::options().open(FileStorage::new(&path).lock(LockStrategy::LockFile))?;
+c.close()?;
+
+// In memory. Clones share the bytes, so keep one to read the result.
+let storage = MemoryStorage::new();
+let mut c = Container::options().unprotected().create(storage.clone())?;
+c.write(|tx| tx.create_object("note").map(drop))?;
+assert_eq!(c.path(), None);
+c.backup().to(dir.path().join("copy.nvlhd"))?; // memory to a file
+c.close()?;
+let bytes: Vec<u8> = storage.to_bytes(); // the same bytes a file would hold
+let c = Container::options().open(MemoryStorage::from_bytes(bytes))?;
+assert_eq!(c.query().count()?, 1);
+# Ok::<(), nvlhd::Error>(())
+```
+
+`c.storage()` returns the storage a container is in. `MemoryStorage::to_bytes` copies the main part only: while a container is open for writing, its latest commits can still be in the write-ahead log, a separate part. Close it first, or open it with `.wal(WalLocation::Embedded)`, which keeps the log inside the main part.
+
+#### Implementing `Storage`
+
+A `Storage` opens, removes, and locks a container's parts (`Part::Main`, `Part::Wal`, `Part::Journal`); each open part is a `StorageFile` that reads and writes at an offset. Only `Part::Main` is required: return `false` from `supports` for the others, and the container keeps its write-ahead log inside the main part and its rollback journal in memory. Such a storage still does everything a file does: create, write, read with `Reader`s, compact, check, back up, and recover after a crash. Only `Container::rekey`, which swaps a whole container in place, needs `Storage::replace` (it returns an `Unsupported` I/O error by default; back up with `.rekey(..)` instead).
+
+```rust
+use std::io;
+use std::sync::{Arc, Mutex};
+use nvlhd::prelude::*;
+use nvlhd::{OpenMode, Part, Storage, StorageFile, StorageLock, SyncMode};
+
+/// A container in one buffer, for one process.
+#[derive(Debug, Default)]
+struct Buffer(Arc<Mutex<Option<Vec<u8>>>>);
+
+#[derive(Debug)]
+struct BufferFile(Arc<Mutex<Option<Vec<u8>>>>);
+
+impl Storage for Buffer {
+    fn open(&self, _part: Part, mode: OpenMode) -> io::Result<Box<dyn StorageFile>> {
+        let mut bytes = self.0.lock().unwrap();
+        match (mode, bytes.is_some()) {
+            (OpenMode::CreateNew, true) => return Err(io::ErrorKind::AlreadyExists.into()),
+            (OpenMode::CreateNew, false) => *bytes = Some(Vec::new()),
+            (_, false) => return Err(io::ErrorKind::NotFound.into()),
+            _ => {}
+        }
+        Ok(Box::new(BufferFile(self.0.clone())))
+    }
+    fn remove(&self, part: Part) -> io::Result<()> {
+        if part == Part::Main {
+            *self.0.lock().unwrap() = None;
+        }
+        Ok(())
+    }
+    fn exists(&self, part: Part) -> io::Result<bool> {
+        Ok(part == Part::Main && self.0.lock().unwrap().is_some())
+    }
+    fn supports(&self, part: Part) -> bool {
+        part == Part::Main
+    }
+    fn lock(&self, _exclusive: bool) -> io::Result<StorageLock> {
+        Ok(StorageLock::new(())) // one process, one handle: nothing to lock
+    }
+}
+
+impl StorageFile for BufferFile {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        let bytes = self.0.lock().unwrap();
+        let bytes = bytes.as_deref().unwrap_or_default();
+        let start = (offset as usize).min(bytes.len());
+        let n = buf.len().min(bytes.len() - start);
+        buf[..n].copy_from_slice(&bytes[start..start + n]);
+        Ok(n)
+    }
+    fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+        let mut bytes = self.0.lock().unwrap();
+        let bytes = bytes.as_mut().ok_or(io::ErrorKind::NotFound)?;
+        let end = offset as usize + buf.len();
+        if bytes.len() < end {
+            bytes.resize(end, 0);
+        }
+        bytes[offset as usize..end].copy_from_slice(buf);
+        Ok(())
+    }
+    fn len(&self) -> io::Result<u64> {
+        Ok(self.0.lock().unwrap().as_ref().map_or(0, |b| b.len() as u64))
+    }
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        let mut bytes = self.0.lock().unwrap();
+        bytes.as_mut().ok_or(io::ErrorKind::NotFound)?.resize(len as usize, 0);
+        Ok(())
+    }
+    fn sync(&self, _mode: SyncMode) -> io::Result<()> {
+        Ok(()) // nothing outlives the process
+    }
+}
+
+let mut c = Container::options().unprotected().create(Buffer::default())?;
+c.write(|tx| tx.create_object("note").map(drop))?;
+c.close()?;
+# Ok::<(), nvlhd::Error>(())
+```
+
+What nvlhd relies on (the `Storage` docs have the details):
+
+- **Short reads:** `read_at` returns fewer bytes than asked only at the end of the part (0 at or past it). Bytes a write past the end skipped read as zeros.
+- **Durability:** once `StorageFile::sync` returns, every write to that part survives a crash; `order` (by default a `sync`) keeps earlier writes ahead of later ones; `Storage::sync_layout` makes created and removed parts durable. Unsynced writes may be lost or torn in a crash, and nvlhd never depends on them, with one exception: on storage without `Part::Journal`, a crash during `close` that tears a single aligned 4 KiB write can damage the index. Storage that writes such a block whole or not at all (memory, an object store, most SSDs) is not affected.
+- **Locks:** `lock(true)` for a writer, `lock(false)` for a reader; a conflicting lock is an `io::ErrorKind::WouldBlock` error, which nvlhd retries for `.lock_timeout(..)` and then returns as `Error::Locked`. Lock across processes if more than one can open the container.
+- **Errors:** `NotFound`, `AlreadyExists`, `WouldBlock`, and `PermissionDenied` or `ReadOnlyFilesystem` (for `Access::ReadWriteOrReadOnly`) carry meaning; any other error fails the operation that hit it.
+- **New copies:** `backup().to(dest)` writes through `Storage::write_new`. The default writes into `dest` directly and removes it on error; override it to write elsewhere and move the result into place, as `FileStorage` (temp file, link) and `MemoryStorage` do, so a crash never leaves a partial copy.
 
 ---
 
@@ -703,7 +829,7 @@ Compaction, checks and backups take the same progress callback: `FnMut(&Progress
 | --- | --- |
 | `c.compact().run()` | `Err(Error::Cancelled)`; every batch committed so far stays |
 | `c.check_with(depth).run()` | `Ok(report)` with `report.complete == false`: the problems found so far |
-| `c.backup().to_path(dest)` | `Err(Error::Cancelled)`; the temporary file is deleted, `dest` never appears |
+| `c.backup().to(dest)` | `Err(Error::Cancelled)`; the temporary file is deleted, `dest` never appears |
 | `c.backup().to_writer(w)` | `Err(Error::Cancelled)`; `w` keeps the bytes written so far |
 
 ```rust
@@ -820,14 +946,14 @@ Leaked pages are only looked for where every page is accounted for: on the conta
 // To a file, atomically: written to `<dest>.nvlhd-tmp-XXXXXXXX` in the same folder,
 // synced, linked into place (never replacing an existing file) and the folder synced.
 // A crash or error never leaves a partial file at `dest`.
-let bytes = c.backup().progress(bar).to_path("photos.backup.nvlhd")?;
+let bytes = c.backup().progress(bar).to("photos.backup.nvlhd")?;
 
 // Or streamed front to back, e.g. into an upload (flushes the writer):
 let bytes = c.backup().to_writer(&mut upload)?;
 # Ok::<(), nvlhd::Error>(())
 ```
 
-`to_path` refuses an existing `dest` with an `Error::Io` of kind `AlreadyExists`. A read-only container left with a write-ahead log to replay (after a crash) returns `Error::ReadOnly`, since a copy is made of the index pages and the log can only be checkpointed writable: open it writable once. A streamed copy of a container that keeps its write-ahead log inside the file is marked unclean, so its first writable open returns the log's pages to the free list (`to_path` does that itself).
+`to` refuses an existing `dest` with an `Error::Io` of kind `AlreadyExists`. A read-only container left with a write-ahead log to replay (after a crash) returns `Error::ReadOnly`, since a copy is made of the index pages and the log can only be checkpointed writable: open it writable once. A streamed copy of a container that keeps its write-ahead log inside the file is marked unclean, so its first writable open returns the log's pages to the free list (`to` does that itself). `to` takes any storage (§2), such as a `MemoryStorage`.
 
 ### Revoking a key: rekeyed copies
 
@@ -856,12 +982,12 @@ It needs as much free disk space as the container takes. For a progress bar, or 
 c.backup()
     .rekey(&[KeySpec::password("new passphrase"), KeySpec::recovery(&recovery)])
     .progress(bar)
-    .to_path("photos.rekeyed.nvlhd")?;
+    .to("photos.rekeyed.nvlhd")?;
 // close `c`, then replace photos.nvlhd with photos.rekeyed.nvlhd
 # Ok::<(), nvlhd::Error>(())
 ```
 
-The copy gets a fresh random vault key and a new container uuid, and one key slot per `KeySpec`, in order (an empty list is `Error::Invalid`). Every page the index uses is decrypted and sealed again under the new key; free space and every other page is written as zeros, so nothing encrypted under the old key survives in the copy. A stream whose pages fail to authenticate in the original stays unreadable in the copy. `derive_key` gives new values under the new key, so keep anything you derived from the old one (a vault id, say) stored elsewhere. Rekeyed copies are written to a path only.
+The copy gets a fresh random vault key and a new container uuid, and one key slot per `KeySpec`, in order (an empty list is `Error::Invalid`). Every page the index uses is decrypted and sealed again under the new key; free space and every other page is written as zeros, so nothing encrypted under the old key survives in the copy. A stream whose pages fail to authenticate in the original stays unreadable in the copy. `derive_key` gives new values under the new key, so keep anything you derived from the old one (a vault id, say) stored elsewhere. A rekeyed copy goes to a storage with `to`; there is no streamed one. `c.rekey` needs a storage that implements `Storage::replace` (`FileStorage` and `MemoryStorage` do).
 
 `check`, `stats` and `backup` work on read-only containers. `compact`, `trim`, `repair`, the key methods, `mark_complete` and `mark_incomplete` need a writable one (`Error::ReadOnly` otherwise).
 

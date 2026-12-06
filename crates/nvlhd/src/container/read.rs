@@ -274,9 +274,9 @@ pub trait ReadOps: Source + Sized {
     // ---- the container ------------------------------------------------
 
     /// The container file's path, or `None` for a container that does not
-    /// live in a file of its own.
+    /// live in a file of its own ([`Storage::path`](crate::Storage::path)).
     fn path(&self) -> Option<&Path> {
-        Some(&self.parts().core.path)
+        self.parts().core.path()
     }
 
     /// The plaintext superblock as it is now: app id, key slots, flags.

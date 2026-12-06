@@ -176,7 +176,7 @@ The embedded index is a standard SQLite database opened through the `"nvlhd"` VF
 
 Logical SQLite page `L` maps to physical arena page `P` through `superblock.toc_map` in order (a binary search over the running page counts). `xFileSize` reports `sum(page_count) * 4096` (mapped capacity); SQLite uses its own in-header page count to ignore spare mapped pages. Main-database `xWrite` pages are staged in a write-combining buffer and flushed in sorted contiguous runs on `xSync` (reducing checkpoint write syscalls/RPCs).
 
-**Journal modes:** while the container is open for writing, the index runs in write-ahead-log mode (§4.2), backed either by a `<container>-wal` sidecar (`WalLocation::Sidecar`) or an embedded arena extent inside the container (`WalLocation::Embedded`, tracked by `wal_start`/`wal_pages` in the superblock). Closing checkpoints the log, switches back to `journal_mode = DELETE`, and reclaims any embedded WAL extent, so a closed index is an ordinary single-file rollback-mode database.
+**Journal modes:** while the container is open for writing, the index runs in write-ahead-log mode (§4.2), backed either by a `<container>-wal` sidecar (`WalLocation::Sidecar`) or an embedded arena extent inside the container (`WalLocation::Embedded`, tracked by `wal_start`/`wal_pages` in the superblock). Closing checkpoints the log, reclaims any embedded WAL extent, and switches back to `journal_mode = DELETE`, so a closed index is an ordinary single-file rollback-mode database.
 
 **Growing the map:** before a write transaction commits, `nvlhd` makes sure the map holds the index's new page count. When SQLite writes past the mapped capacity, or a commit will need more, `nvlhd` takes `max(pages needed, 256, capacity / 8)` pages at the arena end and zeroes them so they read as blank. If they directly follow the last `toc_map` entry, it extends that entry; otherwise it appends a new one. It then commits the new map to the inactive superblock slot. If all 128 entries are in use, the write fails with `SQLITE_FULL`.
 
@@ -184,9 +184,9 @@ Logical SQLite page `L` maps to physical arena page `P` through `superblock.toc_
 
 ### 4.2 Sidecar Files (`<container>-wal`, `<container>-journal`)
 
-Two sidecar files can exist next to the container, both in the format below:
+Two sidecar files can exist next to the container, both in the format below. These are the names `FileStorage` gives them; another storage keeps them as its `Part::Wal` and `Part::Journal`, in the same format. A storage without them keeps the log in the container (`WalLocation::Embedded`) and the journal in memory.
 - **`<container>-wal`**, SQLite's write-ahead log: exists while the container is open for writing. Commits append to it; a checkpoint (automatic at 4,096 pages, and on compaction, trimming and close) copies the logged pages into the index and syncs the container, after which SQLite reuses the log from the start. Closing deletes it. After a crash, the next open replays it.
-- **`<container>-journal`**, a rollback journal: exists only while the index is out of log mode (while a container is created, and for the free-space trim at close). Closing deletes it.
+- **`<container>-journal`**, a rollback journal: exists only while the index is out of log mode (while a container is created, and while the index leaves log mode at close, which rewrites only index page 1). Closing deletes it.
 
 | Physical Page | Contents |
 | --- | --- |

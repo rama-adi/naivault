@@ -1,13 +1,10 @@
-//! [`Backup`]: a consistent copy of an open container, written atomically to
-//! a path or streamed to a writer, and optionally re-encrypted under a new
-//! key ([`Backup::rekey`]).
+//! [`Backup`]: a consistent copy of an open container, written atomically
+//! into any storage or streamed to a writer, and optionally re-encrypted
+//! under a new key ([`Backup::rekey`]).
 
-use std::ffi::OsString;
 use std::fmt;
-use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::ops::ControlFlow;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rusqlite::{Connection, params};
@@ -22,15 +19,17 @@ use crate::error::{Error, Result};
 use crate::format::codec::{Seal, TagSink};
 use crate::format::superblock::{KeySlots, KeySpec, Superblock};
 use crate::maintenance::progress::{Phase, Progress, ProgressFn, Reporter, debug_callback};
-use crate::pages::{ARENA_START, Core, IO_PAGES, IoProfile, Slot, SyncMode, sidecar_path};
-use crate::storage::lock::{self, LockStrategy};
-use crate::storage::sys::{pwrite, sync_dir, sync_file};
+use crate::pages::{ARENA_START, Core, IO_PAGES, Slot, WalLocation};
+use crate::storage::{
+    FileWriter, IntoStorage, MemoryStorage, OpenMode, Part, Storage, StorageFile,
+};
 use crate::{index::toc, maintenance::recover};
 
 const ARENA_OFFSET: u64 = ARENA_START * PAGE_SIZE as u64;
 
 /// A backup of an open container, from [`Container::backup`]: finish it
-/// with [`Self::to_path`] or [`Self::to_writer`].
+/// with [`Self::to`] (a path, or any [`IntoStorage`]) or
+/// [`Self::to_writer`].
 ///
 /// The copy is consistent (as of the last commit), standalone and closed
 /// cleanly; the container stays open and its readers keep reading. It
@@ -47,10 +46,10 @@ const ARENA_OFFSET: u64 = ARENA_START * PAGE_SIZE as u64;
 ///         eprint!("\r{:>3.0}%", p.fraction() * 100.0);
 ///         ControlFlow::Continue(())
 ///     })
-///     .to_path("photos.backup.nvlhd")?;
+///     .to("photos.backup.nvlhd")?;
 /// # Ok(()) }
 /// ```
-#[must_use = "a backup does nothing until `.to_path()` or `.to_writer()`"]
+#[must_use = "a backup does nothing until `.to()` or `.to_writer()`"]
 pub struct Backup<'c> {
     c: &'c Container,
     progress: Option<ProgressFn<'c>>,
@@ -65,8 +64,8 @@ impl fmt::Debug for Backup<'_> {
 }
 
 /// A backup re-encrypted under a new key, from [`Backup::rekey`]: finish it
-/// with [`Self::to_path`].
-#[must_use = "a backup does nothing until `.to_path()`"]
+/// with [`Self::to`].
+#[must_use = "a backup does nothing until `.to()`"]
 pub struct RekeyedBackup<'c, 'k> {
     backup: Backup<'c>,
     keys: &'k [KeySpec<'k>],
@@ -96,7 +95,7 @@ impl Container {
 impl<'c> Backup<'c> {
     /// Calls `progress` as pages are copied (about every 1 MiB).
     /// [`ControlFlow::Break`] stops the backup with [`Error::Cancelled`]:
-    /// [`Self::to_path`] then deletes its partial copy.
+    /// [`Self::to`] then deletes its partial copy.
     pub fn progress(mut self, progress: impl FnMut(&Progress) -> ControlFlow<()> + 'c) -> Self {
         self.progress = Some(Box::new(progress));
         self
@@ -113,64 +112,57 @@ impl<'c> Backup<'c> {
     /// under the old key survives in the copy. Changing the key also
     /// changes what [`ReadOps::derive_key`](crate::ReadOps::derive_key) gives.
     ///
-    /// The copy is written to a path only: see [`RekeyedBackup::to_path`].
+    /// The copy is written into storage only: see [`RekeyedBackup::to`].
     pub fn rekey<'k>(self, keys: &'k [KeySpec<'k>]) -> RekeyedBackup<'c, 'k> {
         RekeyedBackup { backup: self, keys }
     }
 
-    /// Writes the copy to `dest`, which must not exist, atomically: it is
-    /// written to `<dest>.nvlhd-tmp-XXXXXXXX` in the same folder, synced,
-    /// then renamed to `dest` (never replacing a file that appeared there
-    /// meanwhile), and the folder synced. A crash or error part way never
-    /// leaves a partial file at `dest`; the temporary file is deleted.
-    /// Returns the copy's size in bytes.
+    /// Writes the copy into `dest` (a path, which must not exist, or any
+    /// [`IntoStorage`] without a container), atomically through
+    /// [`Storage::write_new`]: for a path it is written to
+    /// `<dest>.nvlhd-tmp-XXXXXXXX` in the same folder, synced, then moved
+    /// to `dest` (never replacing a file that appeared there meanwhile), and
+    /// the folder synced. A crash or error part way never leaves a partial
+    /// file at `dest`; the temporary file is deleted. Returns the copy's
+    /// size in bytes.
+    ///
+    /// ```no_run
+    /// # use nvlhd::prelude::*;
+    /// # fn f(c: &Container) -> nvlhd::Result<()> {
+    /// // To a file, or into memory, e.g. to upload it.
+    /// c.backup().to("photos.backup.nvlhd")?;
+    /// let copy = nvlhd::MemoryStorage::new();
+    /// c.backup().to(copy.clone())?;
+    /// let bytes = copy.to_bytes();
+    /// # Ok(()) }
+    /// ```
     ///
     /// # Errors
     ///
     /// An [`Error::Io`] of kind [`std::io::ErrorKind::AlreadyExists`] if
-    /// `dest` exists; [`Error::Cancelled`] if the progress callback stopped
-    /// it; [`Error::ReadOnly`] for a read-only container left with a
-    /// write-ahead log to replay (after a crash: open it writable once);
-    /// [`Error::Corrupt`] if an index page fails to authenticate (a
-    /// container with an embedded write-ahead log only); I/O and index
-    /// errors.
-    pub fn to_path(self, dest: impl AsRef<Path>) -> Result<u64> {
+    /// `dest` holds a container; [`Error::Cancelled`] if the progress
+    /// callback stopped it; [`Error::ReadOnly`] for a read-only container
+    /// left with a write-ahead log to replay (after a crash: open it
+    /// writable once); [`Error::Corrupt`] if an index page fails to
+    /// authenticate (a container with an embedded write-ahead log only);
+    /// I/O and index errors.
+    pub fn to(self, dest: impl IntoStorage) -> Result<u64> {
         let Self { c, progress } = self;
-        let dest = dest.as_ref();
-        refuse_existing(dest)?;
-        let snapshot = Snapshot::take(c)?;
-        // A log kept inside the file is dropped from the copy; its pages
-        // then belong to nothing, so the copy is recovered once to return
-        // them to the free list, under a fresh key epoch.
-        let recover = snapshot.sb.wal_extent.is_some();
-        let mut sb = snapshot.sb.clone();
-        sb.wal_extent = None;
-        sb.clean = !recover;
-        if recover {
-            sb.key_epoch = sb
-                .key_epoch
-                .checked_add(1)
-                .ok_or(Error::Unsupported("key epoch"))?;
-        }
-        let vault_key = c.core.codec.vault_key();
-        let (sb, area) = superblock_area(sb, vault_key, Slots::Keep)?;
-        let mut reporter = Reporter::new(progress, Phase::Copying, snapshot.arena_pages());
-        let mut tmp = TempCopy::create(dest)?;
-        let mut out = tmp.file()?;
-        copy_plain(c, &snapshot, &area, &mut out, &mut reporter)?;
-        reporter.phase(Phase::Finishing);
-        reporter.advance(0)?;
-        sync_file(tmp.file()?, c.core.sync_mode)?;
-        if recover {
-            tmp.recover(c, vault_key, sb, &[])?;
-        }
-        tmp.persist(dest, c.core.sync_mode)
+        let dest = dest.into_storage(c.core.io_profile);
+        let mut progress = Some(progress);
+        let mut len = 0;
+        dest.write_new(c.core.sync_mode, &mut |scratch| {
+            let progress = progress.take().ok_or(Error::Invalid("a backup is written once"))?;
+            len = write_plain(c, progress, scratch)?;
+            Ok(())
+        })?;
+        Ok(len)
     }
 
     /// Streams the copy to `writer`, front to back, and flushes it: for
     /// uploads, archives or pipes. Returns the bytes written.
     ///
-    /// Unlike [`Self::to_path`], nothing can be undone: an error or a
+    /// Unlike [`Self::to`], nothing can be undone: an error or a
     /// cancel leaves a partial copy in `writer`. A container that keeps its
     /// write-ahead log inside the file gives a copy marked unclean, so its
     /// first writable open returns the log's pages to the free list.
@@ -205,9 +197,9 @@ impl<'c, 'k> RekeyedBackup<'c, 'k> {
         self
     }
 
-    /// Writes the re-encrypted copy to `dest`, which must not exist,
-    /// atomically as [`Backup::to_path`] does. Returns the copy's size in
-    /// bytes.
+    /// Writes the re-encrypted copy into `dest` (a path, which must not
+    /// exist, or any [`IntoStorage`] without a container), atomically as
+    /// [`Backup::to`] does. Returns the copy's size in bytes.
     ///
     /// Each key's slot is made before anything is written, so password
     /// keys take their key derivation time up front.
@@ -220,32 +212,90 @@ impl<'c, 'k> RekeyedBackup<'c, 'k> {
     ///
     /// [`Error::Invalid`] if `keys` is empty or a key is invalid; an
     /// [`Error::Io`] of kind [`std::io::ErrorKind::AlreadyExists`] if
-    /// `dest` exists; [`Error::Cancelled`] if the progress callback stopped
-    /// it; [`Error::ReadOnly`] for a read-only container left with a
-    /// write-ahead log to replay; [`Error::Corrupt`] if an index page fails
-    /// to authenticate; I/O and index errors.
-    pub fn to_path(self, dest: impl AsRef<Path>) -> Result<u64> {
+    /// `dest` holds a container; [`Error::Cancelled`] if the progress
+    /// callback stopped it; [`Error::ReadOnly`] for a read-only container
+    /// left with a write-ahead log to replay; [`Error::Corrupt`] if an
+    /// index page fails to authenticate; I/O and index errors.
+    pub fn to(self, dest: impl IntoStorage) -> Result<u64> {
         let Self {
             backup: Backup { c, progress },
             keys,
         } = self;
-        write_rekeyed(c, progress, keys, dest.as_ref()).map(|(len, _)| len)
+        if keys.is_empty() {
+            return Err(Error::Invalid("a rekeyed backup needs at least one key"));
+        }
+        let dest = dest.into_storage(c.core.io_profile);
+        let mut progress = Some(progress);
+        let mut len = 0;
+        dest.write_new(c.core.sync_mode, &mut |scratch| {
+            let progress = progress.take().ok_or(Error::Invalid("a backup is written once"))?;
+            len = write_rekeyed(c, progress, keys, scratch)?.0;
+            Ok(())
+        })?;
+        Ok(len)
     }
 }
 
-/// Writes a copy of `c` re-encrypted under a fresh key to `dest`, which
-/// must not exist. Returns its size and its vault key.
+/// Writes a plain copy of `c` into `scratch`, which has no main part yet.
+/// Returns its size.
+fn write_plain(
+    c: &Container,
+    progress: Option<ProgressFn<'_>>,
+    scratch: &dyn Storage,
+) -> Result<u64> {
+    let snapshot = Snapshot::take(c)?;
+    // A log kept inside the file is dropped from the copy; its pages then
+    // belong to nothing, so the copy is recovered once to return them to
+    // the free list, under a fresh key epoch.
+    let recover = snapshot.sb.wal_extent.is_some();
+    let mut sb = snapshot.sb.clone();
+    sb.wal_extent = None;
+    sb.clean = !recover;
+    if recover {
+        sb.key_epoch = sb
+            .key_epoch
+            .checked_add(1)
+            .ok_or(Error::Unsupported("key epoch"))?;
+    }
+    let vault_key = c.core.codec.vault_key();
+    let (sb, area) = superblock_area(sb, vault_key, Slots::Keep)?;
+    let mut reporter = Reporter::new(progress, Phase::Copying, snapshot.arena_pages());
+    let out = scratch.open(Part::Main, OpenMode::CreateNew)?;
+    copy_plain(
+        c,
+        &snapshot,
+        &area,
+        &mut FileWriter { file: &*out, at: 0 },
+        &mut reporter,
+    )?;
+    reporter.phase(Phase::Finishing);
+    reporter.advance(0)?;
+    out.sync(c.core.sync_mode)?;
+    if recover {
+        recover_copy(c, scratch, out, vault_key, sb, &[])?;
+    } else {
+        drop(out);
+    }
+    copy_len(scratch)
+}
+
+/// The size of the copy in `scratch`.
+fn copy_len(scratch: &dyn Storage) -> Result<u64> {
+    Ok(scratch.open(Part::Main, OpenMode::Read)?.len()?)
+}
+
+/// Writes a copy of `c` re-encrypted under a fresh key into `scratch`,
+/// which has no main part yet. Returns its size and its vault key.
 fn write_rekeyed(
     c: &Container,
     progress: Option<ProgressFn<'_>>,
     keys: &[KeySpec<'_>],
-    dest: &Path,
+    scratch: &dyn Storage,
 ) -> Result<(u64, Zeroizing<[u8; KEY_LEN]>)> {
     {
         if keys.is_empty() {
             return Err(Error::Invalid("a rekeyed backup needs at least one key"));
         }
-        refuse_existing(dest)?;
         let snapshot = Snapshot::take(c)?;
         let vault_key = Zeroizing::new(rand::random::<[u8; KEY_LEN]>());
         let sb = Superblock {
@@ -269,10 +319,9 @@ fn write_rekeyed(
         let index_pages = snapshot.sb.toc_map.capacity_pages();
         let mut reporter = Reporter::new(progress, Phase::Copying, stream_pages + index_pages);
 
-        let mut tmp = TempCopy::create(dest)?;
-        let out = tmp.file()?;
-        pwrite(out, &area, 0)?;
-        let mut scratch = Vec::new();
+        let out = scratch.open(Part::Main, OpenMode::CreateNew)?;
+        out.write_at(&area, 0)?;
+        let mut pages = Vec::new();
         // Each stream's new seal covers its pages' new tags, in order.
         let mut seals = Vec::with_capacity(streams.len());
         for (sid, extents) in &streams {
@@ -282,11 +331,11 @@ fn write_rekeyed(
                 intact &= reseal(
                     &c.core,
                     &codec,
-                    out,
+                    &*out,
                     (start, count),
                     Some(&mut seal),
                     None,
-                    &mut scratch,
+                    &mut pages,
                     &mut reporter,
                 )?;
             }
@@ -300,23 +349,22 @@ fn write_rekeyed(
             if !reseal(
                 &c.core,
                 &codec,
-                out,
+                &*out,
                 (start, u64::from(count)),
                 None,
                 first_index_page,
-                &mut scratch,
+                &mut pages,
                 &mut reporter,
             )? {
                 return Err(Error::corrupt("an index page failed to authenticate"));
             }
         }
         out.set_len(snapshot.len)?;
-        sync_file(out, c.core.sync_mode)?;
+        out.sync(c.core.sync_mode)?;
         reporter.phase(Phase::Finishing);
         reporter.advance(0)?;
-        tmp.recover(c, &vault_key, sb, &seals)?;
-        let len = tmp.persist(dest, c.core.sync_mode)?;
-        Ok((len, vault_key))
+        recover_copy(c, scratch, out, &vault_key, sb, &seals)?;
+        Ok((copy_len(scratch)?, vault_key))
     }
 }
 
@@ -329,11 +377,12 @@ impl Container {
     /// The key slot methods ([`Self::remove_key_slot`], [`Self::set_keys`])
     /// only rewrap the vault key, so an old copy of the file, or anyone who
     /// kept the key, still reads new pages. After a rekey nothing encrypted
-    /// under the old key is left in the file: it is a
-    /// [rekeyed backup](Backup::rekey) written next to the container, then
-    /// renamed over it. That takes time and free disk space in proportion
-    /// to the container's size; for progress, write the backup yourself and
-    /// swap the files.
+    /// under the old key is left in the container: a
+    /// [rekeyed backup](Backup::rekey) is written into scratch storage, the
+    /// container is closed, and the copy replaces it
+    /// ([`Storage::replace`]; for a file, a copy next to it renamed over
+    /// it). That takes time and space in proportion to the container's
+    /// size; for progress, write the backup yourself and swap the files.
     ///
     /// [`ReadOps::derive_key`](crate::ReadOps::derive_key) gives new values
     /// afterwards: store anything you derived from the old key elsewhere
@@ -343,9 +392,11 @@ impl Container {
     ///
     /// [`Error::ReadOnly`] on a read-only container; [`Error::ReadersOpen`]
     /// while a [`crate::Reader`] is open; [`Error::Invalid`] if `keys` is
-    /// empty or a key is invalid; I/O and index errors. The container is
-    /// consumed either way: on an error before the rename, the file is
-    /// left as it was (closed) and the copy is deleted; open it again.
+    /// empty or a key is invalid; [`Error::Io`] of kind
+    /// [`std::io::ErrorKind::Unsupported`] for storage that cannot replace
+    /// a container; I/O and index errors. The container is consumed either
+    /// way: on an error before the swap, it is left as it was (closed) and
+    /// the copy is deleted; open it again.
     pub fn rekey(self, keys: &[KeySpec<'_>]) -> Result<Container> {
         self.require_writable()?;
         if self
@@ -356,39 +407,27 @@ impl Container {
         {
             return Err(Error::ReadersOpen);
         }
-        let path = self.core.path.clone();
-        let mut name = path
-            .file_name()
-            .ok_or(Error::Invalid("the container path has no file name"))?
-            .to_owned();
-        name.push(format!(".nvlhd-rekey-{:08x}", rand::random::<u32>()));
-        let copy = path.with_file_name(name);
-        let (_, vault_key) = write_rekeyed(&self, None, keys, &copy)?;
+        if keys.is_empty() {
+            return Err(Error::Invalid("a rekeyed backup needs at least one key"));
+        }
+        let storage = self.core.storage.clone();
         let mut options = crate::Options::new()
             .sync(self.core.sync_mode)
             .io(self.core.io_profile)
-            .wal(self.core.wal_location)
-            .lock(self.lock_strategy());
-        options.known_key = Some(vault_key);
-        let swapped = self.close().and_then(|()| {
-            // The old key's write-ahead log and journal must not meet the
-            // new file.
-            for suffix in ["-wal", "-journal"] {
-                match std::fs::remove_file(sidecar_path(&path, suffix)) {
-                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                        return Err(Error::io_at(&path, error));
-                    }
-                    _ => {}
-                }
-            }
-            std::fs::rename(&copy, &path).map_err(|e| Error::io_at(&path, e))?;
-            sync_dir(&path, options.sync)
-        });
-        if let Err(error) = swapped {
-            let _ = std::fs::remove_file(&copy);
-            return Err(error);
-        }
-        Container::open_with(&path, &options, true)
+            .wal(self.core.wal_location);
+        // Written while the container is open, which is then closed before
+        // the copy replaces it.
+        let mut open = Some(self);
+        let mut vault_key = None;
+        storage.replace(options.sync, &mut |scratch| {
+            let c = open.as_ref().ok_or(Error::Closed)?;
+            let (_, key) = write_rekeyed(c, None, keys, scratch)?;
+            vault_key = Some(key);
+            open.take().map_or(Ok(()), Container::close)
+        })?;
+        drop(open);
+        options.known_key = vault_key;
+        Container::open_with(&storage, &options, true)
     }
 }
 
@@ -558,7 +597,7 @@ fn stream_extents(conn: &Connection) -> Result<Vec<StreamExtents>> {
 fn reseal(
     core: &Core,
     codec: &PageCodec,
-    out: &File,
+    out: &dyn StorageFile,
     (start, count): (u64, u64),
     mut seal: Option<&mut Seal>,
     first_index_page: Option<u64>,
@@ -597,157 +636,58 @@ fn reseal(
                 seal.add(&tag);
             }
         }
-        pwrite(out, pages.as_bytes(), (start + done) * PAGE_SIZE as u64)?;
+        out.write_at(pages.as_bytes(), (start + done) * PAGE_SIZE as u64)?;
         done += run;
         reporter.advance(run)?;
     }
     Ok(intact)
 }
 
-/// An existing `dest` (even a dangling link) is refused before any work.
-fn refuse_existing(dest: &Path) -> Result<()> {
-    if dest.symlink_metadata().is_ok() {
-        return Err(Error::io_at(
-            dest,
-            std::io::Error::from(std::io::ErrorKind::AlreadyExists),
-        ));
-    }
-    Ok(())
-}
-
-/// The temporary file a backup writes before it moves into place. Dropped
-/// before [`Self::persist`], it deletes itself and any sidecar files.
-struct TempCopy {
-    path: PathBuf,
-    file: Option<File>,
-    kept: bool,
-}
-
-impl TempCopy {
-    /// Creates `<dest>.nvlhd-tmp-XXXXXXXX` next to `dest`.
-    fn create(dest: &Path) -> Result<Self> {
-        let name = dest
-            .file_name()
-            .ok_or(Error::Invalid("the backup destination has no file name"))?;
-        loop {
-            let mut temp_name = OsString::from(name);
-            temp_name.push(format!(".nvlhd-tmp-{:08x}", rand::random::<u32>()));
-            let path = dest.with_file_name(temp_name);
-            match OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(file) => {
-                    return Ok(Self {
-                        path,
-                        file: Some(file),
-                        kept: false,
-                    });
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(Error::io_at(&path, error)),
+/// Opens the copy in `scratch` as a container once and closes it cleanly:
+/// rebuilds its free lists from what its index uses (returning pages
+/// nothing references) and stores `seals`, `(stream id, seal)` pairs.
+/// Pages it writes are sealed under `sb.key_epoch`.
+///
+/// Its write-ahead log and journal stay in memory: until the copy is in
+/// place, a crash discards it anyway.
+fn recover_copy(
+    c: &Container,
+    scratch: &dyn Storage,
+    file: Box<dyn StorageFile>,
+    vault_key: &[u8; KEY_LEN],
+    sb: Superblock,
+    seals: &[(i64, [u8; 32])],
+) -> Result<()> {
+    let file_pages = file.len()?.div_ceil(PAGE_SIZE as u64);
+    let lock = crate::container::lock_storage(scratch, true, std::time::Duration::ZERO)?;
+    let codec = PageCodec::new(sb.container_uuid, vault_key, sb.key_epoch)?;
+    let arena_end = file_pages.max(sb.toc_map.end_page()).max(ARENA_START);
+    let core = Arc::new(Core::new(
+        Arc::new(MemoryStorage::new()),
+        file,
+        codec,
+        true,
+        c.core.sync_mode,
+        c.core.io_profile,
+        WalLocation::Sidecar,
+        sb,
+        Slot::First,
+        arena_end,
+        file_pages,
+    ));
+    let mut copy = Container::attach(core, lock, true)?;
+    toc::check_version(copy.conn())?;
+    recover::reconcile(&copy)?;
+    if !seals.is_empty() {
+        copy.write(|tx| {
+            let mut update = tx
+                .conn()
+                .prepare_cached("UPDATE nvlhd_streams SET seal = ?2 WHERE sid = ?1")?;
+            for (sid, seal) in seals {
+                update.execute(params![sid, seal.as_slice()])?;
             }
-        }
+            Ok(())
+        })?;
     }
-
-    fn file(&self) -> Result<&File> {
-        self.file
-            .as_ref()
-            .ok_or(Error::corrupt("backup file already closed"))
-    }
-
-    /// Opens the copy as a container once and closes it cleanly: rebuilds
-    /// its free lists from what its index uses (returning pages nothing
-    /// references) and stores `seals`, `(stream id, seal)` pairs. Pages it
-    /// writes are sealed under `sb.key_epoch`.
-    fn recover(
-        &mut self,
-        c: &Container,
-        vault_key: &[u8; KEY_LEN],
-        sb: Superblock,
-        seals: &[(i64, [u8; 32])],
-    ) -> Result<()> {
-        let file = self
-            .file
-            .take()
-            .ok_or(Error::corrupt("backup file already closed"))?;
-        let file_pages = file.metadata()?.len().div_ceil(PAGE_SIZE as u64);
-        let strategy = match c.core.io_profile {
-            IoProfile::Local => LockStrategy::OsLock,
-            IoProfile::Network => LockStrategy::LockFile,
-        };
-        let lock = lock::acquire(&file, &self.path, true, strategy)?;
-        let codec = PageCodec::new(sb.container_uuid, vault_key, sb.key_epoch)?;
-        let arena_end = file_pages.max(sb.toc_map.end_page()).max(ARENA_START);
-        let core = Arc::new(Core::new(
-            file,
-            self.path.clone(),
-            codec,
-            true,
-            c.core.sync_mode,
-            c.core.io_profile,
-            c.core.wal_location,
-            sb,
-            Slot::First,
-            arena_end,
-            file_pages,
-        ));
-        let mut copy = Container::attach(core, lock, true)?;
-        toc::check_version(copy.conn())?;
-        recover::reconcile(&copy)?;
-        if !seals.is_empty() {
-            copy.write(|tx| {
-                let mut update = tx
-                    .conn()
-                    .prepare_cached("UPDATE nvlhd_streams SET seal = ?2 WHERE sid = ?1")?;
-                for (sid, seal) in seals {
-                    update.execute(params![sid, seal.as_slice()])?;
-                }
-                Ok(())
-            })?;
-        }
-        copy.close()
-    }
-
-    /// Moves the copy to `dest` without replacing anything there, then
-    /// syncs the folder. Returns the copy's size in bytes.
-    fn persist(mut self, dest: &Path, sync: SyncMode) -> Result<u64> {
-        drop(self.file.take());
-        let len = std::fs::metadata(&self.path)
-            .map_err(|e| Error::io_at(&self.path, e))?
-            .len();
-        // A hard link fails if `dest` exists, so nothing is replaced even if
-        // it appeared during the copy.
-        match std::fs::hard_link(&self.path, dest) {
-            Ok(()) => {
-                self.kept = true;
-                let _ = std::fs::remove_file(&self.path);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(Error::io_at(dest, error));
-            }
-            // A file system without hard links: check, then rename.
-            Err(_) => {
-                refuse_existing(dest)?;
-                std::fs::rename(&self.path, dest).map_err(|e| Error::io_at(dest, e))?;
-                self.kept = true;
-            }
-        }
-        sync_dir(dest, sync)?;
-        Ok(len)
-    }
-}
-
-impl Drop for TempCopy {
-    fn drop(&mut self) {
-        drop(self.file.take());
-        if !self.kept {
-            let _ = std::fs::remove_file(&self.path);
-        }
-        for suffix in ["-wal", "-journal", ".lock"] {
-            let _ = std::fs::remove_file(sidecar_path(&self.path, suffix));
-        }
-    }
+    copy.close()
 }

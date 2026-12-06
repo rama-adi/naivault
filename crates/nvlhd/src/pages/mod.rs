@@ -6,12 +6,11 @@
 pub(crate) mod allocator;
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::IoSliceMut;
 use std::num::NonZeroU64;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
 use zerocopy::IntoBytes;
 
@@ -23,7 +22,9 @@ use crate::error::{Error, Result};
 use crate::format::codec::{Seal, TagSink};
 use crate::format::superblock::Superblock;
 use crate::index::toc_vfs::{DbLockState, ShmState, Sidecar};
-use crate::storage::sys::{pread, pread_vectored, pwrite, sync_file};
+use crate::storage::{
+    MemoryStorage, Part, Storage, StorageFile, read_or_zero, read_vectored_or_zero,
+};
 
 /// A non-empty contiguous run of physical pages `[start, start + count)`.
 /// Zero-length spans are unrepresentable.
@@ -131,7 +132,9 @@ impl IoProfile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum WalLocation {
-    /// Separate encrypted `<container>-wal` sidecar file next to the container.
+    /// A separate encrypted part of the storage, [`Part::Wal`] (with
+    /// [`FileStorage`](crate::FileStorage), the `<container>-wal` file next
+    /// to the container).
     #[default]
     Sidecar,
     /// Embedded inside an arena extent of the container file itself: strictly
@@ -145,10 +148,13 @@ struct TocReadahead {
 }
 
 pub(crate) struct Core {
-    pub(crate) file: File,
-    pub(crate) path: PathBuf,
-    pub(crate) journal_path: PathBuf,
-    pub(crate) wal_path: PathBuf,
+    /// Where the container lives; the write-ahead log and journal open
+    /// through it ([`Self::part_storage`]).
+    pub(crate) storage: Arc<dyn Storage>,
+    /// The main part, open for as long as the core lives.
+    pub(crate) file: Box<dyn StorageFile>,
+    /// Parts `storage` does not hold, kept in memory instead.
+    memory_parts: OnceLock<MemoryStorage>,
     pub(crate) codec: PageCodec,
     pub(crate) writable: bool,
     pub(crate) sync_mode: SyncMode,
@@ -226,17 +232,11 @@ pub(crate) fn pages_for(bytes: usize) -> u64 {
     bytes.div_ceil(PAYLOAD_LEN) as u64
 }
 
-pub(crate) fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(suffix);
-    PathBuf::from(name)
-}
-
 impl Core {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        file: File,
-        path: PathBuf,
+        storage: Arc<dyn Storage>,
+        file: Box<dyn StorageFile>,
         codec: PageCodec,
         writable: bool,
         sync_mode: SyncMode,
@@ -249,11 +249,10 @@ impl Core {
     ) -> Self {
         let toc_capacity = AtomicU64::new(sb.toc_map.capacity_pages());
         Self {
+            storage,
             file,
-            journal_path: sidecar_path(&path, "-journal"),
-            wal_path: sidecar_path(&path, "-wal"),
+            memory_parts: OnceLock::new(),
             data_unsynced: AtomicBool::new(false),
-            path,
             codec,
             writable,
             sync_mode,
@@ -276,6 +275,21 @@ impl Core {
                 slot,
                 arena_end,
             }),
+        }
+    }
+
+    /// The container file's path, if the storage is a file.
+    pub(crate) fn path(&self) -> Option<&Path> {
+        self.storage.path()
+    }
+
+    /// The storage that holds `part`: the container's own, or memory for a
+    /// part it does not support.
+    pub(crate) fn part_storage(&self, part: Part) -> &dyn Storage {
+        if self.storage.supports(part) {
+            &*self.storage
+        } else {
+            self.memory_parts.get_or_init(MemoryStorage::new)
         }
     }
 
@@ -330,14 +344,14 @@ impl Core {
     /// Reads `buf.len()` bytes at `offset`; bytes past the end of the file
     /// read as zero. Returns how many bytes came from the file.
     pub(crate) fn pread(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
-        pread(&self.file, buf, offset)
+        read_or_zero(&*self.file, buf, offset)
     }
 
     pub(crate) fn pwrite(&self, buf: &[u8], offset: u64) -> Result<()> {
         if !self.writable {
             return Err(Error::ReadOnly);
         }
-        pwrite(&self.file, buf, offset)?;
+        self.file.write_at(buf, offset)?;
         let end_page = (offset + buf.len() as u64).div_ceil(PAGE_SIZE as u64);
         self.known_file_pages.fetch_max(end_page, Ordering::Release);
         Ok(())
@@ -345,14 +359,14 @@ impl Core {
 
     /// Before a commit: if stream pages were written since, makes them
     /// reach storage before the commit's log writes. The commit's own sync
-    /// then makes both durable (`sys::order_file`).
+    /// then makes both durable ([`StorageFile::order`]).
     pub(crate) fn order_data(&self) -> Result<()> {
         self.flush_toc_staged()?;
         if self.data_unsynced.swap(false, Ordering::AcqRel)
-            && let Err(error) = crate::storage::sys::order_file(&self.file, self.sync_mode)
+            && let Err(error) = self.file.order(self.sync_mode)
         {
             self.data_unsynced.store(true, Ordering::Release);
-            return Err(error);
+            return Err(error.into());
         }
         Ok(())
     }
@@ -363,11 +377,11 @@ impl Core {
 
     pub(crate) fn sync(&self) -> Result<()> {
         self.flush_toc_staged()?;
-        sync_file(&self.file, self.sync_mode)
+        Ok(self.file.sync(self.sync_mode)?)
     }
 
     pub(crate) fn file_len(&self) -> Result<u64> {
-        let len = self.file.metadata()?.len();
+        let len = self.file.len()?;
         self.known_file_pages
             .store(len.div_ceil(PAGE_SIZE as u64), Ordering::Release);
         Ok(len)
@@ -533,7 +547,7 @@ impl Core {
                 slices.push(IoSliceMut::new(payload));
                 slices.push(IoSliceMut::new(trailer));
             }
-            pread_vectored(&self.file, page * PAGE_SIZE as u64, &mut slices)?;
+            read_vectored_or_zero(&*self.file, page * PAGE_SIZE as u64, &mut slices)?;
             drop(slices);
             for (index, (payload, trailer)) in whole
                 .as_chunks_mut::<PAYLOAD_LEN>()
@@ -710,19 +724,6 @@ impl Core {
         sb.wal_extent = Some(new_extent);
         self.commit_superblock(&mut state, sb)?;
         Ok(new_extent)
-    }
-
-    /// Clears `wal_extent` in the superblock and returns the freed span (if any)
-    /// so it can be released to `nvlhd_free` or trimmed at close.
-    pub(crate) fn take_wal_extent(&self) -> Result<Option<PageSpan>> {
-        let mut state = self.state()?;
-        let Some(extent) = state.sb.wal_extent else {
-            return Ok(None);
-        };
-        let mut sb = state.sb.clone();
-        sb.wal_extent = None;
-        self.commit_superblock(&mut state, sb)?;
-        Ok(Some(extent))
     }
 
     pub(crate) fn wal_extent(&self) -> Result<Option<PageSpan>> {

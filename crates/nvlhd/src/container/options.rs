@@ -2,7 +2,7 @@
 //! [`Header`] readable without a key.
 
 use std::fmt;
-use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use zeroize::Zeroizing;
@@ -17,7 +17,7 @@ use crate::format::superblock::{
 };
 use crate::ids::{AppId, SlotTag};
 use crate::pages::{IoProfile, SyncMode, WalLocation};
-use crate::storage::lock::LockStrategy;
+use crate::storage::{IntoStorage, Storage};
 
 /// Whether a container opens for writing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -29,7 +29,11 @@ pub enum Access {
     /// Read-only: every write returns [`Error::ReadOnly`].
     ReadOnly,
     /// For writing when the file and its folder allow it, else read-only
-    /// ([`Container::is_writable`] says which).
+    /// ([`Container::is_writable`] says which): a storage that refuses to
+    /// open the main part for writing with
+    /// [`PermissionDenied`](std::io::ErrorKind::PermissionDenied) or
+    /// [`ReadOnlyFilesystem`](std::io::ErrorKind::ReadOnlyFilesystem)
+    /// opens read-only.
     ReadWriteOrReadOnly,
 }
 
@@ -80,7 +84,6 @@ pub struct Options<'a> {
     pub(crate) incomplete: bool,
     pub(crate) sync: SyncMode,
     pub(crate) io: IoProfile,
-    lock: Option<LockStrategy>,
     pub(crate) lock_timeout: Duration,
     wal: Option<WalLocation>,
     pub(crate) migrations: &'a [Migration],
@@ -126,7 +129,6 @@ impl<'a> Options<'a> {
             incomplete: false,
             sync: SyncMode::Normal,
             io: IoProfile::Local,
-            lock: None,
             lock_timeout: Duration::ZERO,
             wal: None,
             migrations: &[],
@@ -297,30 +299,32 @@ impl<'a> Options<'a> {
     }
 
     /// I/O tuning: [`IoProfile::Network`] for SMB/NFS/FUSE drives, which
-    /// also defaults the lock to a lock file and the write-ahead log to
-    /// embedded.
+    /// also defaults the write-ahead log to embedded, and a path given to
+    /// [`Self::create`] or [`Self::open`] to a
+    /// [`FileStorage`](crate::FileStorage) that locks with
+    /// [`LockStrategy::LockFile`](crate::LockStrategy::LockFile). How a
+    /// [`FileStorage`](crate::FileStorage) passed in locks is its own
+    /// setting ([`FileStorage::lock`](crate::FileStorage::lock)).
     pub fn io(mut self, io: IoProfile) -> Self {
         self.io = io;
         self
     }
 
-    /// How exclusive access is enforced (default: [`LockStrategy::OsLock`],
-    /// or [`LockStrategy::LockFile`] with [`IoProfile::Network`]).
-    pub fn lock(mut self, lock: LockStrategy) -> Self {
-        self.lock = Some(lock);
-        self
-    }
-
     /// How long to wait for another handle to close the container before
-    /// giving up with [`Error::Locked`] (default: not at all).
+    /// giving up with [`Error::Locked`] (default: not at all). The storage
+    /// is asked again every 50 ms while its [`Storage::lock`] reports
+    /// [`WouldBlock`](std::io::ErrorKind::WouldBlock).
     pub fn lock_timeout(mut self, wait: Duration) -> Self {
         self.lock_timeout = wait;
         self
     }
 
     /// Where the write-ahead log lives while open for writing. Default:
-    /// embedded with [`IoProfile::Network`] or when the container already
-    /// has an embedded log, else a sidecar file.
+    /// embedded with [`IoProfile::Network`], when the container already
+    /// has an embedded log, or when the storage holds no
+    /// [`Part::Wal`](crate::Part::Wal); else a sidecar part (for a path, a
+    /// `-wal` file next to it). [`WalLocation::Sidecar`] on storage without
+    /// that part is [`Error::Invalid`].
     pub fn wal(mut self, wal: WalLocation) -> Self {
         self.wal = Some(wal);
         self
@@ -328,43 +332,46 @@ impl<'a> Options<'a> {
 
     // ---- terminals ------------------------------------------------------
 
-    /// Creates a new container at `path`, which must not exist.
+    /// Creates a new container in `storage`: a path (which must not
+    /// exist), a [`Storage`] such as [`MemoryStorage`](crate::MemoryStorage),
+    /// or any other [`IntoStorage`].
     ///
     /// # Errors
     /// [`Error::CredentialsRequired`] without a key slot or
     /// [`Self::unprotected`]; [`Error::Invalid`] for a setting only
-    /// opening uses; an I/O error if `path` exists.
-    pub fn create(&self, path: impl AsRef<Path>) -> Result<Container> {
+    /// opening uses; an I/O error if the container exists.
+    pub fn create(&self, storage: impl IntoStorage) -> Result<Container> {
         if let Some(what) = self.open_only {
             return Err(Error::Invalid(open_only_message(what)));
         }
-        self.create_unchecked(path.as_ref())
+        self.create_unchecked(&storage.into_storage(self.io))
     }
 
-    fn create_unchecked(&self, path: &Path) -> Result<Container> {
-        let mut c = Container::create_with(path, self)?;
+    fn create_unchecked(&self, storage: &Arc<dyn Storage>) -> Result<Container> {
+        let mut c = Container::create_with(storage, self)?;
         c.migrate(self.migrations)?;
         Ok(c)
     }
 
-    /// Opens the container at `path`.
+    /// Opens the container in `storage`: a path, a [`Storage`], or any
+    /// other [`IntoStorage`].
     ///
     /// # Errors
     /// [`Error::Invalid`] for a setting only creating uses; see
     /// [`ErrorKind`](crate::ErrorKind) for the rest.
-    pub fn open(&self, path: impl AsRef<Path>) -> Result<Container> {
+    pub fn open(&self, storage: impl IntoStorage) -> Result<Container> {
         if let Some(what) = self.create_only {
             return Err(Error::Invalid(create_only_message(what)));
         }
-        self.open_unchecked(path.as_ref())
+        self.open_unchecked(&storage.into_storage(self.io))
     }
 
-    fn open_unchecked(&self, path: &Path) -> Result<Container> {
+    pub(crate) fn open_unchecked(&self, storage: &Arc<dyn Storage>) -> Result<Container> {
         let mut c = match self.access {
-            Access::ReadWrite => Container::open_with(path, self, true),
-            Access::ReadOnly => Container::open_with(path, self, false),
-            Access::ReadWriteOrReadOnly => match Container::open_with(path, self, true) {
-                Err(error) if error.is_read_only() => Container::open_with(path, self, false),
+            Access::ReadWrite => Container::open_with(storage, self, true),
+            Access::ReadOnly => Container::open_with(storage, self, false),
+            Access::ReadWriteOrReadOnly => match Container::open_with(storage, self, true) {
+                Err(error) if error.is_read_only() => Container::open_with(storage, self, false),
                 result => result,
             },
         }?;
@@ -372,24 +379,24 @@ impl<'a> Options<'a> {
         Ok(c)
     }
 
-    /// Opens the container at `path`, or creates it if there is none;
+    /// Opens the container in `storage`, or creates it if there is none;
     /// [`Container::is_new`] says which. Both kinds of settings apply.
     ///
     /// # Errors
     ///
     /// As for [`Self::open`] and [`Self::create`]; [`Error::Invalid`] if
-    /// there is no file to open and a read-only open was asked for.
-    pub fn open_or_create(&self, path: impl AsRef<Path>) -> Result<Container> {
-        let path = path.as_ref();
-        match self.open_unchecked(path) {
+    /// there is no container to open and a read-only open was asked for.
+    pub fn open_or_create(&self, storage: impl IntoStorage) -> Result<Container> {
+        let storage = storage.into_storage(self.io);
+        match self.open_unchecked(&storage) {
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(what) = self.open_only.filter(|_| self.access != Access::ReadWrite) {
                     return Err(Error::Invalid(open_only_message(what)));
                 }
-                match self.create_unchecked(path) {
+                match self.create_unchecked(&storage) {
                     // Another process created it between the two calls.
                     Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                        self.open_unchecked(path)
+                        self.open_unchecked(&storage)
                     }
                     result => result,
                 }
@@ -450,20 +457,19 @@ impl<'a> Options<'a> {
         ))
     }
 
-    pub(crate) fn lock_strategy(&self) -> LockStrategy {
-        self.lock.unwrap_or(match self.io {
-            IoProfile::Local => LockStrategy::OsLock,
-            IoProfile::Network => LockStrategy::LockFile,
-        })
-    }
-
-    pub(crate) fn wal_location(&self, has_embedded: bool) -> WalLocation {
-        self.wal
-            .unwrap_or(if has_embedded || self.io == IoProfile::Network {
-                WalLocation::Embedded
-            } else {
-                WalLocation::Sidecar
-            })
+    /// Where the log goes, for a container that `has_embedded` one already,
+    /// in storage that `holds_wal` parts or not.
+    pub(crate) fn wal_location(&self, has_embedded: bool, holds_wal: bool) -> Result<WalLocation> {
+        match self.wal {
+            Some(WalLocation::Sidecar) if !holds_wal => Err(Error::Invalid(
+                "this storage holds no write-ahead log part; use WalLocation::Embedded",
+            )),
+            Some(wal) => Ok(wal),
+            None if has_embedded || !holds_wal || self.io == IoProfile::Network => {
+                Ok(WalLocation::Embedded)
+            }
+            None => Ok(WalLocation::Sidecar),
+        }
     }
 }
 
@@ -528,7 +534,6 @@ impl fmt::Debug for Options<'_> {
             .field("migrations", &self.migrations.len())
             .field("sync", &self.sync)
             .field("io", &self.io)
-            .field("lock", &self.lock)
             .field("lock_timeout", &self.lock_timeout)
             .field("wal", &self.wal)
             .finish_non_exhaustive()

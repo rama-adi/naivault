@@ -8,10 +8,9 @@ pub(crate) mod shared;
 pub(crate) mod tx;
 
 use std::cell::{Cell, RefCell};
-use std::fs::{File, OpenOptions as FsOpenOptions};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use zeroize::Zeroizing;
@@ -29,9 +28,8 @@ use crate::format::superblock::{
 };
 use crate::ids::AppId;
 use crate::index::query::ReadCache;
-use crate::pages::{ARENA_START, Core, PageSpan, Slot};
-use crate::storage::lock::{self, LockStrategy, LockToken};
-use crate::storage::sys::sync_dir;
+use crate::pages::{ARENA_START, Core, IoProfile, PageSpan, Slot};
+use crate::storage::{IntoStorage, OpenMode, Part, Storage, StorageFile, StorageLock};
 use crate::{index::toc, index::toc_vfs, maintenance::recover};
 
 /// One step of an application's schema, with a name that stays the same
@@ -125,7 +123,7 @@ pub struct Container {
     conn: Option<Connection>,
     pub(crate) core: Arc<Core>,
     pub(crate) vfs: Arc<VfsName>,
-    pub(crate) lock: Arc<LockToken>,
+    pub(crate) lock: Arc<StorageLock>,
     /// Shared with every reader and read pool: subscribers, snapshots.
     pub(crate) hub: Arc<Hub>,
     pub(crate) cache: RefCell<Option<ReadCache>>,
@@ -147,13 +145,13 @@ const _: fn() = || {
 };
 
 /// The newer valid superblock of the two slots.
-pub(crate) fn read_superblocks(file: &File) -> Result<(Superblock, Slot, Vec<u8>)> {
+pub(crate) fn read_superblocks(file: &dyn StorageFile) -> Result<(Superblock, Slot, Vec<u8>)> {
     let mut best: Option<(Superblock, Slot, Vec<u8>)> = None;
     let mut corrupt = None;
     for slot in Slot::BOTH {
         // A short read leaves zeros, which fail to decode.
         let read = crate::format::superblock::read_slot(slot.index(), |buf, at| {
-            crate::storage::sys::pread(file, buf, at).map(drop)
+            crate::storage::read_or_zero(file, buf, at).map(drop)
         });
         match read {
             Ok((sb, raw)) => {
@@ -173,6 +171,36 @@ pub(crate) fn read_superblocks(file: &File) -> Result<(Superblock, Slot, Vec<u8>
         (None, Some(error)) => Err(error),
         (None, None) => Err(Error::NotContainer),
     }
+}
+
+/// Takes the storage's lock, retrying for up to `wait` while another
+/// handle holds it (no retries when zero).
+pub(crate) fn lock_storage(
+    storage: &dyn Storage,
+    exclusive: bool,
+    wait: Duration,
+) -> Result<StorageLock> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match storage.lock(exclusive) {
+            Ok(lock) => return Ok(lock),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(Error::Locked);
+                }
+                std::thread::sleep(Duration::from_millis(50).min(wait));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// Removes every part of the container in `storage`, the main part last.
+fn remove_parts(storage: &dyn Storage) -> Result<()> {
+    for part in Part::ALL_MAIN_LAST {
+        storage.remove(part)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn header_of(sb: &Superblock) -> Header {
@@ -248,81 +276,71 @@ impl Container {
         crate::testing::TempContainer::new()
     }
 
-    /// The plaintext superblock of the container at `path`: its app id, key
-    /// slots and flags, readable without a key.
+    /// The plaintext superblock of the container in `storage` (a path, or
+    /// any [`IntoStorage`]): its app id, key slots and flags, readable
+    /// without a key.
     ///
     /// # Errors
     ///
     /// An I/O error if the file cannot be read; [`Error::NotContainer`],
     /// [`Error::Unsupported`] or [`Error::Corrupt`] if no superblock slot
     /// is a valid one this build reads.
-    pub fn peek(path: impl AsRef<Path>) -> Result<Header> {
-        let path = path.as_ref();
-        let file = File::open(path).map_err(|e| Error::io_at(path, e))?;
-        let (sb, _, _) = read_superblocks(&file)?;
+    pub fn peek(storage: impl IntoStorage) -> Result<Header> {
+        let storage = storage.into_storage(IoProfile::Local);
+        let file = storage.open(Part::Main, OpenMode::Read)?;
+        let (sb, _, _) = read_superblocks(&*file)?;
         Ok(header_of(&sb))
     }
 
-    /// Whether `path` is an NVLHD container (`false` if it does not exist).
-    /// A container this build cannot read, or a damaged one, still is one.
+    /// Whether `storage` (a path, or any [`IntoStorage`]) holds an NVLHD
+    /// container (`false` if there is no file). A container this build
+    /// cannot read, or a damaged one, still is one.
     ///
     /// # Errors
     ///
     /// An I/O error, other than a missing file, if it cannot be read.
-    pub fn is_container(path: impl AsRef<Path>) -> Result<bool> {
-        let path = path.as_ref();
-        let file = match File::open(path) {
+    pub fn is_container(storage: impl IntoStorage) -> Result<bool> {
+        let storage = storage.into_storage(IoProfile::Local);
+        let file = match storage.open(Part::Main, OpenMode::Read) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(Error::io_at(path, error)),
+            Err(error) => return Err(error.into()),
         };
-        match read_superblocks(&file) {
+        match read_superblocks(&*file) {
             Ok(_) | Err(Error::Corrupt(_) | Error::Unsupported(_)) => Ok(true),
             Err(Error::NotContainer) => Ok(false),
             Err(error) => Err(error),
         }
     }
 
-    /// Deletes the container at `path` and the files it keeps next to
-    /// itself (its write-ahead log and journal). Missing files are fine, so
-    /// this also cleans up after an interrupted create.
+    /// Deletes the container in `storage` (a path, or any [`IntoStorage`])
+    /// and the parts it keeps beside it (its write-ahead log and journal:
+    /// for a path, the files next to it). Missing parts are fine, so this
+    /// also cleans up after an interrupted create.
     ///
     /// # Errors
     ///
     /// [`Error::Locked`] while a handle, in this or another process, has
-    /// the container open; [`Error::Io`] if a file cannot be removed.
-    pub fn remove(path: impl AsRef<Path>) -> Result<()> {
-        let path = path.as_ref();
-        match File::open(path) {
-            Ok(file) => {
-                if crate::storage::lock::lockfile_path(path).exists() {
-                    return Err(Error::Locked);
-                }
-                // Only to check that nobody has it open; released before
-                // deleting, which Windows refuses on an open file.
-                drop(crate::storage::lock::acquire(
-                    &file,
-                    path,
-                    true,
-                    LockStrategy::OsLock,
-                )?);
+    /// the container open; [`Error::Io`] if a part cannot be removed.
+    pub fn remove(storage: impl IntoStorage) -> Result<()> {
+        let storage = storage.into_storage(IoProfile::Local);
+        if storage.exists(Part::Main)? {
+            // A path's container may be held through a lock file, whatever
+            // this process would lock it with.
+            if storage
+                .path()
+                .is_some_and(crate::storage::file::lockfile_held)
+            {
+                return Err(Error::Locked);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(Error::io_at(path, error)),
+            // Only to check that nobody has it open; released before
+            // deleting, which Windows refuses on an open file.
+            drop(lock_storage(&*storage, true, Duration::ZERO)?);
         }
-        let sidecars = ["-wal", "-journal"].map(|suffix| crate::pages::sidecar_path(path, suffix));
-        for file in sidecars.iter().map(PathBuf::as_path).chain([path]) {
-            match std::fs::remove_file(file) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(Error::io_at(file, error));
-                }
-                _ => {}
-            }
-        }
-        Ok(())
+        remove_parts(&*storage)
     }
 
-    pub(crate) fn create_with(path: &Path, options: &Options<'_>) -> Result<Self> {
+    pub(crate) fn create_with(storage: &Arc<dyn Storage>, options: &Options<'_>) -> Result<Self> {
         let keys = options.initial_keys()?;
         let (vault_key, key_slots) = match &keys {
             InitialKeys::Unprotected => {
@@ -344,22 +362,13 @@ impl Container {
                 (key, slots)
             }
         };
-        let file = FsOpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|e| Error::io_at(path, e))?;
-        let lock = match lock::acquire_waiting(
-            &file,
-            path,
-            true,
-            options.lock_strategy(),
-            options.lock_timeout,
-        ) {
+        let wal_location = options.wal_location(false, storage.supports(Part::Wal))?;
+        let file = storage.open(Part::Main, OpenMode::CreateNew)?;
+        let lock = match lock_storage(&**storage, true, options.lock_timeout) {
             Ok(lock) => lock,
             Err(error) => {
-                let _ = std::fs::remove_file(path);
+                drop(file);
+                let _ = storage.remove(Part::Main);
                 return Err(error);
             }
         };
@@ -379,19 +388,18 @@ impl Container {
             wal_extent: None,
             toc_map: TocMap::default(),
         };
-        let wal_location = options.wal_location(false);
         let created = (|| {
             file.set_len(ARENA_START * PAGE_SIZE as u64)?;
             let encoded = sb.encode(&vault_key)?;
             crate::format::superblock::write_slot(Slot::First.index(), &encoded, |bytes, at| {
-                crate::storage::sys::pwrite(&file, bytes, at)
+                Ok(file.write_at(bytes, at)?)
             })?;
-            crate::storage::sys::sync_file(&file, options.sync)?;
-            sync_dir(path, options.sync)?;
+            file.sync(options.sync)?;
+            storage.sync_layout(options.sync)?;
             let codec = PageCodec::new(sb.container_uuid, &vault_key, sb.key_epoch)?;
             let core = Arc::new(Core::new(
+                storage.clone(),
                 file,
-                path.to_path_buf(),
                 codec,
                 true,
                 options.sync,
@@ -408,18 +416,24 @@ impl Container {
             Ok(container)
         })();
         if created.is_err() {
-            let _ = Self::remove(path);
+            // Everything the attempt held is dropped by now.
+            let _ = remove_parts(&**storage);
         }
         created
     }
 
-    pub(crate) fn open_with(path: &Path, options: &Options<'_>, writable: bool) -> Result<Self> {
-        let file = FsOpenOptions::new()
-            .read(true)
-            .write(writable)
-            .open(path)
-            .map_err(|e| Error::io_at(path, e))?;
-        let (sb, slot, raw) = read_superblocks(&file)?;
+    pub(crate) fn open_with(
+        storage: &Arc<dyn Storage>,
+        options: &Options<'_>,
+        writable: bool,
+    ) -> Result<Self> {
+        let mode = if writable {
+            OpenMode::ReadWrite
+        } else {
+            OpenMode::Read
+        };
+        let file = storage.open(Part::Main, mode)?;
+        let (sb, slot, raw) = read_superblocks(&*file)?;
         if let Some(expected) = options.app_id {
             let found = AppId::from_bytes(sb.app_id);
             if found != expected {
@@ -439,15 +453,11 @@ impl Container {
         };
         let vault_key = &unlocked.vault_key;
         Superblock::verify(&raw, vault_key)?;
-        let lock = lock::acquire_waiting(
-            &file,
-            path,
-            writable,
-            options.lock_strategy(),
-            options.lock_timeout,
-        )?;
+        let wal_location =
+            options.wal_location(sb.wal_extent.is_some(), storage.supports(Part::Wal))?;
+        let lock = lock_storage(&**storage, writable, options.lock_timeout)?;
         let was_clean = sb.clean;
-        let file_pages = file.metadata()?.len().div_ceil(PAGE_SIZE as u64);
+        let file_pages = file.len()?.div_ceil(PAGE_SIZE as u64);
         let toc_end = sb.toc_map.end_page();
         let wal_end = sb.wal_extent.map_or(0, PageSpan::end);
         let write_epoch = if writable {
@@ -457,11 +467,10 @@ impl Container {
         } else {
             sb.key_epoch
         };
-        let wal_location = options.wal_location(sb.wal_extent.is_some());
         let codec = PageCodec::new(sb.container_uuid, vault_key, write_epoch)?;
         let core = Arc::new(Core::new(
+            storage.clone(),
             file,
-            path.to_path_buf(),
             codec,
             writable,
             options.sync,
@@ -500,14 +509,14 @@ impl Container {
         Ok(container)
     }
 
-    pub(crate) fn attach(core: Arc<Core>, lock: Arc<LockToken>, writable: bool) -> Result<Self> {
+    pub(crate) fn attach(core: Arc<Core>, lock: StorageLock, writable: bool) -> Result<Self> {
         let vfs = VfsName::register(core.clone())?;
         let conn = vfs.connect(writable)?;
         let container = Self {
             conn: Some(conn),
             core,
             vfs,
-            lock,
+            lock: Arc::new(lock),
             hub: Arc::new(Hub::default()),
             cache: RefCell::new(None),
             leaked_pages: Cell::new(false),
@@ -529,9 +538,12 @@ impl Container {
         self.core.writable
     }
 
-    /// How this handle locks its file.
-    pub(crate) fn lock_strategy(&self) -> LockStrategy {
-        self.lock.strategy()
+    /// Where the container lives: the storage it was created or opened
+    /// with (a path's [`FileStorage`](crate::FileStorage), or the
+    /// [`Storage`] given).
+    #[must_use]
+    pub fn storage(&self) -> &Arc<dyn Storage> {
+        &self.core.storage
     }
 
     pub(crate) fn require_writable(&self) -> Result<()> {
@@ -962,45 +974,48 @@ impl Container {
             flushed?;
             return Err(Error::ReadersOpen);
         }
-        // Checkpoint the log into the index and delete it first: index
-        // pages reach the file (and grow its map) only then, so trimming
-        // after it sees the final layout.
+        // While the log still covers the index, return an embedded log's
+        // pages to the free list and take the free tail of the arena off
+        // it, in one logged transaction: leaving the log below then writes
+        // only the index's first page in rollback mode.
+        let mut released = Ok(None);
+        if writable && !self.leaked_pages.get() {
+            released = recover::release_on_close(&self.core, &conn).map(Some);
+            if released.is_err() {
+                if !conn.is_autocommit() {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+                self.leaked_pages.set(true);
+            }
+        }
+        // Checkpoint the log into the index and delete it: index pages
+        // reach the file (and may grow its map) only then.
         let unlogged = if writable {
             toc::end_wal(&conn).and_then(|()| self.core.flush_toc_staged())
         } else {
             Ok(())
         };
-        // Return any embedded WAL extent to the free list before trimming.
-        if writable
-            && unlogged.is_ok()
-            && let Ok(Some(wal_span)) = self.core.take_wal_extent()
-        {
-            let freed = (|| -> Result<()> {
-                conn.execute_batch("BEGIN IMMEDIATE")?;
-                crate::pages::allocator::insert_free(&conn, wal_span)?;
-                conn.execute_batch("COMMIT")?;
-                Ok(())
-            })();
-            if freed.is_err() {
-                let _ = conn.execute_batch("ROLLBACK");
-                self.leaked_pages.set(true);
-            }
+        let mut trimmed = Ok(true);
+        if let (Ok(Some(tail)), Ok(())) = (&released, &unlogged) {
+            trimmed = recover::trim_released(&self.core, *tail);
         }
-        let mut trimmed = Ok(());
-        if writable && unlogged.is_ok() && !self.leaked_pages.get() {
-            trimmed = recover::trim_tail(&self.core, &conn);
+        if matches!(trimmed, Ok(false)) {
+            // The index grew at the arena end after the tail left the free
+            // list: those pages are now neither free nor used.
+            self.leaked_pages.set(true);
         }
         let closed = conn.close().map_err(|(_, error)| Error::from(error));
         closed?;
         unlogged?;
+        released?;
         trimmed?;
-        // The rollback journal a trim used is spent once the connection
-        // closed. The write-ahead log is never deleted here: if it still
-        // exists, it may hold commits, and the next open replays it.
-        let journal_gone = match std::fs::remove_file(&self.core.journal_path) {
-            Ok(()) => true,
-            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-        } && !self.core.wal_path.exists();
+        // The rollback journal is spent once the connection closed. The
+        // write-ahead log is never deleted here: if it still exists, it may
+        // hold commits, and the next open replays it.
+        let journal = self.core.part_storage(Part::Journal);
+        let wal = self.core.part_storage(Part::Wal);
+        let journal_gone =
+            journal.remove(Part::Journal).is_ok() && matches!(wal.exists(Part::Wal), Ok(false));
         if writable && journal_gone && !self.leaked_pages.get() {
             let mut state = self.core.state()?;
             let mut sb = state.sb.clone();

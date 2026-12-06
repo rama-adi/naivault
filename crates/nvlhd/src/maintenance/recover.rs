@@ -5,7 +5,7 @@
 //! transactions that never committed are referenced by nothing, so both
 //! free lists are rebuilt as the complement of what the index references.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::container::Container;
 use crate::error::{Error, Result};
@@ -288,4 +288,73 @@ pub(crate) fn trim_tail(core: &Core, conn: &Connection) -> Result<()> {
     core.state()?.arena_end = start as u64;
     core.set_len_pages(start as u64)?;
     Ok(())
+}
+
+/// The free tail [`release_on_close`] took off the free list.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReleasedTail {
+    /// Where the free tail started, if there was one.
+    start: Option<u64>,
+    /// The arena end it reached.
+    end: u64,
+}
+
+/// On close, while the index is still in write-ahead-log mode: checkpoints
+/// (so any growth of the index happens now, at the arena end, past an
+/// embedded log), then in one logged transaction returns the embedded
+/// log's extent to the free list and takes the free range that ends at the
+/// arena end off it. The file keeps its length until [`trim_released`],
+/// after the log is gone: an embedded log may lie in that range.
+///
+/// A crash before the superblock is marked clean leaves the superblock
+/// still naming the log's extent, which the next open's [`reconcile`]
+/// counts as used.
+pub(crate) fn release_on_close(core: &Core, conn: &Connection) -> Result<ReleasedTail> {
+    crate::index::toc::checkpoint(conn)?;
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    if let Some(wal) = core.wal_extent()? {
+        crate::pages::allocator::insert_free(conn, wal)?;
+    }
+    let end = core.arena_end()?;
+    let tail: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT start_page, page_count FROM nvlhd_free
+             WHERE start_page + page_count = ?1",
+            params![end as i64],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    // A range an open reader still reads stays allocated to the file.
+    let tail = tail.filter(|(start, count)| !core.is_pinned(*start as u64, *count as u64));
+    if let Some((start, _)) = tail {
+        conn.execute(
+            "DELETE FROM nvlhd_free WHERE start_page = ?1",
+            params![start],
+        )?;
+    }
+    conn.execute_batch("COMMIT")?;
+    Ok(ReleasedTail {
+        start: tail.map(|(start, _)| start as u64),
+        end,
+    })
+}
+
+/// After the log is gone: cuts the file at the start of the tail
+/// [`release_on_close`] took. Returns `false` if the index grew at the
+/// arena end since, leaving the tail neither free nor used.
+pub(crate) fn trim_released(core: &Core, tail: ReleasedTail) -> Result<bool> {
+    let end = {
+        let mut state = core.state()?;
+        if tail.start.is_some() && state.arena_end != tail.end {
+            return Ok(false);
+        }
+        if let Some(start) = tail.start {
+            state.arena_end = start;
+        }
+        state.arena_end
+    };
+    if core.file_len()? > end * crate::crypto::page_crypto::PAGE_SIZE as u64 {
+        core.set_len_pages(end)?;
+    }
+    Ok(true)
 }

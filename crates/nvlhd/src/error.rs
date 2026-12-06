@@ -301,18 +301,6 @@ impl Error {
         Self::External(error.into())
     }
 
-    /// An I/O error about `path`: its message names the file, and its
-    /// [`std::io::ErrorKind`] is kept.
-    pub(crate) fn io_at(path: &Path, error: std::io::Error) -> Self {
-        Self::Io(std::io::Error::new(
-            error.kind(),
-            PathError {
-                path: path.to_path_buf(),
-                source: error,
-            },
-        ))
-    }
-
     /// Which category this error is in; see [`ErrorKind`].
     #[must_use]
     pub fn kind(&self) -> ErrorKind {
@@ -388,6 +376,18 @@ impl Error {
             _ => None,
         }
     }
+}
+
+/// An I/O error about `path`: its message names the file, and its
+/// [`std::io::ErrorKind`] is kept.
+pub(crate) fn io_error_at(path: &Path, error: std::io::Error) -> std::io::Error {
+    std::io::Error::new(
+        error.kind(),
+        PathError {
+            path: path.to_path_buf(),
+            source: error,
+        },
+    )
 }
 
 /// An I/O error and the file it was about, in the style of `fs-err`.

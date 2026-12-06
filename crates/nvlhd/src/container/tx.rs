@@ -481,7 +481,7 @@ impl<'c> Tx<'c> {
 impl fmt::Debug for Tx<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Tx")
-            .field("path", &self.c.core.path)
+            .field("storage", &self.c.core.storage)
             .field("durability", &self.durability)
             .field("savepoints", &self.savepoints)
             .field("tracking_changes", &self.changes.is_some())

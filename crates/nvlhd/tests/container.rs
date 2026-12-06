@@ -8,6 +8,7 @@ use std::process::Command;
 use nvlhd::advanced::{PAGE_SIZE, PAYLOAD_LEN};
 use nvlhd::prelude::*;
 use nvlhd::{
+    FileStorage,
     Alloc, AppId, CheckDepth, CollectionIdBuf, Entity, Error, IoProfile, KdfParams, Kek,
     LockStrategy, Membership, Migration, NewObject, NewTag, ObjectIdBuf, Problem, RecoveryKey,
     SlotKind, SlotTag, Sort, WalLocation, unlock_fn,
@@ -1984,8 +1985,7 @@ fn embedded_single_file_wal_and_network_profile() {
     assert!(matches!(
         Container::options()
             .io(IoProfile::Network)
-            .lock(LockStrategy::LockFile)
-            .open(&path),
+            .open(FileStorage::new(&path).lock(LockStrategy::LockFile)),
         Err(Error::Locked)
     ));
 
@@ -2123,7 +2123,7 @@ fn stats_backup_and_prepared_raw_sql() {
     assert!(before_stats.fragmentation() > 0.2);
 
     // An online backup while open.
-    c.backup().to_path(&backup).unwrap();
+    c.backup().to(&backup).unwrap();
     assert!(Container::peek(&backup).unwrap().clean);
 
     let b_ro = Container::options().read_only().open(&backup).unwrap();

@@ -12,6 +12,9 @@
 //!   [`Container::subscribe`] reports every [`Commit`].
 //! - [`Options`] says how to create or open one: credentials, app id,
 //!   read-only, I/O tuning.
+//! - [`Storage`] is where it lives: a path is a [`FileStorage`],
+//!   [`MemoryStorage`] keeps it in memory, and any type implementing the
+//!   trait can hold one.
 //!
 //! ```no_run
 //! use nvlhd::prelude::*;
@@ -100,7 +103,10 @@ pub use maintenance::progress::{Phase, Progress};
 pub use pages::allocator::Alloc;
 pub use pages::{IoProfile, SyncMode, WalLocation};
 pub use rusqlite;
-pub use storage::lock::LockStrategy;
+pub use storage::{
+    FileStorage, FillFn, IntoStorage, LockStrategy, MemoryStorage, OpenMode, Part, Storage,
+    StorageFile, StorageLock,
+};
 pub use stream::reader::StreamReader;
 pub use stream::{Expect, Placement, StreamInfo, StreamWrite, StreamWriter};
 pub use time::Timestamp;

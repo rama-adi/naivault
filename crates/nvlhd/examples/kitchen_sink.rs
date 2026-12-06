@@ -2,8 +2,8 @@
 //! `try_write` with an app error, a hand-held `Tx`, deferred durability),
 //! streams of every kind, tags and collections, queries with cursor paging,
 //! the read cache, snapshot reads, commit notifications, app tables and
-//! typed settings, key slots, maintenance, typed errors, and `Shared` for
-//! many threads.
+//! typed settings, key slots, maintenance, storage other than a file,
+//! typed errors, and `Shared` for many threads.
 //!
 //! ```text
 //! cargo run --example kitchen_sink
@@ -16,9 +16,9 @@ use std::time::Duration;
 use nvlhd::prelude::*;
 use nvlhd::{
     Access, Alloc, AppId, BoxError, CheckDepth, CustomSlotRef, Durability, Enroller, Entity, Error,
-    ErrorKind, Expect, KdfParams, Kek, Membership, Migration, NewCollection, NewObject, NewTag,
-    ObjectIdBuf, Progress, QueryCursor, RecoveryKey, SlotTag, Sort, StreamOrder, Unlocker,
-    content_digest,
+    ErrorKind, Expect, KdfParams, Kek, Membership, MemoryStorage, Migration, NewCollection,
+    NewObject, NewTag, ObjectIdBuf, Progress, QueryCursor, RecoveryKey, SlotTag, Sort, StreamOrder,
+    Unlocker, content_digest,
 };
 
 // ---- the application's identity and schema ---------------------------------
@@ -135,10 +135,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let video = Encoded::encode(&pixels(2, 900_000), Codec::ZstdSeekable)?;
 
     let (sunset, clip, trips) = c.write(|tx| {
-        let trips = tx.create_collection(NewCollection::new("Trips").created_at(Timestamp::from_unix_secs(1_700_000_000)))?;
+        let trips = tx.create_collection(
+            NewCollection::new("Trips").created_at(Timestamp::from_unix_secs(1_700_000_000)),
+        )?;
 
         // A generated, time-ordered id...
-        let sunset = tx.create_object(NewObject::new("image/png").created_at(Timestamp::from_unix_secs(1_700_000_100)))?;
+        let sunset = tx.create_object(
+            NewObject::new("image/png").created_at(Timestamp::from_unix_secs(1_700_000_100)),
+        )?;
         tx.write_stream(&sunset, "image")
             .content_type("image/png") // kept in StreamInfo, for serving it
             .encoded(&photo)?;
@@ -173,7 +177,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Tags are get-or-create by (namespace, text); text matching ignores
         // case and surrounding space.
         let sky = tx.ensure_tag(("subject", "Sky"))?;
-        let beach = tx.ensure_tag(NewTag::new("place", "beach").created_at(Timestamp::from_unix_secs(1_700_000_000)))?;
+        let beach = tx.ensure_tag(
+            NewTag::new("place", "beach").created_at(Timestamp::from_unix_secs(1_700_000_000)),
+        )?;
         let alice = tx.ensure_tag(("person", "alice"))?;
         tx.link_tag(&sunset, &sky)?;
         tx.link_tag(&sunset, &beach)?;
@@ -269,7 +275,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Or, for one range, without a reader (clamped to the stream).
     let range = c.stream(&clip, "video").read_range(500_000..500_016)?;
-    assert_eq!(range.as_deref(), Some(&pixels(2, 900_000)[500_000..500_016]));
+    assert_eq!(
+        range.as_deref(),
+        Some(&pixels(2, 900_000)[500_000..500_016])
+    );
 
     // Read in order from the start, a reader also checks the whole stream
     // (seal and digest) as it goes: a mismatch fails the last read with
@@ -318,7 +327,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // codec: find content already imported before storing it again...
     let incoming = pixels(1, 300_000);
     let hash = content_digest(&incoming);
-    let existing = c.streams().content_hash(&hash).first()?.expect("the sunset");
+    let existing = c
+        .streams()
+        .content_hash(&hash)
+        .first()?
+        .expect("the sunset");
     println!("already imported as {}/{}", existing.object, existing.name);
     // ...or refuse an upload that does not match the hash it came with. The
     // failed write changes nothing.
@@ -582,10 +595,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // renamed into place when complete, so `backup.nvlhd` is never half
     // written. Cancelled, it leaves nothing behind.
     let backup = dir.path().join("backup.nvlhd");
-    let cancelled = c
-        .backup()
-        .progress(|_| ControlFlow::Break(()))
-        .to_path(&backup);
+    let cancelled = c.backup().progress(|_| ControlFlow::Break(())).to(&backup);
     assert!(matches!(cancelled, Err(Error::Cancelled)));
     assert!(!backup.exists());
     let size = c
@@ -594,7 +604,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             bar("backup", p);
             ControlFlow::Continue(())
         })
-        .to_path(&backup)?;
+        .to(&backup)?;
     println!();
     println!("backup: {size} bytes");
 
@@ -609,7 +619,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rekeyed = dir.path().join("rekeyed.nvlhd");
     c.backup()
         .rekey(&[KeySpec::password_with("correct horse", DEMO_KDF)])
-        .to_path(&rekeyed)?;
+        .to(&rekeyed)?;
     let copy = Container::options()
         .password("correct horse")
         .app_id(APP)
@@ -623,6 +633,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
     println!("rekeyed copy opens with the new password only");
     c.close()?;
+
+    // ---- storage: a container in memory ----------------------------------------
+    // Every path above can be any `Storage` instead. A `MemoryStorage` keeps
+    // the container in memory; clones share its bytes.
+    let memory = MemoryStorage::new();
+    let mut scratch = Container::options()
+        .password("scratch")
+        .kdf(DEMO_KDF)
+        .app_id(APP)
+        .create(memory.clone())?;
+    scratch.write(|tx| {
+        let id = tx.create_object("text/plain")?;
+        tx.write_stream(&id, "body")
+            .bytes(b"kept in memory", Codec::None)?;
+        Ok(id)
+    })?;
+    assert_eq!(scratch.path(), None);
+    // From memory to a file, atomically, while it stays open.
+    let saved = dir.path().join("from-memory.nvlhd");
+    scratch.backup().to(&saved)?;
+    scratch.close()?;
+    // Closed, its bytes are a whole container: store or upload them, and
+    // open them again later, from memory or as a file.
+    let bytes = memory.to_bytes();
+    assert!(Container::is_container(&saved)?);
+    let again = Container::options()
+        .password("scratch")
+        .app_id(APP)
+        .read_only()
+        .open(MemoryStorage::from_bytes(bytes))?;
+    println!(
+        "memory container: {} bytes, {} object, saved to a file too",
+        memory.len(),
+        again.query().count()?
+    );
 
     // ---- peek, reopen, and typed errors -------------------------------------
     let header = Container::peek(&path)?;
@@ -645,7 +690,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let wrong_key = Container::options().password("nope").open(&path);
     assert!(matches!(wrong_key, Err(Error::WrongKey)));
     // Handle errors by what to do about them, not by variant.
-    assert_eq!(wrong_key.err().map(|e| e.kind()), Some(ErrorKind::Credentials));
+    assert_eq!(
+        wrong_key.err().map(|e| e.kind()),
+        Some(ErrorKind::Credentials)
+    );
 
     // ---- custom auth: unlock with a hardware token ---------------------------
     // The unlocker is asked about each slot with its tag, in slot order.
@@ -653,7 +701,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unlock_with(&yubikey)
         .app_id(APP)
         .open(&path)?;
-    println!("unlocked slot #{:?} with the plugged-in token", c.unlocked_slot());
+    println!(
+        "unlocked slot #{:?} with the plugged-in token",
+        c.unlocked_slot()
+    );
     drop(c);
 
     // When the UI already knows which slot to use (the user picked

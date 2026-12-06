@@ -5,11 +5,14 @@
 //!   extent map to arena pages, sealed with the page codec. Writes are staged
 //!   for write-combining during checkpoints and flushed in sorted contiguous
 //!   runs on `xSync`.
-//! - **Write-ahead log:** backed either by a `<container>-wal` sidecar file
-//!   (`WalLocation::Sidecar`) or an embedded arena extent inside the container
-//!   itself (`WalLocation::Embedded`, single-file even while open). One shared
+//! - **Write-ahead log:** backed either by the storage's [`Part::Wal`]
+//!   (`WalLocation::Sidecar`; a `<container>-wal` file for a `FileStorage`)
+//!   or an embedded arena extent inside the container itself
+//!   (`WalLocation::Embedded`, single-file even while open). One shared
 //!   in-memory WAL handle inside [`Core`] serves the writer and all concurrent
 //!   in-process [`crate::Reader`] connections.
+//! - **Rollback journal:** the storage's [`Part::Journal`], or memory for
+//!   storage without one ([`Core::part_storage`]).
 //! - **In-memory SHM & locks:** `xShmMap`/`xShmLock`/`xShmBarrier`/`xShmUnmap`
 //!   and `xLock`/`xUnlock` coordinate multiple SQLite connections within this
 //!   process with zero `-shm` files on disk.
@@ -17,7 +20,6 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::fs::{File, OpenOptions};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
@@ -32,7 +34,7 @@ use crate::error::{Error, Result};
 use crate::format::codec::{Seal, TagSink};
 use crate::format::superblock::crc32c;
 use crate::pages::{Core, PageSpan, Slot, WalLocation};
-use crate::storage::sys::{pread, pwrite, sync_dir, sync_file};
+use crate::storage::{OpenMode, Part, StorageFile, read_or_zero};
 
 pub(crate) const VFS_NAME: &str = "nvlhd";
 const VFS_NAME_C: &CStr = c"nvlhd";
@@ -385,7 +387,7 @@ fn open_or_get_shared_wal(
     let sidecar = if use_embedded {
         Sidecar::open_embedded(core.clone(), create, read_only)?
     } else {
-        Sidecar::open_at(core.clone(), &core.wal_path, create, read_only)?
+        Sidecar::open_part(core.clone(), Part::Wal, create, read_only)?
     };
     let shared = Arc::new(RwLock::new(sidecar));
     *slot = Some(shared.clone());
@@ -419,8 +421,7 @@ unsafe extern "C" fn x_open(
             read_only: read_only_flag,
         }
     } else if flags & ffi::SQLITE_OPEN_MAIN_JOURNAL != 0 && role == Role::Journal {
-        let path = core.journal_path.clone();
-        match Sidecar::open_at(core, &path, create, read_only_flag) {
+        match Sidecar::open_part(core, Part::Journal, create, read_only_flag) {
             Ok(sidecar) => FileKind::Journal(sidecar),
             Err(_) => return ffi::SQLITE_CANTOPEN,
         }
@@ -465,19 +466,7 @@ unsafe extern "C" fn x_delete(
     };
     match role {
         Role::Main => ffi::SQLITE_IOERR_DELETE,
-        Role::Journal => {
-            match std::fs::remove_file(&core.journal_path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return ffi::SQLITE_IOERR_DELETE_NOENT;
-                }
-                Err(_) => return ffi::SQLITE_IOERR_DELETE,
-            }
-            if sync_dir_flag != 0 && sync_dir(&core.journal_path, core.sync_mode).is_err() {
-                return ffi::SQLITE_IOERR_DIR_FSYNC;
-            }
-            ffi::SQLITE_OK
-        }
+        Role::Journal => delete_part(&core, Part::Journal, sync_dir_flag),
         Role::Wal => {
             if let Ok(mut slot) = core.shared_wal.lock() {
                 *slot = None;
@@ -496,19 +485,36 @@ unsafe extern "C" fn x_delete(
                 }
                 return ffi::SQLITE_OK;
             }
-            match std::fs::remove_file(&core.wal_path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return ffi::SQLITE_IOERR_DELETE_NOENT;
-                }
-                Err(_) => return ffi::SQLITE_IOERR_DELETE,
-            }
-            if sync_dir_flag != 0 && sync_dir(&core.wal_path, core.sync_mode).is_err() {
-                return ffi::SQLITE_IOERR_DIR_FSYNC;
-            }
-            ffi::SQLITE_OK
+            delete_part(&core, Part::Wal, sync_dir_flag)
         }
     }
+}
+
+/// `xDelete` of the write-ahead log or journal part.
+fn delete_part(core: &Core, part: Part, sync_dir_flag: c_int) -> c_int {
+    let storage = core.part_storage(part);
+    match storage.exists(part) {
+        Ok(true) => {}
+        Ok(false) => return ffi::SQLITE_IOERR_DELETE_NOENT,
+        Err(_) => return ffi::SQLITE_IOERR_DELETE,
+    }
+    if storage.remove(part).is_err() {
+        return ffi::SQLITE_IOERR_DELETE;
+    }
+    if sync_dir_flag != 0 && storage.sync_layout(core.sync_mode).is_err() {
+        return ffi::SQLITE_IOERR_DIR_FSYNC;
+    }
+    ffi::SQLITE_OK
+}
+
+/// Whether `part` exists and holds bytes, for `xAccess`.
+fn part_has_bytes(core: &Core, part: Part) -> bool {
+    let storage = core.part_storage(part);
+    matches!(storage.exists(part), Ok(true))
+        && storage
+            .open(part, OpenMode::Read)
+            .and_then(|file| file.len())
+            .is_ok_and(|len| len > 0)
 }
 
 fn embedded_wal_exists(core: &Core) -> bool {
@@ -535,9 +541,7 @@ unsafe extern "C" fn x_access(
 ) -> c_int {
     let exists = match c_str(name).and_then(resolve) {
         Some((_, Role::Main)) => true,
-        Some((core, Role::Journal)) => std::fs::metadata(&core.journal_path)
-            .map(|meta| meta.len() > 0)
-            .unwrap_or(false),
+        Some((core, Role::Journal)) => part_has_bytes(&core, Part::Journal),
         Some((core, Role::Wal)) => {
             if let Ok(slot) = core.shared_wal.lock()
                 && let Some(wal) = slot.as_ref()
@@ -550,9 +554,7 @@ unsafe extern "C" fn x_access(
             {
                 embedded_wal_exists(&core)
             } else {
-                std::fs::metadata(&core.wal_path)
-                    .map(|meta| meta.len() > 0)
-                    .unwrap_or(false)
+                part_has_bytes(&core, Part::Wal)
             }
         }
         None => false,
@@ -1081,6 +1083,7 @@ impl TagSeal {
 }
 
 /// Bitset of chunk indices modified in memory since the last flush.
+#[derive(Clone)]
 struct DirtyChunks {
     words: Vec<u64>,
     any: bool,
@@ -1128,13 +1131,6 @@ impl DirtyChunks {
         self.any = true;
     }
 
-    fn clear(&mut self) {
-        if self.any {
-            self.words.fill(0);
-            self.any = false;
-        }
-    }
-
     /// Calls `f(first, last)` for each contiguous run of dirty chunks below
     /// `limit`, clearing all bits.
     fn drain_runs_below(
@@ -1179,17 +1175,17 @@ impl DirtyChunks {
     }
 }
 
-/// Physical storage backing a [`Sidecar`]: either a separate sidecar file on
-/// disk or an embedded arena extent inside `core.file`.
+/// Physical storage backing a [`Sidecar`]: either a part of its own or an
+/// embedded arena extent inside `core.file`.
 enum SidecarBacking {
-    File(File),
+    File(Box<dyn StorageFile>),
     Embedded(PageSpan),
 }
 
 impl SidecarBacking {
     fn pread_pages(&self, core: &Core, page_index: u64, buf: &mut [u8]) -> Result<usize> {
         match self {
-            Self::File(file) => pread(file, buf, page_index * PAGE_SIZE as u64),
+            Self::File(file) => read_or_zero(&**file, buf, page_index * PAGE_SIZE as u64),
             Self::Embedded(span) => {
                 if page_index >= span.count() {
                     buf.fill(0);
@@ -1211,14 +1207,14 @@ impl SidecarBacking {
 
     fn total_pages(&self) -> Result<u64> {
         match self {
-            Self::File(file) => Ok(file.metadata()?.len() / PAGE_SIZE as u64),
+            Self::File(file) => Ok(file.len()? / PAGE_SIZE as u64),
             Self::Embedded(span) => Ok(span.count()),
         }
     }
 
     fn pwrite_pages(&mut self, core: &Core, page_index: u64, buf: &[u8]) -> Result<()> {
         match self {
-            Self::File(file) => pwrite(file, buf, page_index * PAGE_SIZE as u64),
+            Self::File(file) => Ok(file.write_at(buf, page_index * PAGE_SIZE as u64)?),
             Self::Embedded(span) => {
                 let end_page = page_index + buf.len().div_ceil(PAGE_SIZE) as u64;
                 if end_page > span.count() {
@@ -1231,17 +1227,14 @@ impl SidecarBacking {
 
     fn sync(&self, core: &Core) -> Result<()> {
         match self {
-            Self::File(file) => sync_file(file, core.sync_mode),
+            Self::File(file) => Ok(file.sync(core.sync_mode)?),
             Self::Embedded(_) => core.sync(),
         }
     }
 
     fn trim_pages(&self, pages: u64) -> Result<()> {
         match self {
-            Self::File(file) => {
-                file.set_len(pages * PAGE_SIZE as u64)?;
-                Ok(())
-            }
+            Self::File(file) => Ok(file.set_len(pages * PAGE_SIZE as u64)?),
             Self::Embedded(_) => Ok(()),
         }
     }
@@ -1282,30 +1275,35 @@ pub(crate) struct WritableSidecar {
 }
 
 impl Sidecar {
-    fn open_at(
-        core: Arc<Core>,
-        path: &std::path::Path,
-        create: bool,
-        read_only: bool,
-    ) -> Result<Self> {
-        let file = if read_only {
-            match File::open(path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(Self::ReadOnly(Vec::new()));
-                }
-                Err(error) => return Err(error.into()),
-            }
+    /// The log or journal in `part` of the core's storage, created if
+    /// missing and `create`.
+    fn open_part(core: Arc<Core>, part: Part, create: bool, read_only: bool) -> Result<Self> {
+        let storage = core.part_storage(part);
+        let mode = if read_only {
+            OpenMode::Read
         } else {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(create)
-                .truncate(false)
-                .open(path)?
+            OpenMode::ReadWrite
         };
-        let backing = SidecarBacking::File(file);
-        Self::from_backing(core, backing, read_only)
+        let file = match storage.open(part, mode) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && read_only => {
+                return Ok(Self::ReadOnly(Vec::new()));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => {
+                match storage.open(part, OpenMode::CreateNew) {
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        storage.open(part, OpenMode::ReadWrite)?
+                    }
+                    result => result?,
+                }
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Self::open_file(core, file, read_only)
+    }
+
+    fn open_file(core: Arc<Core>, file: Box<dyn StorageFile>, read_only: bool) -> Result<Self> {
+        Self::from_backing(core, SidecarBacking::File(file), read_only)
     }
 
     fn open_embedded(core: Arc<Core>, create: bool, read_only: bool) -> Result<Self> {
@@ -1569,12 +1567,16 @@ impl WritableSidecar {
             self.dirty.mark_range(written, full - 1);
         }
         let mut dirty = std::mem::replace(&mut self.dirty, DirtyChunks::new());
+        let pending = dirty.clone();
         let result = dirty.drain_runs_below(full, |first, last| self.write_chunk_run(first, last));
-        self.dirty = dirty;
         if result.is_err() {
-            self.dirty.clear();
+            // Some of these chunks may not be on disk: the next flush writes
+            // them all again. Only these: chunks the durable record covers
+            // must not change.
+            self.dirty = pending;
             return result;
         }
+        self.dirty = dirty;
         let seal = self.tags.finish_seal();
         let record = self.records.next_record();
         let head = RecordHead {
@@ -1658,7 +1660,19 @@ fn file_control_reserve(conn: &rusqlite::Connection, value: &mut c_int) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Container;
+    use crate::storage::Storage;
+    use crate::{Container, FileStorage};
+
+    fn open_journal(core: &Arc<Core>, path: &std::path::Path, read_only: bool) -> Sidecar {
+        let storage = FileStorage::new(path);
+        let mode = match (read_only, storage.exists(Part::Main).unwrap()) {
+            (true, _) => OpenMode::Read,
+            (false, true) => OpenMode::ReadWrite,
+            (false, false) => OpenMode::CreateNew,
+        };
+        let file = storage.open(Part::Main, mode).unwrap();
+        Sidecar::open_file(core.clone(), file, read_only).unwrap()
+    }
 
     fn pattern(len: usize, seed: u8) -> Vec<u8> {
         (0..len)
@@ -1707,7 +1721,7 @@ mod tests {
                 code /= 3;
             }
             std::fs::write(&image_path, &image).unwrap();
-            let loaded = Sidecar::open_at(core.clone(), &image_path, false, true).unwrap();
+            let loaded = open_journal(core, &image_path, true);
             assert!(
                 allowed.contains(&loaded.data()),
                 "a torn flush loaded {} bytes, none of the allowed states",
@@ -1715,7 +1729,7 @@ mod tests {
             );
         }
         journal.sync().unwrap();
-        let reloaded = Sidecar::open_at(core.clone(), &path, false, true).unwrap();
+        let reloaded = open_journal(core, &path, true);
         assert_eq!(reloaded.data(), journal.data());
     }
 
@@ -1727,8 +1741,7 @@ mod tests {
             .create(dir.path().join("c.nvlhd"))
             .unwrap();
         let core = c.core.clone();
-        let mut journal =
-            Sidecar::open_at(core.clone(), &dir.path().join("journal"), true, false).unwrap();
+        let mut journal = open_journal(&core, &dir.path().join("journal"), false);
 
         let first = pattern(3 * CHUNK + 1234, 1);
         journal.write(0, &first).unwrap();

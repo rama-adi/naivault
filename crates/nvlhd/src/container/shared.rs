@@ -27,7 +27,7 @@ use crate::error::{Error, Result};
 use crate::index::query::ReadCache;
 use crate::index::toc;
 use crate::pages::{Core, PageSpan, PinId};
-use crate::storage::lock::LockToken;
+use crate::storage::StorageLock;
 
 /// Locks a mutex whose data stays consistent even if a holder panicked.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -182,7 +182,7 @@ pub(crate) struct ReaderFactory {
     pub(crate) hub: Arc<Hub>,
     vfs: Arc<VfsName>,
     /// Keeps the file locked while any reader is open.
-    _lock: Arc<LockToken>,
+    _lock: Arc<StorageLock>,
 }
 
 impl ReaderFactory {
@@ -312,7 +312,7 @@ impl Reader {
 impl fmt::Debug for Reader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Reader")
-            .field("path", &self.factory.core.path)
+            .field("storage", &self.factory.core.storage)
             .field("in_snapshot", &self.in_snapshot())
             .finish_non_exhaustive()
     }
@@ -813,7 +813,7 @@ impl Container {
 impl fmt::Debug for Container {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Container")
-            .field("path", &self.core.path)
+            .field("storage", &self.core.storage)
             .field("writable", &self.core.writable)
             .field("app_id", &self.header().app_id)
             .field("readers", &self.core.active_readers.load(Ordering::Relaxed))

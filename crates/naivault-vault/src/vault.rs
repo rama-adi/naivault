@@ -80,7 +80,7 @@ impl Vault {
             (LockMode::Open, None) => options.unprotected(),
             (LockMode::MasterPassword, Some(password)) => options.password(password).kdf(kdf),
         };
-        Self::from_container(options.create(path)?)
+        Self::from_container(options.create(path.as_ref())?)
     }
 
     /// Opens a vault for reading and writing, or only for reading when the
@@ -98,7 +98,7 @@ impl Vault {
         if let Some(password) = master_password {
             options = options.password(password);
         }
-        Self::from_container(options.open(path)?)
+        Self::from_container(options.open(path.as_ref())?)
     }
 
     /// Wraps an open container, bringing its application tables up to date

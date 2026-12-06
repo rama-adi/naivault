@@ -119,6 +119,18 @@ impl ContainerStats {
     }
 }
 
+/// Bytes in the write-ahead log, not yet checkpointed into the index.
+pub(crate) fn wal_bytes(core: &Core) -> u64 {
+    core.shared_wal
+        .lock()
+        .ok()
+        .and_then(|slot| {
+            slot.as_ref()
+                .and_then(|w| w.read().ok().map(|s| s.len() as u64))
+        })
+        .unwrap_or(0)
+}
+
 pub(crate) fn stats_on(core: &Core, conn: &Connection) -> Result<ContainerStats> {
     let file_size = core.file_len()?;
     let (arena_end, index_mapped_pages, wal_pages) = {
@@ -139,15 +151,7 @@ pub(crate) fn stats_on(core: &Core, conn: &Connection) -> Result<ContainerStats>
              WHERE start_page + page_count = ?1",
         )?
         .query_row([arena_end as i64], |row| row.get(0))?;
-    let wal_bytes = core
-        .shared_wal
-        .lock()
-        .ok()
-        .and_then(|slot| {
-            slot.as_ref()
-                .and_then(|w| w.read().ok().map(|s| s.len() as u64))
-        })
-        .unwrap_or(0);
+    let wal_bytes = wal_bytes(core);
     let compacted_end = compacted_arena_end(core, conn, arena_end)?;
     Ok(ContainerStats {
         file_size,

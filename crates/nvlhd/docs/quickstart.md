@@ -562,7 +562,7 @@ let bytes = c.backup().progress(bar).to_path("photos.backup.nvlhd")?;
 let bytes = c.backup().to_writer(&mut upload)?;
 ```
 
-`to_path` refuses an existing `dest` with an `Error::Io` of kind `AlreadyExists`. A streamed copy of a container that keeps its write-ahead log inside the file is marked unclean, so its first writable open returns the log's pages to the free list (`to_path` does that itself).
+`to_path` refuses an existing `dest` with an `Error::Io` of kind `AlreadyExists`. A read-only container left with a write-ahead log to replay (after a crash) returns `Error::ReadOnly`, since a copy is made of the index pages and the log can only be checkpointed writable: open it writable once. A streamed copy of a container that keeps its write-ahead log inside the file is marked unclean, so its first writable open returns the log's pages to the free list (`to_path` does that itself).
 
 ### Revoking a key: rekeyed copies
 

@@ -127,7 +127,9 @@ impl<'c> Backup<'c> {
     ///
     /// An [`Error::Io`] of kind [`std::io::ErrorKind::AlreadyExists`] if
     /// `dest` exists; [`Error::Cancelled`] if the progress callback stopped
-    /// it; [`Error::Corrupt`] if an index page fails to authenticate (a
+    /// it; [`Error::ReadOnly`] for a read-only container left with a
+    /// write-ahead log to replay (after a crash: open it writable once);
+    /// [`Error::Corrupt`] if an index page fails to authenticate (a
     /// container with an embedded write-ahead log only); I/O and index
     /// errors.
     pub fn to_path(self, dest: impl AsRef<Path>) -> Result<u64> {
@@ -173,8 +175,9 @@ impl<'c> Backup<'c> {
     ///
     /// # Errors
     ///
-    /// [`Error::Cancelled`] if the progress callback stopped it; I/O errors
-    /// from `writer` or the container.
+    /// [`Error::Cancelled`] if the progress callback stopped it;
+    /// [`Error::ReadOnly`] for a read-only container left with a write-ahead
+    /// log to replay; I/O errors from `writer` or the container.
     pub fn to_writer(self, mut writer: impl Write) -> Result<u64> {
         let Self { c, progress } = self;
         let snapshot = Snapshot::take(c)?;
@@ -216,8 +219,9 @@ impl<'c, 'k> RekeyedBackup<'c, 'k> {
     /// [`Error::Invalid`] if `keys` is empty or a key is invalid; an
     /// [`Error::Io`] of kind [`std::io::ErrorKind::AlreadyExists`] if
     /// `dest` exists; [`Error::Cancelled`] if the progress callback stopped
-    /// it; [`Error::Corrupt`] if an index page fails to authenticate; I/O
-    /// and index errors.
+    /// it; [`Error::ReadOnly`] for a read-only container left with a
+    /// write-ahead log to replay; [`Error::Corrupt`] if an index page fails
+    /// to authenticate; I/O and index errors.
     pub fn to_path(self, dest: impl AsRef<Path>) -> Result<u64> {
         let Self {
             backup: Backup { c, progress },
@@ -310,10 +314,15 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    /// [`Error::ReadOnly`] for a read-only container whose log still
+    /// holds transactions: they are not in the index pages a copy is made
+    /// of, and checkpointing them needs a writable container.
     fn take(c: &Container) -> Result<Self> {
         if c.core.writable {
             toc::checkpoint(c.conn())?;
             c.core.sync()?;
+        } else if crate::stats::wal_bytes(&c.core) > 0 {
+            return Err(Error::ReadOnly);
         }
         let sb = c.core.state()?.sb.clone();
         let len = c.core.file_len()?.max(ARENA_OFFSET);

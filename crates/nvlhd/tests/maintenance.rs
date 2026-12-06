@@ -434,22 +434,82 @@ fn page_owners_name_what_holds_a_range() {
 
 const CHILD_ENV: &str = "NVLHD_MAINTENANCE_CRASH_CHILD";
 
-/// In a child copy of this test binary: start writing streams, then abort
-/// before the commit. Returns false in the parent.
+/// In a child copy of this test binary: run a scenario that aborts.
+/// Returns false in the parent.
 fn run_child_scenario() -> bool {
-    let Ok(path) = std::env::var(CHILD_ENV) else {
+    let Ok(spec) = std::env::var(CHILD_ENV) else {
         return false;
     };
+    let (scenario, path) = spec.split_once('|').unwrap();
     let mut c = open(&PathBuf::from(path));
-    let _: nvlhd::Result<()> = c.write(|tx| {
-        for index in 0..10 {
-            let o = tx.create_object(NewObject::new("x").id(id(&format!("crash{index}"))))?;
-            tx.write_stream(&o, "image")
-                .bytes(&bytes(index, 300_000), Codec::None)?;
+    match scenario {
+        // Streams written, never committed.
+        "uncommitted" => {
+            let _: nvlhd::Result<()> = c.write(|tx| {
+                for index in 0..10 {
+                    let o =
+                        tx.create_object(NewObject::new("x").id(id(&format!("crash{index}"))))?;
+                    tx.write_stream(&o, "image")
+                        .bytes(&bytes(index, 300_000), Codec::None)?;
+                }
+                std::process::abort();
+            });
         }
-        std::process::abort();
-    });
+        // A commit still only in the write-ahead log.
+        "committed" => {
+            add_object(&mut c, "logged", 100_000);
+            std::process::abort();
+        }
+        _ => unreachable!(),
+    }
     unreachable!("the child aborts");
+}
+
+/// Runs `scenario` in a child copy of the test binary running `test`.
+fn crash_child(test: &str, scenario: &str, path: &Path) {
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(CHILD_ENV, format!("{scenario}|{}", path.display()))
+        .status()
+        .unwrap();
+    assert!(!status.success(), "the child should have aborted");
+}
+
+#[test]
+fn a_read_only_container_with_a_log_to_replay_is_not_backed_up() {
+    if run_child_scenario() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("logged.nvlhd");
+    let mut c = create(&path);
+    add_object(&mut c, "base", 100_000);
+    drop(c);
+    crash_child(
+        "a_read_only_container_with_a_log_to_replay_is_not_backed_up",
+        "committed",
+        &path,
+    );
+
+    // Read-only, the commit is visible through the log, but a copy made of
+    // the index pages would miss it: refused, and nothing left behind.
+    let c = Container::options().read_only().open(&path).unwrap();
+    assert!(c.object(id("logged")).unwrap().is_some());
+    let dest = dir.path().join("copy.nvlhd");
+    assert!(matches!(c.backup().to_path(&dest), Err(Error::ReadOnly)));
+    assert!(matches!(
+        c.backup().to_writer(std::io::sink()),
+        Err(Error::ReadOnly)
+    ));
+    assert!(!dest.exists());
+    drop(c);
+
+    // Writable, the log is checkpointed and the copy has the commit.
+    let c = open(&path);
+    c.backup().to_path(&dest).unwrap();
+    let copy = Container::options().read_only().open(&dest).unwrap();
+    assert_eq!(read(&copy, "logged", "image"), bytes(100_000, 100_000));
+    assert_clean(&copy);
 }
 
 #[test]
@@ -464,17 +524,7 @@ fn leaked_pages_are_found_and_repaired() {
         add_object(&mut c, &format!("base{index}"), 200_000);
     }
     drop(c);
-    let status = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "leaked_pages_are_found_and_repaired",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD_ENV, &path)
-        .status()
-        .unwrap();
-    assert!(!status.success(), "the child should have aborted");
+    crash_child("leaked_pages_are_found_and_repaired", "uncommitted", &path);
 
     // Read-only, nothing recovers the file: the uncommitted streams' pages
     // are neither free nor in use.

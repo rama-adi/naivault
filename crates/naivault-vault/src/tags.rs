@@ -66,24 +66,24 @@ impl Vault {
                 (id, metadata)
             })
             .collect();
-        let mut tx = self.c.transaction()?;
-        for &(id, ref metadata) in &parsed {
-            let id = ObjectId::new(id);
-            tx.unlink_tags(id)?;
-            if tx.object(id)?.is_some()
-                && let Some(metadata) = metadata
-            {
-                index_captions(&mut tx, id, metadata)?;
+        self.c.try_write(|tx| {
+            for &(id, ref metadata) in &parsed {
+                let id = ObjectId::new(id);
+                tx.unlink_tags(id)?;
+                if tx.object(id)?.is_some()
+                    && let Some(metadata) = metadata
+                {
+                    index_captions(tx, id, metadata)?;
+                }
             }
-        }
-        tx.delete_orphaned_tags()?;
-        let mut delete_pending =
-            tx.prepare_raw_execute("DELETE FROM tag_rebuild_pending WHERE image_id = ?1")?;
-        for &(id, _) in &parsed {
-            delete_pending.execute([id])?;
-        }
-        drop(delete_pending);
-        tx.commit()?;
+            tx.delete_orphaned_tags()?;
+            let mut delete_pending =
+                tx.prepare_raw_execute("DELETE FROM tag_rebuild_pending WHERE image_id = ?1")?;
+            for &(id, _) in &parsed {
+                delete_pending.execute([id])?;
+            }
+            Ok::<_, crate::StoreError>(())
+        })?;
         let remaining = self.pending_tag_rebuild()?;
         if remaining == 0 {
             self.finish_tag_rebuild()?;

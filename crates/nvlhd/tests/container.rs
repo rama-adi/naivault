@@ -421,6 +421,47 @@ fn failed_write_rolls_back_and_returns_pages() {
 }
 
 #[test]
+fn try_write_carries_the_callers_error_and_rolls_back() {
+    #[derive(Debug)]
+    enum AppError {
+        Container(Error),
+        Refused,
+    }
+    impl From<Error> for AppError {
+        fn from(error: Error) -> Self {
+            Self::Container(error)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = create(&dir.path().join("try.nvlhd"));
+    let result: Result<(), AppError> = c.try_write(|tx| {
+        tx.create_object(NewObject::new("x").with_id(id("gone")))?;
+        Err(AppError::Refused)
+    });
+    assert!(matches!(result, Err(AppError::Refused)));
+    assert!(c.object(id("gone")).unwrap().is_none());
+
+    // nvlhd errors inside the body convert into the caller's type.
+    let result: Result<(), AppError> = c.try_write(|tx| {
+        tx.create_object(NewObject::new("x").with_id(id("dup")))?;
+        tx.create_object(NewObject::new("x").with_id(id("dup")))?;
+        Ok(())
+    });
+    let Err(AppError::Container(error)) = result else {
+        panic!("expected a converted container error, got {result:?}");
+    };
+    assert!(!error.to_string().is_empty());
+    assert!(c.object(id("dup")).unwrap().is_none());
+
+    let kept = c
+        .try_write(|tx| tx.create_object("x").map_err(AppError::from))
+        .unwrap();
+    assert!(c.object(&kept).unwrap().is_some());
+    assert_clean(&c);
+}
+
+#[test]
 fn dropped_transactions_roll_back_and_see_their_own_writes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tx.nvlhd");

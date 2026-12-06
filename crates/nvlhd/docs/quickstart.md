@@ -139,6 +139,23 @@ Prefer calling `c.close()?` at the end of a session. `Drop` also closes the cont
 
 Every mutation runs in a transaction, a `Tx`. The usual form is `c.write(|tx| { ... })`, which commits when the closure returns `Ok` and rolls back when it returns `Err`. `c.transaction()?` hands you the `Tx` itself: call `tx.commit()?` to keep its writes; `tx.rollback()`, or just dropping it, discards them.
 
+`write` returns `nvlhd::Result`. When the body has to return your own error type, use `c.try_write(|tx| { ... })`: it works the same, and `?` converts nvlhd errors through your `From<nvlhd::Error>` impl:
+
+```rust
+fn import(c: &mut Container, png: &[u8]) -> Result<ObjectIdBuf, AppError> {
+    c.try_write(|tx| {
+        if png.len() > MAX_IMPORT {
+            return Err(AppError::TooBig); // rolls back
+        }
+        let id = tx.create_object("image/png")?;
+        tx.write_stream(&id, "image").bytes(png, Codec::None)?;
+        Ok(id)
+    })
+}
+```
+
+When the result is `?`'d rather than returned, name the error type once, for example by ending the body with `Ok::<_, AppError>(value)`.
+
 A `Tx` implements `ReadOps` too, and its reads see its own uncommitted writes.
 
 ### Pre-compress outside the transaction

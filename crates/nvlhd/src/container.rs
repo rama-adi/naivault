@@ -475,8 +475,39 @@ impl Container {
 
     /// Runs `body` in one transaction and commits it if `body` succeeds:
     /// every stream, index row and freed page commits together or not at
-    /// all.
+    /// all. An error (or a panic) rolls everything back.
+    ///
+    /// For a body that returns your own error type, see [`Self::try_write`].
     pub fn write<T>(&mut self, body: impl FnOnce(&mut Tx<'_>) -> Result<T>) -> Result<T> {
+        self.try_write(body)
+    }
+
+    /// [`Self::write`] for a body that returns its own error type `E`; nvlhd
+    /// errors convert into it, so `?` works on both inside the body.
+    ///
+    /// ```no_run
+    /// # use nvlhd::prelude::*;
+    /// #[derive(Debug)]
+    /// enum AppError { Nvlhd(nvlhd::Error), TooBig }
+    /// impl From<nvlhd::Error> for AppError {
+    ///     fn from(e: nvlhd::Error) -> Self { Self::Nvlhd(e) }
+    /// }
+    ///
+    /// fn import(c: &mut Container, png: &[u8]) -> Result<nvlhd::ObjectIdBuf, AppError> {
+    ///     c.try_write(|tx| {
+    ///         if png.len() > 64 << 20 {
+    ///             return Err(AppError::TooBig); // rolls back
+    ///         }
+    ///         let id = tx.create_object("image/png")?;
+    ///         tx.write_stream(&id, "image").bytes(png, Codec::None)?;
+    ///         Ok(id)
+    ///     })
+    /// }
+    /// ```
+    pub fn try_write<T, E: From<Error>>(
+        &mut self,
+        body: impl FnOnce(&mut Tx<'_>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
         let mut tx = self.transaction()?;
         let value = body(&mut tx)?;
         tx.commit()?;

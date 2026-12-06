@@ -121,24 +121,24 @@ impl Vault {
 
     /// Inserts several prepared images in one transaction (one commit).
     pub fn insert_prepared_batch(&mut self, images: Vec<PreparedImage>) -> Result<Vec<String>> {
-        let mut tx = self.c.transaction()?;
-        let mut ids = Vec::with_capacity(images.len());
-        for image in images {
-            let id = ObjectId::new(&image.id);
-            tx.create_object(
-                NewObject::new(&image.kind)
-                    .with_id(id)
-                    .created_at(image.created_at),
-            )?;
-            tx.write_stream(id, IMAGE_STREAM).encoded(&image.image)?;
-            tx.write_stream(id, THUMB_STREAM)
-                .encoded(&image.thumbnail)?;
-            tx.put_meta(id, METADATA, image.metadata_json.as_bytes(), Codec::Zstd)?;
-            index_captions(&mut tx, id, &image.parsed)?;
-            ids.push(image.id);
-        }
-        tx.commit()?;
-        Ok(ids)
+        self.c.try_write(|tx| {
+            let mut ids = Vec::with_capacity(images.len());
+            for image in images {
+                let id = ObjectId::new(&image.id);
+                tx.create_object(
+                    NewObject::new(&image.kind)
+                        .with_id(id)
+                        .created_at(image.created_at),
+                )?;
+                tx.write_stream(id, IMAGE_STREAM).encoded(&image.image)?;
+                tx.write_stream(id, THUMB_STREAM)
+                    .encoded(&image.thumbnail)?;
+                tx.put_meta(id, METADATA, image.metadata_json.as_bytes(), Codec::Zstd)?;
+                index_captions(tx, id, &image.parsed)?;
+                ids.push(image.id);
+            }
+            Ok(ids)
+        })
     }
 
     pub fn load_image_metadata_json(&self, image_id: &str) -> Result<Option<String>> {

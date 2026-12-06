@@ -53,22 +53,22 @@ impl Vault {
         created_at: i64,
         last_seen: Option<i64>,
     ) -> Result<()> {
-        let mut tx = self.c.transaction()?;
-        let count = tx
-            .raw_query_first("SELECT COUNT(*) FROM paired_devices", [], |row| {
-                row.get::<_, i64>(0)
-            })?
-            .unwrap_or(0);
-        if count as usize >= MAX_PAIRED_DEVICES {
-            return Err(StoreError::InvalidMetadata("too many paired devices"));
-        }
-        tx.raw_execute(
-            "INSERT INTO paired_devices (id, name, key, created_at, last_seen)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            nvlhd::rusqlite::params![id, name, key.as_slice(), created_at, last_seen],
-        )?;
-        tx.commit()?;
-        Ok(())
+        self.c.try_write(|tx| {
+            let count = tx
+                .raw_query_first("SELECT COUNT(*) FROM paired_devices", [], |row| {
+                    row.get::<_, i64>(0)
+                })?
+                .unwrap_or(0);
+            if count as usize >= MAX_PAIRED_DEVICES {
+                return Err(StoreError::InvalidMetadata("too many paired devices"));
+            }
+            tx.raw_execute(
+                "INSERT INTO paired_devices (id, name, key, created_at, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                nvlhd::rusqlite::params![id, name, key.as_slice(), created_at, last_seen],
+            )?;
+            Ok(())
+        })
     }
 
     /// The key of a paired device, or `None` for an unknown (or removed) id.

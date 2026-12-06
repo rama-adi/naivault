@@ -25,6 +25,7 @@ use crate::tx::{Mark, Tx};
 
 /// Where a stream's pages are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum Placement {
     /// In runs of pages of its own.
@@ -54,6 +55,7 @@ impl Placement {
 /// [`StreamRef::info`](crate::StreamRef::info), a listing, or the write
 /// that made it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct StreamInfo {
     /// Where its pages are.
@@ -441,6 +443,7 @@ impl StreamWriter<'_, '_> {
     }
 
     /// Plain bytes written so far.
+    #[must_use]
     pub fn plain_size(&self) -> u64 {
         self.plain_size
     }

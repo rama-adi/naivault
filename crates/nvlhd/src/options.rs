@@ -23,8 +23,10 @@ use crate::superblock::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum Access {
+    /// For writing. Fails if the file or its folder cannot be written.
     #[default]
     ReadWrite,
+    /// Read-only: every write returns [`Error::ReadOnly`].
     ReadOnly,
     /// For writing when the file and its folder allow it, else read-only
     /// ([`Container::is_writable`] says which).
@@ -63,6 +65,7 @@ pub enum Access {
 /// Creating without any protection needs [`Self::unprotected`]: forgetting
 /// the password is [`Error::CredentialsRequired`], not a readable file.
 #[derive(Clone)]
+#[must_use = "options do nothing until `.create()`, `.open()` or `.open_or_create()`"]
 pub struct Options<'a> {
     protect: Vec<Protect<'a>>,
     pub(crate) credentials: Vec<Credential<'a>>,
@@ -106,6 +109,8 @@ impl Default for Options<'_> {
 }
 
 impl<'a> Options<'a> {
+    /// No credentials, the default settings; the same as
+    /// [`Container::options`].
     pub fn new() -> Self {
         Self {
             protect: Vec::new(),
@@ -369,6 +374,11 @@ impl<'a> Options<'a> {
 
     /// Opens the container at `path`, or creates it if there is none;
     /// [`Container::is_new`] says which. Both kinds of settings apply.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::open`] and [`Self::create`]; [`Error::Invalid`] if
+    /// there is no file to open and a read-only open was asked for.
     pub fn open_or_create(&self, path: impl AsRef<Path>) -> Result<Container> {
         let path = path.as_ref();
         match self.open_unchecked(path) {
@@ -412,7 +422,9 @@ impl<'a> Options<'a> {
             return if self.protect.is_empty() {
                 Ok(InitialKeys::Unprotected)
             } else {
-                Err(Error::Invalid("unprotected conflicts with the key slots given"))
+                Err(Error::Invalid(
+                    "unprotected conflicts with the key slots given",
+                ))
             };
         }
         if self.protect.is_empty() {
@@ -431,7 +443,11 @@ impl<'a> Options<'a> {
                 enrolled.push((kek, tag, metadata));
             }
         }
-        Ok(InitialKeys::Protected(self.protect.clone(), self.kdf, enrolled))
+        Ok(InitialKeys::Protected(
+            self.protect.clone(),
+            self.kdf,
+            enrolled,
+        ))
     }
 
     pub(crate) fn lock_strategy(&self) -> LockStrategy {
@@ -461,10 +477,7 @@ pub(crate) enum InitialKeys<'a> {
 
 impl InitialKeys<'_> {
     /// The key slots wrapping `vault_key`.
-    pub(crate) fn specs<R>(
-        &self,
-        build: impl FnOnce(&[KeySpec<'_>]) -> Result<R>,
-    ) -> Result<R> {
+    pub(crate) fn specs<R>(&self, build: impl FnOnce(&[KeySpec<'_>]) -> Result<R>) -> Result<R> {
         let Self::Protected(protect, kdf, enrolled) = self else {
             return build(&[]);
         };
@@ -494,7 +507,9 @@ fn open_only_message(what: &'static str) -> &'static str {
 
 fn create_only_message(what: &'static str) -> &'static str {
     match what {
-        "protect" => "protect is for creating; open with password, recovery_key, raw_key or unlock_with",
+        "protect" => {
+            "protect is for creating; open with password, recovery_key, raw_key or unlock_with"
+        }
         "unprotected" => "unprotected is for creating",
         _ => "existing_key is for creating",
     }
@@ -527,6 +542,7 @@ impl fmt::Debug for Options<'_> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Header {
+    /// The application the container belongs to ([`AppId::GENERIC`] for none).
     pub app_id: AppId,
     /// Every key slot: one [`SlotKind::Open`] slot when unprotected.
     pub slots: Vec<SlotInfo>,
@@ -538,6 +554,7 @@ pub struct Header {
 
 impl Header {
     /// Whether opening needs credentials.
+    #[must_use]
     pub fn is_protected(&self) -> bool {
         !matches!(
             self.slots.as_slice(),
@@ -549,16 +566,19 @@ impl Header {
     }
 
     /// Whether a password slot exists.
+    #[must_use]
     pub fn has_password(&self) -> bool {
         self.password_kdf().is_some()
     }
 
     /// Whether a recovery key slot exists.
+    #[must_use]
     pub fn has_recovery_key(&self) -> bool {
         self.slots_tagged(SlotTag::RECOVERY).next().is_some()
     }
 
     /// The key derivation parameters of the first password slot.
+    #[must_use]
     pub fn password_kdf(&self) -> Option<KdfParams> {
         self.slots.iter().find_map(|slot| match slot.kind {
             SlotKind::Password { kdf } => Some(kdf),
@@ -578,7 +598,10 @@ impl Header {
     /// e.g. to list the enrolled security keys by their metadata.
     pub fn custom_slots(&self, tag: SlotTag) -> impl Iterator<Item = CustomSlotRef<'_>> {
         self.slots.iter().filter_map(move |slot| match &slot.kind {
-            SlotKind::Custom { tag: have, metadata } if *have == tag => Some(CustomSlotRef {
+            SlotKind::Custom {
+                tag: have,
+                metadata,
+            } if *have == tag => Some(CustomSlotRef {
                 id: slot.id,
                 tag,
                 metadata,

@@ -24,10 +24,13 @@ pub struct Kek(Zeroizing<[u8; KEY_LEN]>);
 
 impl Kek {
     /// A fresh random key.
+    #[must_use]
     pub fn random() -> Self {
         Self(Zeroizing::new(rand::random()))
     }
 
+    /// Key bytes you already have: an OS keychain entry, a key file.
+    #[must_use]
     pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
         Self(Zeroizing::new(bytes))
     }
@@ -46,6 +49,7 @@ impl Kek {
     /// HKDF-SHA256 of `secret` under `context`: turns the output of an
     /// authenticator (an HMAC response, a shared secret, a PRF output) into
     /// a key. Different contexts give unrelated keys.
+    #[must_use]
     pub fn derive(secret: &[u8], context: &str) -> Self {
         let mut out = Zeroizing::new([0_u8; KEY_LEN]);
         // HKDF-SHA256 only fails for outputs over 8160 bytes.
@@ -53,6 +57,8 @@ impl Kek {
         Self(out)
     }
 
+    /// The key bytes, e.g. to store in an OS keychain. Keep them secret.
+    #[must_use]
     pub fn as_bytes(&self) -> &[u8; KEY_LEN] {
         &self.0
     }
@@ -106,11 +112,14 @@ const TEXT_LEN: usize = ((KEY_LEN + CHECKSUM_LEN) * 8).div_ceil(5);
 const GROUP: usize = 5;
 
 impl RecoveryKey {
+    /// A fresh random recovery key.
+    #[must_use]
     pub fn generate() -> Self {
         Self(Kek::random())
     }
 
     /// The key-encryption key it stands for.
+    #[must_use]
     pub fn kek(&self) -> &Kek {
         &self.0
     }
@@ -229,6 +238,12 @@ pub trait Unlocker {
     /// challenge). Return `Ok(None)` to skip the slot: the device is not
     /// plugged in, the user cancelled. An `Err` is remembered and
     /// reported as [`Error::Unlocker`] if no other slot unlocks.
+    ///
+    /// # Errors
+    ///
+    /// Whatever went wrong talking to the authenticator. Return an error
+    /// only for a real failure; a slot this unlocker cannot use is
+    /// `Ok(None)`.
     fn unlock(&self, slot: &CustomSlotRef<'_>) -> std::result::Result<Option<Kek>, BoxError>;
 }
 
@@ -239,6 +254,11 @@ pub trait Enroller: Unlocker {
     /// A new key-encryption key, and the public metadata to keep with it
     /// (at most [`MAX_CUSTOM_META_LEN`](crate::advanced::MAX_CUSTOM_META_LEN)
     /// bytes) that [`Unlocker::unlock`] gets back to derive the key again.
+    ///
+    /// # Errors
+    ///
+    /// Whatever went wrong making the key (the device is absent, the user
+    /// cancelled). The enrolling call passes it on as [`Error::Unlocker`].
     fn enroll(&self) -> std::result::Result<(Kek, Vec<u8>), BoxError>;
 }
 
@@ -283,7 +303,9 @@ where
 
 impl<F> fmt::Debug for FnUnlocker<F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FnUnlocker").field("tag", &self.tag).finish()
+        f.debug_struct("FnUnlocker")
+            .field("tag", &self.tag)
+            .finish()
     }
 }
 

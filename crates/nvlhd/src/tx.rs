@@ -140,7 +140,10 @@ impl<'c> Tx<'c> {
     pub(crate) fn begin(c: &'c Container) -> Result<Self> {
         let conn = c.conn();
         conn.prepare_cached(SYNC_IN_TX)?.execute([])?;
-        if let Err(error) = conn.prepare_cached("BEGIN IMMEDIATE").and_then(|mut s| s.execute([])) {
+        if let Err(error) = conn
+            .prepare_cached("BEGIN IMMEDIATE")
+            .and_then(|mut s| s.execute([]))
+        {
             restore_sync(conn);
             return Err(error.into());
         }
@@ -173,10 +176,21 @@ impl<'c> Tx<'c> {
     /// ([`Container::subscribe`]) get a [`Commit`](crate::Commit) of them.
     /// It is on stable storage unless the transaction chose
     /// [`Durability::Deferred`].
+    ///
+    /// # Errors
+    ///
+    /// I/O and index errors writing the stream pages, the index or its
+    /// log; [`Error::Unsupported`] if the index outgrows the extents the
+    /// superblock can map.
     pub fn commit(mut self) -> Result<()> {
         // Pages this commit frees, to hold back from reuse while a reader
         // snapshot may still read them or the commit is not durable.
-        let freed: Vec<PageSpan> = self.freed.iter().chain(&self.small_freed).copied().collect();
+        let freed: Vec<PageSpan> = self
+            .freed
+            .iter()
+            .chain(&self.small_freed)
+            .copied()
+            .collect();
         self.release_freed()?;
         let notice = match self.changes.take() {
             Some(changes) => Some(changes.finish(self.conn(), self.app_tables.get())?),
@@ -273,12 +287,21 @@ impl<'c> Tx<'c> {
     ///
     /// Savepoints nest. For a body with its own error type, see
     /// [`Self::try_savepoint`].
+    ///
+    /// # Errors
+    ///
+    /// Whatever `body` returns (after rolling back to the savepoint); an
+    /// index error setting, releasing or rolling back the savepoint.
     pub fn savepoint<T>(&mut self, body: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.try_savepoint(body)
     }
 
     /// [`Self::savepoint`] for a body that returns its own error type `E`,
     /// like [`Container::try_write`](crate::Container::try_write).
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::savepoint`], converted into `E`.
     pub fn try_savepoint<T, E: From<Error>>(
         &mut self,
         body: impl FnOnce(&mut Self) -> std::result::Result<T, E>,
@@ -398,6 +421,10 @@ impl<'c> Tx<'c> {
     /// tx.set_setting(THEME, "dark")?;
     /// # Ok(()) }
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// Index errors.
     pub fn set_setting<T: SettingValue>(
         &mut self,
         setting: Setting<'_, T>,
@@ -416,6 +443,10 @@ impl<'c> Tx<'c> {
     }
 
     /// Removes an application setting; returns whether it was set.
+    ///
+    /// # Errors
+    ///
+    /// Index errors.
     pub fn delete_setting<T>(&mut self, setting: Setting<'_, T>) -> Result<bool> {
         let deleted = self
             .conn()
@@ -459,6 +490,10 @@ impl fmt::Debug for Tx<'_> {
 impl Container {
     /// Makes every commit so far durable, including those made with
     /// [`Durability::Deferred`]: syncs the index log and the file.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ReadOnly`] on a read-only container; an I/O error syncing.
     pub fn sync(&self) -> Result<()> {
         self.require_writable()?;
         crate::toc_vfs::sync_wal(&self.core)?;

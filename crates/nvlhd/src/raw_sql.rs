@@ -139,6 +139,10 @@ impl fmt::Debug for RawQuery<'_> {
 
 impl RawQuery<'_> {
     /// Every row, each turned into a value by `map`.
+    ///
+    /// # Errors
+    ///
+    /// An index error, including one `map` returns.
     pub fn query<T>(
         &mut self,
         params: impl Params,
@@ -152,6 +156,10 @@ impl RawQuery<'_> {
     }
 
     /// The first row, if any.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::query`].
     pub fn query_first<T>(
         &mut self,
         params: impl Params,
@@ -163,6 +171,10 @@ impl RawQuery<'_> {
 
     /// Hands each row to `each` as it is read, without collecting them,
     /// until the rows run out or `each` returns [`ControlFlow::Break`].
+    ///
+    /// # Errors
+    ///
+    /// An index error, or whatever `each` returns.
     pub fn each(
         &mut self,
         params: impl Params,
@@ -193,6 +205,10 @@ impl fmt::Debug for RawExec<'_> {
 
 impl RawExec<'_> {
     /// Runs it; returns how many rows changed.
+    ///
+    /// # Errors
+    ///
+    /// An index error, e.g. a constraint the row breaks.
     pub fn execute(&mut self, params: impl Params) -> Result<usize> {
         Ok(self.stmt.execute(params)?)
     }
@@ -218,6 +234,12 @@ impl<'c> Tx<'c> {
     /// many times in this transaction. Subscribers see
     /// [`Commit::app_tables`](crate::Commit::app_tables) for any transaction
     /// that prepared a writing statement.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Denied`] if `sql` touches the container's own tables or
+    /// does something else raw SQL may not; an index error if it does not
+    /// prepare.
     pub fn prepare_raw_execute(&self, sql: &str) -> Result<RawExec<'c>> {
         let conn = self.conn();
         let prepared = {
@@ -236,12 +258,22 @@ impl<'c> Tx<'c> {
 
     /// Runs one statement that may write application tables (including
     /// creating them); returns how many rows changed.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::prepare_raw_execute`] and [`RawExec::execute`].
     pub fn raw_execute(&mut self, sql: &str, params: impl Params) -> Result<usize> {
         self.prepare_raw_execute(sql)?.execute(params)
     }
 
     /// Runs several `;`-separated statements without parameters, e.g. a
     /// migration's DDL.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Denied`] as for [`Self::prepare_raw_execute`]; an index
+    /// error from any statement (the ones before it stay applied within
+    /// the transaction).
     pub fn raw_execute_batch(&mut self, sql: &str) -> Result<()> {
         let conn = self.conn();
         let result = {

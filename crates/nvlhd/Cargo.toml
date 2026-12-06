@@ -32,6 +32,7 @@ serde = ["dep:serde"]
 test-util = ["dep:tempfile"]
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile = "3"
 
 [lints.rust]

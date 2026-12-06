@@ -88,6 +88,7 @@ pub struct Progress {
 
 impl Progress {
     /// `done / total`, in `0.0..=1.0`; `1.0` when there is no work at all.
+    #[must_use]
     pub fn fraction(&self) -> f64 {
         if self.total == 0 {
             1.0

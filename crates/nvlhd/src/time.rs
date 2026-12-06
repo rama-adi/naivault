@@ -28,23 +28,31 @@ impl Timestamp {
     pub const UNIX_EPOCH: Self = Self(0);
 
     /// The current time (the epoch if the clock is before it).
+    #[must_use]
     pub fn now() -> Self {
         SystemTime::now().into()
     }
 
+    /// Seconds since the Unix epoch.
+    #[must_use]
     pub const fn from_unix_secs(secs: i64) -> Self {
         Self(secs)
     }
 
     /// Truncates to whole seconds, toward the past.
+    #[must_use]
     pub const fn from_unix_millis(millis: i64) -> Self {
         Self(millis.div_euclid(1000))
     }
 
+    /// Seconds since the Unix epoch.
+    #[must_use]
     pub const fn unix_secs(self) -> i64 {
         self.0
     }
 
+    /// Milliseconds since the Unix epoch, always a whole second.
+    #[must_use]
     pub const fn unix_millis(self) -> i64 {
         self.0.saturating_mul(1000)
     }

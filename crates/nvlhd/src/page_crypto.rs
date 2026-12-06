@@ -23,10 +23,12 @@ use zeroize::Zeroizing;
 use crate::codec::TagSink;
 use crate::error::{Error, Result};
 
+/// Bytes in one physical page of the file.
 pub const PAGE_SIZE: usize = 4096;
 pub const TRAILER_LEN: usize = 32;
 /// Plaintext bytes each physical page carries.
 pub const PAYLOAD_LEN: usize = PAGE_SIZE - TRAILER_LEN;
+/// Bytes in a key: the vault key, a [`Kek`](crate::Kek).
 pub const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
 pub(crate) const TAG_LEN: usize = 16;

@@ -39,6 +39,17 @@
 //!
 //! Runnable examples are in `examples/` (`cargo run --example basic`).
 
+#![warn(missing_docs, missing_debug_implementations)]
+#![warn(clippy::missing_errors_doc, clippy::must_use_candidate)]
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme {}
+
+#[cfg(doctest)]
+#[doc = include_str!("../docs/quickstart.md")]
+mod quickstart {}
+
 mod allocator;
 mod backup;
 mod check;
@@ -83,14 +94,15 @@ pub use error::{BoxError, Entity, Error, ErrorKind, Result};
 pub use ids::{
     AppId, CollectionId, CollectionIdBuf, ObjectId, ObjectIdBuf, SlotTag, TagId, TagIdBuf,
 };
+pub use keys::{Enroller, FnUnlocker, Kek, RecoveryKey, Unlocker, unlock_fn};
 pub use lock::LockStrategy;
 pub use model::{
     CollectionInfo, NewCollection, NewObject, NewTag, ObjectInfo, TagInfo, TagLink, normalize,
 };
+pub use notify::Commit;
 pub use options::{Access, Header, Options};
 pub use page_crypto::KEY_LEN;
 pub use pages::{IoProfile, SyncMode, WalLocation};
-pub use notify::Commit;
 pub use progress::{Phase, Progress};
 pub use query::{
     CachedCollection, CachedTag, Hit, LinkedTag, Membership, ObjectLinks, Query, QueryCursor,
@@ -103,12 +115,11 @@ pub use read::{
 };
 pub use reader::StreamReader;
 pub use rusqlite;
-pub use keys::{Enroller, FnUnlocker, Kek, RecoveryKey, Unlocker, unlock_fn};
+pub use settings::{Setting, SettingValue};
+pub use shared::{ReadPool, Reader, Shared, SharedGuard};
 pub use stream::{Expect, Placement, StreamInfo, StreamWrite, StreamWriter};
 pub use superblock::{CustomSlotRef, KdfParams, KeySlot, KeySpec, SlotId, SlotInfo, SlotKind};
 pub use time::Timestamp;
-pub use settings::{Setting, SettingValue};
-pub use shared::{ReadPool, Reader, Shared, SharedGuard};
 pub use tx::{Durability, Tx};
 pub use zeroize::Zeroizing;
 

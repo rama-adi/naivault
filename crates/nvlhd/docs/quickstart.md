@@ -22,7 +22,10 @@ nvlhd = { path = "path/to/naivault/crates/nvlhd" }
 Most programs need only the prelude:
 
 ```rust
-use nvlhd::prelude::*; // Container, Reader, Shared, Tx, ReadOps, Options, KeySpec, Setting, Codec, Encoded, Timestamp, ObjectId, TagId, CollectionId
+// Container, Reader, Shared, Tx, ReadOps, KeySpec, Setting, Codec, Encoded,
+// Timestamp, and the ids (ObjectId, ObjectIdBuf, TagId, TagIdBuf,
+// CollectionId, CollectionIdBuf).
+use nvlhd::prelude::*;
 ```
 
 `ReadOps` is the trait that holds every read. It is implemented by `Container`, `Reader` and `Tx`, so the same calls work on all three; import it (the prelude does) for its methods to resolve. It is sealed: only the crate's handles implement it.
@@ -39,7 +42,7 @@ Credentials work both ways where they can: `.password(pw)`, `.recovery_key(&key)
 
 `.create(path)` creates a brand-new `.nvlhd` file (failing if the path already exists):
 
-```rust
+```rust,no_run
 use nvlhd::prelude::*;
 use nvlhd::{KdfParams, RecoveryKey};
 
@@ -62,6 +65,7 @@ let tuned = Container::options()
     .password("correct horse battery staple")
     .kdf(KdfParams::new(256 * 1024, 4, 1))
     .create("tuned.nvlhd")?;
+# Ok::<(), nvlhd::Error>(())
 ```
 
 Use an unprotected container only when you don't need confidentiality. Its checksums catch accidental corruption, not deliberate tampering (see [`format.md`](format.md) §6).
@@ -74,7 +78,7 @@ Use an unprotected container only when you don't need confidentiality. Its check
 
 Before prompting a user for a password, inspect the plaintext superblock with `Container::is_container` and `Container::peek`:
 
-```rust
+```rust,no_run
 use nvlhd::Container;
 
 // false for a missing file or one that is not a container at all; true for a
@@ -94,13 +98,14 @@ if Container::is_container("vault.nvlhd")? {
     // header.has_recovery_key(), and one button per enrolled security key
     // from header.custom_slots(TAG).
 }
+# Ok::<(), nvlhd::Error>(())
 ```
 
 ### Open an existing container
 
-```rust
+```rust,no_run
 use nvlhd::prelude::*;
-use nvlhd::{Access, IoProfile, SyncMode};
+use nvlhd::{Access, IoProfile};
 
 // Read-write open
 let c = Container::options()
@@ -126,6 +131,7 @@ let nas = Container::options()
     .password("correct horse battery staple")
     .io(IoProfile::Network)
     .open("vault.nvlhd")?;
+# Ok::<(), nvlhd::Error>(())
 ```
 
 Opening an unprotected container without credentials just works; passing a password to one returns `Error::NotProtected`, and opening a protected one without credentials returns `Error::CredentialsRequired`. A credential that fits no slot at all (a password for a container only a security key opens) is `Error::NoMatchingSlot`; one that fits but is wrong is `Error::WrongKey`. Password slots that ask for more than `.max_kdf(..)` (default `KdfParams::DEFAULT_MAX`: 1 GiB, 16 passes) are refused with `Error::KdfTooExpensive` instead of derived, so a hostile file cannot hang the open. `.lock_timeout(Duration)` waits for another handle to close the container instead of failing at once with `Error::Locked`.
@@ -151,6 +157,13 @@ Every mutation runs in a transaction, a `Tx`. The usual form is `c.write(|tx| { 
 `write` returns `nvlhd::Result`. When the body has to return your own error type, use `c.try_write(|tx| { ... })`: it works the same, and `?` converts nvlhd errors through your `From<nvlhd::Error>` impl:
 
 ```rust
+# use nvlhd::prelude::*;
+# const MAX_IMPORT: usize = 64 << 20;
+# #[derive(Debug)]
+# enum AppError { Nvlhd(nvlhd::Error), TooBig }
+# impl From<nvlhd::Error> for AppError {
+#     fn from(e: nvlhd::Error) -> Self { Self::Nvlhd(e) }
+# }
 fn import(c: &mut Container, png: &[u8]) -> Result<ObjectIdBuf, AppError> {
     c.try_write(|tx| {
         if png.len() > MAX_IMPORT {
@@ -171,10 +184,11 @@ A `Tx` implements `ReadOps` too, and its reads see its own uncommitted writes.
 
 Compression (`Codec::Zstd` level 3, `Codec::ZstdMax` level 19, `Codec::ZstdSeekable` framed zstd, or `Codec::None`) is CPU-bound and needs no container access. Encode payloads **before** calling `c.write(...)`, e.g. on worker threads:
 
-```rust
+```rust,no_run
 use nvlhd::prelude::*;
-use nvlhd::{NewObject, unix_now};
+use nvlhd::NewObject;
 
+# let mut c = Container::options().unprotected().create("c.nvlhd")?;
 let image_bytes = std::fs::read("photo.png")?;
 let thumb_bytes = std::fs::read("thumb.webp")?;
 
@@ -186,7 +200,7 @@ let encoded_thumb = Encoded::plain(thumb_bytes);
 let id = c.write(|tx| {
     // A time-ordered UUID v7 id and the current time, unless you say otherwise:
     // NewObject::new("image/png").id(ObjectId::new("my-id")).created_at(ts)
-    let id = tx.create_object(NewObject::new("image/png").created_at(unix_now()))?;
+    let id = tx.create_object(NewObject::new("image/png").created_at(Timestamp::now()))?;
 
     // Streams whose stored (post-compression) size is >= 64 KiB go to arena
     // extents; smaller ones pack into 1 MiB segments automatically.
@@ -201,6 +215,7 @@ let id = c.write(|tx| {
 
     Ok(id)
 })?;
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 `tx.create_object("image/png")` is shorthand for `NewObject::new("image/png")`.
@@ -223,6 +238,13 @@ Each returns the stored stream's `StreamInfo`: codec, plain and stored sizes, pl
 use std::io::Write;
 use nvlhd::Expect;
 
+# use nvlhd::prelude::*;
+# let dir = tempfile::tempdir()?;
+# let mut c = Container::options().unprotected().create(dir.path().join("c.nvlhd"))?;
+# let id = c.write(|tx| tx.create_object("video/mp4"))?;
+# let body_chunks = vec![b"frame".to_vec(); 3];
+# let client_hash = nvlhd::content_digest(&body_chunks.concat());
+# let client_len = 15;
 c.write(|tx| {
     let mut upload = tx
         .write_stream(&id, "video")
@@ -235,6 +257,7 @@ c.write(|tx| {
     let info = upload.finish()?; // checks the expectation, then replaces the old stream
     Ok(())
 })?;
+# Ok::<(), nvlhd::Error>(())
 ```
 
 A writer only replaces the stream when `finish` succeeds. Dropping it unfinished (or calling `.abort()`, or an error mid-way) discards what it wrote and returns its pages; the old stream stays and the transaction carries on. The writer borrows the `Tx` mutably, so the compiler stops you from committing while a stream is half written.
@@ -254,12 +277,17 @@ For many small commits you can afford to lose on a crash (view counts, "last ope
 ```rust
 use nvlhd::Durability;
 
+# use nvlhd::prelude::*;
+# let dir = tempfile::tempdir()?;
+# let mut c = Container::options().unprotected().create(dir.path().join("c.nvlhd"))?;
+# let id = c.write(|tx| tx.create_object("image/png"))?;
 c.write(|tx| {
     tx.durability(Durability::Deferred);
     tx.put_meta(&id, "last_viewed", b"1700000000", Codec::None)
 })?;
 
 c.sync()?; // later: every commit so far is durable
+# Ok::<(), nvlhd::Error>(())
 ```
 
 A deferred commit is visible to every handle at once. A crash or power loss may lose it (and other deferred commits since the last sync), but never corrupts the container: stream pages still reach storage before the commit that references them, and pages it frees are not reused until its log is synced. The next immediate commit, `c.sync()`, a checkpoint or a clean close makes it durable.
@@ -272,11 +300,16 @@ A deferred commit is visible to every handle at once. A crash or power loss may 
 - **Delete an object:** `tx.delete_object(&id)?` deletes the object, its metadata, its collection and tag links, and frees all of its stream pages (returns `false` if it did not exist). The tags themselves remain; drop the ones nothing links to any more with `delete_orphaned_tags`:
 
 ```rust
+# use nvlhd::prelude::*;
+# let dir = tempfile::tempdir()?;
+# let mut c = Container::options().unprotected().create(dir.path().join("c.nvlhd"))?;
+# let id = c.write(|tx| tx.create_object("image/png"))?;
 c.write(|tx| {
     tx.delete_object(&id)?;
     tx.delete_orphaned_tags()?;
     Ok(())
 })?;
+# Ok::<(), nvlhd::Error>(())
 ```
 
 ---
@@ -286,6 +319,10 @@ c.write(|tx| {
 Collections and tags live entirely in the encrypted SQLite index, so organizing objects never copies or moves stream bytes.
 
 ```rust
+# use nvlhd::prelude::*;
+# let dir = tempfile::tempdir()?;
+# let mut c = Container::options().unprotected().create(dir.path().join("c.nvlhd"))?;
+# let id = c.write(|tx| tx.create_object("image/png"))?;
 c.write(|tx| {
     // Collections
     let fav = tx.create_collection("Favorites")?;
@@ -302,6 +339,7 @@ c.write(|tx| {
 
     Ok(())
 })?;
+# Ok::<(), nvlhd::Error>(())
 ```
 
 Linking the same `(object, tag, qualifier)` twice is a no-op (`link_tag` returns `false`), so you can link every token of a caption without deduplicating first. Tag text is matched after trimming and lowercasing, so `tx.ensure_tag(("camera", " fujifilm x-t5"))` returns the same tag as above.
@@ -317,6 +355,10 @@ Other tag and collection operations: `unlink_tag` (every qualifier of one tag), 
 ```rust
 use nvlhd::Sort;
 
+# use nvlhd::prelude::*;
+# let dir = tempfile::tempdir()?;
+# let mut c = Container::options().unprotected().create(dir.path().join("c.nvlhd"))?;
+# let fav = c.write(|tx| tx.create_collection("Favorites"))?;
 let page = c
     .query()
     .kind("image/png")
@@ -331,6 +373,7 @@ let page = c
 for hit in &page.hits {
     println!("{} @ {}", hit.id, hit.created_at);
 }
+# Ok::<(), nvlhd::Error>(())
 ```
 
 Run a query with `.fetch()?` (the hits within the cursor, offset and limit), `.page()?` (those plus the total match count and the cursor of the next page, all from one snapshot), or `.count()?` (the count alone).
@@ -347,10 +390,14 @@ Every `Sort` ends in the object id, so the order is total: `Newest` is `created_
 `page.next` is a `QueryCursor`: where the next page starts, or `None` on the last page. Pass it to the same query with `.after(&cursor)`:
 
 ```rust
+# use nvlhd::prelude::*;
+# let dir = tempfile::tempdir()?;
+# let mut c = Container::options().unprotected().create(dir.path().join("c.nvlhd"))?;
 let first = c.query().kind("image/png").limit(100).page()?;
 if let Some(next) = &first.next {
     let second = c.query().kind("image/png").limit(100).after(next).page()?;
 }
+# Ok::<(), nvlhd::Error>(())
 ```
 
 Unlike `.offset(n)`, a cursor does not shift when objects are added or deleted while the user scrolls, and every page costs the same. It works for every sort and for text search, and converts to and from a string (`cursor.to_string()`, `text.parse::<QueryCursor>()?`) for a URL or an API response. `total` counts every match, cursor aside. `hit.cursor()` gives the cursor after any hit. `.offset(n)` is still there (after the cursor, if any) for "jump to page 7".
@@ -360,6 +407,10 @@ Unlike `.offset(n)`, a cursor does not shift when objects are added or deleted w
 Avoid N+1 SQL queries when rendering a list of objects by reading from the in-memory `ReadCache`:
 
 ```rust
+# use nvlhd::prelude::*;
+# let dir = tempfile::tempdir()?;
+# let mut c = Container::options().unprotected().create(dir.path().join("c.nvlhd"))?;
+# let page = c.query().page()?;
 {
     let cache = c.cache()?;
     for hit in &page.hits {
@@ -371,6 +422,7 @@ Avoid N+1 SQL queries when rendering a list of objects by reading from the in-me
         println!("{}: tags={tags:?}, collections={cols:?}", hit.id);
     }
 } // drop the guard before the next write
+# Ok::<(), nvlhd::Error>(())
 ```
 
 `ReadCache` also offers `object_links(id)` (tags and collections at once), `tag_counts(visible)` (tag usage across a set of objects), `linked_tags()`, `matches_text()` and `linked_object_count()`. Committed writes keep it current, on the container and on every `Reader`. `c.clear_cache()` drops it to free memory; the next use rebuilds it.
@@ -384,6 +436,17 @@ Other lookups: `c.object(&id)?` (kind and `created_at`), `c.objects(ids)?`, `c.f
 ```rust
 use std::io::{Read, Seek, SeekFrom};
 
+# use nvlhd::prelude::*;
+# let dir = tempfile::tempdir()?;
+# let mut c = Container::options().unprotected().create(dir.path().join("c.nvlhd"))?;
+# let id = c.write(|tx| {
+#     let id = tx.create_object("image/png")?;
+#     for name in ["image", "thumb", "video"] {
+#         tx.write_stream(&id, name).bytes(&[7; 8192], Codec::None)?;
+#     }
+#     tx.put_meta(&id, "exif", b"{}", Codec::None)?;
+#     Ok(id)
+# })?;
 // 1. Full read: authenticates every page, verifies the stream's seal, decompresses.
 //    None if the stream does not exist.
 let full_png: Option<Vec<u8>> = c.stream(&id, "image").read()?;
@@ -419,6 +482,7 @@ let encoded = c.stream(&id, "image").read_encoded()?;
 
 // 9. Inline metadata
 let exif: Option<Vec<u8>> = c.meta(&id, "exif")?;
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 Seeking costs depend on the codec: `Codec::None` and `Codec::ZstdSeekable` jump straight to the page or frame that holds the offset; `Zstd` and `ZstdMax` decode forward to it (and restart from the beginning to go backwards), so prefer `ZstdSeekable` for large streams you read at random. The same goes for `read_range` and `read_at`.
@@ -438,6 +502,9 @@ To list streams without naming them: `c.streams()` with filters `.object(id)`, `
 - `.totals()?` (counts and plain/stored byte totals; the limit and cursor do not apply).
 
 ```rust
+# use nvlhd::prelude::*;
+# let dir = tempfile::tempdir()?;
+# let mut c = Container::options().unprotected().create(dir.path().join("c.nvlhd"))?;
 let mut query = c.streams().name_prefix("thumb/").limit(500);
 loop {
     let page = query.page()?;
@@ -445,6 +512,7 @@ loop {
     let Some(next) = page.next else { break };
     query = query.after(&next);
 }
+# Ok::<(), nvlhd::Error>(())
 ```
 
 ---
@@ -453,8 +521,9 @@ loop {
 
 You can store your own SQLite tables and typed settings in the same encrypted index. When extending `nvlhd` with your own schema or app-specific behavior, stamp a unique `app_id` at creation and require it on open (§2) so containers from different applications are cleanly told apart.
 
-```rust
-use nvlhd::{Migration, Setting};
+```rust,no_run
+use nvlhd::prelude::*;
+use nvlhd::Migration;
 use nvlhd::rusqlite::params;
 
 /// Typed settings: the key and the value's type, declared once.
@@ -478,6 +547,8 @@ const MIGRATIONS: &[Migration] = &[
     }),
 ];
 
+# let pw = "pw";
+# let id = ObjectIdBuf::from("o1");
 // Run the due steps on every open (or create):
 let mut c = Container::options()
     .password(pw)
@@ -511,6 +582,7 @@ c.raw_query_each("SELECT note FROM app_bookmarks", [], |row| {
     println!("{}", row.get::<_, String>(0)?);
     Ok(ControlFlow::Continue(()))
 })?;
+# Ok::<(), nvlhd::Error>(())
 ```
 
 **Settings** are typed by their `Setting<T>` constant. `T` is any `SettingValue`: `String`, `Vec<u8>`, `bool`, `i64`, `u64`, `u32`, `f64` or `Timestamp` (numbers are stored as decimal text, so a setting written as `u32` reads as `u64`), or your own type (implement `to_setting` / `from_setting`, e.g. with serde). Reading a stored value as the wrong type returns `Error::InvalidSetting`. `tx.delete_setting(THEME)?` removes one. Keys made at run time work too (`Setting::<bool>::new(&key)`), and `Setting::raw(key)` reads or writes the stored bytes of any setting.
@@ -543,10 +615,15 @@ Like LUKS, a protected container encrypts all pages under one random vault key a
 
 Hardware tokens, biometrics and KMSs plug in through two traits. An `Unlocker` handles the custom slots with its tag; an `Enroller` also makes them:
 
-```rust
+```rust,no_run
 use nvlhd::prelude::*;
-use nvlhd::{BoxError, CustomSlotRef, Enroller, Kek, SlotTag, Unlocker};
+use nvlhd::{BoxError, CustomSlotRef, Enroller, Kek, RecoveryKey, SlotTag, Unlocker};
 
+# struct Device;
+# impl Device {
+#     fn hmac_secret(&self, _salt: &[u8]) -> Result<[u8; 32], BoxError> { Ok([7; 32]) }
+# }
+# fn find_device() -> Result<Option<Device>, BoxError> { Ok(Some(Device)) }
 struct YubiKey { /* device handle */ }
 
 impl Unlocker for YubiKey {
@@ -566,6 +643,9 @@ impl Enroller for YubiKey {
     }
 }
 
+# let mut c = Container::options().password("pw").create("vault.nvlhd")?;
+# let yubikey = YubiKey {};
+# let typed = String::from("pw");
 // Enroll the token, add a recovery key:
 let slot = c.enroll(&yubikey)?;
 let recovery = RecoveryKey::generate();
@@ -578,6 +658,7 @@ let c = Container::options()
     .open("vault.nvlhd")?;
 // Which one worked: e.g. came in with the recovery key → ask for a new password.
 let used = c.unlocked_slot();
+# Ok::<(), nvlhd::Error>(())
 ```
 
 For a one-off unlocker, `nvlhd::unlock_fn(tag, |slot| ...)` turns a closure into one. Unlockers return `Ok(None)` to skip a slot (device absent, prompt cancelled); an `Err` is reported as `Error::Unlocker { slot, tag, source }` if nothing else unlocks. `Container::peek` lists the slots before unlocking (`header.custom_slots(tag)` gives each token's id and metadata), and `.slot(id)` offers only the one the user picked.
@@ -586,7 +667,13 @@ Each slot has a stable `SlotId` (revoking one never shifts another's), and remov
 
 ### Changing credentials
 
-```rust
+```rust,no_run
+# use nvlhd::prelude::*;
+# use nvlhd::{KdfParams, RecoveryKey, SlotId};
+# let (pw, path) = ("pw", "vault.nvlhd");
+# let mut c = Container::options().password(pw).open(path)?;
+# let token_slot = SlotId::new(2).unwrap();
+# let recovery = RecoveryKey::generate();
 // Change the password in place: same slot id, the other slots untouched.
 let slot = c.unlocked_slot().expect("opened with the password");
 c.replace_key_slot(slot, KeySpec::password("new passphrase"))?;
@@ -601,6 +688,7 @@ c.remove_protection()?;
 
 // On open: rewrap a password slot made with weaker parameters.
 let c = Container::options().password(pw).upgrade_kdf(KdfParams::DEFAULT).open(path)?;
+# Ok::<(), nvlhd::Error>(())
 ```
 
 None of these changes the vault key, so they are instant, and an older copy of the file still opens with its old credentials; so does anyone who already unlocked the container and kept its key. Removing a slot is not revocation. To revoke for real, write a rekeyed copy ([Revoking a key](#revoking-a-key-rekeyed-copies)): every page is re-encrypted under a new key, and the old one opens nothing in the copy.
@@ -639,10 +727,14 @@ fn bar(p: &Progress) -> ControlFlow<()> {
 - `fragmentation()`: the share of the used arena that is holes, `(free_pages - tail_free_pages) / (arena_pages - tail_free_pages)`. `0.0` means packed at the front.
 
 ```rust
+# use nvlhd::prelude::*;
+# let dir = tempfile::tempdir()?;
+# let mut c = Container::options().unprotected().create(dir.path().join("c.nvlhd"))?;
 let stats = c.stats()?;
 if stats.reclaimable_bytes() > 64 << 20 {
     c.compact().run()?;
 }
+# Ok::<(), nvlhd::Error>(())
 ```
 
 ### Compact & trim
@@ -652,6 +744,11 @@ if stats.reclaimable_bytes() > 64 << 20 {
 ```rust
 use std::time::Duration;
 
+# use nvlhd::prelude::*;
+# use std::ops::ControlFlow;
+# fn bar(_: &nvlhd::Progress) -> ControlFlow<()> { ControlFlow::Continue(()) }
+# let dir = tempfile::tempdir()?;
+# let mut c = Container::options().unprotected().create(dir.path().join("c.nvlhd"))?;
 // All of it, with a progress bar:
 let stats = c.compact().progress(bar).run()?;
 println!("{} bytes back, {} pages moved", stats.reclaimed_bytes(), stats.pages_moved);
@@ -666,6 +763,7 @@ if !slice.completed {
 
 // Truncate trailing free space without moving anything (returns the new file size):
 let file_size = c.trim()?;
+# Ok::<(), nvlhd::Error>(())
 ```
 
 `CompactStats` has `streams_moved`, `segments_moved`, `index_extents_moved`, `pages_moved`, `file_size_before`, `file_size` and `completed`. A run can overrun its budget by about one batch (64 streams or 8 MiB, or one segment or index extent).
@@ -675,7 +773,13 @@ let file_size = c.trim()?;
 `c.check(depth)` is the one-liner; `c.check_with(depth)` returns a `Check` that takes a progress callback. Both work on any handle and never change the file. Finding problems is not an error: they are in the report.
 
 ```rust
-use nvlhd::{CheckDepth, Problem};
+use nvlhd::CheckDepth;
+
+# use nvlhd::prelude::*;
+# use std::ops::ControlFlow;
+# fn bar(_: &nvlhd::Progress) -> ControlFlow<()> { ControlFlow::Continue(()) }
+# let dir = tempfile::tempdir()?;
+# let mut c = Container::options().unprotected().create(dir.path().join("c.nvlhd"))?;
 
 // Quick: SQLite integrity and foreign keys, and the page layout: every range inside
 // the file, none overlapping (including slots inside small-object segments), none leaked.
@@ -694,6 +798,7 @@ if report.needs_repair() {
 for (object, stream) in report.damaged_streams() {
     eprintln!("damaged: {object}/{stream}: restore it from a backup or delete it");
 }
+# Ok::<(), nvlhd::Error>(())
 ```
 
 `CheckReport` has `depth`, `problems`, `objects`, `streams_checked` and `complete`; `is_clean()` is true only for a complete check with no problems. `Problem` is a typed enum: `Leaked { start, count }` (pages neither free nor in use), `Overlap { owner, other, .. }` and `SegmentOverlap` (ranges that overlap, each named by a `PageOwner` such as `PageOwner::Stream { object, name }` or `PageOwner::Free`), `PastEnd`, `InHeader`, `EmptyRange`, `OutsideSegment`, `Unreadable { object, name, error }` (with the typed `Error` as its source), `DigestMismatch`, and the index's own `Index` and `DanglingReference`.
@@ -706,7 +811,12 @@ Leaked pages are only looked for where every page is accounted for: on the conta
 
 `c.backup()` returns a `Backup`: a consistent, clean, standalone copy written while the container stays open (read-only containers too).
 
-```rust
+```rust,no_run
+# use nvlhd::prelude::*;
+# use std::ops::ControlFlow;
+# fn bar(_: &nvlhd::Progress) -> ControlFlow<()> { ControlFlow::Continue(()) }
+# let c = Container::options().open("photos.nvlhd")?;
+# let mut upload = Vec::new();
 // To a file, atomically: written to `<dest>.nvlhd-tmp-XXXXXXXX` in the same folder,
 // synced, linked into place (never replacing an existing file) and the folder synced.
 // A crash or error never leaves a partial file at `dest`.
@@ -714,6 +824,7 @@ let bytes = c.backup().progress(bar).to_path("photos.backup.nvlhd")?;
 
 // Or streamed front to back, e.g. into an upload (flushes the writer):
 let bytes = c.backup().to_writer(&mut upload)?;
+# Ok::<(), nvlhd::Error>(())
 ```
 
 `to_path` refuses an existing `dest` with an `Error::Io` of kind `AlreadyExists`. A read-only container left with a write-ahead log to replay (after a crash) returns `Error::ReadOnly`, since a copy is made of the index pages and the log can only be checkpointed writable: open it writable once. A streamed copy of a container that keeps its write-ahead log inside the file is marked unclean, so its first writable open returns the log's pages to the free list (`to_path` does that itself).
@@ -723,17 +834,31 @@ let bytes = c.backup().to_writer(&mut upload)?;
 `set_keys` and `remove_key_slot` change only the key slots: the vault key stays, so an old copy of the file still opens with old credentials, and anyone who learned the vault key can still read new pages. To revoke a password or key that may have leaked, re-encrypt under a fresh key. `rekey` does it in place: it writes a rekeyed copy next to the container, renames it over the original and hands back the container, reopened with the same settings:
 
 ```rust
+# use nvlhd::prelude::*;
+# let dir = tempfile::tempdir()?;
+# let c = Container::options()
+#     .password("old")
+#     .kdf(nvlhd::KdfParams::INSECURE_FAST)
+#     .create(dir.path().join("c.nvlhd"))?;
+# let recovery = nvlhd::RecoveryKey::generate();
 let c = c.rekey(&[KeySpec::password("new passphrase"), KeySpec::recovery(&recovery)])?;
+# Ok::<(), nvlhd::Error>(())
 ```
 
 It needs as much free disk space as the container takes. For a progress bar, or to keep the original, write the copy yourself and swap the files when it suits you:
 
-```rust
+```rust,no_run
+# use nvlhd::prelude::*;
+# use std::ops::ControlFlow;
+# fn bar(_: &nvlhd::Progress) -> ControlFlow<()> { ControlFlow::Continue(()) }
+# let c = Container::options().open("photos.nvlhd")?;
+# let recovery = nvlhd::RecoveryKey::generate();
 c.backup()
     .rekey(&[KeySpec::password("new passphrase"), KeySpec::recovery(&recovery)])
     .progress(bar)
     .to_path("photos.rekeyed.nvlhd")?;
 // close `c`, then replace photos.nvlhd with photos.rekeyed.nvlhd
+# Ok::<(), nvlhd::Error>(())
 ```
 
 The copy gets a fresh random vault key and a new container uuid, and one key slot per `KeySpec`, in order (an empty list is `Error::Invalid`). Every page the index uses is decrypted and sealed again under the new key; free space and every other page is written as zeros, so nothing encrypted under the old key survives in the copy. A stream whose pages fail to authenticate in the original stays unreadable in the copy. `derive_key` gives new values under the new key, so keep anything you derived from the old one (a vault id, say) stored elsewhere. Rekeyed copies are written to a path only.
@@ -749,9 +874,17 @@ The copy gets a fresh random vault key and a new container uuid, and one key slo
 Most code only needs to know what to do about an error, so match on `e.kind()` (an `ErrorKind`, like `std::io::ErrorKind`) and keep the variant for details or logs:
 
 ```rust
+# use nvlhd::prelude::*;
+# const APP: nvlhd::AppId = nvlhd::AppId::new("MY-APP-V1");
+# fn ask_again() -> Container { todo!() }
+# fn not_ours(_: nvlhd::Error) -> Container { todo!() }
+# fn offer_repair(_: nvlhd::Error) -> Container { todo!() }
+# fn already_open() -> Container { todo!() }
+# fn open_read_only() -> Container { todo!() }
+# fn open(typed: &str, path: &str) -> Result<Container, Box<dyn std::error::Error>> {
 use nvlhd::ErrorKind;
 
-match Container::options().password(&typed).app_id(APP).open(path) {
+let c = match Container::options().password(typed).app_id(APP).open(path) {
     Ok(c) => c,
     Err(e) => match e.kind() {
         ErrorKind::Credentials => ask_again(),             // wrong password, no slot for it, token failed
@@ -761,7 +894,9 @@ match Container::options().password(&typed).app_id(APP).open(path) {
         ErrorKind::ReadOnly => open_read_only(),
         _ => return Err(e.into()),
     },
-}
+};
+# Ok(c)
+# }
 ```
 
 | Kind | Variants |
@@ -791,7 +926,8 @@ One `Container` writes; any number of readers read at the same time, on other th
 - **Many threads reading:** `let pool = c.read_pool(4);` is `Clone + Send + Sync`. `pool.read(|r| ...)` lends a reader for the body, opening one if none is idle and fewer than 4 exist, otherwise waiting for one. `c.close()` closes the idle ones for you.
 - **Many threads reading and writing:** `let shared = c.into_shared();` replaces a hand-made `Arc<Mutex<Container>>`. It is `Clone + Send + Sync`:
 
-```rust
+```rust,no_run
+# use nvlhd::prelude::*;
 let shared = Container::options().open("vault.nvlhd")?.into_shared();
 
 // Writes take turns through a mutex.
@@ -811,6 +947,7 @@ let count = shared.read(|r| r.query().count())?;
 shared.lock()?.compact().run()?;
 
 shared.close()?; // waits for reads in progress, closes readers, then the container
+# Ok::<(), nvlhd::Error>(())
 ```
 
 `shared.try_write` and `shared.try_read` take bodies with your own error type. After `close()` every clone returns `Error::Closed`; dropping the last clone also closes cleanly. The mutex is not reentrant: don't call `write` or `lock` from inside a write on the same thread.
@@ -820,12 +957,18 @@ shared.close()?; // waits for reads in progress, closes readers, then the contai
 Each read on its own is consistent, but while the writer commits, two separate reads may see different states. `reader.read(|r| ...)` runs its body on one snapshot taken when it starts: every read inside sees the same commits.
 
 ```rust
+# use nvlhd::prelude::*;
+# let dir = tempfile::tempdir()?;
+# let mut c = Container::options().unprotected().create(dir.path().join("c.nvlhd"))?;
+# let id = c.write(|tx| tx.create_object("image/png"))?;
+# let reader = c.reader()?;
 let (total, first_page, image) = reader.read(|r| {
     let total = r.query().count()?;
     let first_page = r.query().limit(50).fetch()?;
     let image = r.stream(&id, "image").read()?;
     Ok((total, first_page, image))
 })?;
+# Ok::<(), nvlhd::Error>(())
 ```
 
 `pool.read` and `shared.read` run their bodies in a snapshot the same way. Reads of more than one statement take one by themselves: `query().page()` (count and hits always agree), text queries, `objects(ids)` and whole stream reads. Nested `read`s continue the outer snapshot. A snapshot does not block the writer, but keep it short: the index log cannot be checkpointed past it, and pages the writer frees meanwhile are not reused until it ends (that is what keeps a stream the writer just deleted readable inside it).
@@ -835,6 +978,9 @@ let (total, first_page, image) = reader.read(|r| {
 `c.subscribe()` (or `shared.subscribe()`) returns a `std::sync::mpsc::Receiver<Commit>`. After each commit that changes something, every receiver gets a `Commit` listing the objects `created`, `deleted`, and changed (`streams`, `meta`, `links`), plus flags for `tags`, `collections`, `settings` and `app_tables` changes:
 
 ```rust
+# use nvlhd::prelude::*;
+# let dir = tempfile::tempdir()?;
+# let shared = Container::options().unprotected().create(dir.path().join("c.nvlhd"))?.into_shared();
 let commits = shared.subscribe();
 std::thread::spawn(move || {
     for commit in commits {
@@ -843,6 +989,7 @@ std::thread::spawn(move || {
         if commit.tags { /* refresh the tag sidebar */ }
     }
 });
+# Ok::<(), nvlhd::Error>(())
 ```
 
 Rolled-back transactions and savepoints send nothing; drop the receiver to unsubscribe. Without subscribers, transactions track nothing.

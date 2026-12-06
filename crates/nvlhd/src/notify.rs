@@ -36,6 +36,7 @@ use crate::ids::{ObjectId, ObjectIdBuf};
 /// # }
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct Commit {
     /// Objects the transaction created (and did not delete again).
@@ -65,6 +66,7 @@ pub struct Commit {
 impl Commit {
     /// Whether the commit changed nothing this reports. Such commits are
     /// never sent.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.created.is_empty()
             && self.deleted.is_empty()
@@ -78,6 +80,7 @@ impl Commit {
     }
 
     /// Whether the commit created, deleted or changed this object.
+    #[must_use]
     pub fn touches(&self, id: &ObjectId) -> bool {
         [
             &self.created,

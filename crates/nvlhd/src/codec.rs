@@ -8,6 +8,7 @@ use crate::error::{Error, Result};
 /// How a stream's or metadata blob's bytes are compressed before they are
 /// encrypted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum Codec {
     /// Stored as given.
@@ -218,6 +219,7 @@ impl Encoded {
     }
 
     /// Bytes stored as they are ([`Codec::None`]).
+    #[must_use]
     pub fn plain(bytes: Vec<u8>) -> Self {
         Self {
             data: EncodedData::Raw(bytes),
@@ -262,6 +264,7 @@ impl Encoded {
     }
 
     /// How the bytes are encoded.
+    #[must_use]
     pub fn codec(&self) -> Codec {
         match &self.data {
             EncodedData::Raw(_) => Codec::None,
@@ -270,6 +273,7 @@ impl Encoded {
     }
 
     /// Size after decoding.
+    #[must_use]
     pub fn plain_size(&self) -> u64 {
         match &self.data {
             EncodedData::Raw(bytes) => bytes.len() as u64,
@@ -278,6 +282,7 @@ impl Encoded {
     }
 
     /// The stored bytes.
+    #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         match &self.data {
             EncodedData::Raw(bytes) | EncodedData::Compressed { bytes, .. } => bytes,
@@ -285,6 +290,7 @@ impl Encoded {
     }
 
     /// The stored bytes, taken out.
+    #[must_use]
     pub fn into_bytes(self) -> Vec<u8> {
         match self.data {
             EncodedData::Raw(bytes) | EncodedData::Compressed { bytes, .. } => bytes,
@@ -296,6 +302,7 @@ impl Encoded {
     /// when this was made from plain bytes ([`Self::encode`],
     /// [`Self::compress`]) or given to [`Self::from_parts`]. For
     /// [`Codec::None`] it is always known, and hashed on each call.
+    #[must_use]
     pub fn content_hash(&self) -> Option<[u8; 32]> {
         match &self.data {
             EncodedData::Raw(bytes) => Some(content_digest(bytes)),
@@ -337,6 +344,7 @@ impl Encoded {
     }
 
     /// [`content_digest`] of the stored bytes.
+    #[must_use]
     pub fn digest(&self) -> [u8; 32] {
         content_digest(self.as_bytes())
     }
@@ -363,6 +371,7 @@ const PARALLEL_MIN: usize = 1 << 20;
 /// The content digest of a stream's stored bytes
 /// ([`StreamInfo::digest`](crate::StreamInfo)): BLAKE3-256. Unlike SHA-256,
 /// BLAKE3 is a tree hash, so one large input is hashed on every core.
+#[must_use]
 pub fn content_digest(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     if bytes.len() >= PARALLEL_MIN {

@@ -31,6 +31,8 @@ macro_rules! id_types {
                 unsafe { &*(std::ptr::from_ref::<str>(id) as *const Self) }
             }
 
+            /// The id as a string.
+            #[must_use]
             pub fn as_str(&self) -> &str {
                 &self.0
             }
@@ -86,6 +88,37 @@ macro_rules! id_types {
             }
         }
 
+        impl PartialEq<$buf> for $name {
+            fn eq(&self, other: &$buf) -> bool {
+                self == other.as_id()
+            }
+        }
+
+        impl PartialEq<$buf> for &$name {
+            fn eq(&self, other: &$buf) -> bool {
+                *self == other.as_id()
+            }
+        }
+
+        impl PartialEq<$name> for str {
+            fn eq(&self, other: &$name) -> bool {
+                self == &other.0
+            }
+        }
+
+        impl PartialEq<$name> for &str {
+            fn eq(&self, other: &$name) -> bool {
+                *self == &other.0
+            }
+        }
+
+        #[cfg(feature = "serde")]
+        impl serde::Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(&self.0)
+            }
+        }
+
         impl ToSql for $name {
             fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
                 Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.0.as_bytes())))
@@ -93,18 +126,27 @@ macro_rules! id_types {
         }
 
         #[doc = concat!("An owned [`", stringify!($name), "`].")]
+        ///
+        /// With the `serde` feature it serializes as a plain string.
         #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+        #[cfg_attr(feature = "serde", serde(transparent))]
         pub struct $buf(String);
 
         impl $buf {
+            #[doc = concat!("Takes `id` as ", $what, " id.")]
             pub fn new(id: impl Into<String>) -> Self {
                 Self(id.into())
             }
 
+            #[doc = concat!("Borrows it as an [`", stringify!($name), "`] (also what `Deref` does).")]
+            #[must_use]
             pub fn as_id(&self) -> &$name {
                 $name::new(&self.0)
             }
 
+            /// The id as a `String`, without copying.
+            #[must_use]
             pub fn into_string(self) -> String {
                 self.0
             }
@@ -196,6 +238,30 @@ macro_rules! id_types {
             }
         }
 
+        impl PartialEq<String> for $buf {
+            fn eq(&self, other: &String) -> bool {
+                &self.0 == other
+            }
+        }
+
+        impl PartialEq<$buf> for str {
+            fn eq(&self, other: &$buf) -> bool {
+                self == other.0
+            }
+        }
+
+        impl PartialEq<$buf> for &str {
+            fn eq(&self, other: &$buf) -> bool {
+                *self == other.0
+            }
+        }
+
+        impl PartialEq<$buf> for String {
+            fn eq(&self, other: &$buf) -> bool {
+                *self == other.0
+            }
+        }
+
         impl ToSql for $buf {
             fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
                 self.as_id().to_sql()
@@ -255,15 +321,23 @@ macro_rules! fixed_name {
                 }
             }
 
-            #[doc = concat!("The ", $what, " `name`, or `Error::Invalid` if it is longer than 16 bytes.")]
+            #[doc = concat!("The ", $what, " `name`, NUL-padded to 16 bytes.")]
+            ///
+            /// # Errors
+            ///
+            /// [`Error::Invalid`] if `name` is longer than 16 bytes.
             pub fn try_new(name: &str) -> Result<Self> {
                 Self::pad(name).ok_or(Error::Invalid(concat!("a ", $what, " is at most 16 bytes")))
             }
 
+            #[doc = concat!("The ", $what, " with exactly these 16 bytes, padding included.")]
+            #[must_use]
             pub const fn from_bytes(bytes: [u8; 16]) -> Self {
                 Self(bytes)
             }
 
+            /// The 16 bytes as stored, padding included.
+            #[must_use]
             pub const fn to_bytes(self) -> [u8; 16] {
                 self.0
             }
@@ -314,7 +388,46 @@ macro_rules! fixed_name {
                 }
             }
         }
+
+        /// As its [`Display`](fmt::Display) text: the name, or 32 hex digits
+        /// when it is not UTF-8 followed by NUL padding.
+        #[cfg(feature = "serde")]
+        impl serde::Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_str(self)
+            }
+        }
+
+        /// From a name of at most 16 bytes, or the 32 hex digits
+        /// [`Display`](fmt::Display) writes for one that is not text.
+        #[cfg(feature = "serde")]
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let text = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+                if let Some(name) = Self::pad(&text) {
+                    return Ok(name);
+                }
+                parse_hex16(&text).map(Self).ok_or_else(|| {
+                    serde::de::Error::custom(concat!(
+                        "a ", $what, " is at most 16 bytes, or 32 hex digits"
+                    ))
+                })
+            }
+        }
     };
+}
+
+/// 32 hex digits as 16 bytes.
+#[cfg(feature = "serde")]
+fn parse_hex16(text: &str) -> Option<[u8; 16]> {
+    if text.len() != 32 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0_u8; 16];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 fixed_name!(
@@ -332,6 +445,8 @@ fixed_name!(
 );
 
 impl AppId {
+    /// No particular application: all zero, the id of a container created
+    /// without [`Options::app_id`](crate::Options::app_id).
     pub const GENERIC: Self = Self([0; 16]);
 }
 
@@ -352,6 +467,15 @@ mod tests {
         assert_eq!(owned, borrowed);
         assert_eq!(&*owned, borrowed);
         assert_eq!(borrowed, "a");
+        // Owned and borrowed compare both ways, and with strings.
+        assert!(*borrowed == owned && borrowed == owned);
+        assert!(owned == *borrowed && owned == borrowed);
+        assert!("a" == borrowed && *"a" == *borrowed);
+        assert!("a" == owned && owned == "a" && owned == *"a");
+        let text = String::from("a");
+        assert!(text == owned && owned == text);
+        let (tag, collection) = (TagIdBuf::from("t"), CollectionIdBuf::from("c"));
+        assert!(tag == *TagId::new("t") && *CollectionId::new("c") == collection);
         let mut set = std::collections::HashSet::new();
         set.insert(owned);
         assert!(set.contains(borrowed));

@@ -269,12 +269,20 @@ impl Reader {
     /// meanwhile are not reused.
     ///
     /// For a body with its own error type, see [`Self::try_read`].
+    ///
+    /// # Errors
+    ///
+    /// Whatever `body` returns; an index error starting the snapshot.
     pub fn read<T>(&self, body: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
         self.try_read(body)
     }
 
     /// [`Self::read`] for a body that returns its own error type `E`; nvlhd
     /// errors convert into it.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::read`], converted into `E`.
     pub fn try_read<T, E: From<Error>>(
         &self,
         body: impl FnOnce(&Self) -> std::result::Result<T, E>,
@@ -286,6 +294,11 @@ impl Reader {
 
     /// Another reader on the same container, with its own connection: for
     /// another thread.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Closed`] once the container closed; an index error opening
+    /// the connection.
     pub fn try_clone(&self) -> Result<Reader> {
         self.factory.open()
     }
@@ -480,11 +493,20 @@ pub struct ReadPool {
 impl ReadPool {
     /// Runs `body` with a pooled reader, on one consistent snapshot (see
     /// [`Reader::read`]).
+    ///
+    /// # Errors
+    ///
+    /// Whatever `body` returns; [`Error::Closed`] once the container
+    /// closed; an index error opening a reader or starting the snapshot.
     pub fn read<T>(&self, body: impl FnOnce(&Reader) -> Result<T>) -> Result<T> {
         self.try_read(body)
     }
 
     /// [`Self::read`] for a body that returns its own error type `E`.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::read`], converted into `E`.
     pub fn try_read<T, E: From<Error>>(
         &self,
         body: impl FnOnce(&Reader) -> std::result::Result<T, E>,
@@ -495,6 +517,7 @@ impl ReadPool {
     }
 
     /// The most readers it opens.
+    #[must_use]
     pub fn max_readers(&self) -> usize {
         self.inner.max
     }
@@ -578,12 +601,21 @@ impl Drop for SharedInner {
 impl Shared {
     /// Runs `body` in one write transaction on the container, after any
     /// write in progress: see [`Container::write`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Closed`] after [`Self::close`]; otherwise as for
+    /// [`Container::write`].
     pub fn write<T>(&self, body: impl FnOnce(&mut crate::Tx<'_>) -> Result<T>) -> Result<T> {
         self.try_write(body)
     }
 
     /// [`Self::write`] for a body that returns its own error type `E`: see
     /// [`Container::try_write`].
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::write`], converted into `E`.
     pub fn try_write<T, E: From<Error>>(
         &self,
         body: impl FnOnce(&mut crate::Tx<'_>) -> std::result::Result<T, E>,
@@ -593,11 +625,19 @@ impl Shared {
 
     /// Runs `body` with a pooled reader on one consistent snapshot; never
     /// waits on a write. See [`ReadPool::read`].
+    ///
+    /// # Errors
+    ///
+    /// As for [`ReadPool::read`].
     pub fn read<T>(&self, body: impl FnOnce(&Reader) -> Result<T>) -> Result<T> {
         self.inner.pool.read(body)
     }
 
     /// [`Self::read`] for a body that returns its own error type `E`.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::read`], converted into `E`.
     pub fn try_read<T, E: From<Error>>(
         &self,
         body: impl FnOnce(&Reader) -> std::result::Result<T, E>,
@@ -609,6 +649,10 @@ impl Shared {
     /// drops: for maintenance ([`Container::compact`], key slots, backups)
     /// or several writes in a row. Reads through [`Self::read`] go on
     /// meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Closed`] after [`Self::close`].
     pub fn lock(&self) -> Result<SharedGuard<'_>> {
         // A panic in a write rolled its transaction back as it unwound;
         // the container itself is fine.
@@ -620,12 +664,14 @@ impl Shared {
     }
 
     /// A receiver of every later commit: see [`Container::subscribe`].
+    #[must_use]
     pub fn subscribe(&self) -> Receiver<Commit> {
         self.inner.hub.subscribe()
     }
 
     /// The container file's path, or `None` for a container that does not
     /// live in a file of its own.
+    #[must_use]
     pub fn path(&self) -> Option<&Path> {
         self.inner.path.as_deref()
     }
@@ -637,6 +683,11 @@ impl Shared {
     ///
     /// Calling it inside [`Self::read`] on the same thread would wait for
     /// itself: it returns [`Error::Invalid`] instead.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] as above; [`Error::Closed`] if another clone
+    /// closed it first; otherwise as for [`Container::close`].
     pub fn close(self) -> Result<()> {
         if self.inner.pool.inner.lent_here() {
             return Err(Error::Invalid("Shared::close inside Shared::read"));
@@ -706,6 +757,10 @@ impl Container {
     /// A concurrent read-only handle that can move to another thread. See
     /// [`Reader`]; for many threads, see [`Self::read_pool`] and
     /// [`Self::into_shared`].
+    ///
+    /// # Errors
+    ///
+    /// An index error opening the reader's connection.
     pub fn reader(&self) -> Result<Reader> {
         self.reader_factory().open()
     }

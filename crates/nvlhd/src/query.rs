@@ -20,11 +20,11 @@ use std::str::FromStr;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
-use crate::time::Timestamp;
 use crate::error::{Error, Result};
 use crate::ids::{CollectionId, CollectionIdBuf, ObjectId, ObjectIdBuf, TagIdBuf};
 use crate::model::normalize;
 use crate::read::Source;
+use crate::time::Timestamp;
 
 /// A tag in the [`ReadCache`].
 #[derive(Debug, Clone)]
@@ -712,6 +712,7 @@ impl ReadCache {
     }
 
     /// An object's tags and collections, with one lookup.
+    #[must_use]
     pub fn object_links(&self, object: &ObjectId) -> ObjectLinks<'_> {
         let (tags, collections) = self.slots(object);
         ObjectLinks {
@@ -723,6 +724,7 @@ impl ReadCache {
 
     /// Whether one of the object's tag texts or collection titles contains
     /// `query`, ignoring case.
+    #[must_use]
     pub fn matches_text(&self, object: &ObjectId, query: &str) -> bool {
         let query = query.to_lowercase();
         let (tags, collections) = self.slots(object);
@@ -800,6 +802,7 @@ impl ReadCache {
 
     /// Every linked tag with the objects linking it (ids ascending), in tag
     /// order.
+    #[must_use]
     pub fn linked_tags(&self) -> Vec<LinkedTag<'_>> {
         let mut objects: Vec<(&ObjectId, u32)> = self
             .by_id
@@ -840,6 +843,7 @@ impl ReadCache {
     }
 
     /// Objects with at least one tag or collection link.
+    #[must_use]
     pub fn linked_object_count(&self) -> usize {
         self.by_id.len()
     }
@@ -882,6 +886,7 @@ impl<'a> ObjectLinks<'a> {
     }
 
     /// Whether the object has no tag and is in no collection.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.tags.is_empty() && self.collections.is_empty()
     }
@@ -1029,6 +1034,7 @@ pub struct Hit {
 impl Hit {
     /// The position right after this hit, to continue a listing from with
     /// [`Query::after`].
+    #[must_use]
     pub fn cursor(&self) -> QueryCursor {
         QueryCursor {
             created_at: self.created_at,
@@ -1056,6 +1062,8 @@ impl Hit {
 /// }
 /// # Ok(()) }
 /// ```
+///
+/// With the `serde` feature it serializes as that string.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct QueryCursor {
     created_at: Timestamp,
@@ -1081,6 +1089,22 @@ impl FromStr for QueryCursor {
             created_at: Timestamp::from_unix_secs(secs),
             id: ObjectIdBuf::new(id.to_owned()),
         })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for QueryCursor {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for QueryCursor {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        <std::borrow::Cow<'de, str>>::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -1248,6 +1272,11 @@ impl<'a> Query<'a> {
     }
 
     /// The hits within the cursor, offset and limit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for an offset or limit too large for the index;
+    /// an index error.
     pub fn fetch(&self) -> Result<Vec<Hit>> {
         Ok(self
             .run(Want {
@@ -1259,6 +1288,10 @@ impl<'a> Query<'a> {
 
     /// The hits within the cursor, offset and limit, how many match in all
     /// and where the next page starts, from one snapshot.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::fetch`].
     pub fn page(&self) -> Result<QueryPage> {
         self.run(Want {
             hits: true,
@@ -1267,6 +1300,10 @@ impl<'a> Query<'a> {
     }
 
     /// How many objects match (cursor, offset and limit aside).
+    ///
+    /// # Errors
+    ///
+    /// An index error.
     pub fn count(&self) -> Result<usize> {
         Ok(self
             .run(Want {

@@ -54,10 +54,13 @@ use nvlhd::prelude::*;
 use nvlhd::Sort;
 
 fn main() -> nvlhd::Result<()> {
+    let path = "example.nvlhd";
+    # let dir = tempfile::tempdir()?;
+    # let path = dir.path().join(path);
     // Create a password-protected container (`.unprotected()` for none).
     let mut c = Container::options()
         .password("correct horse battery staple")
-        .create("example.nvlhd")?;
+        .create(&path)?;
 
     // Compress payloads outside the transaction if you want to minimize lock time.
     let payload = Encoded::compress(b"hello world", Codec::Zstd)?;
@@ -106,12 +109,12 @@ fn main() -> nvlhd::Result<()> {
     c.close()?;
 
     // Inspect the plaintext header before unlocking, then reopen.
-    let header = Container::peek("example.nvlhd")?;
+    let header = Container::peek(&path)?;
     assert!(header.has_password() && header.clean);
 
     let reopened = Container::options()
         .password("correct horse battery staple")
-        .open("example.nvlhd")?;
+        .open(&path)?;
     assert_eq!(reopened.query().count()?, 1);
     reopened.close()?;
 
@@ -124,15 +127,18 @@ fn main() -> nvlhd::Result<()> {
 Applications can store custom tables and key-value settings inside the same encrypted SQLite index. **Recommended:** whenever you add custom tables, custom auth slots, or app-specific behavior on top of `nvlhd`, stamp your containers with your own `app_id` (`const MY_APP: AppId = AppId::new("MY-APP-V1");`, then `.app_id(MY_APP)` on both create and open) so different apps using `.nvlhd` cannot accidentally open each other's files.
 
 ```rust
+use nvlhd::prelude::*;
 use nvlhd::Migration;
 use nvlhd::rusqlite::params;
 
 // Versioned application schema migrations: a container at version `n` has
-// run the first `n` steps. Append new steps; never edit shipped ones.
-const THEME: nvlhd::Setting<String> = nvlhd::Setting::new("theme");
-const MIGRATIONS: &[Migration] = &[
-    |tx| tx.raw_execute_batch("CREATE TABLE app_notes (id TEXT PRIMARY KEY, body TEXT NOT NULL);"),
-];
+// run the first `n` steps. Append new steps; never rename or edit shipped ones.
+const THEME: Setting<String> = Setting::new("theme");
+const MIGRATIONS: &[Migration] = &[Migration::new("notes table", |tx| {
+    tx.raw_execute_batch("CREATE TABLE app_notes (id TEXT PRIMARY KEY, body TEXT NOT NULL);")
+})];
+# let dir = tempfile::tempdir()?;
+# let mut c = Container::options().unprotected().create(dir.path().join("c.nvlhd"))?;
 c.migrate(MIGRATIONS)?;
 
 // Write to application tables inside a transaction.
@@ -152,6 +158,9 @@ let bodies = c.raw_query(
     |row| row.get::<_, String>(0),
 )?;
 let theme: Option<String> = c.setting(THEME)?;
+# assert_eq!(bodies, ["stored encrypted in the index"]);
+# assert_eq!(theme.as_deref(), Some("dark"));
+# Ok::<(), nvlhd::Error>(())
 ```
 
 Authorizer rules enforced on `raw_*` methods:
@@ -198,4 +207,5 @@ cargo test -p nvlhd
 cargo run -p nvlhd --example basic
 cargo run -p nvlhd --example app_tables
 cargo run -p nvlhd --example custom_auth
+cargo run -p nvlhd --example kitchen_sink
 ```

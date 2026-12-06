@@ -12,6 +12,7 @@ use crate::time::Timestamp;
 use crate::tx::Tx;
 
 /// How tag text is compared: trimmed and lowercased.
+#[must_use]
 pub fn normalize(text: &str) -> String {
     normalize_cow(text).into_owned()
 }
@@ -30,10 +31,17 @@ pub(crate) fn normalize_cow(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// An object, as [`ReadOps::object`](crate::ReadOps::object) finds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct ObjectInfo {
+    /// Its id.
     pub id: ObjectIdBuf,
+    /// The kind it was created with, e.g. a media type like `"image/png"`.
     pub kind: String,
+    /// When it was created, or the time given with
+    /// [`NewObject::created_at`].
     pub created_at: Timestamp,
 }
 
@@ -84,11 +92,19 @@ impl<'a> From<&'a str> for NewObject<'a> {
     }
 }
 
+/// A tag, as [`ReadOps::tag`](crate::ReadOps::tag) and
+/// [`ReadOps::find_tag`](crate::ReadOps::find_tag) find it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct TagInfo {
+    /// Its id.
     pub id: TagIdBuf,
+    /// Its namespace, e.g. `"subject"`.
     pub namespace: String,
+    /// Its text as first created, before [`normalize`].
     pub text: String,
+    /// When it was created, or the time given with [`NewTag::created_at`].
     pub created_at: Timestamp,
 }
 
@@ -105,6 +121,7 @@ pub struct NewTag<'a> {
 }
 
 impl<'a> NewTag<'a> {
+    /// The tag `(namespace, text)`, with a fresh id if it is created now.
     pub fn new(namespace: &'a str, text: &'a str) -> Self {
         Self {
             namespace,
@@ -136,15 +153,27 @@ impl<'a> From<(&'a str, &'a str)> for NewTag<'a> {
 /// One tag link of an object: the tag, and the qualifier it was linked
 /// with, if any.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct TagLink {
+    /// The linked tag.
     pub tag: TagIdBuf,
+    /// The qualifier from [`Tx::link_tag_qualified`], or `None` for a link
+    /// made with [`Tx::link_tag`].
     pub qualifier: Option<i64>,
 }
 
+/// A collection, as [`ReadOps::collections`](crate::ReadOps::collections)
+/// lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct CollectionInfo {
+    /// Its id.
     pub id: CollectionIdBuf,
+    /// Its current title.
     pub title: String,
+    /// When it was created, or the time given with
+    /// [`NewCollection::created_at`].
     pub created_at: Timestamp,
     /// How many objects it holds.
     pub objects: u64,
@@ -162,6 +191,7 @@ pub struct NewCollection<'a> {
 }
 
 impl<'a> NewCollection<'a> {
+    /// A collection titled `title`, with a fresh id, created now.
     pub fn new(title: &'a str) -> Self {
         Self {
             title,
@@ -170,11 +200,13 @@ impl<'a> NewCollection<'a> {
         }
     }
 
+    /// Keep this id (e.g. carried over from another store).
     pub fn id(mut self, id: &'a CollectionId) -> Self {
         self.id = Some(id);
         self
     }
 
+    /// Created at this time instead of now.
     pub fn created_at(mut self, created_at: impl Into<Timestamp>) -> Self {
         self.created_at = Some(created_at.into());
         self
@@ -241,6 +273,11 @@ impl Tx<'_> {
     // ---- objects ------------------------------------------------------
 
     /// Creates an object and returns its id.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::AlreadyExists`]`(`[`Entity::Object`]`)` if an id given with
+    /// [`NewObject::id`] is taken; index errors.
     pub fn create_object<'a>(&mut self, object: impl Into<NewObject<'a>>) -> Result<ObjectIdBuf> {
         let object = object.into();
         let id = object
@@ -263,6 +300,10 @@ impl Tx<'_> {
     /// Deletes an object with its streams (their pages are freed on
     /// commit), metadata and links. Returns whether it existed. Tags it
     /// leaves unlinked stay until [`Self::delete_orphaned_tags`].
+    ///
+    /// # Errors
+    ///
+    /// Index errors.
     pub fn delete_object(&mut self, id: &ObjectId) -> Result<bool> {
         let Some(oid) = self.object_key(id)? else {
             return Ok(false);
@@ -301,6 +342,11 @@ impl Tx<'_> {
 
     /// Stores a small named blob of an object in the index itself, encoded
     /// with `codec`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`]`(`[`Entity::Object`]`)` if the object does not
+    /// exist; [`Error::Compression`] if `codec` fails; index errors.
     pub fn put_meta(
         &mut self,
         object: &ObjectId,
@@ -312,6 +358,11 @@ impl Tx<'_> {
     }
 
     /// Stores already-encoded metadata.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`]`(`[`Entity::Object`]`)` if the object does not
+    /// exist; index errors.
     pub fn put_meta_encoded(
         &mut self,
         object: &ObjectId,
@@ -342,6 +393,10 @@ impl Tx<'_> {
     }
 
     /// Removes a metadata blob; returns whether it existed.
+    ///
+    /// # Errors
+    ///
+    /// Index errors.
     pub fn delete_meta(&mut self, object: &ObjectId, name: &str) -> Result<bool> {
         let deleted = self
             .conn()
@@ -362,6 +417,11 @@ impl Tx<'_> {
     /// The id of the tag `(namespace, text)`, creating it if it does not
     /// exist. Text compares trimmed and lowercased; a new tag keeps `text`
     /// as given.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::AlreadyExists`]`(`[`Entity::Tag`]`)` if the tag is new and
+    /// an id given with [`NewTag::id`] is taken; index errors.
     ///
     /// ```no_run
     /// # fn f(tx: &mut nvlhd::Tx<'_>) -> nvlhd::Result<()> {
@@ -398,12 +458,21 @@ impl Tx<'_> {
 
     /// Links a tag to an object; both must exist. Returns whether the link
     /// is new.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] with [`Entity::Object`] or [`Entity::Tag`] if
+    /// either is missing; index errors.
     pub fn link_tag(&mut self, object: &ObjectId, tag: &TagId) -> Result<bool> {
         self.insert_link(object, tag, None)
     }
 
     /// Links a tag to an object with a qualifier (e.g. a weight or a
     /// position). The same tag can link with several qualifiers.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::link_tag`].
     pub fn link_tag_qualified(
         &mut self,
         object: &ObjectId,
@@ -441,13 +510,19 @@ impl Tx<'_> {
     }
 
     /// Removes every link between an object and a tag (with any
-    /// qualifier); returns how many there were.
+    /// qualifier); returns how many there were (0 if either is missing).
+    ///
+    /// # Errors
+    ///
+    /// Index errors.
     pub fn unlink_tag(&mut self, object: &ObjectId, tag: &TagId) -> Result<usize> {
         let Some(oid) = self.object_key(object)? else {
             return Ok(0);
         };
-        let Ok(tid) = self.require_tag(tag) else {
-            return Ok(0);
+        let tid = match self.require_tag(tag) {
+            Ok(tid) => tid,
+            Err(Error::NotFound(_)) => return Ok(0),
+            Err(error) => return Err(error),
         };
         let removed = self
             .conn()
@@ -461,6 +536,10 @@ impl Tx<'_> {
     }
 
     /// Removes every tag link of an object; returns how many there were.
+    ///
+    /// # Errors
+    ///
+    /// Index errors.
     pub fn unlink_tags(&mut self, object: &ObjectId) -> Result<usize> {
         let Some(oid) = self.object_key(object)? else {
             return Ok(0);
@@ -479,6 +558,10 @@ impl Tx<'_> {
 
     /// Deletes the tags that lost links in this transaction and now have
     /// none; returns how many.
+    ///
+    /// # Errors
+    ///
+    /// Index errors.
     pub fn delete_orphaned_tags(&mut self) -> Result<usize> {
         let mut tids = std::mem::take(&mut self.unlinked_tags);
         tids.sort_unstable();
@@ -500,6 +583,10 @@ impl Tx<'_> {
     }
 
     /// Deletes every tag and link (a full re-index starts from here).
+    ///
+    /// # Errors
+    ///
+    /// Index errors.
     pub fn clear_tags(&mut self) -> Result<()> {
         if self.changes().is_some() {
             let linked = self.ids_where(
@@ -524,6 +611,11 @@ impl Tx<'_> {
     // ---- collections --------------------------------------------------
 
     /// Creates a collection and returns its id.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::AlreadyExists`]`(`[`Entity::Collection`]`)` if an id given
+    /// with [`NewCollection::id`] is taken; index errors.
     pub fn create_collection<'a>(
         &mut self,
         collection: impl Into<NewCollection<'a>>,
@@ -550,6 +642,11 @@ impl Tx<'_> {
 
     /// Renames a collection, which must exist
     /// ([`Error::NotFound`]`(`[`Entity::Collection`]`)`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`]`(`[`Entity::Collection`]`)` if it does not
+    /// exist; index errors.
     pub fn rename_collection(&mut self, id: &CollectionId, title: &str) -> Result<()> {
         let changed = self
             .conn()
@@ -568,6 +665,10 @@ impl Tx<'_> {
 
     /// Deletes a collection and its memberships; its objects stay. Returns
     /// whether it existed.
+    ///
+    /// # Errors
+    ///
+    /// Index errors.
     pub fn delete_collection(&mut self, id: &CollectionId) -> Result<bool> {
         let members = if self.changes().is_some() {
             self.ids_where(
@@ -599,6 +700,11 @@ impl Tx<'_> {
 
     /// Adds an object to a collection; both must exist. Returns whether it
     /// was not a member yet.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] with [`Entity::Object`] or [`Entity::Collection`]
+    /// if either is missing; index errors.
     pub fn add_to_collection(
         &mut self,
         object: &ObjectId,
@@ -620,6 +726,10 @@ impl Tx<'_> {
     }
 
     /// Removes an object from a collection; returns whether it was a member.
+    ///
+    /// # Errors
+    ///
+    /// Index errors.
     pub fn remove_from_collection(
         &mut self,
         object: &ObjectId,

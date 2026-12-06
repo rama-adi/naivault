@@ -44,6 +44,12 @@ mod sealed {
         pub(crate) hub: Option<&'a Hub>,
     }
 
+    impl std::fmt::Debug for Parts<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Parts").finish_non_exhaustive()
+        }
+    }
+
     /// Implemented by the crate's handles only.
     pub trait Source {
         fn parts(&self) -> Parts<'_>;
@@ -301,6 +307,10 @@ pub trait ReadOps: Source + Sized {
     }
 
     /// Size of the container file in bytes.
+    ///
+    /// # Errors
+    ///
+    /// An I/O error reading the file's metadata.
     fn file_size(&self) -> Result<u64> {
         self.parts().core.file_len()
     }
@@ -353,12 +363,20 @@ pub trait ReadOps: Source + Sized {
     // ---- objects ------------------------------------------------------
 
     /// An object's kind and creation time; `None` if it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// An index error.
     fn object(&self, id: &ObjectId) -> Result<Option<ObjectInfo>> {
         model::object_on(self.parts().conn, id)
     }
 
     /// The objects with these ids that exist, in the order given, from one
     /// snapshot.
+    ///
+    /// # Errors
+    ///
+    /// An index error.
     fn objects<I>(&self, ids: impl IntoIterator<Item = I>) -> Result<Vec<ObjectInfo>>
     where
         I: AsRef<ObjectId>,
@@ -376,6 +394,11 @@ pub trait ReadOps: Source + Sized {
     }
 
     /// A metadata blob of an object, decoded.
+    ///
+    /// # Errors
+    ///
+    /// An index error; [`Error::Corrupt`] if the stored bytes fail to
+    /// decode.
     fn meta(&self, object: &ObjectId, name: &str) -> Result<Option<Vec<u8>>> {
         self.meta_encoded(object, name)?
             .map(Encoded::decode)
@@ -383,6 +406,10 @@ pub trait ReadOps: Source + Sized {
     }
 
     /// A metadata blob of an object, as stored.
+    ///
+    /// # Errors
+    ///
+    /// An index error.
     fn meta_encoded(&self, object: &ObjectId, name: &str) -> Result<Option<Encoded>> {
         model::meta_encoded_on(self.parts().conn, object, name)
     }
@@ -407,26 +434,46 @@ pub trait ReadOps: Source + Sized {
     // ---- tags and collections -----------------------------------------
 
     /// The tag `(namespace, text)`, comparing text trimmed and lowercased.
+    ///
+    /// # Errors
+    ///
+    /// An index error.
     fn find_tag(&self, namespace: &str, text: &str) -> Result<Option<TagInfo>> {
         model::find_tag_info_on(self.parts().conn, namespace, &normalize_cow(text))
     }
 
     /// A tag by id.
+    ///
+    /// # Errors
+    ///
+    /// An index error.
     fn tag(&self, id: &TagId) -> Result<Option<TagInfo>> {
         model::tag_on(self.parts().conn, id)
     }
 
     /// An object's tag links.
+    ///
+    /// # Errors
+    ///
+    /// An index error.
     fn tag_links(&self, object: &ObjectId) -> Result<Vec<TagLink>> {
         model::tag_links_on(self.parts().conn, object)
     }
 
     /// Every collection with its member count, newest first.
+    ///
+    /// # Errors
+    ///
+    /// An index error.
     fn collections(&self) -> Result<Vec<CollectionInfo>> {
         model::collections_on(self.parts().conn)
     }
 
     /// The collections an object belongs to.
+    ///
+    /// # Errors
+    ///
+    /// An index error.
     fn collection_ids(&self, object: &ObjectId) -> Result<Vec<CollectionIdBuf>> {
         model::collection_ids_on(self.parts().conn, object)
     }
@@ -442,6 +489,10 @@ pub trait ReadOps: Source + Sized {
     /// It is loaded on first use. A container's and a transaction's cache
     /// follow their own writes; a [`Reader`]'s reloads after a commit
     /// changed links.
+    ///
+    /// # Errors
+    ///
+    /// An index error loading it.
     fn cache(&self) -> Result<CacheGuard<'_>> {
         self.cache_guard()
     }
@@ -451,6 +502,10 @@ pub trait ReadOps: Source + Sized {
     /// An application setting, decoded as its [`Setting`] type; `None` if
     /// it is not set. A stored value that does not decode is
     /// [`Error::InvalidSetting`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSetting`] as above; an index error.
     ///
     /// ```no_run
     /// # use nvlhd::prelude::*;
@@ -475,6 +530,11 @@ pub trait ReadOps: Source + Sized {
 
     /// The application's schema version: how many [`Container::migrate`]
     /// steps have run.
+    ///
+    /// # Errors
+    ///
+    /// An index error; [`Error::Corrupt`] if the stored version is not a
+    /// number.
     fn app_schema_version(&self) -> Result<u32> {
         schema_version_on(self.parts().conn)
     }
@@ -484,6 +544,10 @@ pub trait ReadOps: Source + Sized {
     /// Runs a read-only query on the application's own tables; `map` turns
     /// each row into a value. The container's tables are not readable this
     /// way.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::prepare_raw_query`] and [`RawQuery::query`].
     fn raw_query<T>(
         &self,
         sql: &str,
@@ -494,6 +558,10 @@ pub trait ReadOps: Source + Sized {
     }
 
     /// The first row of [`Self::raw_query`], if any.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::raw_query`].
     fn raw_query_first<T>(
         &self,
         sql: &str,
@@ -506,6 +574,10 @@ pub trait ReadOps: Source + Sized {
     /// Runs a read-only query like [`Self::raw_query`], handing each row to
     /// `each` as it is read, without collecting them; `each` returns
     /// [`ControlFlow::Break`] to stop early.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::prepare_raw_query`] and [`RawQuery::each`].
     ///
     /// ```no_run
     /// # use nvlhd::prelude::*;
@@ -528,6 +600,11 @@ pub trait ReadOps: Source + Sized {
     }
 
     /// Prepares a read-only query once, to run many times.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Denied`] if `sql` is not a read-only query of application
+    /// tables; an index error if it does not prepare.
     fn prepare_raw_query(&self, sql: &str) -> Result<RawQuery<'_>> {
         crate::raw_sql::prepare_read(self.parts().conn, sql)
     }

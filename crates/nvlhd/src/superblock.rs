@@ -51,9 +51,11 @@ use crate::keys::{Kek, RecoveryKey, Unlocker};
 use crate::page_crypto::{KEY_LEN, PAGE_SIZE, hkdf, open_blob, seal_blob};
 use crate::pages::PageSpan;
 
+/// The bytes every superblock slot starts with.
 pub const MAGIC: [u8; 8] = *b"NVLHD\r\n\x1a";
 pub(crate) const FORMAT_VERSION: u32 = 1;
 pub(crate) const MAX_TOC_EXTENTS: usize = 128;
+/// The most key slots a container can have.
 pub const MAX_KEY_SLOTS: usize = 16;
 pub(crate) const APP_ID_LEN: usize = 16;
 pub(crate) const SLOT_TAG_LEN: usize = 16;
@@ -68,6 +70,7 @@ pub(crate) const FEATURE_INCOMPLETE: u64 = 1;
 const KNOWN_REQUIRED: u64 = FEATURE_INCOMPLETE;
 
 const WRAPPED_LEN: usize = 60;
+/// Bytes in a password slot's Argon2id salt.
 pub const SALT_LEN: usize = 16;
 const PARAMS_LEN: usize = 64;
 
@@ -78,10 +81,14 @@ const PARAMS_LEN: usize = 64;
 pub struct SlotId(NonZeroU32);
 
 impl SlotId {
+    /// The slot id `raw`, or `None` for 0.
+    #[must_use]
     pub fn new(raw: u32) -> Option<Self> {
         NonZeroU32::new(raw).map(Self)
     }
 
+    /// The id as a number, never 0.
+    #[must_use]
     pub fn get(self) -> u32 {
         self.0.get()
     }
@@ -96,24 +103,40 @@ impl fmt::Display for SlotId {
 /// Public, non-secret description of one key slot, readable with
 /// [`Container::peek`](crate::Container::peek) before unlocking.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct SlotInfo {
+    /// The slot's id, stable while it exists.
     pub id: SlotId,
+    /// Its kind and public parameters.
     pub kind: SlotKind,
 }
 
 /// What kind of key slot it is, and its public parameters.
 #[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum SlotKind {
     /// No protection: the container opens without credentials.
     Open,
-    Password { kdf: KdfParams },
+    /// A password, stretched with Argon2id.
+    Password {
+        /// The Argon2id parameters it was made with.
+        kdf: KdfParams,
+    },
     /// A raw key; [`SlotTag::RECOVERY`] marks a recovery key.
-    RawKey { tag: SlotTag },
+    RawKey {
+        /// The public label saying where its key comes from.
+        tag: SlotTag,
+    },
     /// Your own authentication; `metadata` is what the [`Unlocker`] gets
     /// back.
-    Custom { tag: SlotTag, metadata: Vec<u8> },
+    Custom {
+        /// The tag naming the [`Unlocker`] that handles it.
+        tag: SlotTag,
+        /// The public metadata stored with the slot when it was made.
+        metadata: Vec<u8>,
+    },
 }
 
 impl fmt::Debug for SlotKind {
@@ -154,7 +177,9 @@ impl fmt::Debug for Metadata<'_> {
 /// YubiKey, Touch ID, Windows Hello, a KMS, X25519).
 #[derive(Clone, Copy)]
 pub struct CustomSlotRef<'a> {
+    /// The slot's id.
     pub id: SlotId,
+    /// The slot's tag, the same as the [`Unlocker`]'s.
     pub tag: SlotTag,
     /// The public metadata stored with the slot when it was made.
     pub metadata: &'a [u8],
@@ -280,8 +305,11 @@ const _: () = {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct KdfParams {
+    /// Memory to use, in KiB.
     pub memory_cost_kib: u32,
+    /// Passes over that memory.
     pub time_cost: u32,
+    /// Lanes (threads) to split the memory into.
     pub parallelism: u32,
 }
 
@@ -313,6 +341,8 @@ impl KdfParams {
         parallelism: 1,
     };
 
+    /// Memory in KiB, passes and lanes.
+    #[must_use]
     pub const fn new(memory_cost_kib: u32, time_cost: u32, parallelism: u32) -> Self {
         Self {
             memory_cost_kib,
@@ -322,6 +352,7 @@ impl KdfParams {
     }
 
     /// Whether any parameter is above `max`'s.
+    #[must_use]
     pub fn exceeds(&self, max: &Self) -> bool {
         self.memory_cost_kib > max.memory_cost_kib
             || self.time_cost > max.time_cost
@@ -331,6 +362,7 @@ impl KdfParams {
     /// Whether these parameters are cheaper than `target` in memory or
     /// passes: a slot [`Options::upgrade_kdf`](crate::Options::upgrade_kdf)
     /// rewraps.
+    #[must_use]
     pub fn is_weaker_than(&self, target: &Self) -> bool {
         self.memory_cost_kib < target.memory_cost_kib || self.time_cost < target.time_cost
     }
@@ -401,7 +433,7 @@ impl LockedSlot {
 /// All key slots of a container: either unwrapped (`Open`) or 1..=[`MAX_KEY_SLOTS`]
 /// mixed locked slots (`Password`, `RawKey`, `Custom`) all wrapping the same
 /// vault key. Mixing open and locked slots or having zero slots is unrepresentable.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) enum KeySlots {
     Open {
         id: SlotId,
@@ -414,12 +446,32 @@ pub(crate) enum KeySlots {
     },
 }
 
+/// Never prints the vault key of an open slot.
+impl fmt::Debug for KeySlots {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Open { id, .. } => f
+                .debug_struct("Open")
+                .field("id", id)
+                .finish_non_exhaustive(),
+            Self::Locked { next_id, slots } => f
+                .debug_struct("Locked")
+                .field("next_id", next_id)
+                .field("slots", slots)
+                .finish(),
+        }
+    }
+}
+
 /// One credential an open offers, tried in the order given.
 #[derive(Clone, Copy)]
 pub(crate) enum Credential<'a> {
     Password(&'a str),
     /// A raw key for the raw-key slots tagged `tag` (any tag if `None`).
-    RawKey { kek: &'a Kek, tag: Option<SlotTag> },
+    RawKey {
+        kek: &'a Kek,
+        tag: Option<SlotTag>,
+    },
     Unlocker(&'a dyn Unlocker),
 }
 
@@ -527,7 +579,10 @@ impl KeySlots {
                 Error::KdfTooExpensive { .. } => 1,
                 _ => 0,
             };
-            if failure.as_ref().is_none_or(|have| rank(&error) > rank(have)) {
+            if failure
+                .as_ref()
+                .is_none_or(|have| rank(&error) > rank(have))
+            {
                 *failure = Some(error);
             }
         };
@@ -554,9 +609,10 @@ impl KeySlots {
                         fitted = true;
                         kek.clone()
                     }
-                    (Credential::Unlocker(unlocker), LockedSlotDetail::Custom { tag, metadata })
-                        if unlocker.tag() == *tag =>
-                    {
+                    (
+                        Credential::Unlocker(unlocker),
+                        LockedSlotDetail::Custom { tag, metadata },
+                    ) if unlocker.tag() == *tag => {
                         fitted = true;
                         let slot_ref = CustomSlotRef {
                             id: slot.id,
@@ -594,11 +650,13 @@ impl KeySlots {
             }
         }
         if !fitted {
-            return Err(if request.only_slot.is_some() && candidates().next().is_none() {
-                Error::NotFound(Entity::KeySlot)
-            } else {
-                Error::NoMatchingSlot
-            });
+            return Err(
+                if request.only_slot.is_some() && candidates().next().is_none() {
+                    Error::NotFound(Entity::KeySlot)
+                } else {
+                    Error::NoMatchingSlot
+                },
+            );
         }
         Err(failure.unwrap_or(Error::WrongKey))
     }
@@ -732,22 +790,26 @@ pub(crate) enum Spec<'a> {
 impl<'a> KeySpec<'a> {
     /// The key wrapped under an Argon2id key derived from `password`, with
     /// [`KdfParams::DEFAULT`].
+    #[must_use]
     pub fn password(password: &'a str) -> Self {
         Self::password_with(password, KdfParams::DEFAULT)
     }
 
     /// [`Self::password`] with other key derivation parameters.
+    #[must_use]
     pub fn password_with(password: &'a str, kdf: KdfParams) -> Self {
         Self(Spec::Password { password, kdf })
     }
 
     /// The key wrapped directly under `kek`, with a public `tag` naming
     /// where it comes from (an OS keychain, DPAPI, a key file).
+    #[must_use]
     pub fn raw_key(kek: &'a Kek, tag: SlotTag) -> Self {
         Self(Spec::RawKey { kek, tag })
     }
 
     /// A recovery key slot: a raw key tagged [`SlotTag::RECOVERY`].
+    #[must_use]
     pub fn recovery(key: &'a RecoveryKey) -> Self {
         Self::raw_key(key.kek(), SlotTag::RECOVERY)
     }
@@ -757,6 +819,7 @@ impl<'a> KeySpec<'a> {
     /// `metadata` (a credential id, salt or public key) that the
     /// [`Unlocker`] gets back. [`Container::enroll`](crate::Container::enroll)
     /// makes one from an [`Enroller`](crate::Enroller).
+    #[must_use]
     pub fn custom(kek: &'a Kek, tag: SlotTag, metadata: &'a [u8]) -> Self {
         Self(Spec::Custom { kek, tag, metadata })
     }
@@ -800,6 +863,7 @@ impl fmt::Debug for KeySlot {
 
 impl KeySlot {
     /// No protection: the vault key itself, stored unwrapped.
+    #[must_use]
     pub fn unprotected(vault_key: &[u8; KEY_LEN]) -> Self {
         Self(SlotData::Open {
             vault_key: Zeroizing::new(*vault_key),
@@ -1295,7 +1359,6 @@ pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
     !crc
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1392,7 +1455,10 @@ mod tests {
             kek: &raw_kek,
             tag: None,
         };
-        assert_eq!(*back.key_slots.unlock(&request(&[raw])).unwrap().vault_key, key);
+        assert_eq!(
+            *back.key_slots.unlock(&request(&[raw])).unwrap().vault_key,
+            key
+        );
 
         // An unlocker sees only its tag's slots, with their metadata.
         let fido = unlock_fn(SlotTag::new("fido2-hmac"), |slot| {
@@ -1438,8 +1504,8 @@ mod tests {
     fn unlock_errors_say_what_went_wrong() {
         let key = [9_u8; 32];
         let kek = Kek::random();
-        let slots = KeySlots::from_specs(&key, &[KeySpec::raw_key(&kek, SlotTag::RECOVERY)])
-            .unwrap();
+        let slots =
+            KeySlots::from_specs(&key, &[KeySpec::raw_key(&kek, SlotTag::RECOVERY)]).unwrap();
         // A password for a container without password slots.
         assert!(matches!(
             slots.unlock(&request(&[Credential::Password("pw")])),
@@ -1451,8 +1517,8 @@ mod tests {
         ));
         // An unlocker's error beats a plain wrong key.
         let failing = unlock_fn(SlotTag::new("x"), |_| Err("device unplugged".into()));
-        let custom = KeySlots::from_specs(&key, &[KeySpec::custom(&kek, SlotTag::new("x"), b"")])
-            .unwrap();
+        let custom =
+            KeySlots::from_specs(&key, &[KeySpec::custom(&kek, SlotTag::new("x"), b"")]).unwrap();
         let error = custom
             .unlock(&request(&[Credential::Unlocker(&failing)]))
             .err()
@@ -1462,8 +1528,8 @@ mod tests {
 
         // A password slot above the cost ceiling is refused, not derived.
         let costly = KdfParams::new(KdfParams::DEFAULT_MAX.memory_cost_kib + 1, 1, 1);
-        let mut slots = KeySlots::from_specs(&key, &[KeySpec::raw_key(&kek, SlotTag::RECOVERY)])
-            .unwrap();
+        let mut slots =
+            KeySlots::from_specs(&key, &[KeySpec::raw_key(&kek, SlotTag::RECOVERY)]).unwrap();
         if let KeySlots::Locked { slots, .. } = &mut slots {
             slots.push(LockedSlot {
                 id: SlotId::new(2).unwrap(),

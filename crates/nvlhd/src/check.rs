@@ -7,12 +7,12 @@ use std::sync::Arc;
 
 use rusqlite::{Connection, DatabaseName};
 
-use crate::read::Parts;
 use crate::error::{Error, Result};
 use crate::ids::{ObjectId, ObjectIdBuf};
 use crate::page_crypto::PAGE_SIZE;
 use crate::pages::{ARENA_START, Core};
 use crate::progress::{Phase, Progress, ProgressFn, Reporter, debug_callback};
+use crate::read::Parts;
 use crate::recover::{Stray, Used, small_slots_checked, used_ranges};
 
 /// How thoroughly [`ReadOps::check`](crate::ReadOps::check) looks.
@@ -55,11 +55,13 @@ pub enum PageOwner {
 impl PageOwner {
     /// Whether this is free space: the free lists are what
     /// [`Container::repair`](crate::Container::repair) rebuilds.
+    #[must_use]
     pub fn is_free(&self) -> bool {
         matches!(self, Self::Free | Self::SegmentFree)
     }
 
     /// The stream, if a stream holds the range.
+    #[must_use]
     pub fn stream(&self) -> Option<(&ObjectId, &str)> {
         match self {
             Self::Stream { object, name } => Some((object, name)),
@@ -209,6 +211,7 @@ impl Problem {
     /// something (the free lists are rebuilt from what the index uses).
     /// Problems with the index itself, with data overlapping data, and
     /// with stream contents it does not fix.
+    #[must_use]
     pub fn fixed_by_repair(&self) -> bool {
         match self {
             Self::Leaked { .. } => true,
@@ -267,11 +270,13 @@ pub struct CheckReport {
 
 impl CheckReport {
     /// Whether the check ran to the end and found nothing wrong.
+    #[must_use]
     pub fn is_clean(&self) -> bool {
         self.complete && self.problems.is_empty()
     }
 
     /// Whether the check ran to the end; see [`Self::complete`].
+    #[must_use]
     pub fn is_complete(&self) -> bool {
         self.complete
     }

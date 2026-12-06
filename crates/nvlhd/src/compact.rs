@@ -47,6 +47,7 @@ pub(crate) const BATCH_PAGES: u64 = 2048;
 
 /// What a compaction moved, from [`Compact::run`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct CompactStats {
     /// Extent-placed streams moved toward the front.
@@ -68,6 +69,7 @@ pub struct CompactStats {
 
 impl CompactStats {
     /// Bytes given back to the OS: `file_size_before - file_size`.
+    #[must_use]
     pub fn reclaimed_bytes(&self) -> u64 {
         self.file_size_before.saturating_sub(self.file_size)
     }

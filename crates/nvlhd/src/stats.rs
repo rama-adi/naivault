@@ -23,6 +23,7 @@ use crate::pages::{ARENA_START, Core};
 /// alone would, and [`Self::fragmentation`] how much of the used space is
 /// holes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct ContainerStats {
     /// Length of the container file in bytes.
@@ -85,6 +86,7 @@ impl ContainerStats {
     /// or leaked pages ([`Container::repair`](crate::Container::repair)
     /// returns those). Pages a [`StreamReader`](crate::StreamReader) still
     /// reads, which compaction leaves alone, are counted as if free.
+    #[must_use]
     pub fn reclaimable_bytes(&self) -> u64 {
         self.reclaimable
     }
@@ -92,6 +94,7 @@ impl ContainerStats {
     /// The bytes [`Container::trim`](crate::Container::trim) gives back
     /// without moving anything: the free pages at the end of the arena,
     /// plus any file length past it.
+    #[must_use]
     pub fn trimmable_bytes(&self) -> u64 {
         self.tail_free_pages * PAGE_SIZE as u64 + self.slack_bytes()
     }
@@ -109,6 +112,7 @@ impl ContainerStats {
     /// page is free. Free slots inside small-object segments do not count:
     /// compaction does not reclaim them. A hint for when to compact; see
     /// [`Self::reclaimable_bytes`] for how much it would give back.
+    #[must_use]
     pub fn fragmentation(&self) -> f64 {
         let used_span = self.arena_pages.saturating_sub(self.tail_free_pages);
         if used_span == 0 {

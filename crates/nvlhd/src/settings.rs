@@ -38,6 +38,7 @@ pub struct Setting<'k, T> {
 
 impl<'k, T> Setting<'k, T> {
     /// The setting stored under `key`, holding a `T`.
+    #[must_use]
     pub const fn new(key: &'k str) -> Self {
         Self {
             key,
@@ -46,6 +47,7 @@ impl<'k, T> Setting<'k, T> {
     }
 
     /// The key it is stored under.
+    #[must_use]
     pub const fn key(&self) -> &'k str {
         self.key
     }
@@ -54,6 +56,7 @@ impl<'k, T> Setting<'k, T> {
 impl<'k> Setting<'k, Vec<u8>> {
     /// The setting stored under `key`, as the bytes stored: for tools, or
     /// a setting whose type is not known up front.
+    #[must_use]
     pub const fn raw(key: &'k str) -> Self {
         Self::new(key)
     }
@@ -88,7 +91,14 @@ impl<T> fmt::Debug for Setting<'_, T> {
 ///
 /// Implement it for your own types, e.g. through serde:
 ///
-/// ```ignore
+/// ```
+/// # #[cfg(feature = "serde")]
+/// # mod example {
+/// #[derive(serde::Serialize, serde::Deserialize)]
+/// struct Layout {
+///     columns: u32,
+/// }
+///
 /// impl nvlhd::SettingValue for Layout {
 ///     fn to_setting(&self) -> Vec<u8> {
 ///         serde_json::to_vec(self).expect("layout serializes")
@@ -97,6 +107,7 @@ impl<T> fmt::Debug for Setting<'_, T> {
 ///         Ok(serde_json::from_slice(&bytes)?)
 ///     }
 /// }
+/// # }
 /// ```
 pub trait SettingValue: Sized {
     /// The bytes to store.
@@ -104,6 +115,10 @@ pub trait SettingValue: Sized {
 
     /// The value from the bytes stored. An error becomes
     /// [`Error::InvalidSetting`](crate::Error::InvalidSetting).
+    ///
+    /// # Errors
+    ///
+    /// Why `bytes` is not a valid value of this type.
     fn from_setting(bytes: Vec<u8>) -> Result<Self, BoxError>;
 }
 

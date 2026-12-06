@@ -12,8 +12,8 @@ use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 use crate::ids::AppId;
-use crate::lock::{self, LockStrategy, LockToken};
 use crate::keys::Enroller;
+use crate::lock::{self, LockStrategy, LockToken};
 use crate::options::{Header, InitialKeys, Options};
 use crate::page_crypto::{KEY_LEN, PAGE_SIZE, PageCodec};
 use crate::pages::{ARENA_START, Core, PageSpan, Slot};
@@ -57,6 +57,8 @@ impl Migration {
         Self { name, run }
     }
 
+    /// The step's name, as given to [`Migration::new`].
+    #[must_use]
     pub fn name(&self) -> &'static str {
         self.name
     }
@@ -242,6 +244,12 @@ impl Container {
 
     /// The plaintext superblock of the container at `path`: its app id, key
     /// slots and flags, readable without a key.
+    ///
+    /// # Errors
+    ///
+    /// An I/O error if the file cannot be read; [`Error::NotContainer`],
+    /// [`Error::Unsupported`] or [`Error::Corrupt`] if no superblock slot
+    /// is a valid one this build reads.
     pub fn peek(path: impl AsRef<Path>) -> Result<Header> {
         let path = path.as_ref();
         let file = File::open(path).map_err(|e| Error::io_at(path, e))?;
@@ -251,6 +259,10 @@ impl Container {
 
     /// Whether `path` is an NVLHD container (`false` if it does not exist).
     /// A container this build cannot read, or a damaged one, still is one.
+    ///
+    /// # Errors
+    ///
+    /// An I/O error, other than a missing file, if it cannot be read.
     pub fn is_container(path: impl AsRef<Path>) -> Result<bool> {
         let path = path.as_ref();
         let file = match File::open(path) {
@@ -282,7 +294,12 @@ impl Container {
                 }
                 // Only to check that nobody has it open; released before
                 // deleting, which Windows refuses on an open file.
-                drop(crate::lock::acquire(&file, path, true, LockStrategy::OsLock)?);
+                drop(crate::lock::acquire(
+                    &file,
+                    path,
+                    true,
+                    LockStrategy::OsLock,
+                )?);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(Error::io_at(path, error)),
@@ -466,9 +483,12 @@ impl Container {
                 recover::reconcile(&container)?;
             }
         }
-        if let (Some(target), Some(password), Some(id), true) =
-            (options.upgrade_kdf, unlocked.password, unlocked.slot, writable)
-        {
+        if let (Some(target), Some(password), Some(id), true) = (
+            options.upgrade_kdf,
+            unlocked.password,
+            unlocked.slot,
+            writable,
+        ) {
             container.upgrade_password_slot(id, password, target)?;
         }
         Ok(container)
@@ -520,6 +540,11 @@ impl Container {
 
     /// Starts a write transaction. Nothing it writes is visible to other
     /// handles until [`Tx::commit`]; dropping it uncommitted rolls back.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ReadOnly`] on a read-only container; an index error if the
+    /// transaction cannot begin.
     pub fn transaction(&mut self) -> Result<Tx<'_>> {
         self.require_writable()?;
         Tx::begin(self)
@@ -530,12 +555,21 @@ impl Container {
     /// all. An error (or a panic) rolls everything back.
     ///
     /// For a body that returns your own error type, see [`Self::try_write`].
+    ///
+    /// # Errors
+    ///
+    /// Whatever `body` returns; otherwise as for [`Self::transaction`] and
+    /// [`Tx::commit`].
     pub fn write<T>(&mut self, body: impl FnOnce(&mut Tx<'_>) -> Result<T>) -> Result<T> {
         self.try_write(body)
     }
 
     /// [`Self::write`] for a body that returns its own error type `E`; nvlhd
     /// errors convert into it, so `?` works on both inside the body.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::write`], converted into `E`.
     ///
     /// ```no_run
     /// # use nvlhd::prelude::*;
@@ -677,6 +711,11 @@ impl Container {
 
     /// Marks the container complete: a conversion created with
     /// [`Options::incomplete`] has finished.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ReadOnly`] on a read-only container; an I/O error writing
+    /// the superblock.
     pub fn mark_complete(&mut self) -> Result<()> {
         self.update_superblock(|sb| {
             sb.required_features &= !FEATURE_INCOMPLETE;
@@ -686,6 +725,10 @@ impl Container {
 
     /// Marks the container incomplete: it then opens only with
     /// [`Options::incomplete`].
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::mark_complete`].
     pub fn mark_incomplete(&mut self) -> Result<()> {
         self.update_superblock(|sb| {
             sb.required_features |= FEATURE_INCOMPLETE;
@@ -721,9 +764,10 @@ impl Container {
             .ok_or(Error::Invalid(
                 "an unprotected container has no key slots to add to; use set_keys",
             ))?;
-        let (kek, metadata) = enroller
-            .enroll()
-            .map_err(|source| Error::Unlocker { slot, tag, source })?;
+        let (kek, metadata) =
+            enroller
+                .enroll()
+                .map_err(|source| Error::Unlocker { slot, tag, source })?;
         self.add_key_slot(KeySpec::custom(&kek, tag, &metadata))
     }
 
@@ -738,6 +782,15 @@ impl Container {
     /// c.replace_key_slot(slot, KeySpec::password("new password"))?;
     /// # Ok(()) }
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`]`(`[`Entity::KeySlot`](crate::Entity::KeySlot)`)`
+    /// if there is no slot `id`; [`Error::Invalid`] if custom slot metadata
+    /// would not fit;
+    /// [`Error::Kdf`] for password parameters Argon2 refuses;
+    /// [`Error::ReadOnly`] on a read-only container; an I/O error writing
+    /// the superblock.
     pub fn replace_key_slot(&mut self, id: SlotId, spec: KeySpec<'_>) -> Result<()> {
         let vault_key = Zeroizing::new(*self.core.codec.vault_key());
         self.update_superblock(|sb| sb.key_slots.replace(id, &vault_key, &spec))
@@ -750,6 +803,13 @@ impl Container {
     /// not revoke anyone who already unlocked the container (and so knows
     /// its key) or who has an older copy of the file: for that, rekey into
     /// a copy with [`Self::rekey`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`]`(`[`Entity::KeySlot`](crate::Entity::KeySlot)`)`
+    /// if there is no slot `id`; [`Error::Invalid`] for the last slot or an
+    /// unprotected container; [`Error::ReadOnly`] on a read-only container; an I/O
+    /// error writing the superblock.
     pub fn remove_key_slot(&mut self, id: SlotId) -> Result<()> {
         self.update_superblock(|sb| sb.key_slots.remove(id))
     }
@@ -776,6 +836,11 @@ impl Container {
 
     /// Replaces every key slot with an unprotected one: the container then
     /// opens without credentials.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ReadOnly`] on a read-only container; an I/O error writing
+    /// the superblock.
     pub fn remove_protection(&mut self) -> Result<()> {
         let slot = KeySlot::unprotected(self.core.codec.vault_key());
         self.unlocked_slot = None;
@@ -801,11 +866,16 @@ impl Container {
 
     /// Rewraps password slot `id` with `target` if its parameters are
     /// weaker.
-    fn upgrade_password_slot(&mut self, id: SlotId, password: &str, target: KdfParams) -> Result<()> {
-        let weaker = header_of(&self.core.state()?.sb)
-            .slots
-            .iter()
-            .any(|slot| slot.id == id && matches!(slot.kind, SlotKind::Password { kdf } if kdf.is_weaker_than(&target)));
+    fn upgrade_password_slot(
+        &mut self,
+        id: SlotId,
+        password: &str,
+        target: KdfParams,
+    ) -> Result<()> {
+        let weaker = header_of(&self.core.state()?.sb).slots.iter().any(|slot| {
+            slot.id == id
+                && matches!(slot.kind, SlotKind::Password { kdf } if kdf.is_weaker_than(&target))
+        });
         if weaker {
             self.replace_key_slot(id, KeySpec::password_with(password, target))?;
         }
@@ -859,6 +929,12 @@ impl Container {
     /// container cannot close cleanly: its index is flushed and closed, the
     /// file stays as after a crash (the next open recovers it), and this
     /// returns [`Error::ReadersOpen`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ReadersOpen`] as above; I/O and index errors from the final
+    /// checkpoint, trim and superblock write. The container is closed
+    /// either way.
     pub fn close(mut self) -> Result<()> {
         self.close_inner()
     }
@@ -935,4 +1011,3 @@ impl Drop for Container {
         let _ = self.close_inner();
     }
 }
-

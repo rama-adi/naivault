@@ -3,11 +3,10 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use thiserror::Error;
-
 use crate::ids::{AppId, SlotTag};
 use crate::superblock::{KdfParams, SlotId};
 
+/// A `Result` whose error is nvlhd's [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// An error from code outside nvlhd: an [`Unlocker`](crate::Unlocker), a
@@ -17,7 +16,7 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 /// Everything that can go wrong. Match on [`Error::kind`] to handle errors
 /// by category ("ask for the password again", "not one of ours"), or on a
 /// variant for the details.
-#[derive(Debug, Error)]
+#[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
     /// The embedded index failed. Constraint violations nvlhd knows about
@@ -53,24 +52,46 @@ pub enum Error {
     /// [`Options::max_kdf`](crate::Options::max_kdf) allows: a hostile
     /// file, or one made on a much bigger machine.
     #[error("key slot {slot:?} needs a more expensive key derivation than allowed ({kdf:?})")]
-    KdfTooExpensive { slot: SlotId, kdf: KdfParams },
+    KdfTooExpensive {
+        /// The slot that was refused.
+        slot: SlotId,
+        /// The parameters it asks for.
+        kdf: KdfParams,
+    },
     /// An [`Unlocker`](crate::Unlocker) failed (not "skipped"): the security
     /// key returned an error, the keychain was unavailable.
     #[error("unlocking key slot {slot:?} ({tag}) failed: {source}")]
     Unlocker {
+        /// The custom slot it was unlocking.
         slot: SlotId,
+        /// The slot's tag, naming the kind of authenticator.
         tag: SlotTag,
+        /// The unlocker's error.
         #[source]
         source: BoxError,
     },
 
     // ---- the file -----------------------------------------------------
+    /// The file is not an NVLHD container: no valid superblock carries the
+    /// format's magic.
     #[error("not an NVLHD container")]
     NotContainer,
+    /// The container's app id is not the one
+    /// [`Options::app_id`](crate::Options::app_id) asked for.
     #[error("container belongs to another application ({found}, expected {expected})")]
-    AppIdMismatch { expected: AppId, found: AppId },
+    AppIdMismatch {
+        /// The app id the open asked for.
+        expected: AppId,
+        /// The app id the container has.
+        found: AppId,
+    },
+    /// The container uses something this build does not support (named
+    /// here): a newer format version, a required feature or key slot kind
+    /// it does not know, or a limit of the format that was reached.
     #[error("unsupported NVLHD container: {0}")]
     Unsupported(&'static str),
+    /// The container is damaged: a page or the superblock failed to
+    /// authenticate, or its structure is inconsistent (described here).
     #[error("corrupt container: {0}")]
     Corrupt(String),
     /// The container's conversion has not finished. Open it with
@@ -80,17 +101,32 @@ pub enum Error {
     /// The container's application schema is newer than the migrations
     /// this build knows.
     #[error("application schema {found} is newer than this build supports ({supported})")]
-    SchemaTooNew { found: u32, supported: u32 },
+    SchemaTooNew {
+        /// The container's schema version.
+        found: u32,
+        /// How many migrations this build has.
+        supported: u32,
+    },
     /// The container needs migrations, but is open read-only.
-    #[error("application schema {found} needs migrating to {required}, but the container is read-only")]
-    SchemaTooOld { found: u32, required: u32 },
+    #[error(
+        "application schema {found} needs migrating to {required}, but the container is read-only"
+    )]
+    SchemaTooOld {
+        /// The container's schema version.
+        found: u32,
+        /// The version the migrations would bring it to.
+        required: u32,
+    },
     /// A migration the container already ran is not the one this build
     /// has at that position: migrations were reordered, renamed or removed
     /// after shipping.
     #[error("migration {version} is {found:?} in the container but {expected:?} in this build")]
     MigrationMismatch {
+        /// The step's position in the migration list, from 0.
         version: u32,
+        /// The step's name in this build.
         expected: String,
+        /// The name the container recorded for it.
         found: String,
     },
 
@@ -98,6 +134,8 @@ pub enum Error {
     /// Another handle, in this or another process, has the container open.
     #[error("the container is already open")]
     Locked,
+    /// A write on a container, [`Reader`](crate::Reader) or handle that
+    /// is read-only.
     #[error("the container is open read-only")]
     ReadOnly,
     /// [`Container::close`](crate::Container::close) ran while a
@@ -105,6 +143,7 @@ pub enum Error {
     /// a crash: the next open recovers it.
     #[error("the container was closed while readers were still open")]
     ReadersOpen,
+    /// A write or a key slot change named something that does not exist.
     #[error("{0} not found")]
     NotFound(Entity),
     /// An id given with `id(..)` is already taken.
@@ -134,6 +173,8 @@ pub enum Error {
     },
 
     // ---- arguments and internals ----------------------------------------
+    /// A bad argument, or a setting that cannot apply to the call
+    /// (described here).
     #[error("invalid argument: {0}")]
     Invalid(&'static str),
     /// Raw SQL tried something only the container itself may do, such as
@@ -169,10 +210,15 @@ pub enum Error {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Entity {
+    /// An object.
     Object,
+    /// A tag.
     Tag,
+    /// A collection.
     Collection,
+    /// A key slot.
     KeySlot,
+    /// An object's named stream.
     Stream,
 }
 
@@ -212,8 +258,11 @@ pub enum ErrorKind {
     Busy,
     /// The container, or its file or folder, cannot be written.
     ReadOnly,
+    /// Something a write named does not exist ([`Error::NotFound`]).
     NotFound(Entity),
+    /// An id given to create something is taken ([`Error::AlreadyExists`]).
     AlreadyExists(Entity),
+    /// A progress callback stopped a long operation ([`Error::Cancelled`]).
     Cancelled,
     /// The container was closed ([`Error::Closed`]).
     Closed,
@@ -265,6 +314,7 @@ impl Error {
     }
 
     /// Which category this error is in; see [`ErrorKind`].
+    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         if self.is_read_only() {
             return ErrorKind::ReadOnly;
@@ -285,7 +335,9 @@ impl Error {
             | Self::KdfTooExpensive { .. } => ErrorKind::Incompatible,
             Self::Incomplete => ErrorKind::Incomplete,
             Self::Corrupt(_) => ErrorKind::Corrupt,
-            Self::Db(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt) => {
+            Self::Db(error)
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt) =>
+            {
                 ErrorKind::Corrupt
             }
             Self::Locked | Self::ReadersOpen => ErrorKind::Busy,
@@ -308,6 +360,7 @@ impl Error {
     /// Whether the container, or the folder it is in, cannot be written:
     /// [`Error::ReadOnly`], a permission or read-only file system error, or
     /// SQLite's "attempt to write a readonly database".
+    #[must_use]
     pub fn is_read_only(&self) -> bool {
         match self {
             Self::ReadOnly => true,
@@ -321,12 +374,14 @@ impl Error {
     }
 
     /// Whether this is a credentials problem: ask for the password again.
+    #[must_use]
     pub fn is_credentials(&self) -> bool {
         self.kind() == ErrorKind::Credentials
     }
 
     /// Your own error, if this passes one through ([`Error::External`] or
     /// [`Error::Unlocker`]) and it is an `E`.
+    #[must_use]
     pub fn downcast_ref<E: std::error::Error + 'static>(&self) -> Option<&E> {
         match self {
             Self::External(source) | Self::Unlocker { source, .. } => source.downcast_ref(),

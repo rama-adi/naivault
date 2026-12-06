@@ -5,10 +5,18 @@ use ring::digest::{Context, SHA256, digest};
 
 use crate::error::{Error, Result};
 
+/// How a stream's or metadata blob's bytes are compressed before they are
+/// encrypted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Codec {
+    /// Stored as given.
     None,
+    /// One zstd frame at level [`ZSTD_LEVEL`]. Reading from an offset
+    /// decompresses everything before it.
     Zstd,
+    /// One zstd frame at level [`ZSTD_MAX_LEVEL`]: smaller, much slower to
+    /// write, as fast to read.
     ZstdMax,
     /// Independent 256 KiB zstd frames followed by a standard zstd seekable
     /// skippable-frame table, enabling O(log F) random-access seeking via
@@ -17,7 +25,9 @@ pub enum Codec {
     ZstdSeekable,
 }
 
+/// The zstd level of [`Codec::Zstd`] and [`Codec::ZstdSeekable`].
 pub const ZSTD_LEVEL: i32 = 3;
+/// The zstd level of [`Codec::ZstdMax`].
 pub const ZSTD_MAX_LEVEL: i32 = 19;
 /// Plaintext bytes per independent frame in [`Codec::ZstdSeekable`].
 pub const SEEKABLE_FRAME_SIZE: usize = 256 * 1024;
@@ -65,6 +75,15 @@ enum Compression {
 }
 
 impl Compression {
+    fn of(codec: Codec) -> Option<Self> {
+        match codec {
+            Codec::None => None,
+            Codec::Zstd => Some(Self::Zstd),
+            Codec::ZstdMax => Some(Self::ZstdMax),
+            Codec::ZstdSeekable => Some(Self::ZstdSeekable),
+        }
+    }
+
     fn as_codec(self) -> Codec {
         match self {
             Self::Zstd => Codec::Zstd,
@@ -94,8 +113,7 @@ pub(crate) fn encode_zstd_seekable(plain: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(plain.len() / 2 + 64);
     let mut entries: Vec<(u32, u32)> = Vec::new();
     for chunk in plain.chunks(SEEKABLE_FRAME_SIZE) {
-        let compressed = zstd::bulk::compress(chunk, ZSTD_LEVEL)
-            .map_err(Error::Compression)?;
+        let compressed = zstd::bulk::compress(chunk, ZSTD_LEVEL).map_err(Error::Compression)?;
         let comp_len = u32::try_from(compressed.len())
             .map_err(|_| Error::Invalid("compressed frame too large"))?;
         let plain_len = chunk.len() as u32;
@@ -145,32 +163,55 @@ pub(crate) fn decode_zstd_frames(stored: &[u8], plain_size: u64) -> Result<Vec<u
 
 /// Bytes as stored: after compression, before page encryption. For
 /// [`Codec::None`] the plain size is always the byte length.
+///
+/// It also carries the [content hash](Self::content_hash) of the plain
+/// bytes when it was made from them, so a stream written from it records
+/// one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Encoded(EncodedData);
+pub struct Encoded {
+    data: EncodedData,
+    /// BLAKE3 of the plain bytes, for compressed data (for
+    /// [`Codec::None`] it is the hash of the bytes themselves).
+    content_hash: Option<[u8; 32]>,
+}
 
 impl Encoded {
     /// Encodes `plain` with exactly `codec`, even when compressing does not
     /// make it smaller: the stored codec then says how it was processed.
     /// See [`Self::compress`] to keep the smaller form instead.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Compression`] if zstd fails.
     pub fn encode(plain: &[u8], codec: Codec) -> Result<Self> {
-        let (compression, compressed) = match codec {
-            Codec::None => return Ok(Self::plain(plain.to_vec())),
-            Codec::Zstd => (Compression::Zstd, zstd_compress(plain, ZSTD_LEVEL)?),
-            Codec::ZstdMax => (Compression::ZstdMax, zstd_compress(plain, ZSTD_MAX_LEVEL)?),
-            Codec::ZstdSeekable => (Compression::ZstdSeekable, encode_zstd_seekable(plain)?),
+        let Some(compression) = Compression::of(codec) else {
+            return Ok(Self::plain(plain.to_vec()));
         };
-        Ok(Self(EncodedData::Compressed {
-            compression,
-            plain_size: plain.len() as u64,
-            bytes: compressed,
-        }))
+        // The content hash is computed while compressing.
+        let (hash, bytes) = digest_alongside(plain, || match compression {
+            Compression::Zstd => zstd_compress(plain, ZSTD_LEVEL),
+            Compression::ZstdMax => zstd_compress(plain, ZSTD_MAX_LEVEL),
+            Compression::ZstdSeekable => encode_zstd_seekable(plain),
+        })?;
+        Ok(Self {
+            data: EncodedData::Compressed {
+                compression,
+                plain_size: plain.len() as u64,
+                bytes,
+            },
+            content_hash: Some(hash),
+        })
     }
 
     /// Compresses `plain` with `codec`, keeping it uncompressed
     /// ([`Codec::None`]) when that is not smaller, e.g. for a JPEG.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Compression`] if zstd fails.
     pub fn compress(plain: &[u8], codec: Codec) -> Result<Self> {
         let encoded = Self::encode(plain, codec)?;
-        if encoded.codec() != Codec::None && encoded.bytes().len() >= plain.len() {
+        if encoded.codec() != Codec::None && encoded.as_bytes().len() >= plain.len() {
             return Ok(Self::plain(plain.to_vec()));
         }
         Ok(encoded)
@@ -178,33 +219,51 @@ impl Encoded {
 
     /// Bytes stored as they are ([`Codec::None`]).
     pub fn plain(bytes: Vec<u8>) -> Self {
-        Self(EncodedData::Raw(bytes))
+        Self {
+            data: EncodedData::Raw(bytes),
+            content_hash: None,
+        }
     }
 
     /// Bytes already encoded with `codec`, e.g. copied from another store,
-    /// that decode to `plain_size` bytes. Refused for [`Codec::None`] when
-    /// `plain_size` is not their length.
-    pub fn from_parts(codec: Codec, bytes: Vec<u8>, plain_size: u64) -> Result<Self> {
-        let compression = match codec {
-            Codec::None => {
-                if plain_size != bytes.len() as u64 {
-                    return Err(Error::Invalid("uncompressed bytes with another plain size"));
-                }
-                return Ok(Self(EncodedData::Raw(bytes)));
+    /// that decode to `plain_size` bytes whose
+    /// [content hash](Self::content_hash) is `content_hash`, if known. A
+    /// stream written from it without a content hash records none.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for [`Codec::None`] when `plain_size` is not the
+    /// bytes' length or `content_hash` is not theirs.
+    pub fn from_parts(
+        codec: Codec,
+        bytes: Vec<u8>,
+        plain_size: u64,
+        content_hash: Option<[u8; 32]>,
+    ) -> Result<Self> {
+        let Some(compression) = Compression::of(codec) else {
+            if plain_size != bytes.len() as u64 {
+                return Err(Error::Invalid("uncompressed bytes with another plain size"));
             }
-            Codec::Zstd => Compression::Zstd,
-            Codec::ZstdMax => Compression::ZstdMax,
-            Codec::ZstdSeekable => Compression::ZstdSeekable,
+            if content_hash.is_some_and(|hash| hash != content_digest(&bytes)) {
+                return Err(Error::Invalid(
+                    "uncompressed bytes with another content hash",
+                ));
+            }
+            return Ok(Self::plain(bytes));
         };
-        Ok(Self(EncodedData::Compressed {
-            compression,
-            plain_size,
-            bytes,
-        }))
+        Ok(Self {
+            data: EncodedData::Compressed {
+                compression,
+                plain_size,
+                bytes,
+            },
+            content_hash,
+        })
     }
 
+    /// How the bytes are encoded.
     pub fn codec(&self) -> Codec {
-        match &self.0 {
+        match &self.data {
             EncodedData::Raw(_) => Codec::None,
             EncodedData::Compressed { compression, .. } => compression.as_codec(),
         }
@@ -212,27 +271,50 @@ impl Encoded {
 
     /// Size after decoding.
     pub fn plain_size(&self) -> u64 {
-        match &self.0 {
+        match &self.data {
             EncodedData::Raw(bytes) => bytes.len() as u64,
             EncodedData::Compressed { plain_size, .. } => *plain_size,
         }
     }
 
     /// The stored bytes.
-    pub fn bytes(&self) -> &[u8] {
-        match &self.0 {
+    pub fn as_bytes(&self) -> &[u8] {
+        match &self.data {
             EncodedData::Raw(bytes) | EncodedData::Compressed { bytes, .. } => bytes,
         }
     }
 
+    /// The stored bytes, taken out.
     pub fn into_bytes(self) -> Vec<u8> {
-        match self.0 {
+        match self.data {
             EncodedData::Raw(bytes) | EncodedData::Compressed { bytes, .. } => bytes,
         }
     }
 
+    /// BLAKE3 of the plain (decoded) bytes, as
+    /// [`StreamInfo::content_hash`](crate::StreamInfo) records it: known
+    /// when this was made from plain bytes ([`Self::encode`],
+    /// [`Self::compress`]) or given to [`Self::from_parts`]. For
+    /// [`Codec::None`] it is always known, and hashed on each call.
+    pub fn content_hash(&self) -> Option<[u8; 32]> {
+        match &self.data {
+            EncodedData::Raw(bytes) => Some(content_digest(bytes)),
+            EncodedData::Compressed { .. } => self.content_hash,
+        }
+    }
+
+    /// The hash recorded for compressed data, without hashing raw bytes.
+    pub(crate) fn known_content_hash(&self) -> Option<[u8; 32]> {
+        self.content_hash
+    }
+
+    /// The plain bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corrupt`] if the bytes do not decode to the plain size.
     pub fn decode(self) -> Result<Vec<u8>> {
-        match self.0 {
+        match self.data {
             EncodedData::Raw(bytes) => Ok(bytes),
             EncodedData::Compressed {
                 compression: Compression::ZstdSeekable,
@@ -256,8 +338,22 @@ impl Encoded {
 
     /// [`content_digest`] of the stored bytes.
     pub fn digest(&self) -> [u8; 32] {
-        content_digest(self.bytes())
+        content_digest(self.as_bytes())
     }
+}
+
+/// BLAKE3 of the plain bytes `stored` decodes to with `codec`, streamed
+/// through the decoder in constant memory.
+pub(crate) fn plain_hash_of(stored: &[u8], codec: Codec) -> Result<[u8; 32]> {
+    if codec == Codec::None {
+        return Ok(content_digest(stored));
+    }
+    let mut decoder =
+        zstd::stream::read::Decoder::new(stored).map_err(|_| Error::corrupt("stream decoder"))?;
+    let mut hasher = blake3::Hasher::new();
+    std::io::copy(&mut decoder, &mut hasher)
+        .map_err(|_| Error::corrupt("stream failed to decompress"))?;
+    Ok(*hasher.finalize().as_bytes())
 }
 
 pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {

@@ -65,7 +65,7 @@ pub use check::{CheckDepth, CheckReport, Problem};
 pub use codec::{Codec, Encoded, content_digest};
 pub use compact::CompactStats;
 pub use container::{Container, ContainerStats, Migration, Reader};
-pub use error::{Entity, Error, Result};
+pub use error::{Entity, Error, ErrorKind, Result};
 pub use ids::{
     AppId, CollectionId, CollectionIdBuf, ObjectId, ObjectIdBuf, SlotTag, TagId, TagIdBuf,
 };
@@ -82,11 +82,12 @@ pub use query::{
 };
 pub use raw_sql::{RawExec, RawQuery};
 pub use read::{
-    CacheGuard, ReadOps, StreamEntry, StreamOrder, StreamQuery, StreamRef, StreamTotals,
+    CacheGuard, ReadOps, STREAM_PAGE_SIZE, StreamCursor, StreamEntry, StreamOrder, StreamPage,
+    StreamQuery, StreamRef, StreamTotals,
 };
 pub use reader::StreamReader;
 pub use rusqlite;
-pub use stream::{Placement, StreamInfo, StreamWrite};
+pub use stream::{Expect, Placement, StreamInfo, StreamWrite, StreamWriter};
 pub use superblock::{
     CustomResolver, CustomSlotRef, KdfParams, KeySlot, KeySpec, SlotId, SlotInfo, SlotKind,
 };

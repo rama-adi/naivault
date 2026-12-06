@@ -224,7 +224,7 @@ pub(crate) fn check_on(core: &Core, conn: &Connection, depth: CheckDepth) -> Res
                     error: error.to_string(),
                 }),
                 Ok(Some((encoded, info)))
-                    if info.digest != crate::codec::content_digest(encoded.bytes()) =>
+                    if info.digest != crate::codec::content_digest(encoded.as_bytes()) =>
                 {
                     report
                         .problems

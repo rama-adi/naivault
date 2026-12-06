@@ -139,6 +139,12 @@ pub enum Error {
     /// callback. Get it back with [`Error::downcast_ref`].
     #[error(transparent)]
     External(BoxError),
+    /// A stream write's bytes were not what
+    /// [`StreamWrite::expect`](crate::StreamWrite::expect) said: the named
+    /// property (`"content hash"`, `"plain size"`) differs. The previous
+    /// stream is left as it was.
+    #[error("the written stream's {0} is not the one expected")]
+    ContentMismatch(&'static str),
 }
 
 /// What [`Error::NotFound`] did not find, or [`Error::AlreadyExists`] found.
@@ -191,7 +197,9 @@ pub enum ErrorKind {
     NotFound(Entity),
     AlreadyExists(Entity),
     Cancelled,
-    /// A bad argument or a refused raw SQL statement: a bug in the caller.
+    /// A bad argument or a refused raw SQL statement (a bug in the
+    /// caller), or a stream write that did not match its expectations
+    /// ([`Error::ContentMismatch`]).
     InvalidInput,
     /// Another file system or index error.
     Io,
@@ -271,6 +279,7 @@ impl Error {
             Self::Compression(_) | Self::Kdf(_) | Self::Crypto | Self::Poisoned => {
                 ErrorKind::Internal
             }
+            Self::ContentMismatch(_) => ErrorKind::InvalidInput,
         }
     }
 

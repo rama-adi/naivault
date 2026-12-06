@@ -248,21 +248,21 @@ fn encode_is_exact_and_compress_keeps_the_smaller_form() {
     let noise = bytes(3, 10_000);
     let exact = Encoded::encode(&noise, Codec::ZstdMax).unwrap();
     assert_eq!(exact.codec(), Codec::ZstdMax);
-    assert!(exact.bytes().len() >= noise.len());
+    assert!(exact.as_bytes().len() >= noise.len());
     assert_eq!(exact.clone().decode().unwrap(), noise);
     let smaller = Encoded::compress(&noise, Codec::ZstdMax).unwrap();
     assert_eq!(smaller.codec(), Codec::None);
-    assert_eq!(smaller.bytes(), noise);
+    assert_eq!(smaller.as_bytes(), noise);
 
     let text = b"abcabcabc".repeat(1000);
     let compressed = Encoded::compress(&text, Codec::Zstd).unwrap();
     assert_eq!(compressed.codec(), Codec::Zstd);
     assert_eq!(compressed.plain_size(), text.len() as u64);
     let copied =
-        Encoded::from_parts(Codec::Zstd, compressed.bytes().to_vec(), text.len() as u64).unwrap();
+        Encoded::from_parts(Codec::Zstd, compressed.as_bytes().to_vec(), text.len() as u64, None).unwrap();
     assert_eq!(copied.decode().unwrap(), text);
     assert!(matches!(
-        Encoded::from_parts(Codec::None, vec![1, 2, 3], 4),
+        Encoded::from_parts(Codec::None, vec![1, 2, 3], 4, None),
         Err(Error::Invalid(_))
     ));
 }
@@ -1502,7 +1502,7 @@ fn concurrent_readers_and_detached_stream_readers_work_across_threads() {
         .open()
         .unwrap()
         .unwrap()
-        .with_read_ahead_pages(16);
+        .read_ahead_pages(16);
     let stream_thread = std::thread::spawn(move || {
         detached.seek(SeekFrom::Start(50_000)).unwrap();
         let mut out = vec![0_u8; 100_000];

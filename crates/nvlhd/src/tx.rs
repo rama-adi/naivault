@@ -43,7 +43,7 @@ pub struct Tx<'c> {
 }
 
 /// Where a savepoint started in the transaction's own bookkeeping.
-struct Mark {
+pub(crate) struct Mark {
     freed: usize,
     small_freed: usize,
     arena_taken: usize,
@@ -183,7 +183,7 @@ impl<'c> Tx<'c> {
         format!("nvlhd_sp{}", self.savepoints)
     }
 
-    fn begin_savepoint(&mut self) -> Result<Mark> {
+    pub(crate) fn begin_savepoint(&mut self) -> Result<Mark> {
         self.savepoints += 1;
         let name = self.savepoint_name();
         if let Err(error) = self.conn().execute_batch(&format!("SAVEPOINT {name}")) {
@@ -198,7 +198,7 @@ impl<'c> Tx<'c> {
         })
     }
 
-    fn release_savepoint(&mut self) -> Result<()> {
+    pub(crate) fn release_savepoint(&mut self) -> Result<()> {
         let name = self.savepoint_name();
         self.savepoints -= 1;
         self.conn().execute_batch(&format!("RELEASE {name}"))?;
@@ -207,7 +207,7 @@ impl<'c> Tx<'c> {
 
     /// Undoes everything since `mark`: the index rows through SQLite, and
     /// this transaction's page bookkeeping by hand.
-    fn rollback_savepoint(&mut self, mark: Mark) -> Result<()> {
+    pub(crate) fn rollback_savepoint(&mut self, mark: Mark) -> Result<()> {
         let name = self.savepoint_name();
         self.savepoints -= 1;
         self.conn()

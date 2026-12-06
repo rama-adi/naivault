@@ -13,6 +13,9 @@ use nvlhd::{CheckDepth, Migration, NewObject};
 
 /// Schema steps, in order: a container at version `n` has run the first
 /// `n`. Append new steps; never edit or reorder shipped ones.
+/// A typed application setting, stored next to the app's tables.
+const THEME: Setting<String> = Setting::new("ui.theme");
+
 const MIGRATIONS: &[Migration] = &[
     |tx| {
         tx.raw_execute_batch(
@@ -50,7 +53,7 @@ fn main() -> nvlhd::Result<()> {
             "INSERT INTO app_bookmarks (id, object_id, note) VALUES (?1, ?2, ?3)",
             params!["b1", &id, "read later"],
         )?;
-        tx.set_app_setting("ui.theme", "dark")?;
+        tx.set_setting(THEME, "dark")?;
         Ok(id)
     })?;
 
@@ -62,7 +65,7 @@ fn main() -> nvlhd::Result<()> {
         let kind = c.object(ObjectId::new(object))?.map(|o| o.kind);
         println!("bookmark on {object} ({kind:?}): {note}");
     }
-    println!("theme: {:?}", c.app_setting_str("ui.theme")?);
+    println!("theme: {:?}", c.setting(THEME)?);
 
     // ---- what the authorizer refuses --------------------------------------
     let refused = [

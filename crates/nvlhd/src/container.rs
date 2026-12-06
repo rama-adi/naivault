@@ -1,5 +1,5 @@
-//! Opening, creating and closing a container; key slots, backups, schema
-//! migrations and concurrent in-process [`Reader`] handles.
+//! Opening, creating and closing a container; key slots, backups and schema
+//! migrations. Concurrent [`Reader`] handles are in `shared.rs`.
 
 use std::cell::{Cell, RefCell};
 use std::fs::{File, OpenOptions as FsOpenOptions};
@@ -18,6 +18,7 @@ use crate::page_crypto::{KEY_LEN, PAGE_SIZE, PageBuf, PageCodec};
 use crate::pages::{ARENA_START, Core, PageSpan, Slot};
 use crate::query::ReadCache;
 use crate::read::ReadOps;
+use crate::shared::{Hub, Reader};
 use crate::superblock::{
     FEATURE_INCOMPLETE, KeySlot, KeySlots, KeySpec, SlotData, SlotId, Superblock, TocMap,
 };
@@ -68,7 +69,7 @@ impl VfsName {
         Ok(Arc::new(Self(toc_vfs::register(core)?)))
     }
 
-    fn connect(&self, writable: bool) -> Result<Connection> {
+    pub(crate) fn connect(&self, writable: bool) -> Result<Connection> {
         let flags = if writable {
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
@@ -98,26 +99,15 @@ impl Drop for VfsName {
 pub struct Container {
     conn: Option<Connection>,
     pub(crate) core: Arc<Core>,
-    vfs: Arc<VfsName>,
-    lock: Arc<LockToken>,
+    pub(crate) vfs: Arc<VfsName>,
+    pub(crate) lock: Arc<LockToken>,
+    /// Shared with every reader and read pool: subscribers, snapshots.
+    pub(crate) hub: Arc<Hub>,
     pub(crate) cache: RefCell<Option<ReadCache>>,
     /// A rolled-back write left pages this session could not return to the
     /// free list; the container then closes unclean so the next open
     /// rebuilds the free lists.
     pub(crate) leaked_pages: Cell<bool>,
-}
-
-/// A concurrent, read-only, `Send` handle on an open container, from
-/// [`Container::reader`]. It shares the container's page layer and log, so
-/// it sees each commit as it lands, while the container keeps writing on
-/// another thread. Reads come from [`ReadOps`].
-pub struct Reader {
-    conn: Option<Connection>,
-    pub(crate) core: Arc<Core>,
-    _vfs: Arc<VfsName>,
-    _lock: Arc<LockToken>,
-    /// The read cache and the links generation it was loaded at.
-    pub(crate) cache: RefCell<Option<(u64, ReadCache)>>,
 }
 
 const _: fn() = || {
@@ -430,26 +420,12 @@ impl Container {
             core,
             vfs,
             lock,
+            hub: Arc::new(Hub::default()),
             cache: RefCell::new(None),
             leaked_pages: Cell::new(false),
         };
         toc::configure(container.conn(), writable)?;
         Ok(container)
-    }
-
-    /// A concurrent read-only handle that can move to another thread. See
-    /// [`Reader`].
-    pub fn reader(&self) -> Result<Reader> {
-        let conn = self.vfs.connect(false)?;
-        toc::configure_reader(&conn)?;
-        self.core.active_readers.fetch_add(1, Ordering::AcqRel);
-        Ok(Reader {
-            conn: Some(conn),
-            core: self.core.clone(),
-            _vfs: self.vfs.clone(),
-            _lock: self.lock.clone(),
-            cache: RefCell::new(None),
-        })
     }
 
     pub(crate) fn conn(&self) -> &Connection {
@@ -778,9 +754,12 @@ impl Container {
     /// file, closes the index and marks the superblock clean. Dropping the
     /// container does the same, ignoring errors.
     ///
-    /// With a [`Reader`] still open the container cannot close cleanly: its
-    /// index is flushed and closed, the file stays as after a crash (the
-    /// next open recovers it), and this returns [`Error::ReadersOpen`].
+    /// Idle readers of a [`ReadPool`](crate::ReadPool) close first, and the
+    /// pool opens no more. With a [`Reader`] still open (from
+    /// [`Self::reader`], or a pooled one in use on another thread) the
+    /// container cannot close cleanly: its index is flushed and closed, the
+    /// file stays as after a crash (the next open recovers it), and this
+    /// returns [`Error::ReadersOpen`].
     pub fn close(mut self) -> Result<()> {
         self.close_inner()
     }
@@ -789,6 +768,8 @@ impl Container {
         let Some(conn) = self.conn.take() else {
             return Ok(());
         };
+        // Pooled readers not in use close now; no new ones open.
+        self.hub.close();
         let writable = self.core.writable;
         if self.core.active_readers.load(Ordering::Acquire) > 0 {
             let flushed = if writable {
@@ -856,19 +837,3 @@ impl Drop for Container {
     }
 }
 
-impl Reader {
-    pub(crate) fn conn(&self) -> &Connection {
-        self.conn
-            .as_ref()
-            .expect("reader connection is open until drop")
-    }
-}
-
-impl Drop for Reader {
-    fn drop(&mut self) {
-        if let Some(conn) = self.conn.take() {
-            let _ = conn.close();
-        }
-        self.core.active_readers.fetch_sub(1, Ordering::AcqRel);
-    }
-}

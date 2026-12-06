@@ -255,6 +255,9 @@ impl Tx<'_> {
             info.digest.as_slice(),
             seal,
         ])?;
+        if let Some(changes) = self.changes() {
+            changes.stream(oid);
+        }
         self.insert_extents(conn.last_insert_rowid(), extents)
     }
 
@@ -510,6 +513,9 @@ impl Tx<'_> {
         self.conn()
             .prepare_cached("DELETE FROM nvlhd_streams WHERE sid = ?1")?
             .execute(params![sid])?;
+        if let Some(changes) = self.changes() {
+            changes.stream(oid);
+        }
         Ok(true)
     }
 

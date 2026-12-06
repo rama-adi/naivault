@@ -1608,6 +1608,22 @@ impl WritableSidecar {
     }
 }
 
+/// Syncs the write-ahead log, if one is open: every commit logged so far
+/// becomes durable (commits that skipped their own sync included).
+pub(crate) fn sync_wal(core: &Core) -> Result<()> {
+    let wal = core
+        .shared_wal
+        .lock()
+        .map_err(|_| Error::corrupt("shared wal lock poisoned"))?
+        .clone();
+    if let Some(wal) = wal {
+        wal.write()
+            .map_err(|_| Error::corrupt("shared wal lock poisoned"))?
+            .sync()?;
+    }
+    Ok(())
+}
+
 // ---- connection-level file controls ------------------------------------
 
 /// `SQLITE_FCNTL_RESERVE_BYTES`: asks for `bytes` reserved bytes per page.

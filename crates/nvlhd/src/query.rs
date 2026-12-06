@@ -11,9 +11,11 @@
 //!   compact) so text-filtered queries discard non-matching SQLite rows
 //!   before materializing or hashing any `String` object id.
 
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::HashMap;
+use std::fmt;
 use std::ops::Range;
+use std::str::FromStr;
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
@@ -26,23 +28,32 @@ use crate::read::Source;
 
 /// A tag in the [`ReadCache`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct CachedTag {
+    /// The tag's id.
     pub id: TagIdBuf,
+    /// Its namespace.
     pub namespace: String,
+    /// Its text as given when it was created.
     pub text: String,
     /// Lowercase `text`.
     pub lower: String,
+    /// When it was created.
     pub created_at: Timestamp,
     key: i64,
 }
 
 /// A collection in the [`ReadCache`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct CachedCollection {
+    /// The collection's id.
     pub id: CollectionIdBuf,
+    /// Its title.
     pub title: String,
     /// Lowercase `title`.
     pub lower: String,
+    /// When it was created.
     pub created_at: Timestamp,
     key: i64,
 }
@@ -834,6 +845,16 @@ impl ReadCache {
     }
 }
 
+impl fmt::Debug for ReadCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadCache")
+            .field("tags", &self.tags.len())
+            .field("collections", &self.collections.len())
+            .field("linked_objects", &self.by_id.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// An object's tags and collections in the [`ReadCache`]: see
 /// [`ReadCache::object_links`].
 #[derive(Clone, Copy)]
@@ -866,17 +887,37 @@ impl<'a> ObjectLinks<'a> {
     }
 }
 
+impl fmt::Debug for ObjectLinks<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let tags: Vec<(&str, &str)> = self
+            .tags()
+            .map(|tag| (tag.namespace.as_str(), tag.text.as_str()))
+            .collect();
+        let collections: Vec<&str> = self.collections().map(|c| c.title.as_str()).collect();
+        f.debug_struct("ObjectLinks")
+            .field("tags", &tags)
+            .field("collections", &collections)
+            .finish()
+    }
+}
+
 /// A tag and how many objects link it: see [`ReadCache::tag_counts`].
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct TagCount<'a> {
+    /// The tag.
     pub tag: &'a CachedTag,
+    /// How many of the objects counted link it.
     pub count: u32,
 }
 
 /// A tag and the objects linking it: see [`ReadCache::linked_tags`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct LinkedTag<'a> {
+    /// The tag.
     pub tag: &'a CachedTag,
+    /// The objects linking it, ids ascending.
     pub objects: Vec<&'a ObjectId>,
 }
 
@@ -919,18 +960,48 @@ fn sort_collection_slice(slots: &mut [u32], collections: &[CachedCollection]) {
     });
 }
 
-/// The order of a [`Query`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// The order of a [`Query`]. Every order ends in the object id, so it is
+/// total, and [`Query::after`] pages through any of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum Sort {
-    /// Newest first (`created_at` descending, then id descending).
+    /// Newest first: `created_at` descending, then id descending.
     #[default]
     Newest,
-    /// Oldest first (`created_at` ascending, then id descending).
+    /// Oldest first: `created_at` ascending, then id ascending (the exact
+    /// reverse of [`Sort::Newest`]).
     Oldest,
+}
+
+impl Sort {
+    fn sql(self) -> &'static str {
+        match self {
+            Self::Newest => "o.created_at DESC, o.id DESC",
+            Self::Oldest => "o.created_at ASC, o.id ASC",
+        }
+    }
+
+    /// Hits after `cursor` in this order, as SQL on `o`.
+    fn after_sql(self) -> &'static str {
+        match self {
+            Self::Newest => "(o.created_at, o.id) < (?, ?)",
+            Self::Oldest => "(o.created_at, o.id) > (?, ?)",
+        }
+    }
+
+    /// Whether `(created_at, id)` comes after `cursor` in this order.
+    fn is_after(self, created_at: Timestamp, id: &str, cursor: &QueryCursor) -> bool {
+        let position = (created_at, id).cmp(&(cursor.created_at, cursor.id.as_str()));
+        match self {
+            Self::Newest => position == Ordering::Less,
+            Self::Oldest => position == Ordering::Greater,
+        }
+    }
 }
 
 /// Which collections a [`Query`] wants objects to be in.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Membership {
     /// In any collection or none.
     #[default]
@@ -946,18 +1017,85 @@ pub enum Membership {
 }
 
 /// An object a [`Query`] found.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct Hit {
+    /// The object's id.
     pub id: ObjectIdBuf,
+    /// When it was created.
     pub created_at: Timestamp,
 }
 
-/// One page of a [`Query`]: the hits in its offset and limit, and how many
-/// match in all.
+impl Hit {
+    /// The position right after this hit, to continue a listing from with
+    /// [`Query::after`].
+    pub fn cursor(&self) -> QueryCursor {
+        QueryCursor {
+            created_at: self.created_at,
+            id: self.id.clone(),
+        }
+    }
+}
+
+/// A position in a [`Query`]'s order, to page from with [`Query::after`]:
+/// from [`QueryPage::next`] or [`Hit::cursor`].
+///
+/// Keyset paging stays correct while objects are added and deleted (an
+/// offset shifts), and costs the same on every page. A cursor is the
+/// creation time and id of the last hit; it does not hold the query's
+/// filters or order, so pass it to the same query. It converts to and from
+/// a string (`to_string`, `parse`) to hand to a client.
+///
+/// ```no_run
+/// # use nvlhd::prelude::*;
+/// # fn f(c: &Container) -> nvlhd::Result<()> {
+/// let mut page = c.query().kind("image/png").limit(100).page()?;
+/// while let Some(next) = page.next.take() {
+///     // ... show page.hits ...
+///     page = c.query().kind("image/png").limit(100).after(&next).page()?;
+/// }
+/// # Ok(()) }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct QueryCursor {
+    created_at: Timestamp,
+    id: ObjectIdBuf,
+}
+
+impl fmt::Display for QueryCursor {
+    /// `<unix seconds>:<object id>`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.created_at.unix_secs(), self.id)
+    }
+}
+
+impl FromStr for QueryCursor {
+    type Err = Error;
+
+    /// Parses what `Display` wrote; [`Error::Invalid`] otherwise.
+    fn from_str(text: &str) -> Result<Self> {
+        let invalid = || Error::Invalid("not a query cursor");
+        let (secs, id) = text.split_once(':').ok_or_else(invalid)?;
+        let secs: i64 = secs.parse().map_err(|_| invalid())?;
+        Ok(Self {
+            created_at: Timestamp::from_unix_secs(secs),
+            id: ObjectIdBuf::new(id.to_owned()),
+        })
+    }
+}
+
+/// One page of a [`Query`], from [`Query::page`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct QueryPage {
+    /// The hits within the offset, cursor and limit.
     pub hits: Vec<Hit>,
+    /// How many objects match the filters in all (offset, cursor and limit
+    /// aside), from the same snapshot as `hits`.
     pub total: usize,
+    /// Where the next page starts, for [`Query::after`]: `None` when no
+    /// more hits follow (and always without a limit).
+    pub next: Option<QueryCursor>,
 }
 
 /// A filtered, sorted listing of objects, from
@@ -967,11 +1105,14 @@ pub struct QueryPage {
 /// ```no_run
 /// # use nvlhd::prelude::*;
 /// # fn f(c: &Container) -> nvlhd::Result<()> {
-/// let page = c.query().kind("image/png").text("land").offset(100).limit(50).page()?;
+/// let page = c.query().kind("image/png").text("land").limit(50).page()?;
 /// println!("{} of {}", page.hits.len(), page.total);
+/// if let Some(next) = &page.next {
+///     let more = c.query().kind("image/png").text("land").limit(50).after(next).fetch()?;
+/// }
 /// # Ok(()) }
 /// ```
-#[must_use]
+#[must_use = "a query does nothing until fetch, page or count runs it"]
 pub struct Query<'a> {
     src: &'a dyn Source,
     created_since: Option<Timestamp>,
@@ -982,8 +1123,27 @@ pub struct Query<'a> {
     tags: Vec<(String, String)>,
     text: Option<String>,
     sort: Sort,
+    after: Option<QueryCursor>,
     offset: usize,
     limit: Option<usize>,
+}
+
+impl fmt::Debug for Query<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Query")
+            .field("created_since", &self.created_since)
+            .field("created_before", &self.created_before)
+            .field("kind", &self.kind)
+            .field("membership", &self.membership)
+            .field("within", &self.within)
+            .field("tags", &self.tags)
+            .field("text", &self.text)
+            .field("sort", &self.sort)
+            .field("after", &self.after)
+            .field("offset", &self.offset)
+            .field("limit", &self.limit)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What a run of a [`Query`] has to produce.
@@ -1009,6 +1169,7 @@ impl<'a> Query<'a> {
             tags: Vec::new(),
             text: None,
             sort: Sort::Newest,
+            after: None,
             offset: 0,
             limit: None,
         }
@@ -1059,12 +1220,22 @@ impl<'a> Query<'a> {
         self
     }
 
+    /// The order of the hits (default [`Sort::Newest`]).
     pub fn sort(mut self, sort: Sort) -> Self {
         self.sort = sort;
         self
     }
 
-    /// Skip the first `offset` hits.
+    /// Only hits after `cursor` in the query's order: the next page after
+    /// [`QueryPage::next`] or [`Hit::cursor`]. See [`QueryCursor`].
+    pub fn after(mut self, cursor: &QueryCursor) -> Self {
+        self.after = Some(cursor.clone());
+        self
+    }
+
+    /// Skip the first `offset` hits (after the cursor, if any). Prefer
+    /// [`Self::after`] for paging: an offset shifts when objects come and
+    /// go, and costs more the further it goes.
     pub fn offset(mut self, offset: usize) -> Self {
         self.offset = offset;
         self
@@ -1076,7 +1247,7 @@ impl<'a> Query<'a> {
         self
     }
 
-    /// The hits within the offset and limit.
+    /// The hits within the cursor, offset and limit.
     pub fn fetch(&self) -> Result<Vec<Hit>> {
         Ok(self
             .run(Want {
@@ -1086,7 +1257,8 @@ impl<'a> Query<'a> {
             .hits)
     }
 
-    /// The hits within the offset and limit, and how many match in all.
+    /// The hits within the cursor, offset and limit, how many match in all
+    /// and where the next page starts, from one snapshot.
     pub fn page(&self) -> Result<QueryPage> {
         self.run(Want {
             hits: true,
@@ -1094,7 +1266,7 @@ impl<'a> Query<'a> {
         })
     }
 
-    /// How many objects match (offset and limit aside).
+    /// How many objects match (cursor, offset and limit aside).
     pub fn count(&self) -> Result<usize> {
         Ok(self
             .run(Want {
@@ -1105,7 +1277,15 @@ impl<'a> Query<'a> {
     }
 
     fn run(&self, want: Want) -> Result<QueryPage> {
-        let conn = self.src.parts().conn;
+        let parts = self.src.parts();
+        // A count with hits, or a text search (the cache and the index),
+        // reads more than once: in one snapshot.
+        let _scope = if (want.hits && want.total) || self.text.is_some() {
+            Some(parts.read_scope()?)
+        } else {
+            None
+        };
+        let conn = parts.conn;
         let (mut clause, mut values) = self.where_clause();
         if let Some(text) = &self.text {
             let cache = self.src.cache_guard()?;
@@ -1120,6 +1300,27 @@ impl<'a> Query<'a> {
             append_text_clause(&mut clause, &mut values, &tids, &cids);
         }
         self.select(conn, &clause, values, want)
+    }
+
+    /// One more than the limit, to tell whether another page follows.
+    fn probe_limit(&self) -> Result<i64> {
+        self.limit.map_or(Ok(-1), |limit| {
+            i64::try_from(limit)
+                .ok()
+                .and_then(|limit| limit.checked_add(1))
+                .ok_or(Error::Invalid("limit"))
+        })
+    }
+
+    /// Trims the probe row off `hits`; the cursor of the page's last hit if
+    /// it was there.
+    fn finish_page(&self, hits: &mut Vec<Hit>) -> Option<QueryCursor> {
+        let limit = self.limit?;
+        if hits.len() <= limit {
+            return None;
+        }
+        hits.truncate(limit);
+        hits.last().map(Hit::cursor)
     }
 
     fn where_clause(&self) -> (String, Vec<Value>) {
@@ -1197,13 +1398,6 @@ impl<'a> Query<'a> {
         (clause, values)
     }
 
-    fn order(&self) -> &'static str {
-        match self.sort {
-            Sort::Newest => "o.created_at DESC, o.id DESC",
-            Sort::Oldest => "o.created_at ASC, o.id DESC",
-        }
-    }
-
     fn select(
         &self,
         conn: &Connection,
@@ -1222,18 +1416,20 @@ impl<'a> Query<'a> {
         }
         if want.hits {
             let mut paged = values;
-            paged.push(Value::Integer(
-                self.limit
-                    .map_or(Ok(-1), i64::try_from)
-                    .map_err(|_| Error::Invalid("limit"))?,
-            ));
+            let mut clause = clause.to_owned();
+            if let Some(cursor) = &self.after {
+                clause = format!("({clause}) AND {}", self.sort.after_sql());
+                paged.push(Value::Integer(cursor.created_at.unix_secs()));
+                paged.push(Value::Text(cursor.id.as_str().to_owned()));
+            }
+            paged.push(Value::Integer(self.probe_limit()?));
             paged.push(Value::Integer(
                 i64::try_from(self.offset).map_err(|_| Error::Invalid("offset"))?,
             ));
             let sql = format!(
                 "SELECT o.id, o.created_at FROM nvlhd_objects o WHERE {clause}
                  ORDER BY {} LIMIT ? OFFSET ?",
-                self.order()
+                self.sort.sql()
             );
             let mut stmt = conn.prepare_cached(&sql)?;
             page.hits = stmt
@@ -1244,6 +1440,7 @@ impl<'a> Query<'a> {
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
+            page.next = self.finish_page(&mut page.hits);
         }
         Ok(page)
     }
@@ -1259,34 +1456,60 @@ impl<'a> Query<'a> {
         values: &[Value],
         want: Want,
     ) -> Result<QueryPage> {
+        // Without a count, the cursor narrows the scan itself; with one,
+        // every match is counted and only those past the cursor kept.
+        let mut values = values.to_vec();
+        let mut clause = clause.to_owned();
+        let filter_after = match &self.after {
+            Some(cursor) if !want.total => {
+                clause = format!("({clause}) AND {}", self.sort.after_sql());
+                values.push(Value::Integer(cursor.created_at.unix_secs()));
+                values.push(Value::Text(cursor.id.as_str().to_owned()));
+                None
+            }
+            other => other.as_ref(),
+        };
         let sql = format!(
             "SELECT o.oid, o.id, o.created_at FROM nvlhd_objects o WHERE {clause} ORDER BY {}",
-            self.order()
+            self.sort.sql()
         );
         let mut stmt = conn.prepare_cached(&sql)?;
         let mut rows = stmt.query(params_from_iter(values.iter()))?;
-        let end = self
-            .limit
-            .map_or(usize::MAX, |limit| self.offset.saturating_add(limit));
+        // One past the page, to tell whether another follows.
+        let end = self.limit.map_or(usize::MAX, |limit| {
+            self.offset.saturating_add(limit).saturating_add(1)
+        });
         let mut page = QueryPage::default();
         let mut matched = 0_usize;
+        // Matches past the cursor, which the offset and limit count.
+        let mut past = 0_usize;
         while let Some(row) = rows.next()? {
             if !cache.oid_hits(row.get(0)?, hits) {
                 continue;
             }
-            if want.hits && matched >= self.offset && matched < end {
+            matched += 1;
+            if let Some(cursor) = filter_after {
+                let id = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
+                if !self.sort.is_after(row.get(2)?, id, cursor) {
+                    continue;
+                }
+            }
+            if want.hits && past >= self.offset && past < end {
                 page.hits.push(Hit {
                     id: row.get(1)?,
                     created_at: row.get(2)?,
                 });
             }
-            matched += 1;
-            if !want.total && matched >= end {
+            past += 1;
+            if !want.total && past >= end {
                 break;
             }
         }
         if want.total {
             page.total = matched;
+        }
+        if want.hits {
+            page.next = self.finish_page(&mut page.hits);
         }
         Ok(page)
     }

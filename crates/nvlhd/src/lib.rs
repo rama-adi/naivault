@@ -5,7 +5,11 @@
 //! - [`Container`] is the open file. It alone writes, through a [`Tx`].
 //! - [`ReadOps`] has every read, the same on a [`Container`], a [`Reader`]
 //!   (a concurrent `Send` handle for other threads) and a [`Tx`] (which
-//!   sees its own writes).
+//!   sees its own writes). [`Reader::read`] runs several reads on one
+//!   consistent snapshot.
+//! - [`Shared`] is a container for many threads: writes take turns, reads
+//!   come from a [`ReadPool`] and never wait on a write.
+//!   [`Container::subscribe`] reports every [`Commit`].
 //! - [`Options`] says how to create or open one: credentials, app id,
 //!   read-only, I/O tuning.
 //!
@@ -44,6 +48,7 @@ mod error;
 mod ids;
 mod lock;
 mod model;
+mod notify;
 mod options;
 mod page_crypto;
 mod pages;
@@ -52,6 +57,8 @@ mod raw_sql;
 mod read;
 mod reader;
 mod recover;
+mod settings;
+mod shared;
 mod stream;
 mod superblock;
 mod sys;
@@ -64,8 +71,8 @@ pub use allocator::Alloc;
 pub use check::{CheckDepth, CheckReport, Problem};
 pub use codec::{Codec, Encoded, content_digest};
 pub use compact::CompactStats;
-pub use container::{Container, ContainerStats, Migration, Reader};
-pub use error::{Entity, Error, Result};
+pub use container::{Container, ContainerStats, Migration};
+pub use error::{BoxError, Entity, Error, ErrorKind, Result};
 pub use ids::{
     AppId, CollectionId, CollectionIdBuf, ObjectId, ObjectIdBuf, SlotTag, TagId, TagIdBuf,
 };
@@ -76,9 +83,10 @@ pub use model::{
 pub use options::{Access, Header, Options};
 pub use page_crypto::KEY_LEN;
 pub use pages::{IoProfile, SyncMode, WalLocation};
+pub use notify::Commit;
 pub use query::{
-    CachedCollection, CachedTag, Hit, LinkedTag, Membership, ObjectLinks, Query, QueryPage,
-    ReadCache, Sort, TagCount,
+    CachedCollection, CachedTag, Hit, LinkedTag, Membership, ObjectLinks, Query, QueryCursor,
+    QueryPage, ReadCache, Sort, TagCount,
 };
 pub use raw_sql::{RawExec, RawQuery};
 pub use read::{
@@ -91,14 +99,16 @@ pub use superblock::{
     CustomResolver, CustomSlotRef, KdfParams, KeySlot, KeySpec, SlotId, SlotInfo, SlotKind,
 };
 pub use time::Timestamp;
-pub use tx::Tx;
+pub use settings::{Setting, SettingValue};
+pub use shared::{ReadPool, Reader, Shared, SharedGuard};
+pub use tx::{Durability, Tx};
 pub use zeroize::Zeroizing;
 
 /// The types most programs use, and [`ReadOps`] so its methods resolve.
 pub mod prelude {
     pub use crate::{
         Codec, CollectionId, Container, Encoded, KeySpec, ObjectId, Options, ReadOps, Reader,
-        TagId, Timestamp, Tx,
+        Setting, Shared, TagId, Timestamp, Tx,
     };
 }
 

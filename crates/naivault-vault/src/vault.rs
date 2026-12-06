@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use nvlhd::prelude::*;
-use nvlhd::{Access, AppId, KdfParams, Migration};
+use nvlhd::{Access, AppId, KdfParams, Migration, Setting};
 use zeroize::Zeroizing;
 
 use crate::error::StoreError;
@@ -17,12 +17,14 @@ pub(crate) const IMAGE_STREAM: &str = "image";
 pub(crate) const THUMB_STREAM: &str = "thumb";
 pub(crate) const METADATA: &str = "novelai";
 
-pub(crate) const COMPRESSION_KEY: &str = "naivault.compression";
-pub(crate) const ORIGINAL_SIZE_KEY: &str = "naivault.original_vault_size";
-pub(crate) const PAIRING_REQUIRED_KEY: &str = "naivault.pairing_required";
+/// The codec new images are stored with (see `compression::Algorithm`).
+pub(crate) const COMPRESSION: Setting<String> = Setting::new("naivault.compression");
+/// The vault's size before compression was first turned on.
+pub(crate) const ORIGINAL_SIZE: Setting<i64> = Setting::new("naivault.original_vault_size");
+pub(crate) const PAIRING_REQUIRED: Setting<bool> = Setting::new("naivault.pairing_required");
 /// The `.naivl` a converted vault came from, by vault id (resumable
 /// conversions match on it).
-pub const CONVERTED_FROM_KEY: &str = "naivault.converted_from_vault_id";
+pub const CONVERTED_FROM: Setting<String> = Setting::new("naivault.converted_from_vault_id");
 
 /// Authenticated NVLHD application identifier written to every NaiVault
 /// container superblock and verified on open.
@@ -108,7 +110,7 @@ impl Vault {
         })?;
         // A vault converted from a `.naivl` keeps that vault's id (computed
         // the `.naivl` way), so paired clients stay paired.
-        let vault_id = match c.app_setting_str(CONVERTED_FROM_KEY)? {
+        let vault_id = match c.setting(CONVERTED_FROM)? {
             Some(id) => id,
             None => base64::Engine::encode(
                 &base64::engine::general_purpose::URL_SAFE_NO_PAD,
@@ -159,14 +161,6 @@ impl Vault {
     /// device credentials by it.
     pub fn vault_id(&self) -> String {
         self.vault_id.clone()
-    }
-
-    pub(crate) fn setting(&self, key: &str) -> Result<Option<String>> {
-        Ok(self.c.app_setting_str(key)?)
-    }
-
-    pub(crate) fn set_setting(&mut self, key: &str, value: &str) -> Result<()> {
-        Ok(self.c.write(|tx| tx.set_app_setting(key, value))?)
     }
 
     // ---- the .naivl schema API, kept for the app's migration flow -------

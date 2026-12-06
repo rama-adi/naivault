@@ -957,7 +957,7 @@ fn migrations_run_once_and_refuse_newer_schemas() {
         })
     ));
     // The version is the container's own: the app's settings do not show it.
-    assert!(c.app_setting("app_schema_version").unwrap().is_none());
+    assert!(c.setting(Setting::raw("app_schema_version")).unwrap().is_none());
     drop(c);
 
     // Read-only, an up-to-date schema needs no write.
@@ -972,30 +972,31 @@ fn migrations_run_once_and_refuse_newer_schemas() {
     let mut c = create(&path);
     c.write(|tx| {
         create_app_table(tx)?;
-        tx.set_app_setting("app_schema_version", "1")
+        tx.set_setting(Setting::<String>::new("app_schema_version"), "1")
     })
     .unwrap();
     assert_eq!(c.app_schema_version().unwrap(), 1);
     assert_eq!(c.migrate(&steps[..2]).unwrap(), 1);
     assert_eq!(c.app_schema_version().unwrap(), 2);
-    assert!(c.app_setting("app_schema_version").unwrap().is_none());
+    assert!(c.setting(Setting::raw("app_schema_version")).unwrap().is_none());
 }
 
 #[test]
 fn app_settings_roundtrip() {
+    const THEME: Setting<String> = Setting::new("theme");
     let dir = tempfile::tempdir().unwrap();
     let mut c = create(&dir.path().join("set.nvlhd"));
     c.write(|tx| {
-        tx.set_app_setting("theme", "dark")?;
-        tx.set_app_setting("blob", [0xff_u8, 0])
+        tx.set_setting(THEME, "dark")?;
+        tx.set_setting(Setting::raw("blob"), [0xff_u8, 0])
     })
     .unwrap();
-    assert_eq!(c.app_setting_str("theme").unwrap().as_deref(), Some("dark"));
-    assert_eq!(c.app_setting("blob").unwrap().unwrap(), [0xff, 0]);
-    assert!(c.app_setting_str("blob").is_err());
-    assert!(c.write(|tx| tx.delete_app_setting("theme")).unwrap());
-    assert!(!c.write(|tx| tx.delete_app_setting("theme")).unwrap());
-    assert!(c.app_setting("theme").unwrap().is_none());
+    assert_eq!(c.setting(THEME).unwrap().as_deref(), Some("dark"));
+    assert_eq!(c.setting(Setting::raw("blob")).unwrap().unwrap(), [0xff, 0]);
+    assert!(c.setting(Setting::<String>::new("blob")).is_err());
+    assert!(c.write(|tx| tx.delete_setting(THEME)).unwrap());
+    assert!(!c.write(|tx| tx.delete_setting(THEME)).unwrap());
+    assert!(c.setting(THEME).unwrap().is_none());
 }
 
 // ---- crash tests ------------------------------------------------------------

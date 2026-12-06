@@ -8,15 +8,16 @@ use zeroize::Zeroizing;
 
 use crate::error::StoreError;
 use crate::records::{DEVICE_KEY_LEN, MAX_PAIRED_DEVICES, PairedDeviceRecord};
-use crate::vault::{PAIRING_REQUIRED_KEY, Result, Vault};
+use crate::vault::{PAIRING_REQUIRED, Result, Vault};
 
 impl Vault {
     pub fn pairing_required(&self) -> Result<bool> {
-        Ok(self.setting(PAIRING_REQUIRED_KEY)?.as_deref() == Some("1"))
+        Ok(self.c.setting(PAIRING_REQUIRED)?.unwrap_or(false))
     }
 
     pub fn set_pairing_required(&mut self, required: bool) -> Result<()> {
-        self.set_setting(PAIRING_REQUIRED_KEY, if required { "1" } else { "0" })
+        self.c.write(|tx| tx.set_setting(PAIRING_REQUIRED, required))?;
+        Ok(())
     }
 
     pub fn list_paired_devices(&self) -> Result<Vec<PairedDeviceRecord>> {

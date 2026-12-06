@@ -31,7 +31,7 @@ pub use nvlhd;
 pub use nvlhd::KdfParams;
 pub use records::*;
 pub use vault::{
-    APP_SCHEMA_VERSION, CONVERTED_FROM_KEY, NAIVAULT_APP_ID, VAULT_FORMAT_VERSION, Vault,
+    APP_SCHEMA_VERSION, CONVERTED_FROM, NAIVAULT_APP_ID, VAULT_FORMAT_VERSION, Vault,
     VaultReader,
 };
 

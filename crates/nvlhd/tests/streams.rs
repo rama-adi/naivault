@@ -711,3 +711,31 @@ fn writers_borrow_the_transaction() {
     tx.commit().unwrap();
     assert_eq!(read(&c, "a", "s"), b"hello 42");
 }
+
+#[test]
+fn writer_commits_notify_subscribers_and_aborts_do_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = create(&dir.path().join("notify.nvlhd"));
+    c.write(|tx| tx.create_object(NewObject::new("video").id(id("v"))))
+        .unwrap();
+    let commits = c.subscribe();
+
+    c.write(|tx| {
+        let mut writer = tx.write_stream(id("v"), "body").writer(Codec::Zstd)?;
+        writer.write_all(&[7; 100_000])?;
+        writer.finish()
+    })
+    .unwrap();
+    let commit = commits.try_recv().expect("a commit");
+    assert_eq!(commit.streams, [id("v").to_owned()]);
+
+    // An aborted writer changes nothing, so the commit is empty and not sent.
+    c.write(|tx| {
+        let mut writer = tx.write_stream(id("v"), "body").writer(Codec::None)?;
+        writer.write_all(b"discarded")?;
+        writer.abort();
+        Ok(())
+    })
+    .unwrap();
+    assert!(commits.try_recv().is_err());
+}

@@ -1,7 +1,9 @@
 //! Every part of the API in one run: options, migrations, writes (closure,
-//! `try_write` with an app error, and a hand-held `Tx`), streams of every
-//! kind, tags and collections, queries, the read cache, concurrent readers,
-//! app tables and settings, key slots, maintenance, and typed errors.
+//! `try_write` with an app error, a hand-held `Tx`, deferred durability),
+//! streams of every kind, tags and collections, queries with cursor paging,
+//! the read cache, snapshot reads, commit notifications, app tables and
+//! typed settings, key slots, maintenance, typed errors, and `Shared` for
+//! many threads.
 //!
 //! ```text
 //! cargo run --example kitchen_sink
@@ -13,9 +15,10 @@ use std::time::Duration;
 
 use nvlhd::prelude::*;
 use nvlhd::{
-    Access, Alloc, AppId, BoxError, CheckDepth, CustomSlotRef, Enroller, Entity, Error, ErrorKind,
-    Expect, KdfParams, Kek, Membership, Migration, NewCollection, NewObject, NewTag, ObjectIdBuf,
-    Progress, RecoveryKey, SlotTag, Sort, StreamOrder, Unlocker, content_digest,
+    Access, Alloc, AppId, BoxError, CheckDepth, CustomSlotRef, Durability, Enroller, Entity, Error,
+    ErrorKind, Expect, KdfParams, Kek, Membership, Migration, NewCollection, NewObject, NewTag,
+    ObjectIdBuf, Progress, QueryCursor, RecoveryKey, SlotTag, Sort, StreamOrder, Unlocker,
+    content_digest,
 };
 
 // ---- the application's identity and schema ---------------------------------
@@ -63,6 +66,10 @@ impl Enroller for Token {
     }
 }
 
+/// Typed settings: the key and the value's type, declared once.
+const THEME: Setting<String> = Setting::new("theme");
+const GRID_COLUMNS: Setting<u32> = Setting::new("grid_columns");
+
 /// One named step per schema version, run in order, each in its own
 /// transaction. Never rename, edit or reorder one that has shipped: append.
 const MIGRATIONS: &[Migration] = &[
@@ -71,7 +78,7 @@ const MIGRATIONS: &[Migration] = &[
             "CREATE TABLE albums_seen (object_id TEXT PRIMARY KEY, views INTEGER NOT NULL)",
         )
     }),
-    Migration::new("dark theme", |tx| tx.set_app_setting("theme", "dark")),
+    Migration::new("dark theme", |tx| tx.set_setting(THEME, "dark")),
 ];
 
 /// Fast Argon2 for the demo; real apps leave `kdf` out.
@@ -117,6 +124,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .open_or_create(&path)?;
     let ran = c.app_schema_version()?;
     println!("created {} (ran {ran} migrations)", path.display());
+
+    // Every later commit arrives here as a `Commit`: what it created,
+    // deleted and changed. Without subscribers, nothing is tracked.
+    let commits = c.subscribe();
 
     // ---- write: the closure form -------------------------------------------
     // Compression is CPU work: do it before the transaction (or on threads).
@@ -206,6 +217,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         tx.commit()?;
     }
+
+    // ---- write: deferred durability ------------------------------------------
+    // Many small, losable commits (view counts, UI state) can skip the log
+    // sync: a crash may lose them, never corrupt the file.
+    for _ in 0..3 {
+        c.write(|tx| {
+            tx.durability(Durability::Deferred);
+            tx.raw_execute(
+                "UPDATE albums_seen SET views = views + 1 WHERE object_id = ?1",
+                [sunset.as_str()],
+            )
+        })?;
+    }
+    c.sync()?; // everything committed so far is durable now
 
     // ---- read: objects, metadata, streams ----------------------------------
     let info = c.object(&sunset)?.expect("just created");
@@ -317,6 +342,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .page()?;
     println!("beach in Trips: {} of {}", page.hits.len(), page.total);
 
+    // Keyset paging: `next` is where the following page starts. Unlike an
+    // offset it does not shift as objects come and go, and it travels as a
+    // string (e.g. in a URL).
+    let mut pages = 0;
+    let mut cursor: Option<QueryCursor> = None;
+    loop {
+        let mut query = c.query().sort(Sort::Newest).limit(1);
+        if let Some(after) = &cursor {
+            query = query.after(after);
+        }
+        let page = query.page()?;
+        pages += 1;
+        match page.next {
+            Some(next) => cursor = Some(next.to_string().parse()?),
+            None => break,
+        }
+    }
+    println!("paged through {} objects one at a time", pages);
+
     let by_text = c.query().text("sky").fetch()?; // substring over tags + collection titles
     let in_trips = c.query().in_collection(&trips).count()?;
     let loose = c.query().membership(Membership::InNone).count()?;
@@ -349,8 +393,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Tags, links and collections without the cache.
-    let beach = c.find_tag("place", "beach")?.expect("linked above");
-    let beach_info = c.tag(&beach)?.expect("exists");
+    let beach_info = c.find_tag("place", "beach")?.expect("linked above");
+    let beach = beach_info.id.clone();
+    assert_eq!(c.tag(&beach)?, Some(beach_info.clone()));
     let links = c.tag_links(&clip)?;
     println!(
         "tag {}:{} has id {beach}; clip has {} tag links ({:?} qualifiers)",
@@ -369,9 +414,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [sunset.as_str()],
         |row| row.get(0),
     )?;
+    c.write(|tx| tx.set_setting(GRID_COLUMNS, 6_u32))?;
     println!(
-        "views: {views:?}, theme: {:?}, schema v{}",
-        c.app_setting_str("theme")?,
+        "views: {views:?}, theme: {:?}, columns: {}, schema v{}",
+        c.setting(THEME)?,
+        c.setting(GRID_COLUMNS)?.unwrap_or(4),
         c.app_schema_version()?
     );
     // The container's own tables are off limits to raw SQL.
@@ -381,20 +428,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     // ---- concurrent readers -------------------------------------------------
-    // A Reader is Send: hand it to another thread. It reads a consistent
-    // snapshot while this thread keeps writing.
+    // A Reader is Send: hand it to another thread; it never waits on the
+    // writer. `read` runs several reads on one snapshot, so they agree even
+    // while this thread commits.
     let reader = c.reader()?;
-    let worker = std::thread::spawn(move || -> nvlhd::Result<usize> { reader.query().count() });
+    let sunset_id = sunset.clone();
+    let worker = std::thread::spawn(move || {
+        reader.read(|r| {
+            let count = r.query().count()?;
+            let image = r.stream(&sunset_id, "image").read()?;
+            Ok((count, image.map(|bytes| bytes.len())))
+        })
+    });
     c.write(|tx| {
         tx.rename_collection(&trips, "Trips 2023")?;
         tx.unlink_tag(&sunset, &beach)?;
         tx.delete_meta(&sunset, "exif")?;
         Ok(())
     })?;
-    println!(
-        "reader thread counted {} objects",
-        worker.join().expect("thread")?
-    );
+    let (count, image_len) = worker.join().expect("thread")?;
+    println!("reader thread saw {count} objects and a {image_len:?}-byte image in one snapshot");
+
+    // What the commits so far changed, as the subscriber saw them.
+    for commit in commits.try_iter() {
+        println!(
+            "  commit: +{} -{} streams={} meta={} links={} tags={} collections={} settings={} app={}",
+            commit.created.len(),
+            commit.deleted.len(),
+            commit.streams.len(),
+            commit.meta.len(),
+            commit.links.len(),
+            commit.tags,
+            commit.collections,
+            commit.settings,
+            commit.app_tables,
+        );
+    }
 
     // ---- key slots: LUKS-style ----------------------------------------------
     // A recovery key next to the password; either unlocks the file. Show it
@@ -649,6 +718,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let accident = Container::options().create(dir.path().join("oops.nvlhd"));
     assert!(matches!(accident, Err(Error::CredentialsRequired)));
     println!("reopened unprotected: {} objects", c.query().count()?);
+
+    // ---- many threads: Shared --------------------------------------------------
+    // Clone it into every thread. Writes take turns through a mutex; reads
+    // come from a pool of readers and never wait on a write.
+    let shared = c.into_shared();
+    let changes = shared.subscribe();
+    let writers: Vec<_> = (0..4)
+        .map(|n| {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                shared.write(|tx| {
+                    let id = tx.create_object("text/plain")?;
+                    tx.write_stream(&id, "body")
+                        .bytes(format!("note {n}").as_bytes(), Codec::None)?;
+                    Ok(id)
+                })
+            })
+        })
+        .collect();
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                shared.read(|r| {
+                    // One snapshot: the count and the page agree.
+                    let page = r.query().kind("text/plain").limit(10).page()?;
+                    assert!(page.hits.len() <= page.total);
+                    Ok(page.total)
+                })
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.join().expect("writer")?;
+    }
+    for reader in readers {
+        reader.join().expect("reader")?;
+    }
+    let notes = shared.read(|r| r.query().kind("text/plain").count())?;
+    println!(
+        "shared: {notes} notes from 4 threads, {} commits seen",
+        changes.try_iter().count()
+    );
+    shared.lock()?.check(CheckDepth::Quick)?; // the container itself, for maintenance
+    shared.close()?; // readers first, then the container: a clean close
     Ok(())
 }
 

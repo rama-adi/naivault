@@ -218,6 +218,15 @@ impl Tx<'_> {
             .ok_or(Error::NotFound(Entity::Collection))
     }
 
+    /// The object ids `sql` selects (for change tracking).
+    fn ids_where(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<ObjectIdBuf>> {
+        let mut stmt = self.conn().prepare_cached(sql)?;
+        let ids = stmt
+            .query_map(params, |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
     /// The `tid`s an object links to.
     fn linked_tids(&self, oid: i64) -> Result<Vec<i64>> {
         let mut stmt = self
@@ -245,6 +254,9 @@ impl Tx<'_> {
                 object.created_at.unwrap_or_else(Timestamp::now)
             ])
             .map_err(|e| exists_as(e, Entity::Object))?;
+        if let Some(changes) = self.changes() {
+            changes.created(&id);
+        }
         Ok(id)
     }
 
@@ -279,6 +291,9 @@ impl Tx<'_> {
             .prepare_cached("DELETE FROM nvlhd_objects WHERE oid = ?1")?
             .execute(params![oid])?;
         self.touched(id);
+        if let Some(changes) = self.changes() {
+            changes.deleted(id);
+        }
         Ok(true)
     }
 
@@ -320,19 +335,26 @@ impl Tx<'_> {
                 value.plain_size() as i64,
                 value.as_bytes()
             ])?;
+        if let Some(changes) = self.changes() {
+            changes.meta(object);
+        }
         Ok(())
     }
 
     /// Removes a metadata blob; returns whether it existed.
     pub fn delete_meta(&mut self, object: &ObjectId, name: &str) -> Result<bool> {
-        Ok(self
+        let deleted = self
             .conn()
             .prepare_cached(
                 "DELETE FROM nvlhd_meta
                  WHERE oid = (SELECT oid FROM nvlhd_objects WHERE id = ?1) AND name = ?2",
             )?
             .execute(params![object, name])?
-            > 0)
+            > 0;
+        if deleted && let Some(changes) = self.changes() {
+            changes.meta(object);
+        }
+        Ok(deleted)
     }
 
     // ---- tags ---------------------------------------------------------
@@ -368,6 +390,9 @@ impl Tx<'_> {
                 tag.created_at.unwrap_or_else(Timestamp::now)
             ])
             .map_err(|e| exists_as(e, Entity::Tag))?;
+        if let Some(changes) = self.changes() {
+            changes.tags = true;
+        }
         Ok(id)
     }
 
@@ -466,11 +491,29 @@ impl Tx<'_> {
         for tid in tids {
             deleted += stmt.execute(params![tid])?;
         }
+        if deleted > 0
+            && let Some(changes) = self.changes()
+        {
+            changes.tags = true;
+        }
         Ok(deleted)
     }
 
     /// Deletes every tag and link (a full re-index starts from here).
     pub fn clear_tags(&mut self) -> Result<()> {
+        if self.changes().is_some() {
+            let linked = self.ids_where(
+                "SELECT DISTINCT o.id FROM nvlhd_object_tags ot
+                 JOIN nvlhd_objects o ON o.oid = ot.oid",
+                params![],
+            )?;
+            if let Some(changes) = self.changes() {
+                changes.tags = true;
+                for id in &linked {
+                    changes.links(id);
+                }
+            }
+        }
         self.conn()
             .execute_batch("DELETE FROM nvlhd_object_tags; DELETE FROM nvlhd_tags;")?;
         self.unlinked_tags.clear();
@@ -499,6 +542,9 @@ impl Tx<'_> {
                 collection.created_at.unwrap_or_else(Timestamp::now)
             ])
             .map_err(|e| exists_as(e, Entity::Collection))?;
+        if let Some(changes) = self.changes() {
+            changes.collections = true;
+        }
         Ok(id)
     }
 
@@ -513,6 +559,9 @@ impl Tx<'_> {
         if !changed {
             return Err(Error::NotFound(Entity::Collection));
         }
+        if let Some(changes) = self.changes() {
+            changes.collections = true;
+        }
         self.reload_cache();
         Ok(())
     }
@@ -520,12 +569,29 @@ impl Tx<'_> {
     /// Deletes a collection and its memberships; its objects stay. Returns
     /// whether it existed.
     pub fn delete_collection(&mut self, id: &CollectionId) -> Result<bool> {
+        let members = if self.changes().is_some() {
+            self.ids_where(
+                "SELECT o.id FROM nvlhd_collections c
+                 JOIN nvlhd_collection_objects co ON co.cid = c.cid
+                 JOIN nvlhd_objects o ON o.oid = co.oid
+                 WHERE c.id = ?1",
+                params![id],
+            )?
+        } else {
+            Vec::new()
+        };
         let deleted = self
             .conn()
             .prepare_cached("DELETE FROM nvlhd_collections WHERE id = ?1")?
             .execute(params![id])?
             > 0;
         if deleted {
+            if let Some(changes) = self.changes() {
+                changes.collections = true;
+                for member in &members {
+                    changes.links(member);
+                }
+            }
             self.reload_cache();
         }
         Ok(deleted)
@@ -628,6 +694,27 @@ pub(crate) fn find_tag_norm_on(
     Ok(conn
         .prepare_cached("SELECT id FROM nvlhd_tags WHERE namespace = ?1 AND text_norm = ?2")?
         .query_row(params![namespace, text_norm], |row| row.get(0))
+        .optional()?)
+}
+
+pub(crate) fn find_tag_info_on(
+    conn: &Connection,
+    namespace: &str,
+    text_norm: &str,
+) -> Result<Option<TagInfo>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT id, namespace, text, created_at FROM nvlhd_tags
+             WHERE namespace = ?1 AND text_norm = ?2",
+        )?
+        .query_row(params![namespace, text_norm], |row| {
+            Ok(TagInfo {
+                id: row.get(0)?,
+                namespace: row.get(1)?,
+                text: row.get(2)?,
+                created_at: row.get(3)?,
+            })
+        })
         .optional()?)
 }
 

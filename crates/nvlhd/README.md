@@ -27,11 +27,11 @@ For detailed documentation, see:
 - **Full-container page encryption:** Every page after the superblock (index and payloads alike) is encrypted with AES-256-GCM (`ring`) using a fresh random 12-byte nonce per write and AAD bound to the container UUID, domain, page number, and key epoch.
 - **LUKS-style multi-key slots (up to 16 mixed slots):** Like LUKS, a single vault key encrypts all pages while up to **16 independent key slots** in the dual-slot superblock wrap that vault key—so enrolling, rotating, or revoking credentials never re-encrypts data pages. Mix `Password` (Argon2id), direct 32-byte `RawKey` (recovery keys, OS keychain, DPAPI), and extensible `Custom` slots (16-byte tag + up to 4 KiB of public metadata, unlocked by your own `Unlocker`: FIDO2/YubiKey `hmac-secret`, Touch ID, Windows Hello, KMS, or X25519), printable `RecoveryKey`s, each tracked by a stable `SlotId` and inspectable via `Container::peek()` before unlock.
 - **Dual-slot superblock & authenticated `app_id`:** Two alternating plaintext header slots protected by CRC32C and HMAC-SHA256, with a 16-byte `app_id` field (`AppId::new("MY-APP-V1")`) so applications can brand and isolate their own `.nvlhd` containers while staying compatible with generic `nvlhd` tooling. **If you add custom SQL tables, custom auth slots, or app-specific conventions, set your own `app_id` and pass it on open too** (`Container::options().app_id(MY_APP)`) so your app refuses containers created by other apps cleanly (`Error::AppIdMismatch`).
-- **Embedded SQLite index & concurrent in-process readers:** Runs bundled SQLite (`rusqlite`, no system SQLite or OpenSSL required) over a custom VFS with write-combining checkpoints, in-memory VFS SHM (zero `-shm` files on disk), and an encrypted WAL (`WalLocation::Sidecar` or strictly single-file `WalLocation::Embedded`). Get `Send` read-only `Reader` handles from `Container::reader()` to query consistent WAL snapshots concurrently while the writer commits.
+- **Embedded SQLite index & concurrent in-process readers:** Runs bundled SQLite (`rusqlite`, no system SQLite or OpenSSL required) over a custom VFS with write-combining checkpoints, in-memory VFS SHM (zero `-shm` files on disk), and an encrypted WAL (`WalLocation::Sidecar` or strictly single-file `WalLocation::Embedded`). Get `Send` read-only `Reader` handles from `Container::reader()` (or lend them from a `ReadPool`) to read concurrently while the writer commits, with `Reader::read` for several reads on one snapshot; `Container::into_shared()` gives a `Clone + Send + Sync` handle for many threads, and `subscribe()` reports every commit.
 - **Objects, streams, tags, and collections:** Flat object namespace with named streams (extent-allocated, with automatic 1 MiB small-object segment packing under 64 KiB), compression (`Codec::None`, `Codec::Zstd`, `Codec::ZstdMax`, and framed `Codec::ZstdSeekable` for O(log F) random-access seeking inside compressed streams), constant-memory streaming writes (`tx.write_stream(..).reader(..)`), buffer-reusing reads (`stream(..).read_into(..)`), inline metadata blobs, collections, namespaced tags, and a CSR/SOA in-memory `ReadCache`.
 - **Detached streaming reads with extent pinning:** `stream(..).open()` (on a `Container`, `Reader` or `Tx`) returns a `'static + Send` `StreamReader`, `Read + Seek` over the plain bytes for every codec, that pins its extents so concurrent writes and compaction never overwrite pages still being read.
 - **Network-drive & NAS support:** `IoProfile::Network` switches to single-RPC contiguous reads (also used automatically on Windows), coarse TOC read-ahead, 1 MiB stream read-ahead, single-file `WalLocation::Embedded`, cooperative `LockStrategy::LockFile`, and superblock generation fencing.
-- **Application tables & migrations:** Store your own SQLite tables alongside the container index via `raw_query`, `prepare_raw_query`, `raw_execute`, `prepare_raw_execute`, `raw_execute_batch`, `app_setting`, and `migrate`. A SQLite authorizer keeps application SQL away from the internal `nvlhd_*` tables, which the typed API reads and writes.
+- **Application tables & migrations:** Store your own SQLite tables alongside the container index via `raw_query`, `prepare_raw_query`, `raw_execute`, `prepare_raw_execute`, `raw_execute_batch`, `raw_query_each`, typed `Setting<T>`s, and `migrate`. A SQLite authorizer keeps application SQL away from the internal `nvlhd_*` tables, which the typed API reads and writes.
 - **Crash recovery, stats & online backups:** Deferred coalesced free lists, automatic free-space reconciliation after an unclean close, space `stats()` that predict what compaction gives back, atomic online backups (`backup()`, to a path or a writer) and rekeyed copies for revoking keys, online compaction (`compact`, with time budgets), tail trimming (`trim`), integrity checking (`check`, with typed, actionable problems), and free-list repair (`repair`). Long operations share one progress-and-cancel callback.
 
 ## Adding `nvlhd` to Your Project
@@ -129,6 +129,7 @@ use nvlhd::rusqlite::params;
 
 // Versioned application schema migrations: a container at version `n` has
 // run the first `n` steps. Append new steps; never edit shipped ones.
+const THEME: nvlhd::Setting<String> = nvlhd::Setting::new("theme");
 const MIGRATIONS: &[Migration] = &[
     |tx| tx.raw_execute_batch("CREATE TABLE app_notes (id TEXT PRIMARY KEY, body TEXT NOT NULL);"),
 ];
@@ -140,7 +141,7 @@ c.write(|tx| {
         "INSERT INTO app_notes (id, body) VALUES (?1, ?2)",
         params!["n1", "stored encrypted in the index"],
     )?;
-    tx.set_app_setting("theme", "dark")?;
+    tx.set_setting(THEME, "dark")?;
     Ok(())
 })?;
 
@@ -150,7 +151,7 @@ let bodies = c.raw_query(
     params!["n1"],
     |row| row.get::<_, String>(0),
 )?;
-let theme = c.app_setting_str("theme")?;
+let theme: Option<String> = c.setting(THEME)?;
 ```
 
 Authorizer rules enforced on `raw_*` methods:
@@ -186,7 +187,7 @@ See [`docs/format.md`](docs/format.md) §6 for the full threat model.
 ## Locking and Concurrency
 
 - **Single writer, multi-reader in process:** Opening a container takes an OS file lock (`LockStrategy::OsLock`: `flock` on Unix, `LockFileEx` on Windows) or an atomic cooperative lockfile (`LockStrategy::LockFile`, default for `IoProfile::Network`). Inside the owning process, `Container::reader()` returns `Send`, read-only `Reader` handles that share the in-memory WAL/SHM and read consistent snapshots concurrently while `Container` writes. `StreamReader` is also `'static + Send` and can be moved to worker threads freely.
-- **Threading:** `Container` is `Send` but `!Sync`, and every write takes `&mut self`. Keep write lock times short by running `Encoded::compress` outside the lock, using `Reader` handles for concurrent read threads, and batching writes into a single `Container::write` transaction.
+- **Threading:** `Container` is `Send` but `!Sync`, and every write takes `&mut self`. For many threads, `Container::into_shared()` returns a `Shared`: writes take turns through a mutex, reads come from a pool of readers and never wait on a write. Keep writes short by running `Encoded::compress` first and batching objects into one transaction.
 
 ## Running Tests
 

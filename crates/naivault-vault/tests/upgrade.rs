@@ -133,6 +133,36 @@ fn reads(vault: &Vault, golden: &Value) -> Value {
     })
 }
 
+/// The `.naivl` store sorted oldest-first images created in the same
+/// second by id descending; NVLHD's `Sort::Oldest` is the exact reverse of
+/// `Newest` (ties by id ascending, one index walked backwards). Ties among
+/// random ids mean nothing, so each oldest-first case is rebuilt from the
+/// golden's full list (same filter, offset 0) in the new tie order.
+fn oldest_ties_by_id(golden: &mut Value) {
+    let summaries = golden["summaries"].as_array().unwrap().clone();
+    for case in golden["summaries"].as_array_mut().unwrap() {
+        if case["filter"]["sort"] != "oldest" {
+            continue;
+        }
+        let full = summaries
+            .iter()
+            .find(|other| {
+                other["filter"] == case["filter"]
+                    && other["offset"] == 0
+                    && other["rows"].as_array().unwrap().len() as u64
+                        == other["total"].as_u64().unwrap()
+            })
+            .expect("an unpaged case for every oldest-first filter");
+        let mut rows = full["rows"].as_array().unwrap().clone();
+        rows.sort_by(|a, b| {
+            (a[1].as_i64(), a[0].as_str()).cmp(&(b[1].as_i64(), b[0].as_str()))
+        });
+        let offset = case["offset"].as_u64().unwrap() as usize;
+        let limit = case["limit"].as_u64().unwrap() as usize;
+        case["rows"] = Value::Array(rows.into_iter().skip(offset).take(limit).collect());
+    }
+}
+
 fn assert_matches_golden(name: &str, vault: &Vault) {
     let golden: Value =
         serde_json::from_slice(&std::fs::read(fixture(&format!("{name}.golden.json"))).unwrap())
@@ -150,6 +180,7 @@ fn assert_matches_golden(name: &str, vault: &Vault) {
             }
         }
     }
+    oldest_ties_by_id(&mut golden);
     for key in golden.as_object().unwrap().keys() {
         assert_eq!(actual[key], golden[key], "{name}: {key} differs");
     }

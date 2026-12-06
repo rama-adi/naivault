@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use rusqlite::{Connection, DatabaseName};
 
+use crate::read::Parts;
 use crate::error::{Error, Result};
 use crate::ids::{ObjectId, ObjectIdBuf};
 use crate::page_crypto::PAGE_SIZE;
@@ -304,8 +305,7 @@ impl CheckReport {
 /// [`Self::run`].
 #[must_use = "a check does nothing until `.run()`"]
 pub struct Check<'a> {
-    conn: &'a Connection,
-    core: &'a Core,
+    parts: Parts<'a>,
     depth: CheckDepth,
     progress: Option<ProgressFn<'a>>,
 }
@@ -320,10 +320,9 @@ impl fmt::Debug for Check<'_> {
 }
 
 impl<'a> Check<'a> {
-    pub(crate) fn new(conn: &'a Connection, core: &'a Core, depth: CheckDepth) -> Self {
+    pub(crate) fn new(parts: Parts<'a>, depth: CheckDepth) -> Self {
         Self {
-            conn,
-            core,
+            parts,
             depth,
             progress: None,
         }
@@ -346,7 +345,10 @@ impl<'a> Check<'a> {
     /// Only when the check itself cannot run: an I/O or index error while
     /// reading the index. A stopped check is not an error either.
     pub fn run(self) -> Result<CheckReport> {
-        check_on(self.core, self.conn, self.depth, self.progress)
+        // On a `Reader`, one snapshot: a commit landing part way through
+        // would otherwise look like damage.
+        let _scope = self.parts.read_scope()?;
+        check_on(self.parts.core, self.parts.conn, self.depth, self.progress)
     }
 }
 

@@ -948,7 +948,11 @@ impl Tx<'_> {
             info.content_type,
             info.written_at,
         ])?;
-        self.insert_extents(conn.last_insert_rowid(), &written.extents)
+        let sid = conn.last_insert_rowid();
+        if let Some(changes) = self.changes() {
+            changes.stream(oid);
+        }
+        self.insert_extents(sid, &written.extents)
     }
 
     fn insert_extents(&mut self, sid: i64, extents: &[(u64, u64)]) -> Result<()> {
@@ -991,6 +995,9 @@ impl Tx<'_> {
         self.conn()
             .prepare_cached("DELETE FROM nvlhd_streams WHERE sid = ?1")?
             .execute(params![sid])?;
+        if let Some(changes) = self.changes() {
+            changes.stream(oid);
+        }
         Ok(true)
     }
 

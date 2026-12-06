@@ -10,13 +10,13 @@ use crate::metadata::CommentMetadata;
 use crate::records::TagRebuildBatch;
 use crate::vault::{Result, Vault};
 
-const ACTIVE_KEY: &str = "naivault.tag_rebuild_active";
-const TOTAL_KEY: &str = "naivault.tag_rebuild_total";
+const ACTIVE: Setting<bool> = Setting::new("naivault.tag_rebuild_active");
+const TOTAL: Setting<u32> = Setting::new("naivault.tag_rebuild_total");
 const MAX_BATCH: usize = 300;
 
 impl Vault {
     fn tag_rebuild_active(&self) -> Result<bool> {
-        Ok(self.setting(ACTIVE_KEY)?.as_deref() == Some("1"))
+        Ok(self.c.setting(ACTIVE)?.unwrap_or(false))
     }
 
     fn pending_tag_rebuild(&self) -> Result<u32> {
@@ -40,14 +40,11 @@ impl Vault {
                     insert.execute([hit.id.as_str()])?;
                 }
                 drop(insert);
-                tx.set_app_setting(TOTAL_KEY, ids.len().to_string())?;
-                tx.set_app_setting(ACTIVE_KEY, "1")
+                tx.set_setting(TOTAL, ids.len() as u32)?;
+                tx.set_setting(ACTIVE, true)
             })?;
         }
-        let total: u32 = self
-            .setting(TOTAL_KEY)?
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0);
+        let total = self.c.setting(TOTAL)?.unwrap_or(0);
         let batch = self.c.raw_query(
             "SELECT image_id FROM tag_rebuild_pending ORDER BY image_id LIMIT ?1",
             [limit.clamp(1, MAX_BATCH) as i64],
@@ -99,8 +96,8 @@ impl Vault {
     fn finish_tag_rebuild(&mut self) -> Result<()> {
         self.c.write(|tx| {
             tx.raw_execute("DELETE FROM tag_rebuild_pending", [])?;
-            tx.delete_app_setting(ACTIVE_KEY)?;
-            tx.delete_app_setting(TOTAL_KEY)
+            tx.delete_setting(ACTIVE)?;
+            tx.delete_setting(TOTAL)
         })?;
         Ok(())
     }

@@ -22,10 +22,10 @@ nvlhd = { path = "path/to/naivault/crates/nvlhd" }
 Most programs need only the prelude:
 
 ```rust
-use nvlhd::prelude::*; // Container, Reader, Tx, ReadOps, Options, KeySpec, Codec, Encoded, ObjectId, TagId, CollectionId
+use nvlhd::prelude::*; // Container, Reader, Shared, Tx, ReadOps, Options, KeySpec, Setting, Codec, Encoded, Timestamp, ObjectId, TagId, CollectionId
 ```
 
-`ReadOps` is the trait that holds every read. It is implemented by `Container`, `Reader` and `Tx`, so the same calls work on all three; import it (the prelude does) for its methods to resolve.
+`ReadOps` is the trait that holds every read. It is implemented by `Container`, `Reader` and `Tx`, so the same calls work on all three; import it (the prelude does) for its methods to resolve. It is sealed: only the crate's handles implement it.
 
 ---
 
@@ -140,7 +140,7 @@ A writable open takes an exclusive OS lock. A read-only open takes a shared lock
 
 ### Closing cleanly
 
-Prefer calling `c.close()?` at the end of a session. `Drop` also closes the container, but ignores errors. `close()` returns any I/O error, truncates trailing free space, and marks the superblock `clean = 1` so the next open skips free-list reconciliation. If a rolled-back write could not return its pages or a `-wal` is left behind, the container stays unclean and the next writable open reconciles it. If a `Reader` (§8) is still open, `close()` flushes and closes the index but leaves the file as after a crash, and returns `Error::ReadersOpen`; the next open recovers it.
+Prefer calling `c.close()?` at the end of a session. `Drop` also closes the container, but ignores errors. `close()` returns any I/O error, truncates trailing free space, and marks the superblock `clean = 1` so the next open skips free-list reconciliation. If a rolled-back write could not return its pages or a `-wal` is left behind, the container stays unclean and the next writable open reconciles it. Readers pooled by a `ReadPool` or `Shared` (§8) that are idle close first, automatically. If a `Reader` is still open (one from `c.reader()`, or a pooled one in use on another thread), `close()` flushes and closes the index but leaves the file as after a crash, and returns `Error::ReadersOpen`; the next open recovers it. `Shared::close()` waits for reads in progress, so it always closes cleanly.
 
 ---
 
@@ -247,6 +247,23 @@ Every stream write is atomic this way: a write that fails (an I/O error, a reade
 
 Each commit performs one fsync (the index's write-ahead log), plus one more if it wrote streams (their pages must reach storage first; with `SyncMode::Full` on Apple platforms that one is a cheaper write barrier). When importing many files, encode them first (e.g. across worker threads) and commit them in batches of 50–500 objects inside a single `c.write(|tx| { ... })`.
 
+### Deferred durability
+
+For many small commits you can afford to lose on a crash (view counts, "last opened", UI state), skip the log sync per transaction:
+
+```rust
+use nvlhd::Durability;
+
+c.write(|tx| {
+    tx.durability(Durability::Deferred);
+    tx.put_meta(&id, "last_viewed", b"1700000000", Codec::None)
+})?;
+
+c.sync()?; // later: every commit so far is durable
+```
+
+A deferred commit is visible to every handle at once. A crash or power loss may lose it (and other deferred commits since the last sync), but never corrupts the container: stream pages still reach storage before the commit that references them, and pages it frees are not reused until its log is synced. The next immediate commit, `c.sync()`, a checkpoint or a clean close makes it durable.
+
 ### Updating & deleting
 
 - **Overwrite a stream:** writing `tx.write_stream(&id, "image")` again puts the new bytes on fresh pages and frees the old ones only when the transaction commits.
@@ -306,23 +323,37 @@ let page = c
     .in_collection(&fav)          // each call adds one more collection to be in
     .tag("subject", "landscape")  // exact match on (namespace, normalized text)
     .text("fuji")                 // substring search across tags & collection titles
-    .created_since(1_700_000_000) // inclusive; also created_before (exclusive)
+    .created_since(Timestamp::from_unix_secs(1_700_000_000)) // inclusive; also created_before (exclusive)
     .sort(Sort::Newest)           // or Sort::Oldest
-    .offset(0)
     .limit(50)
-    .page()?;                     // QueryPage { hits, total }
+    .page()?;                     // QueryPage { hits, total, next }
 
 for hit in &page.hits {
     println!("{} @ {}", hit.id, hit.created_at);
 }
 ```
 
-Run a query with `.fetch()?` (the hits in the offset and limit), `.page()?` (those plus the total match count), or `.count()?` (the count alone).
+Run a query with `.fetch()?` (the hits within the cursor, offset and limit), `.page()?` (those plus the total match count and the cursor of the next page, all from one snapshot), or `.count()?` (the count alone).
 
 How filters combine:
 - All filters are ANDed. Each `in_collection(id)` and `tag(ns, text)` call adds another condition.
 - `membership(..)` says which collections objects must be in: `Membership::Any` (the default), `InSome`, `InNone`, `AnyOf(ids)` or `AllOf(ids)`. A later call replaces an earlier one; an empty `AnyOf`/`AllOf` matches nothing.
 - `.text(..)` with a selective query (a few matching tags and collections) runs through the link indexes; a broad one scans the objects the other filters let through and tests each against the read cache.
+
+Every `Sort` ends in the object id, so the order is total: `Newest` is `created_at` then id, both descending; `Oldest` is the exact reverse.
+
+### Paging with cursors
+
+`page.next` is a `QueryCursor`: where the next page starts, or `None` on the last page. Pass it to the same query with `.after(&cursor)`:
+
+```rust
+let first = c.query().kind("image/png").limit(100).page()?;
+if let Some(next) = &first.next {
+    let second = c.query().kind("image/png").limit(100).after(next).page()?;
+}
+```
+
+Unlike `.offset(n)`, a cursor does not shift when objects are added or deleted while the user scrolls, and every page costs the same. It works for every sort and for text search, and converts to and from a string (`cursor.to_string()`, `text.parse::<QueryCursor>()?`) for a URL or an API response. `total` counts every match, cursor aside. `hit.cursor()` gives the cursor after any hit. `.offset(n)` is still there (after the cursor, if any) for "jump to page 7".
 
 ### Reading tags & collections via the read cache
 
@@ -344,7 +375,7 @@ Avoid N+1 SQL queries when rendering a list of objects by reading from the in-me
 
 `ReadCache` also offers `object_links(id)` (tags and collections at once), `tag_counts(visible)` (tag usage across a set of objects), `linked_tags()`, `matches_text()` and `linked_object_count()`. Committed writes keep it current, on the container and on every `Reader`. `c.clear_cache()` drops it to free memory; the next use rebuilds it.
 
-Other lookups: `c.object(&id)?` (kind and `created_at`), `c.objects(ids)?`, `c.find_tag(ns, text)?`, `c.tag(&tag_id)?`, `c.tag_links(&id)?`, `c.collections()?` (with object counts) and `c.collection_ids(&id)?`.
+Other lookups: `c.object(&id)?` (kind and `created_at`), `c.objects(ids)?`, `c.find_tag(ns, text)?` (the `TagInfo`: id, namespace, text as created, `created_at`), `c.tag(&tag_id)?`, `c.tag_links(&id)?`, `c.collections()?` (with object counts) and `c.collection_ids(&id)?`.
 
 ### Reading streams (full, ranges, and `Read + BufRead + Seek`)
 
@@ -420,11 +451,15 @@ loop {
 
 ## 6. Custom Application Tables & Settings
 
-You can store your own SQLite tables and key-value settings in the same encrypted index. When extending `nvlhd` with your own schema or app-specific behavior, stamp a unique `app_id` at creation and require it on open (§2) so containers from different applications are cleanly told apart.
+You can store your own SQLite tables and typed settings in the same encrypted index. When extending `nvlhd` with your own schema or app-specific behavior, stamp a unique `app_id` at creation and require it on open (§2) so containers from different applications are cleanly told apart.
 
 ```rust
-use nvlhd::Migration;
+use nvlhd::{Migration, Setting};
 use nvlhd::rusqlite::params;
+
+/// Typed settings: the key and the value's type, declared once.
+const THEME: Setting<String> = Setting::new("ui.theme");
+const GRID_COLUMNS: Setting<u32> = Setting::new("ui.grid_columns");
 
 /// Named schema steps, in order: a container at version `n` has run the
 /// first `n`. Append new steps; never rename, edit or reorder shipped ones.
@@ -450,13 +485,14 @@ let mut c = Container::options()
     .open_or_create("vault.nvlhd")?;
 // or by hand: c.migrate(MIGRATIONS)? returns how many ran.
 
-// Write to application tables & app settings inside a transaction
+// Write to application tables & settings inside a transaction
 c.write(|tx| {
     tx.raw_execute(
         "INSERT INTO app_bookmarks (id, object_id, note) VALUES (?1, ?2, ?3)",
         params!["b1", &id, "Hero shot"],
     )?;
-    tx.set_app_setting("ui_theme", "dark")?;
+    tx.set_setting(THEME, "dark")?;        // anything Into<String>
+    tx.set_setting(GRID_COLUMNS, 6_u32)?;
     Ok(())
 })?;
 
@@ -466,8 +502,18 @@ let notes = c.raw_query(
     params![&id],
     |row| row.get::<_, String>(0),
 )?;
-let theme = c.app_setting_str("ui_theme")?;
+let theme: Option<String> = c.setting(THEME)?;
+let columns = c.setting(GRID_COLUMNS)?.unwrap_or(4);
+
+// Stream rows without collecting them; stop early with ControlFlow::Break.
+use std::ops::ControlFlow;
+c.raw_query_each("SELECT note FROM app_bookmarks", [], |row| {
+    println!("{}", row.get::<_, String>(0)?);
+    Ok(ControlFlow::Continue(()))
+})?;
 ```
+
+**Settings** are typed by their `Setting<T>` constant. `T` is any `SettingValue`: `String`, `Vec<u8>`, `bool`, `i64`, `u64`, `u32`, `f64` or `Timestamp` (numbers are stored as decimal text, so a setting written as `u32` reads as `u64`), or your own type (implement `to_setting` / `from_setting`, e.g. with serde). Reading a stored value as the wrong type returns `Error::InvalidSetting`. `tx.delete_setting(THEME)?` removes one. Keys made at run time work too (`Setting::<bool>::new(&key)`), and `Setting::raw(key)` reads or writes the stored bytes of any setting.
 
 **Authorizer rules:**
 - `raw_query` / `raw_query_first` / `prepare_raw_query` are strictly read-only (`SELECT` only, no `PRAGMA`) and may read only application tables. The container's own `nvlhd_*` tables are read through the typed API, so their layout can change without breaking you.
@@ -480,7 +526,7 @@ Migrations run each step in its own transaction and record the new version and t
 - `Error::SchemaTooOld { found, required }`: steps are due but the container is open read-only;
 - `Error::MigrationMismatch { version, expected, found }`: a step the container already ran was renamed, reordered or removed in your list.
 
-Use `c.app_schema_version()` to read the current version, and `tx.delete_app_setting(key)` to remove a setting. With the `test-util` feature, `nvlhd::testing::validate_migrations(MIGRATIONS)` in a unit test runs every step on a fresh container, twice, and checks the result, and `Container::temp()` gives a throwaway container for your own tests.
+Use `c.app_schema_version()` to read the current version, and `tx.delete_setting(KEY)` to remove a setting. With the `test-util` feature, `nvlhd::testing::validate_migrations(MIGRATIONS)` in a unit test runs every step on a fresh container, twice, and checks the result, and `Container::temp()` gives a throwaway container for your own tests.
 
 ---
 
@@ -729,15 +775,80 @@ match Container::options().password(&typed).app_id(APP).open(path) {
 | `ReadOnly` | `ReadOnly`, or a permission / read-only file system / SQLite read-only error |
 | `NotFound(Entity)` / `AlreadyExists(Entity)` | A write named a missing object, tag, collection, stream or key slot; an id given with `.id(..)` is taken |
 | `Cancelled` | A progress callback stopped a long operation |
-| `InvalidInput` | `Invalid(..)` (a bad argument), `Denied(..)` (raw SQL broke the authorizer rules), `ContentMismatch(..)` (a stream write did not match its `.expect(..)`; the old stream stays) |
+| `Closed` | `Closed`: a `Shared`, `ReadPool` or `Reader` was used after the container closed |
+| `InvalidInput` | `Invalid(..)` (a bad argument), `Denied(..)` (raw SQL broke the authorizer rules), `ContentMismatch(..)` (a stream write did not match its `.expect(..)`; the old stream stays), `InvalidSetting { key, .. }` (a stored setting is not a valid value of its `Setting<T>` type) |
 | `External` | `External(..)`: your own error passed through (`Error::external(e)`, read back with `e.downcast_ref::<YourError>()`) |
 | `Io` / `Internal` | Other file system or SQLite errors (an I/O error about a file names it); `Compression`, `Kdf`, `Crypto`, `Poisoned` |
 
-Lookups that may legitimately miss return `Option` instead: `c.object(id)`, `c.meta(..)`, `c.stream(..).read()`, `c.stream(..).info()`, `c.find_tag(..)`, `c.app_setting(..)`.
+
+Lookups that may legitimately miss return `Option` instead: `c.object(id)`, `c.meta(..)`, `c.stream(..).read()`, `c.stream(..).info()`, `c.find_tag(..)`, `c.setting(..)`.
 
 ### Multi-threaded usage & concurrent readers
 
-- **Concurrent reads alongside writes:** `let reader = c.reader()?;` returns a `Send`, read-only `Reader` that owns its handle (no borrow of the container). Readers share the container's in-memory WAL/SHM and run queries and stream reads on other threads while the `Container` writes; each sees every commit as it lands, read cache included. Drop all `Reader`s before calling `c.close()`.
+One `Container` writes; any number of readers read at the same time, on other threads, without waiting for it. Pick the handle by how many threads you have:
+
+- **One extra thread:** `let reader = c.reader()?;` returns a `Send`, read-only `Reader` that owns its handle (no borrow of the container). It reads through its own connection, sees every commit as it lands (read cache included) and never waits on the writer. `reader.try_clone()?` opens another for another thread. Drop every `Reader` before `c.close()`.
+- **Many threads reading:** `let pool = c.read_pool(4);` is `Clone + Send + Sync`. `pool.read(|r| ...)` lends a reader for the body, opening one if none is idle and fewer than 4 exist, otherwise waiting for one. `c.close()` closes the idle ones for you.
+- **Many threads reading and writing:** `let shared = c.into_shared();` replaces a hand-made `Arc<Mutex<Container>>`. It is `Clone + Send + Sync`:
+
+```rust
+let shared = Container::options().open("vault.nvlhd")?.into_shared();
+
+// Writes take turns through a mutex.
+let writer = shared.clone();
+std::thread::spawn(move || {
+    writer.write(|tx| {
+        let id = tx.create_object("text/plain")?;
+        tx.write_stream(&id, "body").bytes(b"hello", Codec::None)?;
+        Ok(id)
+    })
+});
+
+// Reads come from a pool and never wait on a write in progress.
+let count = shared.read(|r| r.query().count())?;
+
+// The container itself, for maintenance; writes wait, reads go on.
+shared.lock()?.compact().run()?;
+
+shared.close()?; // waits for reads in progress, closes readers, then the container
+```
+
+`shared.try_write` and `shared.try_read` take bodies with your own error type. After `close()` every clone returns `Error::Closed`; dropping the last clone also closes cleanly. The mutex is not reentrant: don't call `write` or `lock` from inside a write on the same thread.
+
+#### Consistent snapshots
+
+Each read on its own is consistent, but while the writer commits, two separate reads may see different states. `reader.read(|r| ...)` runs its body on one snapshot taken when it starts: every read inside sees the same commits.
+
+```rust
+let (total, first_page, image) = reader.read(|r| {
+    let total = r.query().count()?;
+    let first_page = r.query().limit(50).fetch()?;
+    let image = r.stream(&id, "image").read()?;
+    Ok((total, first_page, image))
+})?;
+```
+
+`pool.read` and `shared.read` run their bodies in a snapshot the same way. Reads of more than one statement take one by themselves: `query().page()` (count and hits always agree), text queries, `objects(ids)` and whole stream reads. Nested `read`s continue the outer snapshot. A snapshot does not block the writer, but keep it short: the index log cannot be checkpointed past it, and pages the writer frees meanwhile are not reused until it ends (that is what keeps a stream the writer just deleted readable inside it).
+
+#### Change notifications
+
+`c.subscribe()` (or `shared.subscribe()`) returns a `std::sync::mpsc::Receiver<Commit>`. After each commit that changes something, every receiver gets a `Commit` listing the objects `created`, `deleted`, and changed (`streams`, `meta`, `links`), plus flags for `tags`, `collections`, `settings` and `app_tables` changes:
+
+```rust
+let commits = shared.subscribe();
+std::thread::spawn(move || {
+    for commit in commits {
+        for id in &commit.created { /* add a tile */ }
+        for id in &commit.deleted { /* remove it */ }
+        if commit.tags { /* refresh the tag sidebar */ }
+    }
+});
+```
+
+Rolled-back transactions and savepoints send nothing; drop the receiver to unsubscribe. Without subscribers, transactions track nothing.
+
+#### Other threading notes
+
 - **Detached streaming:** `c.stream(&id, name).open()?` (on a container, a reader or a transaction) returns a `'static + Send + Sync` `StreamReader`. Move it freely to HTTP or media worker threads, or share one in an `Arc` and serve range requests with `read_at(&self, ..)`; its pages stay pinned until it drops, so concurrent writes and compaction never overwrite them. Like a `Reader`, it keeps the file open: drop it before closing. `.read_ahead_pages(n)` tunes its read size.
 - **Large payloads without RAM spikes:** use `tx.write_stream(&id, name).reader(input, codec)?` or `.writer(codec)?` to write multi-gigabyte inputs with ~2 MiB of RAM, and `c.stream(&id, name).read_into(&mut buf)?` to reuse read buffers.
-- **Sharing the writer:** `Container` is `Send` but `!Sync`, and every write takes `&mut self`. If multiple threads need to write, wrap it in `Arc<Mutex<Container>>`, run `Encoded::compress(...)` before locking, and batch writes into a single transaction.
+- **Keep writes short:** run `Encoded::compress(...)` before `shared.write(..)`, and batch many objects into one transaction.

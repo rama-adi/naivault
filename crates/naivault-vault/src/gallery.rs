@@ -51,13 +51,20 @@ fn primary_caption<'a>(cache: &'a ReadCache, image_id: &ObjectId) -> Option<&'a 
     first
 }
 
-fn sort_rows_by_caption(cache: &ReadCache, rows: Vec<Hit>, asc: bool) -> Vec<Hit> {
+/// A gallery row: an image and when it was created.
+type Row = (ObjectIdBuf, Timestamp);
+
+fn rows(hits: Vec<Hit>) -> Vec<Row> {
+    hits.into_iter().map(|hit| (hit.id, hit.created_at)).collect()
+}
+
+fn sort_rows_by_caption(cache: &ReadCache, rows: Vec<Row>, asc: bool) -> Vec<Row> {
     // Lowercase first approximates the client's locale collation; a missing
     // caption sorts as "". Both sorts are stable.
     let mut keyed = rows
         .into_iter()
         .map(|row| {
-            let key = primary_caption(cache, &row.id)
+            let key = primary_caption(cache, &row.0)
                 .map_or(("", ""), |tag| (tag.lower.as_str(), tag.text.as_str()));
             (key, row)
         })
@@ -72,13 +79,13 @@ fn sort_rows_by_caption(cache: &ReadCache, rows: Vec<Hit>, asc: bool) -> Vec<Hit
 
 fn build_summary_page_from_cache(
     cache: &ReadCache,
-    rows: Vec<Hit>,
+    rows: Vec<Row>,
     total: usize,
     offset: usize,
 ) -> ThumbnailSummaryPage {
     let items = rows
         .into_iter()
-        .map(|Hit { id, created_at }| {
+        .map(|(id, created_at)| {
             let links = cache.object_links(&id);
             let (tags, collections) = (links.tags(), links.collections());
             let mut search_len = 0_usize;
@@ -131,7 +138,7 @@ fn build_summary_page_from_cache(
 
 fn build_compact_page_from_cache(
     cache: &ReadCache,
-    rows: Vec<Hit>,
+    rows: Vec<Row>,
     total: usize,
     offset: usize,
 ) -> CompactThumbnailPage {
@@ -139,7 +146,7 @@ fn build_compact_page_from_cache(
     let mut categories: Vec<(String, String)> = Vec::new();
     let mut items: Vec<CompactThumbnailRow> = Vec::with_capacity(rows.len());
 
-    for Hit { id, created_at } in rows {
+    for (id, created_at) in rows {
         let links = cache.object_links(&id);
         let (tags, collections) = (links.tags(), links.collections());
         let mut search_len = 0_usize;
@@ -247,17 +254,14 @@ impl Vault {
         image_ids: &[String],
         offset: usize,
         limit: usize,
-    ) -> Result<Vec<Hit>> {
+    ) -> Result<Vec<Row>> {
         let slice = image_ids.get(offset..).unwrap_or(&[]);
         let take = slice.len().min(limit);
         Ok(self
             .c
             .objects(slice[..take].iter().map(|id| ObjectId::new(id)))?
             .into_iter()
-            .map(|object| Hit {
-                id: object.id,
-                created_at: object.created_at,
-            })
+            .map(|object| (object.id, object.created_at))
             .collect())
     }
 
@@ -315,13 +319,13 @@ impl Vault {
             let page = query.offset(offset).limit(limit).page()?;
             let cache = self.c.cache()?;
             return Ok(build_summary_page_from_cache(
-                &cache, page.hits, page.total, offset,
+                &cache, rows(page.hits), page.total, offset,
             ));
         }
-        let rows = query.fetch()?;
+        let fetched = rows(query.fetch()?);
         let asc = filter.sort == ThumbnailSummarySort::CaptionAsc;
         let cache = self.c.cache()?;
-        let sorted = sort_rows_by_caption(&cache, rows, asc);
+        let sorted = sort_rows_by_caption(&cache, fetched, asc);
         let total = sorted.len();
         let page = sorted.into_iter().skip(offset).take(limit).collect();
         Ok(build_summary_page_from_cache(&cache, page, total, offset))
@@ -346,13 +350,13 @@ impl Vault {
             let page = query.offset(offset).limit(limit).page()?;
             let cache = self.c.cache()?;
             return Ok(build_compact_page_from_cache(
-                &cache, page.hits, page.total, offset,
+                &cache, rows(page.hits), page.total, offset,
             ));
         }
-        let rows = query.fetch()?;
+        let fetched = rows(query.fetch()?);
         let asc = filter.sort == ThumbnailSummarySort::CaptionAsc;
         let cache = self.c.cache()?;
-        let sorted = sort_rows_by_caption(&cache, rows, asc);
+        let sorted = sort_rows_by_caption(&cache, fetched, asc);
         let total = sorted.len();
         let page = sorted.into_iter().skip(offset).take(limit).collect();
         Ok(build_compact_page_from_cache(&cache, page, total, offset))

@@ -4,6 +4,9 @@
 //! layout is private: the typed API covers them. An authorizer enforces it
 //! while a statement is prepared.
 
+use std::fmt;
+use std::ops::ControlFlow;
+
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Params, Row};
 
@@ -87,12 +90,17 @@ fn authorize_write(ctx: AuthContext<'_>) -> Authorization {
     }
 }
 
+/// The start of a statement, for errors and `Debug`.
+fn excerpt(sql: &str) -> String {
+    sql.chars().take(120).collect()
+}
+
 fn denied(error: rusqlite::Error, sql: &str) -> Error {
     match &error {
         rusqlite::Error::SqliteFailure(failure, _)
             if failure.code == rusqlite::ErrorCode::AuthorizationForStatementDenied =>
         {
-            Error::Denied(sql.chars().take(120).collect())
+            Error::Denied(excerpt(sql))
         }
         _ => Error::Db(error),
     }
@@ -120,6 +128,13 @@ impl Drop for AuthorizerGuard<'_> {
 /// [`ReadOps::prepare_raw_query`](crate::ReadOps::prepare_raw_query).
 pub struct RawQuery<'c> {
     stmt: rusqlite::Statement<'c>,
+    sql: String,
+}
+
+impl fmt::Debug for RawQuery<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawQuery").field("sql", &self.sql).finish()
+    }
 }
 
 impl RawQuery<'_> {
@@ -145,12 +160,35 @@ impl RawQuery<'_> {
         let mut rows = self.stmt.query(params)?;
         Ok(rows.next()?.map(map).transpose()?)
     }
+
+    /// Hands each row to `each` as it is read, without collecting them,
+    /// until the rows run out or `each` returns [`ControlFlow::Break`].
+    pub fn each(
+        &mut self,
+        params: impl Params,
+        mut each: impl FnMut(&Row<'_>) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
+        let mut rows = self.stmt.query(params)?;
+        while let Some(row) = rows.next()? {
+            if each(row)?.is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A statement that may write application tables, prepared once to run
 /// many times: from [`Tx::prepare_raw_execute`].
 pub struct RawExec<'c> {
     stmt: rusqlite::Statement<'c>,
+    sql: String,
+}
+
+impl fmt::Debug for RawExec<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawExec").field("sql", &self.sql).finish()
+    }
 }
 
 impl RawExec<'_> {
@@ -167,14 +205,19 @@ pub(crate) fn prepare_read<'c>(conn: &'c rusqlite::Connection, sql: &str) -> Res
     };
     let stmt = prepared.map_err(|error| denied(error, sql))?;
     if !stmt.readonly() {
-        return Err(Error::Denied(sql.chars().take(120).collect()));
+        return Err(Error::Denied(excerpt(sql)));
     }
-    Ok(RawQuery { stmt })
+    Ok(RawQuery {
+        stmt,
+        sql: excerpt(sql),
+    })
 }
 
 impl<'c> Tx<'c> {
     /// Prepares a statement that may write application tables once, to run
-    /// many times in this transaction.
+    /// many times in this transaction. Subscribers see
+    /// [`Commit::app_tables`](crate::Commit::app_tables) for any transaction
+    /// that prepared a writing statement.
     pub fn prepare_raw_execute(&self, sql: &str) -> Result<RawExec<'c>> {
         let conn = self.conn();
         let prepared = {
@@ -182,7 +225,13 @@ impl<'c> Tx<'c> {
             conn.prepare(sql)
         };
         let stmt = prepared.map_err(|error| denied(error, sql))?;
-        Ok(RawExec { stmt })
+        if !stmt.readonly() {
+            self.wrote_app_tables();
+        }
+        Ok(RawExec {
+            stmt,
+            sql: excerpt(sql),
+        })
     }
 
     /// Runs one statement that may write application tables (including
@@ -199,6 +248,7 @@ impl<'c> Tx<'c> {
             let _guard = AuthorizerGuard::install(conn, authorize_write);
             conn.execute_batch(sql)
         };
+        self.wrote_app_tables();
         result.map_err(|error| denied(error, sql))
     }
 }

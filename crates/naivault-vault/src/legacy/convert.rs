@@ -27,8 +27,8 @@ use crate::legacy::connection::configure_connection;
 use crate::legacy::export::{ExportedImage, StoredPayload};
 use crate::legacy::store::VaultStore;
 use crate::vault::{
-    COMPRESSION_KEY, CONVERTED_FROM_KEY, IMAGE_STREAM, METADATA, NAIVAULT_APP_ID,
-    ORIGINAL_SIZE_KEY, PAIRING_REQUIRED_KEY, THUMB_STREAM, Vault,
+    COMPRESSION, CONVERTED_FROM, IMAGE_STREAM, METADATA, NAIVAULT_APP_ID,
+    ORIGINAL_SIZE, PAIRING_REQUIRED, THUMB_STREAM, Vault,
 };
 
 type Result<T, E = StoreError> = std::result::Result<T, E>;
@@ -371,7 +371,7 @@ impl Upgrader {
                     .incomplete()
                     .create(&self.partial)?;
                 // Before wrapping: the vault reads its id from this.
-                c.write(|tx| tx.set_app_setting(CONVERTED_FROM_KEY, &vault_id))?;
+                c.write(|tx| tx.set_setting(CONVERTED_FROM, vault_id.as_str()))?;
                 Vault::from_container(c)?
             }
         };
@@ -399,15 +399,13 @@ impl Upgrader {
             .collect::<BTreeSet<_>>();
         let tag_ids = vault.container_mut().write(|tx| {
             if let Some(value) = &compression {
-                tx.set_app_setting(COMPRESSION_KEY, value)?;
+                tx.set_setting(COMPRESSION, value.as_str())?;
             }
-            if let Some(value) = &original_size {
-                tx.set_app_setting(ORIGINAL_SIZE_KEY, value)?;
+            // A size the old vault could not parse either is dropped.
+            if let Some(size) = original_size.as_deref().and_then(|v| v.parse::<i64>().ok()) {
+                tx.set_setting(ORIGINAL_SIZE, size)?;
             }
-            tx.set_app_setting(
-                PAIRING_REQUIRED_KEY,
-                if pairing_required { "1" } else { "0" },
-            )?;
+            tx.set_setting(PAIRING_REQUIRED, pairing_required)?;
             for (id, title, created_at) in &categories {
                 if !existing_categories.contains(id) {
                     tx.create_collection(
@@ -458,7 +456,7 @@ impl Upgrader {
             return Ok(None);
         };
         if !c.header().incomplete
-            || c.app_setting_str(CONVERTED_FROM_KEY)?.as_deref() != Some(vault_id)
+            || c.setting(CONVERTED_FROM)?.as_deref() != Some(vault_id)
         {
             return Ok(None);
         }

@@ -114,6 +114,24 @@ pub enum Error {
     /// did is kept.
     #[error("cancelled")]
     Cancelled,
+    /// The container was closed: a [`Shared`](crate::Shared), a
+    /// [`ReadPool`](crate::ReadPool) or a [`Reader`](crate::Reader) was used
+    /// after [`Shared::close`](crate::Shared::close) or
+    /// [`Container::close`](crate::Container::close).
+    #[error("the container is closed")]
+    Closed,
+    /// A setting's stored value is not a valid value of the type its
+    /// [`Setting`](crate::Setting) names, e.g. text read as a number.
+    #[error("setting {key:?} does not hold a valid {expected}: {source}")]
+    InvalidSetting {
+        /// The setting's key.
+        key: String,
+        /// The Rust type it was read as.
+        expected: &'static str,
+        /// Why the stored bytes are not one.
+        #[source]
+        source: BoxError,
+    },
 
     // ---- arguments and internals ----------------------------------------
     #[error("invalid argument: {0}")]
@@ -197,9 +215,11 @@ pub enum ErrorKind {
     NotFound(Entity),
     AlreadyExists(Entity),
     Cancelled,
-    /// A bad argument or a refused raw SQL statement (a bug in the
-    /// caller), or a stream write that did not match its expectations
-    /// ([`Error::ContentMismatch`]).
+    /// The container was closed ([`Error::Closed`]).
+    Closed,
+    /// A bad argument, a refused raw SQL statement or a setting read as the
+    /// wrong type (a bug in the caller), or a stream write that did not
+    /// match its expectations ([`Error::ContentMismatch`]).
     InvalidInput,
     /// Another file system or index error.
     Io,
@@ -272,6 +292,8 @@ impl Error {
             Self::NotFound(entity) => ErrorKind::NotFound(*entity),
             Self::AlreadyExists(entity) => ErrorKind::AlreadyExists(*entity),
             Self::Cancelled => ErrorKind::Cancelled,
+            Self::Closed => ErrorKind::Closed,
+            Self::InvalidSetting { .. } => ErrorKind::InvalidInput,
             Self::Invalid(_) | Self::Denied(_) => ErrorKind::InvalidInput,
             Self::Io(_) | Self::Db(_) => ErrorKind::Io,
             Self::External(_) => ErrorKind::External,

@@ -9,7 +9,7 @@ use rayon::prelude::*;
 
 use crate::error::StoreError;
 use crate::records::{CompressionBatch, CompressionConfig};
-use crate::vault::{COMPRESSION_KEY, IMAGE_STREAM, ORIGINAL_SIZE_KEY, Result, THUMB_STREAM, Vault};
+use crate::vault::{COMPRESSION, IMAGE_STREAM, ORIGINAL_SIZE, Result, THUMB_STREAM, Vault};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Algorithm {
@@ -59,21 +59,14 @@ struct Converted {
 
 impl Vault {
     pub fn configured_compression(&self) -> Result<Algorithm> {
-        match self.setting(COMPRESSION_KEY)? {
+        match self.c.setting(COMPRESSION)? {
             None => Ok(Algorithm::None),
             Some(value) => Algorithm::parse(&value),
         }
     }
 
     pub fn compression_config(&self) -> Result<CompressionConfig> {
-        let original_vault_size = self
-            .setting(ORIGINAL_SIZE_KEY)?
-            .map(|value| {
-                value
-                    .parse::<i64>()
-                    .map_err(|_| StoreError::InvalidMetadata("original vault size parse"))
-            })
-            .transpose()?;
+        let original_vault_size = self.c.setting(ORIGINAL_SIZE)?;
         let totals = self
             .c
             .streams()
@@ -153,12 +146,12 @@ impl Vault {
         let target = Algorithm::parse(algorithm)?;
         let record_size = target != Algorithm::None
             && original_vault_size.is_some_and(|size| size >= 0)
-            && self.setting(ORIGINAL_SIZE_KEY)?.is_none();
+            && self.c.setting(ORIGINAL_SIZE)?.is_none();
         self.c.write(|tx| {
             // Published first: imports between batches use the new codec.
-            tx.set_app_setting(COMPRESSION_KEY, target.as_str())?;
+            tx.set_setting(COMPRESSION, target.as_str())?;
             if record_size && let Some(size) = original_vault_size {
-                tx.set_app_setting(ORIGINAL_SIZE_KEY, size.to_string())?;
+                tx.set_setting(ORIGINAL_SIZE, size)?;
             }
             Ok(())
         })?;

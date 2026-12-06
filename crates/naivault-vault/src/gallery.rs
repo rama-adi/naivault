@@ -23,7 +23,7 @@ fn caption_record(tag: &CachedTag, image_id: &str) -> CaptionRecord {
         image_id: image_id.to_owned(),
         text: tag.text.clone(),
         caption_type: tag.namespace.clone(),
-        created_at: tag.created_at,
+        created_at: tag.created_at.unix_secs(),
     }
 }
 
@@ -31,7 +31,7 @@ fn category_record(collection: &CachedCollection) -> CategoryRecord {
     CategoryRecord {
         id: collection.id.to_string(),
         title: collection.title.clone(),
-        created_at: collection.created_at,
+        created_at: collection.created_at.unix_secs(),
         image_count: None,
     }
 }
@@ -113,7 +113,7 @@ fn build_summary_page_from_cache(
                 categories.push(category_record(collection));
             }
             ThumbnailSummaryRecord {
-                created_at,
+                created_at: created_at.unix_secs(),
                 primary_caption,
                 search_text,
                 categories,
@@ -186,7 +186,7 @@ fn build_compact_page_from_cache(
         }
         items.push((
             id.into_string(),
-            created_at,
+            created_at.unix_secs(),
             primary_caption,
             search_text,
             category_indices,
@@ -214,7 +214,7 @@ impl Vault {
             _ => Sort::Newest,
         });
         if let Some(min) = filter.min_created_at {
-            query = query.created_since(min);
+            query = query.created_since(Timestamp::from_unix_secs(min));
         }
         let selected = || {
             filter
@@ -417,7 +417,7 @@ impl Vault {
             .stream(id, IMAGE_STREAM)
             .read()?
             .ok_or(StoreError::NotFound("image"))?;
-        Ok((object.kind, bytes, object.created_at))
+        Ok((object.kind, bytes, object.created_at.unix_secs()))
     }
 
     pub fn load_categories(&self) -> Result<Vec<CategoryRecord>> {
@@ -467,7 +467,7 @@ impl Vault {
             .query()
             .fetch()?
             .into_iter()
-            .map(|hit| (hit.id.into_string(), hit.created_at))
+            .map(|hit| (hit.id.into_string(), hit.created_at.unix_secs()))
             .collect())
     }
 

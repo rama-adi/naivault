@@ -47,7 +47,7 @@ impl From<nvlhd::Error> for StoreError {
         match error {
             nvlhd::Error::Db(error) => Self::Db(error),
             nvlhd::Error::Crypto => Self::Crypto,
-            nvlhd::Error::WrongKey => Self::WrongPassword,
+            nvlhd::Error::WrongKey | nvlhd::Error::NoMatchingSlot => Self::WrongPassword,
             nvlhd::Error::CredentialsRequired => Self::MissingPassword,
             nvlhd::Error::NotProtected => Self::PasswordNotExpected,
             nvlhd::Error::ReadOnly => Self::ReadOnly,

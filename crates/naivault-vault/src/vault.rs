@@ -29,7 +29,7 @@ pub const CONVERTED_FROM_KEY: &str = "naivault.converted_from_vault_id";
 pub const NAIVAULT_APP_ID: AppId = AppId::new("NAIVAULT-V1");
 
 /// The vault's application tables, one migration per schema version.
-const MIGRATIONS: &[Migration] = &[|tx| {
+const MIGRATIONS: &[Migration] = &[Migration::new("paired devices", |tx| {
     tx.raw_execute_batch(
         "CREATE TABLE IF NOT EXISTS paired_devices (
             id TEXT PRIMARY KEY,
@@ -42,7 +42,7 @@ const MIGRATIONS: &[Migration] = &[|tx| {
             image_id TEXT PRIMARY KEY
         ) WITHOUT ROWID;",
     )
-}];
+})];
 
 /// The application schema version: how many vault migrations exist.
 pub const APP_SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -53,6 +53,7 @@ pub(crate) type Result<T, E = StoreError> = std::result::Result<T, E>;
 
 pub struct Vault {
     pub(crate) c: Container,
+    vault_id: String,
 }
 
 impl Vault {
@@ -74,10 +75,8 @@ impl Vault {
         let options = match (lock_mode, master_password) {
             (LockMode::Open, Some(_)) => return Err(StoreError::UnexpectedPassword),
             (LockMode::MasterPassword, None) => return Err(StoreError::MissingPassword),
-            (LockMode::Open, None) => options,
-            (LockMode::MasterPassword, Some(password)) => {
-                options.key(KeySpec::Password { password, kdf })
-            }
+            (LockMode::Open, None) => options.unprotected(),
+            (LockMode::MasterPassword, Some(password)) => options.password(password).kdf(kdf),
         };
         Self::from_container(options.create(path)?)
     }
@@ -104,10 +103,19 @@ impl Vault {
     /// (a read-only one must already be).
     pub fn from_container(mut c: Container) -> Result<Self> {
         c.migrate(MIGRATIONS).map_err(|error| match error {
-            nvlhd::Error::ReadOnly => StoreError::ReadOnly,
+            nvlhd::Error::ReadOnly | nvlhd::Error::SchemaTooOld { .. } => StoreError::ReadOnly,
             other => other.into(),
         })?;
-        Ok(Self { c })
+        // A vault converted from a `.naivl` keeps that vault's id (computed
+        // the `.naivl` way), so paired clients stay paired.
+        let vault_id = match c.app_setting_str(CONVERTED_FROM_KEY)? {
+            Some(id) => id,
+            None => base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                &c.derive_key("naivault vault id v1")[..16],
+            ),
+        };
+        Ok(Self { c, vault_id })
     }
 
     /// Opens a concurrent read-only handle over this vault's container.
@@ -150,11 +158,7 @@ impl Vault {
     /// copy and preserved by the `.naivl` upgrade: clients key their stored
     /// device credentials by it.
     pub fn vault_id(&self) -> String {
-        let digest = self.c.key_fingerprint(b"naivault vault id v1\0");
-        base64::Engine::encode(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            &digest[..16],
-        )
+        self.vault_id.clone()
     }
 
     pub(crate) fn setting(&self, key: &str) -> Result<Option<String>> {
@@ -227,7 +231,7 @@ impl VaultReader {
         if !self.r.stream(id, IMAGE_STREAM).read_into(out)? {
             return Err(StoreError::NotFound("image"));
         }
-        Ok((object.kind, object.created_at))
+        Ok((object.kind, object.created_at.unix_secs()))
     }
 
     /// Reads the full image stream into `out` and, when `with_metadata` is
@@ -290,7 +294,7 @@ pub(crate) fn categories(r: &impl ReadOps) -> Result<Vec<CategoryRecord>> {
         .map(|collection| CategoryRecord {
             id: collection.id.into_string(),
             title: collection.title,
-            created_at: collection.created_at,
+            created_at: collection.created_at.unix_secs(),
             image_count: Some(collection.objects as u32),
         })
         .collect())

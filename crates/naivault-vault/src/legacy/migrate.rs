@@ -219,7 +219,7 @@ impl VaultStore {
                 self.encrypt_bytes(text.as_bytes())?,
                 caption_type,
                 lookup,
-                nvlhd::unix_now()
+                nvlhd::Timestamp::now().unix_secs()
             ])?;
         Ok(id)
     }

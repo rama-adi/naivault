@@ -368,14 +368,14 @@ impl Upgrader {
                         &wrapped,
                     )?,
                 };
-                let c = Container::options()
+                let mut c = Container::options()
                     .existing_key(vault_key, slot)
                     .app_id(NAIVAULT_APP_ID)
                     .incomplete()
                     .create(&self.partial)?;
-                let mut vault = Vault::from_container(c)?;
-                vault.set_setting(CONVERTED_FROM_KEY, &vault_id)?;
-                vault
+                // Before wrapping: the vault reads its id from this.
+                c.write(|tx| tx.set_app_setting(CONVERTED_FROM_KEY, &vault_id))?;
+                Vault::from_container(c)?
             }
         };
         if vault.vault_id() != vault_id {
@@ -415,8 +415,8 @@ impl Upgrader {
                 if !existing_categories.contains(id) {
                     tx.create_collection(
                         NewCollection::new(title)
-                            .with_id(CollectionId::new(id))
-                            .created_at(*created_at),
+                            .id(CollectionId::new(id))
+                            .created_at(Timestamp::from_unix_secs(*created_at)),
                     )?;
                 }
             }
@@ -424,8 +424,8 @@ impl Upgrader {
             for caption in &captions {
                 let id = tx.ensure_tag(
                     NewTag::new(&caption.caption_type, &caption.text)
-                        .with_id(TagId::new(&caption.id))
-                        .created_at(caption.created_at),
+                        .id(TagId::new(&caption.id))
+                        .created_at(Timestamp::from_unix_secs(caption.created_at)),
                 )?;
                 tag_ids.insert(caption.id.clone(), id);
             }
@@ -493,8 +493,8 @@ impl Upgrader {
                 let id = ObjectId::new(&image.id);
                 tx.create_object(
                     NewObject::new(&image.kind)
-                        .with_id(id)
-                        .created_at(image.created_at),
+                        .id(id)
+                        .created_at(Timestamp::from_unix_secs(image.created_at)),
                 )?;
                 tx.write_stream(id, IMAGE_STREAM).encoded(payload)?;
                 if let Some(thumbnail) = thumbnail {
@@ -544,7 +544,7 @@ impl Upgrader {
         let object = c
             .object(oid)?
             .ok_or_else(|| mismatch("upgrade verification failed: missing image"))?;
-        if object.kind != image.kind || object.created_at != image.created_at {
+        if object.kind != image.kind || object.created_at.unix_secs() != image.created_at {
             return Err(mismatch("upgrade verification failed: image record"));
         }
         let stream = c

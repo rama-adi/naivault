@@ -41,7 +41,7 @@ impl Vault {
         name: &str,
         key: &[u8; DEVICE_KEY_LEN],
     ) -> Result<()> {
-        self.add_paired_device_record(id, name, key, nvlhd::unix_now(), None)
+        self.add_paired_device_record(id, name, key, nvlhd::Timestamp::now().unix_secs(), None)
     }
 
     /// Adds a device with known timestamps (the `.naivl` upgrade).
@@ -80,7 +80,7 @@ impl Vault {
         self.c.write(|tx| {
             tx.raw_execute(
                 "UPDATE paired_devices SET last_seen = ?2 WHERE id = ?1",
-                nvlhd::rusqlite::params![id, nvlhd::unix_now()],
+                nvlhd::rusqlite::params![id, nvlhd::Timestamp::now().unix_secs()],
             )
             .map(|_| ())
         })?;

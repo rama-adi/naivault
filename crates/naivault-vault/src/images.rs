@@ -41,7 +41,7 @@ impl PreparedImage {
             created_at: input
                 .created_at
                 .filter(|value| *value > 0)
-                .unwrap_or_else(nvlhd::unix_now),
+                .unwrap_or_else(|| nvlhd::Timestamp::now().unix_secs()),
             metadata_json: input.metadata_comment_json.to_owned(),
             parsed,
             image: algorithm.encode(input.image_bytes)?,
@@ -127,8 +127,8 @@ impl Vault {
                 let id = ObjectId::new(&image.id);
                 tx.create_object(
                     NewObject::new(&image.kind)
-                        .with_id(id)
-                        .created_at(image.created_at),
+                        .id(id)
+                        .created_at(Timestamp::from_unix_secs(image.created_at)),
                 )?;
                 tx.write_stream(id, IMAGE_STREAM).encoded(&image.image)?;
                 tx.write_stream(id, THUMB_STREAM)
@@ -192,9 +192,14 @@ impl Vault {
     }
 
     pub fn rename_category(&mut self, category_id: &str, title: &str) -> Result<bool> {
-        Ok(self
+        match self
             .c
-            .write(|tx| tx.rename_collection(CollectionId::new(category_id), title))?)
+            .write(|tx| tx.rename_collection(CollectionId::new(category_id), title))
+        {
+            Ok(()) => Ok(true),
+            Err(nvlhd::Error::NotFound(_)) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Deletes a category; its images stay.

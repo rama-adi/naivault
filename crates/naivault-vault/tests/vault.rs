@@ -324,6 +324,7 @@ fn app_id_is_stamped_and_enforced() {
 
     let other_path = dir.path().join("other.nvlhd");
     let other = Container::options()
+        .unprotected()
         .app_id(AppId::new("OTHER-APP"))
         .create(&other_path)
         .unwrap();

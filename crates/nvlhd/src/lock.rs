@@ -45,6 +45,16 @@ pub(crate) struct LockToken {
     lock_file: Option<PathBuf>,
 }
 
+impl LockToken {
+    pub(crate) fn strategy(&self) -> LockStrategy {
+        if self.lock_file.is_some() {
+            LockStrategy::LockFile
+        } else {
+            LockStrategy::OsLock
+        }
+    }
+}
+
 impl Drop for LockToken {
     fn drop(&mut self) {
         if let Some(lock_path) = &self.lock_file {

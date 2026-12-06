@@ -9,12 +9,13 @@
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
+use std::time::Duration;
 
 use nvlhd::prelude::*;
 use nvlhd::{
     Access, Alloc, AppId, BoxError, CheckDepth, CustomSlotRef, Enroller, Entity, Error, ErrorKind,
     Expect, KdfParams, Kek, Membership, Migration, NewCollection, NewObject, NewTag, ObjectIdBuf,
-    RecoveryKey, SlotTag, Sort, StreamOrder, Unlocker, content_digest,
+    Progress, RecoveryKey, SlotTag, Sort, StreamOrder, Unlocker, content_digest,
 };
 
 // ---- the application's identity and schema ---------------------------------
@@ -426,14 +427,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     c.write(|tx| tx.delete_object(&clip))?; // leaves holes
     let stats = c.stats()?;
     println!(
-        "before compact: {} bytes, {:.0}% fragmented",
+        "before compact: {} bytes, {:.0}% holes, up to {} bytes reclaimable ({} by trim alone)",
         stats.file_size,
-        stats.fragmentation() * 100.0
+        stats.fragmentation() * 100.0,
+        stats.reclaimable_bytes(),
+        stats.trimmable_bytes()
     );
-    let compacted = c.compact_with_progress(|progress| {
-        println!("  compacting: {} streams moved", progress.streams_moved);
-    })?;
-    println!("after compact: {} bytes", compacted.file_size);
+
+    // Compact in idle-time slices: each run starts no new moves after its
+    // budget, trims, and says whether it finished; the next picks up where
+    // it left off. The callback draws a progress bar (returning `Break`
+    // would stop it, keeping every batch already committed).
+    let mut slices = 0;
+    let compacted = loop {
+        slices += 1;
+        let slice = c
+            .compact()
+            .budget(Duration::from_millis(20))
+            .progress(|p| {
+                bar("compact", p);
+                ControlFlow::Continue(())
+            })
+            .run()?;
+        println!();
+        if slice.completed {
+            break slice;
+        }
+    };
+    println!(
+        "after compact: {} bytes, {} streams moved in the last of {slices} slice(s)",
+        compacted.file_size, compacted.streams_moved
+    );
 
     // Move one stream to the front of the file explicitly.
     let image = c.stream(&sunset, "image").read()?.expect("still there");
@@ -443,15 +467,92 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .bytes(&image, Codec::Zstd)
     })?;
 
-    let report = c.check(CheckDepth::Deep)?; // Quick skips reading streams
+    // Check, with the same progress callback. Quick skips reading streams.
+    let report = c
+        .check_with(CheckDepth::Deep)
+        .progress(|p| {
+            bar("check", p);
+            ControlFlow::Continue(())
+        })
+        .run()?;
+    println!();
+    for problem in &report.problems {
+        println!(
+            "  {problem} (repair fixes it: {})",
+            problem.fixed_by_repair()
+        );
+    }
+    if report.needs_repair() {
+        c.repair()?; // leaked or doubly free pages
+    }
+    for (object, stream) in report.damaged_streams() {
+        println!("  damaged: {object}/{stream}: restore it from a backup");
+    }
     assert!(report.is_clean(), "{:?}", report.problems);
     println!(
         "check: {} objects, {} streams read, clean",
         report.objects, report.streams_checked
     );
 
+    // Stopped half way, a check returns what it found so far, marked
+    // incomplete (never "clean").
+    let partial = c
+        .check_with(CheckDepth::Deep)
+        .progress(|p| {
+            if p.fraction() < 0.5 {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        })
+        .run()?;
+    assert!(!partial.is_complete() && !partial.is_clean());
+
+    // ---- backups -------------------------------------------------------------
+    // A backup goes to a temporary file next to its destination and is
+    // renamed into place when complete, so `backup.nvlhd` is never half
+    // written. Cancelled, it leaves nothing behind.
     let backup = dir.path().join("backup.nvlhd");
-    c.backup_to(&backup)?;
+    let cancelled = c
+        .backup()
+        .progress(|_| ControlFlow::Break(()))
+        .to_path(&backup);
+    assert!(matches!(cancelled, Err(Error::Cancelled)));
+    assert!(!backup.exists());
+    let size = c
+        .backup()
+        .progress(|p| {
+            bar("backup", p);
+            ControlFlow::Continue(())
+        })
+        .to_path(&backup)?;
+    println!();
+    println!("backup: {size} bytes");
+
+    // Or stream it, e.g. into an upload.
+    let mut upload = Vec::new();
+    c.backup().to_writer(&mut upload)?;
+    println!("streamed backup: {} bytes", upload.len());
+
+    // Revoke a password that may have leaked: write a copy re-encrypted
+    // under a fresh key, unlocked only by the new password, then swap it
+    // in for the original. Nothing sealed under the old key survives.
+    let rekeyed = dir.path().join("rekeyed.nvlhd");
+    c.backup()
+        .rekey(&[KeySpec::password_with("correct horse", DEMO_KDF)])
+        .to_path(&rekeyed)?;
+    let copy = Container::options()
+        .password("correct horse")
+        .app_id(APP)
+        .open(&rekeyed)?;
+    assert!(copy.check(CheckDepth::Deep)?.is_clean());
+    assert_ne!(copy.derive_key("demo"), c.derive_key("demo"));
+    drop(copy);
+    assert!(matches!(
+        Container::options().password("hunter2").open(&rekeyed),
+        Err(Error::WrongKey)
+    ));
+    println!("rekeyed copy opens with the new password only");
     c.close()?;
 
     // ---- peek, reopen, and typed errors -------------------------------------
@@ -549,6 +650,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!(matches!(accident, Err(Error::CredentialsRequired)));
     println!("reopened unprotected: {} objects", c.query().count()?);
     Ok(())
+}
+
+/// Redraws a one-line progress bar.
+fn bar(label: &str, p: &Progress) {
+    let filled = (p.fraction() * 24.0).round() as usize;
+    print!(
+        "\r  {label:<8}[{:<24}] {:>3.0}%  {:<30}",
+        "#".repeat(filled),
+        p.fraction() * 100.0,
+        p.phase.to_string()
+    );
+    let _ = std::io::stdout().flush();
 }
 
 /// Deterministic, compressible bytes.

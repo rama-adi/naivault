@@ -557,54 +557,142 @@ c.remove_protection()?;
 let c = Container::options().password(pw).upgrade_kdf(KdfParams::DEFAULT).open(path)?;
 ```
 
-None of these changes the vault key, so they are instant, and an older copy of the file still opens with its old credentials; so does anyone who already unlocked the container and kept its key. Removing a slot is not revocation. To revoke for real, rekey into a copy (§7, backups): every page is re-encrypted under a new key, and the old one opens nothing in the copy.
+None of these changes the vault key, so they are instant, and an older copy of the file still opens with its old credentials; so does anyone who already unlocked the container and kept its key. Removing a slot is not revocation. To revoke for real, write a rekeyed copy ([Revoking a key](#revoking-a-key-rekeyed-copies)): every page is re-encrypted under a new key, and the old one opens nothing in the copy.
 
 `c.derive_key(context)` gives 32 bytes derived from the vault key for one purpose: a stable vault id, or key material for your own encryption. It stays the same through every change above.
 
-### Compact & trim
+### Progress and cancellation
+
+Compaction, checks and backups take the same progress callback: `FnMut(&Progress) -> ControlFlow<()>`. A `Progress` has a `phase` (a `Phase`, such as `MovingStreams` or `Copying`), and `done` and `total`, which count the whole operation's work in pages: `done` only grows, never passes `total`, and `total` is fixed when the operation starts, so `p.fraction()` drives one progress bar. Return `ControlFlow::Break(())` to stop. What stopping means depends on the operation:
+
+| Operation | Stopped with `Break` |
+| --- | --- |
+| `c.compact().run()` | `Err(Error::Cancelled)`; every batch committed so far stays |
+| `c.check_with(depth).run()` | `Ok(report)` with `report.complete == false`: the problems found so far |
+| `c.backup().to_path(dest)` | `Err(Error::Cancelled)`; the temporary file is deleted, `dest` never appears |
+| `c.backup().to_writer(w)` | `Err(Error::Cancelled)`; `w` keeps the bytes written so far |
 
 ```rust
-// Defragment streams, small-object segments, and index extents, then truncate the file.
-let stats = c.compact()?;
-println!("{} index extents moved, file is now {} bytes", stats.index_extents_moved, stats.file_size);
+use std::ops::ControlFlow;
+use nvlhd::Progress;
 
-// With progress, reported after each committed batch:
-c.compact_with_progress(|progress| {
-    println!("moved {} streams, {} segments", progress.streams_moved, progress.segments_moved);
-})?;
+fn bar(p: &Progress) -> ControlFlow<()> {
+    eprint!("\r{:<28} {:>3.0}%", p.phase.to_string(), p.fraction() * 100.0);
+    ControlFlow::Continue(())
+}
+```
 
-// Or just truncate trailing free space without moving anything (returns the new file size in bytes):
+`Error::Cancelled` has `ErrorKind::Cancelled`.
+
+### Stats
+
+`c.stats()?` returns a `ContainerStats` (it works on any handle, read-only too): the file size; the arena's pages by use (index, extent-placed streams, small-object segments and their free slots, free pages, the free pages that end the arena, the embedded write-ahead log); object and stream counts; and un-checkpointed log bytes. Three methods say what maintenance would do:
+
+- `reclaimable_bytes()`: what `compact` (which trims at the end) would give back now. It is worked out by playing compaction's moves on the current layout, so a hole too small for the index extent after it does not count; neither do free slots inside small-object segments, the embedded log, or leaked pages (`repair` returns those).
+- `trimmable_bytes()`: what `trim` gives back without moving anything: the free pages that end the arena.
+- `fragmentation()`: the share of the used arena that is holes, `(free_pages - tail_free_pages) / (arena_pages - tail_free_pages)`. `0.0` means packed at the front.
+
+```rust
+let stats = c.stats()?;
+if stats.reclaimable_bytes() > 64 << 20 {
+    c.compact().run()?;
+}
+```
+
+### Compact & trim
+
+`c.compact()` returns a `Compact`; set a progress callback or a time budget, then `run()` it. It moves streams, small-object segments and index extents toward the front, then truncates the free tail. Every batch commits on its own.
+
+```rust
+use std::time::Duration;
+
+// All of it, with a progress bar:
+let stats = c.compact().progress(bar).run()?;
+println!("{} bytes back, {} pages moved", stats.reclaimed_bytes(), stats.pages_moved);
+
+// Or a slice of idle time, like SQLite's incremental_vacuum: it starts no new
+// batch after the budget, trims, and returns. The next run picks up where it
+// left off.
+let slice = c.compact().budget(Duration::from_millis(50)).run()?;
+if !slice.completed {
+    // schedule another slice
+}
+
+// Truncate trailing free space without moving anything (returns the new file size):
 let file_size = c.trim()?;
 ```
 
+`CompactStats` has `streams_moved`, `segments_moved`, `index_extents_moved`, `pages_moved`, `file_size_before`, `file_size` and `completed`. A run can overrun its budget by about one batch (64 streams or 8 MiB, or one segment or index extent).
+
 ### Check & repair
 
-```rust
-use nvlhd::CheckDepth;
+`c.check(depth)` is the one-liner; `c.check_with(depth)` returns a `Check` that takes a progress callback. Both work on any handle and never change the file. Finding problems is not an error: they are in the report.
 
-// Quick check: SQLite integrity, foreign keys, extent bounds, non-overlapping ranges
-// (including slots inside small-object segments)
+```rust
+use nvlhd::{CheckDepth, Problem};
+
+// Quick: SQLite integrity and foreign keys, and the page layout: every range inside
+// the file, none overlapping (including slots inside small-object segments), none leaked.
 let report = c.check(CheckDepth::Quick)?;
 
-// Deep check: also reads every stream, authenticating its pages and checking its seal
-// and content digest (free pages are not read)
-let deep = c.check(CheckDepth::Deep)?;
-if !deep.is_clean() {
-    for problem in &deep.problems {
-        eprintln!("problem: {problem}");
-    }
+// Deep: also reads every stream, authenticating its pages and checking its seal and
+// content digest (free pages are not read).
+let report = c.check_with(CheckDepth::Deep).progress(bar).run()?;
+for problem in &report.problems {
+    eprintln!("{problem} (repair fixes it: {})", problem.fixed_by_repair());
 }
-
-// Rebuild free lists from live references and trim trailing unused pages
-// (fixes lost or doubly-free space, not overlapping data)
-c.repair()?;
+if report.needs_repair() {
+    // Rebuild the free lists from what the index uses, and trim.
+    c.repair()?;
+}
+for (object, stream) in report.damaged_streams() {
+    eprintln!("damaged: {object}/{stream}: restore it from a backup or delete it");
+}
 ```
 
-### Stats & backups
+`CheckReport` has `depth`, `problems`, `objects`, `streams_checked` and `complete`; `is_clean()` is true only for a complete check with no problems. `Problem` is a typed enum: `Leaked { start, count }` (pages neither free nor in use), `Overlap { owner, other, .. }` and `SegmentOverlap` (ranges that overlap, each named by a `PageOwner` such as `PageOwner::Stream { object, name }` or `PageOwner::Free`), `PastEnd`, `InHeader`, `EmptyRange`, `OutsideSegment`, `Unreadable { object, name, error }` (with the typed `Error` as its source), `DigestMismatch`, and the index's own `Index` and `DanglingReference`.
 
-`c.stats()?` returns a `ContainerStats`: file size, arena, index, stream, small-segment and free page counts, object and stream counts, the size of the write-ahead log, and `fragmentation()` (free pages as a share of the arena). `c.backup_to(dest)?` writes a clean, standalone single-file copy while the container stays open.
+`problem.fixed_by_repair()` is true for leaked pages and for free ranges that are empty, misplaced or overlap something. `repair` does not fix the index itself, data overlapping data, or stream contents; `damaged_streams()` lists the `(object, stream)` pairs those put at risk.
 
-`check`, `stats` and `backup_to` work on read-only containers. `compact`, `trim`, `repair`, the key methods, `mark_complete` and `mark_incomplete` need a writable one (`Error::ReadOnly` otherwise).
+Leaked pages are only looked for where every page is accounted for: on the container outside a transaction, or on a container nothing writes. A `Reader` (while the container writes) or a `Tx` skips that part of the check.
+
+### Backups
+
+`c.backup()` returns a `Backup`: a consistent, clean, standalone copy written while the container stays open (read-only containers too).
+
+```rust
+// To a file, atomically: written to `<dest>.nvlhd-tmp-XXXXXXXX` in the same folder,
+// synced, linked into place (never replacing an existing file) and the folder synced.
+// A crash or error never leaves a partial file at `dest`.
+let bytes = c.backup().progress(bar).to_path("photos.backup.nvlhd")?;
+
+// Or streamed front to back, e.g. into an upload (flushes the writer):
+let bytes = c.backup().to_writer(&mut upload)?;
+```
+
+`to_path` refuses an existing `dest` with an `Error::Io` of kind `AlreadyExists`. A read-only container left with a write-ahead log to replay (after a crash) returns `Error::ReadOnly`, since a copy is made of the index pages and the log can only be checkpointed writable: open it writable once. A streamed copy of a container that keeps its write-ahead log inside the file is marked unclean, so its first writable open returns the log's pages to the free list (`to_path` does that itself).
+
+### Revoking a key: rekeyed copies
+
+`set_keys` and `remove_key_slot` change only the key slots: the vault key stays, so an old copy of the file still opens with old credentials, and anyone who learned the vault key can still read new pages. To revoke a password or key that may have leaked, re-encrypt under a fresh key. `rekey` does it in place: it writes a rekeyed copy next to the container, renames it over the original and hands back the container, reopened with the same settings:
+
+```rust
+let c = c.rekey(&[KeySpec::password("new passphrase"), KeySpec::recovery(&recovery)])?;
+```
+
+It needs as much free disk space as the container takes. For a progress bar, or to keep the original, write the copy yourself and swap the files when it suits you:
+
+```rust
+c.backup()
+    .rekey(&[KeySpec::password("new passphrase"), KeySpec::recovery(&recovery)])
+    .progress(bar)
+    .to_path("photos.rekeyed.nvlhd")?;
+// close `c`, then replace photos.nvlhd with photos.rekeyed.nvlhd
+```
+
+The copy gets a fresh random vault key and a new container uuid, and one key slot per `KeySpec`, in order (an empty list is `Error::Invalid`). Every page the index uses is decrypted and sealed again under the new key; free space and every other page is written as zeros, so nothing encrypted under the old key survives in the copy. A stream whose pages fail to authenticate in the original stays unreadable in the copy. `derive_key` gives new values under the new key, so keep anything you derived from the old one (a vault id, say) stored elsewhere. Rekeyed copies are written to a path only.
+
+`check`, `stats` and `backup` work on read-only containers. `compact`, `trim`, `repair`, the key methods, `mark_complete` and `mark_incomplete` need a writable one (`Error::ReadOnly` otherwise).
 
 ---
 

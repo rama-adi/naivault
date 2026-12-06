@@ -7,8 +7,10 @@
 
 use rusqlite::{Connection, params};
 
+use crate::check::PageOwner;
 use crate::container::Container;
 use crate::error::{Error, Result};
+use crate::ids::ObjectIdBuf;
 use crate::pages::{ARENA_START, Core};
 
 /// A used range and what holds it, for overlap reports.
@@ -16,11 +18,18 @@ use crate::pages::{ARENA_START, Core};
 pub(crate) struct Used {
     pub start: u64,
     pub count: u64,
-    pub what: String,
+    pub owner: PageOwner,
 }
 
-/// Every range the index references: index extents, extent-placed
-/// streams and small-object segments.
+fn stream_owner(row: &rusqlite::Row<'_>, object: usize) -> rusqlite::Result<PageOwner> {
+    Ok(PageOwner::Stream {
+        object: row.get::<_, ObjectIdBuf>(object)?,
+        name: row.get(object + 1)?,
+    })
+}
+
+/// Every range the index references: index extents, the embedded
+/// write-ahead log, extent-placed streams and small-object segments.
 pub(crate) fn used_ranges(core: &Core, conn: &Connection) -> Result<Vec<Used>> {
     let mut used = Vec::new();
     {
@@ -29,19 +38,19 @@ pub(crate) fn used_ranges(core: &Core, conn: &Connection) -> Result<Vec<Used>> {
             used.push(Used {
                 start: *start,
                 count: u64::from(*count),
-                what: "index".to_owned(),
+                owner: PageOwner::Index,
             });
         }
         if let Some(wal) = state.sb.wal_extent {
             used.push(Used {
                 start: wal.start(),
                 count: wal.count(),
-                what: "embedded wal".to_owned(),
+                owner: PageOwner::Wal,
             });
         }
     }
     let mut stmt = conn.prepare(
-        "SELECT e.start_page, e.page_count, o.id || '/' || s.name
+        "SELECT e.start_page, e.page_count, o.id, s.name
          FROM nvlhd_extents e
          JOIN nvlhd_streams s ON s.sid = e.sid
          JOIN nvlhd_objects o ON o.oid = s.oid
@@ -51,7 +60,7 @@ pub(crate) fn used_ranges(core: &Core, conn: &Connection) -> Result<Vec<Used>> {
         Ok(Used {
             start: row.get::<_, i64>(0)? as u64,
             count: row.get::<_, i64>(1)? as u64,
-            what: row.get(2)?,
+            owner: stream_owner(row, 2)?,
         })
     })?;
     for row in rows {
@@ -62,7 +71,7 @@ pub(crate) fn used_ranges(core: &Core, conn: &Connection) -> Result<Vec<Used>> {
         Ok(Used {
             start: row.get::<_, i64>(0)? as u64,
             count: row.get::<_, i64>(1)? as u64,
-            what: "small-object segment".to_owned(),
+            owner: PageOwner::SmallSegment,
         })
     })?;
     for row in rows {
@@ -72,8 +81,15 @@ pub(crate) fn used_ranges(core: &Core, conn: &Connection) -> Result<Vec<Used>> {
     Ok(used)
 }
 
-/// Small-object slots by segment: `(segment start, count, slots)`.
-pub(crate) fn small_slots(conn: &Connection) -> Result<Vec<(u64, u64, Vec<Used>)>> {
+/// A small-object slot that lies outside every segment.
+#[derive(Debug, Clone)]
+pub(crate) struct Stray(pub Used);
+
+/// A small-object segment: `(start, count, slots)`.
+pub(crate) type Segment = (u64, u64, Vec<Used>);
+
+/// Small-object slots by segment, and the slots outside every segment.
+pub(crate) fn small_slots_checked(conn: &Connection) -> Result<(Vec<Segment>, Vec<Stray>)> {
     let mut segments = conn
         .prepare("SELECT start_page, page_count FROM nvlhd_small_segments ORDER BY start_page")?
         .query_map([], |row| {
@@ -85,7 +101,7 @@ pub(crate) fn small_slots(conn: &Connection) -> Result<Vec<(u64, u64, Vec<Used>)
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut stmt = conn.prepare(
-        "SELECT e.start_page, e.page_count, o.id || '/' || s.name
+        "SELECT e.start_page, e.page_count, o.id, s.name
          FROM nvlhd_extents e
          JOIN nvlhd_streams s ON s.sid = e.sid
          JOIN nvlhd_objects o ON o.oid = s.oid
@@ -95,18 +111,34 @@ pub(crate) fn small_slots(conn: &Connection) -> Result<Vec<(u64, u64, Vec<Used>)
         Ok(Used {
             start: row.get::<_, i64>(0)? as u64,
             count: row.get::<_, i64>(1)? as u64,
-            what: row.get(2)?,
+            owner: stream_owner(row, 2)?,
         })
     })?;
+    let mut strays = Vec::new();
     for row in rows {
         let slot = row?;
-        let segment = segments
+        match segments
             .iter_mut()
             .rev()
             .find(|(start, _, _)| *start <= slot.start)
             .filter(|(start, count, _)| slot.start + slot.count <= start + count)
-            .ok_or_else(|| Error::corrupt(format!("{} lies outside every segment", slot.what)))?;
-        segment.2.push(slot);
+        {
+            Some(segment) => segment.2.push(slot),
+            None => strays.push(Stray(slot)),
+        }
+    }
+    Ok((segments, strays))
+}
+
+/// Small-object slots by segment: `(segment start, count, slots)`.
+/// [`Error::Corrupt`] if a slot lies outside every segment.
+pub(crate) fn small_slots(conn: &Connection) -> Result<Vec<Segment>> {
+    let (segments, strays) = small_slots_checked(conn)?;
+    if let Some(Stray(slot)) = strays.first() {
+        return Err(Error::corrupt(format!(
+            "{} lies outside every segment",
+            slot.owner
+        )));
     }
     Ok(segments)
 }
@@ -209,6 +241,25 @@ pub(crate) fn reconcile(c: &Container) -> Result<()> {
     c.core.set_len_pages(end)?;
     c.cache.replace(None);
     Ok(())
+}
+
+impl Container {
+    /// Rebuilds both free lists from what the index references and trims
+    /// the file after the last used page: the recovery an unclean open
+    /// runs. It fixes the problems
+    /// [`Problem::fixed_by_repair`](crate::Problem::fixed_by_repair) names:
+    /// leaked pages, and free ranges that are empty, doubly free or overlap
+    /// data. It does not fix data that overlaps other data, or damaged
+    /// streams.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ReadOnly`] on a read-only container; [`Error::Corrupt`] if
+    /// two ranges of data overlap; I/O and index errors.
+    pub fn repair(&mut self) -> Result<()> {
+        self.require_writable()?;
+        reconcile(self)
+    }
 }
 
 /// On close: a free range that ends at the arena end goes back to the OS.

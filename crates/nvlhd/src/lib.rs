@@ -36,6 +36,7 @@
 //! Runnable examples are in `examples/` (`cargo run --example basic`).
 
 mod allocator;
+mod backup;
 mod check;
 mod codec;
 mod compact;
@@ -48,11 +49,13 @@ mod model;
 mod options;
 mod page_crypto;
 mod pages;
+mod progress;
 mod query;
 mod raw_sql;
 mod read;
 mod reader;
 mod recover;
+mod stats;
 mod stream;
 mod superblock;
 mod sys;
@@ -64,9 +67,10 @@ mod toc_vfs;
 mod tx;
 
 pub use allocator::Alloc;
-pub use check::{CheckDepth, CheckReport, Problem};
+pub use backup::{Backup, RekeyedBackup};
+pub use check::{Check, CheckDepth, CheckReport, PageOwner, Problem};
 pub use codec::{Codec, Encoded, content_digest};
-pub use compact::CompactStats;
+pub use compact::{Compact, CompactStats};
 pub use container::{Container, ContainerStats, Migration, Reader};
 pub use error::{BoxError, Entity, Error, ErrorKind, Result};
 pub use ids::{
@@ -79,6 +83,7 @@ pub use model::{
 pub use options::{Access, Header, Options};
 pub use page_crypto::KEY_LEN;
 pub use pages::{IoProfile, SyncMode, WalLocation};
+pub use progress::{Phase, Progress};
 pub use query::{
     CachedCollection, CachedTag, Hit, LinkedTag, Membership, ObjectLinks, Query, QueryPage,
     ReadCache, Sort, TagCount,

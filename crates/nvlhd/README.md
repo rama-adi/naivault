@@ -32,7 +32,7 @@ For detailed documentation, see:
 - **Detached streaming reads with extent pinning:** `stream(..).open()` (on a `Container`, `Reader` or `Tx`) returns a `'static + Send` `StreamReader`, `Read + Seek` over the plain bytes for every codec, that pins its extents so concurrent writes and compaction never overwrite pages still being read.
 - **Network-drive & NAS support:** `IoProfile::Network` switches to single-RPC contiguous reads (also used automatically on Windows), coarse TOC read-ahead, 1 MiB stream read-ahead, single-file `WalLocation::Embedded`, cooperative `LockStrategy::LockFile`, and superblock generation fencing.
 - **Application tables & migrations:** Store your own SQLite tables alongside the container index via `raw_query`, `prepare_raw_query`, `raw_execute`, `prepare_raw_execute`, `raw_execute_batch`, `app_setting`, and `migrate`. A SQLite authorizer keeps application SQL away from the internal `nvlhd_*` tables, which the typed API reads and writes.
-- **Crash recovery, stats & online backups:** Deferred coalesced free lists, automatic free-space reconciliation after an unclean close, space/fragmentation `stats()`, online single-file `backup_to()`, online compaction (`compact`), tail trimming (`trim`), integrity checking (`check`), and free-list repair (`repair`).
+- **Crash recovery, stats & online backups:** Deferred coalesced free lists, automatic free-space reconciliation after an unclean close, space `stats()` that predict what compaction gives back, atomic online backups (`backup()`, to a path or a writer) and rekeyed copies for revoking keys, online compaction (`compact`, with time budgets), tail trimming (`trim`), integrity checking (`check`, with typed, actionable problems), and free-list repair (`repair`). Long operations share one progress-and-cancel callback.
 
 ## Adding `nvlhd` to Your Project
 
@@ -159,11 +159,11 @@ Authorizer rules enforced on `raw_*` methods:
 
 ## Maintenance and Integrity
 
-- **Compaction:** `c.compact()` (or `c.compact_with_progress(|stats| { ... })`) relocates live streams, small-object segments, and index extents toward the front of the file and truncates trailing free space. `c.trim()` truncates trailing free space without moving extents.
-- **Verification:** `c.check(CheckDepth::Quick)` checks SQLite integrity, foreign keys, extent bounds, and non-overlapping page ranges. `c.check(CheckDepth::Deep)` also decrypts every stream, authenticating each of its pages and verifying both its seal and the BLAKE3 content digest of its stored bytes.
+- **Compaction:** `c.compact().run()` (with `.progress(cb)` and `.budget(duration)` for idle-time slices) relocates live streams, small-object segments, and index extents toward the front of the file and truncates trailing free space. `c.trim()` truncates trailing free space without moving extents.
+- **Verification:** `c.check(CheckDepth::Quick)` checks SQLite integrity, foreign keys, extent bounds, non-overlapping page ranges, and leaked pages. `c.check(CheckDepth::Deep)` also decrypts every stream, authenticating each of its pages and verifying both its seal and the BLAKE3 content digest of its stored bytes. The `CheckReport` says which problems `repair` fixes (`needs_repair()`) and which streams are damaged (`damaged_streams()`); `c.check_with(depth).progress(cb)` reports progress and can stop early with a partial report.
 - **Repair:** `c.repair()` rebuilds the free lists from live index references and trims trailing free pages (the same reconciliation run automatically when opening an uncleanly closed container for writing).
 - **Password & key slot management:** `c.add_key_slot(KeySpec::..)` and `c.remove_key_slot(slot_id)` manage up to 16 mixed key slots without rewriting data pages. `c.enroll(&unlocker)` adds a custom slot, `c.replace_key_slot(id, KeySpec::..)` swaps one, `c.set_keys(&[..])` replaces them all, and `c.remove_protection()` makes the container unprotected. None of these rotate the vault key, so older copies of the file still open with their old credentials.
-- **Stats & online backups:** `c.stats()` returns live/free page counts and `fragmentation()`. `c.backup_to(dest)` checkpoints the WAL and writes a clean standalone single-file copy without closing the container.
+- **Stats & online backups:** `c.stats()` returns page counts by use, `reclaimable_bytes()`, `trimmable_bytes()` and `fragmentation()`. `c.backup().to_path(dest)` writes a clean standalone copy atomically (temp file, sync, rename) without closing the container; `.to_writer(w)` streams it; `.rekey(keys)` re-encrypts the copy under a fresh key, and `c.rekey(keys)` does that in place to revoke old credentials for good.
 
 ## Container Layout & Security Notes
 

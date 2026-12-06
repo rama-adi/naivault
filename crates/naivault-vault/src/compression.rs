@@ -235,7 +235,7 @@ impl Vault {
         let remaining = self.pending_compression_count(codec)?;
         let finalized = remaining == 0;
         if finalized {
-            self.c.compact()?;
+            self.c.compact().run()?;
         }
         Ok(CompressionBatch {
             processed: total.saturating_sub(remaining),

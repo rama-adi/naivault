@@ -81,6 +81,9 @@ pub struct Options<'a> {
     pub(crate) lock_timeout: Duration,
     wal: Option<WalLocation>,
     pub(crate) migrations: &'a [Migration],
+    /// Opens with this vault key instead of unlocking a slot (reopening
+    /// after [`Container::rekey`]).
+    pub(crate) known_key: Option<Zeroizing<[u8; KEY_LEN]>>,
     /// The first setting only opening uses, for refusing it on create.
     open_only: Option<&'static str>,
     /// The first setting only creating uses, for refusing it on open.
@@ -122,6 +125,7 @@ impl<'a> Options<'a> {
             lock_timeout: Duration::ZERO,
             wal: None,
             migrations: &[],
+            known_key: None,
             open_only: None,
             create_only: None,
         }

@@ -259,7 +259,13 @@ If the process is killed (`SIGKILL` / power cut) while `clean == 0`:
 
 After a clean close, a writable open skips the rebuild. It only recomputes `arena_end` from the index and free lists, and truncates anything past it. `close()` leaves the container marked unclean if a `-wal` or `-journal` is still on disk or a rolled-back write could not return its pages, so the next writable open reconciles.
 
-You can also invoke this on demand with `Container::repair()`, or verify everything read-only with `Container::check(deep)`. `repair` fixes lost or doubly-free space; it does not fix overlapping data.
+You can also invoke this on demand with `Container::repair()`, or verify everything read-only with `check(CheckDepth::Quick | Deep)`. A check reports *leaked* pages (arena pages neither free nor referenced: what a crash or a failed rollback leaves) as `Problem::Leaked`, but only where every page is accounted for: on the writer's connection outside a transaction, or on a container nothing writes. A `Reader` cannot tell a leak from pages an open transaction just took from the arena end. `repair` fixes leaked, lost or doubly-free space (`Problem::fixed_by_repair`); it does not fix overlapping data.
+
+### Backups
+
+`Backup::to_path` checkpoints the log, then copies the arena page by page into `<dest>.nvlhd-tmp-XXXXXXXX` next to `dest`, behind a superblock marked clean with no WAL extent. Index page 1's header bytes 18 and 19 are switched from WAL (2, 2) to rollback (1, 1) in memory, and the page re-sealed, so the copy opens as a single file; the same code streams to a `Write` for `to_writer`. The temp file is synced, hard-linked to `dest` (which fails if `dest` exists, so nothing is overwritten; on file systems without hard links it checks and renames), unlinked, and the folder synced. If the container keeps its log inside the file, that extent's pages are zeroed and the copy is opened once to return them to the free list (a streamed copy is marked unclean instead).
+
+A **rekeyed** copy (`Backup::rekey`) gets a fresh vault key, a new container uuid and key epoch 1. It walks every stream's extents in logical order, decrypting each page with the old codec and sealing it at the same page number with the new one, and hashes the new tags into the stream's new seal. Index extents are re-sealed the same way. Pages nothing references are never written, so they read as zeros: no ciphertext under the old key survives. Because the seals live in the index, the copy is then opened once (with the new key, at epoch 1) to store them and rebuild its free lists, and closed cleanly before it is linked into place. A stream page that fails to authenticate is written as zeros and the stream keeps its old seal, so it stays unreadable in the copy.
 
 ---
 
@@ -274,7 +280,7 @@ Before:  [TOC 0][stream A][  FREE  ][stream B][ FREE ][TOC 1][stream C]
 After:   [TOC 0][stream A][stream B][stream C][TOC 1]  ◄── file truncated here
 ```
 
-1. **Streams:** Walks regular (extent-placed) streams in ascending order of their first page, 64 per transaction. A stream only moves if the free space below its first page can hold the whole stream, filling the lowest free ranges first (so it may be split across several extents). Moving a page decrypts and re-encrypts it at its new page number (since AAD includes `page_number`), straight from the old pages to the new ones. The stream's `seal` is rewritten from the new tags; its `digest` stays the same.
+1. **Streams:** Walks regular (extent-placed) streams in ascending order of their first page, up to 64 streams or 8 MiB per transaction. A stream only moves if the free space below its first page can hold the whole stream, filling the lowest free ranges first (so it may be split across several extents). Moving a page decrypts and re-encrypts it at its new page number (since AAD includes `page_number`), straight from the old pages to the new ones. The stream's `seal` is rewritten from the new tags; its `digest` stays the same.
 2. **Small-object segments:** Relocates each whole 1 MiB segment into a single lower free range big enough to hold it, copying only the slots in use, and repeats until no segment moves.
 3. **TOC extents:** First checkpoints the write-ahead log, so every index page is in its extent. Then moves each TOC extent in strict crash-safe order:
    1. Claim a lower free range in a SQLite transaction.
@@ -285,7 +291,13 @@ After:   [TOC 0][stream A][stream B][stream C][TOC 1]  ◄── file truncated 
    A crash between steps leaves pages that the next open's reconcile returns.
 4. **Trim:** Checkpoints the log, then truncates trailing free space after the highest used page, returning space to the OS.
 
-Free ranges that overlap pages pinned by open `StreamReader`s are never used as move targets or trimmed. A stream that is being read can still be moved, because its old pages stay pinned until the reader drops. Unlike SQLite's `VACUUM`, compaction needs no extra temporary copy of the file and keeps every committed batch if interrupted.
+Pages a transaction frees reach the free list only as it commits, so a stream may find no room below it only because an earlier stream of the same batch moved but has not committed. That stream ends the batch, which commits, and is tried again first in the next. Moving segments and index extents can open room for streams above them, so the steps repeat in rounds until a round moves nothing: a completed compaction leaves nothing a second one would move.
+
+`Compact::budget` stops starting new batches (or segment or index moves) once its time is up, then trims; `CompactStats::completed` says whether it reached the fixpoint. The progress callback runs after each committed batch; `Break` returns `Error::Cancelled` and keeps every committed batch.
+
+`ContainerStats::reclaimable_bytes` replays these exact moves (same order, same batches, the same whole-range rule for segments and index extents) on an in-memory copy of the free list, so it predicts what `compact` would give back, including holes it cannot fill: a hole smaller than the index extent above it stays.
+
+Free ranges that overlap pages pinned by open `StreamReader`s are never used as move targets or trimmed (`reclaimable_bytes` ignores pins). A stream that is being read can still be moved, because its old pages stay pinned until the reader drops. Unlike SQLite's `VACUUM`, compaction needs no extra temporary copy of the file and keeps every committed batch if interrupted.
 
 ---
 

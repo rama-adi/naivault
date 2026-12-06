@@ -151,14 +151,26 @@ pub trait ReadOps: Source + Sized {
         header_of(&self.parts().core.state_unpoisoned().sb)
     }
 
-    /// SHA-256 of `prefix` and the container's key: a stable, non-secret
-    /// identifier (e.g. of a vault), the same for every copy of the
-    /// container and unchanged by [`Container::set_key`].
-    fn key_fingerprint(&self, prefix: &[u8]) -> [u8; 32] {
-        let mut bytes = Zeroizing::new(Vec::with_capacity(prefix.len() + KEY_LEN));
-        bytes.extend_from_slice(prefix);
-        bytes.extend_from_slice(self.parts().core.codec.vault_key());
-        crate::codec::sha256(&bytes)
+    /// 32 bytes derived from the container's key for `context` (HKDF):
+    /// the same for every copy of the container and through key slot
+    /// changes, different for every context, and revealing nothing about
+    /// the key. Use it as a stable id ("which vault is this?") or as key
+    /// material for your own encryption, with one context per purpose.
+    ///
+    /// ```no_run
+    /// # use nvlhd::prelude::*;
+    /// # fn f(c: &Container) {
+    /// let vault_id = c.derive_key("my-app vault id v1");
+    /// # }
+    /// ```
+    fn derive_key(&self, context: &str) -> Zeroizing<[u8; KEY_LEN]> {
+        let mut out = Zeroizing::new([0_u8; KEY_LEN]);
+        let mut info = Vec::with_capacity(context.len() + 16);
+        info.extend_from_slice(b"nvlhd-app-key:");
+        info.extend_from_slice(context.as_bytes());
+        crate::page_crypto::hkdf(self.parts().core.codec.vault_key(), &info, out.as_mut())
+            .expect("32-byte HKDF output");
+        out
     }
 
     /// Size of the container file in bytes.

@@ -7,7 +7,7 @@
 //! ```text
 //!    0  magic            [8]   "NVLHD\r\n\x1a"
 //!    8  format_version   u32
-//!   12  superblock_len   u32   bytes covered, crc included (3784)
+//!   12  superblock_len   u32   bytes covered, crc included (3820)
 //!   16  required         u64
 //!   24  compat           u64
 //!   32  container_uuid   [16]
@@ -24,21 +24,30 @@
 //!   96  key_slots        [RawKeySlot; 16]   (16 * 132 = 2112 bytes)
 //! 2208  toc_count        u32
 //! 2212  toc_map          [(u64 start, u32 count); 128] (1536 bytes)
-//! 3748  auth             [32]  HMAC-SHA256 over 0..3748
-//! 3780  crc32c           u32   over 0..3780
+//! 3748  meta_len         u32   bytes of the slot metadata area in use
+//! 3752  meta_hash        [32]  SHA-256 of those bytes
+//! 3784  auth             [32]  HMAC-SHA256 over 0..3784
+//! 3816  crc32c           u32   over 0..3816
 //! ```
+//!
+//! Custom key slots keep their public metadata (credential ids, salts,
+//! sealed blobs) in a per-slot metadata area: pages 2..9 for the first
+//! superblock slot, 9..16 for the second, written before the superblock
+//! page that hashes them.
 
+use std::fmt;
 use std::mem::{offset_of, size_of};
 use std::num::NonZeroU32;
 
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
-use zerocopy::little_endian::{U32, U64};
+use sha2::{Digest, Sha256};
+use zerocopy::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned, transmute};
 use zeroize::Zeroizing;
 
 use crate::error::{Entity, Error, Result};
 use crate::ids::SlotTag;
+use crate::keys::{Kek, RecoveryKey, Unlocker};
 use crate::page_crypto::{KEY_LEN, PAGE_SIZE, hkdf, open_blob, seal_blob};
 use crate::pages::PageSpan;
 
@@ -48,7 +57,12 @@ pub(crate) const MAX_TOC_EXTENTS: usize = 128;
 pub const MAX_KEY_SLOTS: usize = 16;
 pub(crate) const APP_ID_LEN: usize = 16;
 pub(crate) const SLOT_TAG_LEN: usize = 16;
-pub const MAX_CUSTOM_META_LEN: usize = 48;
+/// The most public metadata one custom key slot can keep.
+pub const MAX_CUSTOM_META_LEN: usize = 4096;
+/// Pages of slot metadata per superblock slot.
+pub(crate) const META_AREA_PAGES: u64 = 7;
+/// The most slot metadata all custom key slots together can keep.
+pub const MAX_META_AREA_LEN: usize = META_AREA_PAGES as usize * PAGE_SIZE;
 /// The container is still being written by a conversion.
 pub(crate) const FEATURE_INCOMPLETE: u64 = 1;
 const KNOWN_REQUIRED: u64 = FEATURE_INCOMPLETE;
@@ -60,6 +74,7 @@ const PARAMS_LEN: usize = 64;
 /// Stable, non-zero identifier for a key slot inside a container.
 /// Deleting one slot never shifts another slot's [`SlotId`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SlotId(NonZeroU32);
 
 impl SlotId {
@@ -72,30 +87,87 @@ impl SlotId {
     }
 }
 
+impl fmt::Display for SlotId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// Public, non-secret description of one key slot, readable with
 /// [`Container::peek`](crate::Container::peek) before unlocking.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SlotInfo {
     pub id: SlotId,
     pub kind: SlotKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What kind of key slot it is, and its public parameters.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SlotKind {
+    /// No protection: the container opens without credentials.
     Open,
     Password { kdf: KdfParams },
+    /// A raw key; [`SlotTag::RECOVERY`] marks a recovery key.
     RawKey { tag: SlotTag },
+    /// Your own authentication; `metadata` is what the [`Unlocker`] gets
+    /// back.
     Custom { tag: SlotTag, metadata: Vec<u8> },
 }
 
-/// A custom key slot, as a [`CustomResolver`] sees it: enough to derive or
-/// unwrap its 32-byte key-encryption key with external authentication
-/// (FIDO2/YubiKey, Touch ID, Windows Hello, KMS, X25519).
-#[derive(Debug, Clone, Copy)]
+impl fmt::Debug for SlotKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Open => f.write_str("Open"),
+            Self::Password { kdf } => f.debug_struct("Password").field("kdf", kdf).finish(),
+            Self::RawKey { tag } => f.debug_struct("RawKey").field("tag", tag).finish(),
+            Self::Custom { tag, metadata } => f
+                .debug_struct("Custom")
+                .field("tag", tag)
+                .field("metadata", &Metadata(metadata))
+                .finish(),
+        }
+    }
+}
+
+/// Metadata as text when it is printable, else as hex.
+struct Metadata<'a>(&'a [u8]);
+
+impl fmt::Debug for Metadata<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match std::str::from_utf8(self.0) {
+            Ok(text) if !text.chars().any(char::is_control) => write!(f, "{text:?}"),
+            _ => {
+                f.write_str("0x")?;
+                for byte in self.0 {
+                    write!(f, "{byte:02x}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A custom key slot, as an [`Unlocker`] sees it: enough to derive or
+/// unwrap its key-encryption key with external authentication (FIDO2 or
+/// YubiKey, Touch ID, Windows Hello, a KMS, X25519).
+#[derive(Clone, Copy)]
 pub struct CustomSlotRef<'a> {
     pub id: SlotId,
     pub tag: SlotTag,
+    /// The public metadata stored with the slot when it was made.
     pub metadata: &'a [u8],
+}
+
+impl fmt::Debug for CustomSlotRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CustomSlotRef")
+            .field("id", &self.id)
+            .field("tag", &self.tag)
+            .field("metadata", &Metadata(self.metadata))
+            .finish()
+    }
 }
 
 /// One `toc_map` entry: `page_count` index pages from `start_page`.
@@ -112,8 +184,9 @@ struct RawTocEntry {
 struct RawKeySlot {
     slot_id: U32,
     kind: u8,
-    meta_len: u8,
-    reserved: [u8; 2],
+    reserved: u8,
+    /// Custom slots: bytes of the metadata area this slot uses.
+    meta_len: U16,
     wrapped: [u8; WRAPPED_LEN],
     params: [u8; PARAMS_LEN],
 }
@@ -130,9 +203,9 @@ struct RawPasswordParams {
 
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
 #[repr(C)]
-struct RawCustomParams {
+struct RawTaggedParams {
     tag: [u8; SLOT_TAG_LEN],
-    metadata: [u8; MAX_CUSTOM_META_LEN],
+    reserved: [u8; PARAMS_LEN - SLOT_TAG_LEN],
 }
 
 const MODE_OPEN: u8 = 0;
@@ -166,6 +239,8 @@ struct RawSuperblock {
     key_slots: [RawKeySlot; MAX_KEY_SLOTS],
     toc_count: U32,
     toc_map: [RawTocEntry; MAX_TOC_EXTENTS],
+    meta_len: U32,
+    meta_hash: [u8; 32],
     auth: [u8; 32],
     crc32c: U32,
 }
@@ -178,7 +253,7 @@ const _: () = {
     assert!(size_of::<RawTocEntry>() == 12);
     assert!(size_of::<RawKeySlot>() == 132);
     assert!(size_of::<RawPasswordParams>() == PARAMS_LEN);
-    assert!(size_of::<RawCustomParams>() == PARAMS_LEN);
+    assert!(size_of::<RawTaggedParams>() == PARAMS_LEN);
     assert!(offset_of!(RawSuperblock, required_features) == 16);
     assert!(offset_of!(RawSuperblock, container_uuid) == 32);
     assert!(offset_of!(RawSuperblock, app_id) == 48);
@@ -193,26 +268,77 @@ const _: () = {
     assert!(offset_of!(RawSuperblock, key_slots) == 96);
     assert!(offset_of!(RawSuperblock, toc_count) == 2208);
     assert!(offset_of!(RawSuperblock, toc_map) == 2212);
-    assert!(AUTH_AT == 3748);
-    assert!(CRC_AT == 3780);
-    assert!(SUPERBLOCK_LEN == 3784);
+    assert!(offset_of!(RawSuperblock, meta_len) == 3748);
+    assert!(offset_of!(RawSuperblock, meta_hash) == 3752);
+    assert!(AUTH_AT == 3784);
+    assert!(CRC_AT == 3816);
+    assert!(SUPERBLOCK_LEN == 3820);
     assert!(SUPERBLOCK_LEN <= PAGE_SIZE);
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Argon2id parameters of a password key slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct KdfParams {
     pub memory_cost_kib: u32,
     pub time_cost: u32,
     pub parallelism: u32,
 }
 
+impl KdfParams {
+    /// What new password slots use: 64 MiB, 3 passes, 1 lane (the OWASP
+    /// recommendation for Argon2id, about half a second).
+    pub const DEFAULT: Self = Self {
+        memory_cost_kib: 64 * 1024,
+        time_cost: 3,
+        parallelism: 1,
+    };
+
+    /// The most a password slot may ask for before
+    /// [`Options::max_kdf`](crate::Options::max_kdf) refuses it: 1 GiB,
+    /// 16 passes, 16 lanes. A hostile file cannot make opening it hang or
+    /// run out of memory.
+    pub const DEFAULT_MAX: Self = Self {
+        memory_cost_kib: 1024 * 1024,
+        time_cost: 16,
+        parallelism: 16,
+    };
+
+    /// Barely any work: **for tests only**, where real key derivation
+    /// would make every open take half a second. Never protect real data
+    /// with it.
+    pub const INSECURE_FAST: Self = Self {
+        memory_cost_kib: 64,
+        time_cost: 1,
+        parallelism: 1,
+    };
+
+    pub const fn new(memory_cost_kib: u32, time_cost: u32, parallelism: u32) -> Self {
+        Self {
+            memory_cost_kib,
+            time_cost,
+            parallelism,
+        }
+    }
+
+    /// Whether any parameter is above `max`'s.
+    pub fn exceeds(&self, max: &Self) -> bool {
+        self.memory_cost_kib > max.memory_cost_kib
+            || self.time_cost > max.time_cost
+            || self.parallelism > max.parallelism
+    }
+
+    /// Whether these parameters are cheaper than `target` in memory or
+    /// passes: a slot [`Options::upgrade_kdf`](crate::Options::upgrade_kdf)
+    /// rewraps.
+    pub fn is_weaker_than(&self, target: &Self) -> bool {
+        self.memory_cost_kib < target.memory_cost_kib || self.time_cost < target.time_cost
+    }
+}
+
 impl Default for KdfParams {
     fn default() -> Self {
-        Self {
-            memory_cost_kib: 64 * 1024,
-            time_cost: 3,
-            parallelism: 1,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -230,58 +356,45 @@ pub(crate) enum LockedSlotDetail {
         salt: [u8; SALT_LEN],
     },
     RawKey {
-        tag: [u8; SLOT_TAG_LEN],
+        tag: SlotTag,
     },
     Custom {
-        tag: [u8; SLOT_TAG_LEN],
-        metadata: [u8; MAX_CUSTOM_META_LEN],
-        meta_len: u8,
+        tag: SlotTag,
+        metadata: Vec<u8>,
     },
 }
 
-impl std::fmt::Debug for LockedSlot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.detail {
-            LockedSlotDetail::Password { kdf, .. } => {
-                write!(f, "LockedSlot(#{}, Password({kdf:?}))", self.id.get())
-            }
-            LockedSlotDetail::RawKey { tag } => {
-                write!(f, "LockedSlot(#{}, RawKey({tag:?}))", self.id.get())
-            }
-            LockedSlotDetail::Custom { tag, meta_len, .. } => {
-                write!(
-                    f,
-                    "LockedSlot(#{}, Custom(tag={tag:?}, meta_len={meta_len}))",
-                    self.id.get()
-                )
-            }
+impl LockedSlotDetail {
+    fn kind(&self) -> SlotKind {
+        match self {
+            Self::Password { kdf, .. } => SlotKind::Password { kdf: *kdf },
+            Self::RawKey { tag } => SlotKind::RawKey { tag: *tag },
+            Self::Custom { tag, metadata } => SlotKind::Custom {
+                tag: *tag,
+                metadata: metadata.clone(),
+            },
         }
     }
 }
 
+impl fmt::Debug for LockedSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "LockedSlot(#{}, {:?})", self.id, self.detail.kind())
+    }
+}
+
 impl LockedSlot {
-    fn unwrap_with_kek(&self, kek: &[u8; KEY_LEN]) -> Result<Zeroizing<[u8; KEY_LEN]>> {
-        let plain = Zeroizing::new(open_blob(kek, &self.wrapped)?);
-        let key: [u8; KEY_LEN] = plain.as_slice().try_into().map_err(|_| Error::Crypto)?;
-        Ok(Zeroizing::new(key))
+    fn unwrap_with_kek(&self, kek: &Kek) -> Option<Zeroizing<[u8; KEY_LEN]>> {
+        let plain = Zeroizing::new(open_blob(kek.as_bytes(), &self.wrapped).ok()?);
+        let key: [u8; KEY_LEN] = plain.as_slice().try_into().ok()?;
+        Some(Zeroizing::new(key))
     }
 
     fn info(&self) -> SlotInfo {
-        let kind = match &self.detail {
-            LockedSlotDetail::Password { kdf, .. } => SlotKind::Password { kdf: *kdf },
-            LockedSlotDetail::RawKey { tag } => SlotKind::RawKey {
-                tag: SlotTag::from_bytes(*tag),
-            },
-            LockedSlotDetail::Custom {
-                tag,
-                metadata,
-                meta_len,
-            } => SlotKind::Custom {
-                tag: SlotTag::from_bytes(*tag),
-                metadata: metadata[..*meta_len as usize].to_vec(),
-            },
-        };
-        SlotInfo { id: self.id, kind }
+        SlotInfo {
+            id: self.id,
+            kind: self.detail.kind(),
+        }
     }
 }
 
@@ -301,23 +414,76 @@ pub(crate) enum KeySlots {
     },
 }
 
+/// One credential an open offers, tried in the order given.
+#[derive(Clone, Copy)]
+pub(crate) enum Credential<'a> {
+    Password(&'a str),
+    /// A raw key for the raw-key slots tagged `tag` (any tag if `None`).
+    RawKey { kek: &'a Kek, tag: Option<SlotTag> },
+    Unlocker(&'a dyn Unlocker),
+}
+
+impl fmt::Debug for Credential<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Password(_) => f.write_str("Password(..)"),
+            Self::RawKey { tag, .. } => write!(f, "RawKey({tag:?})"),
+            Self::Unlocker(unlocker) => write!(f, "Unlocker({:?})", unlocker.tag()),
+        }
+    }
+}
+
+/// How an open may unlock: which credentials, which slot, at what cost.
+pub(crate) struct UnlockRequest<'r, 'a> {
+    pub credentials: &'r [Credential<'a>],
+    pub only_slot: Option<SlotId>,
+    pub max_kdf: KdfParams,
+}
+
+/// The vault key, the slot that gave it (`None` when unprotected) and the
+/// password that did, if one did.
+pub(crate) struct Unlocked<'a> {
+    pub vault_key: Zeroizing<[u8; KEY_LEN]>,
+    pub slot: Option<SlotId>,
+    pub password: Option<&'a str>,
+}
+
 impl KeySlots {
     pub(crate) fn from_single(slot: KeySlot) -> Self {
         let first_id = SlotId::new(1).unwrap();
-        let locked = |wrapped, detail| Self::Locked {
-            next_id: 2,
-            slots: vec![LockedSlot {
-                id: first_id,
-                wrapped,
-                detail,
-            }],
-        };
         match slot.0 {
             SlotData::Open { vault_key } => Self::Open {
                 id: first_id,
                 vault_key,
             },
-            SlotData::Locked { wrapped, detail } => locked(wrapped, detail),
+            SlotData::Locked { wrapped, detail } => Self::Locked {
+                next_id: 2,
+                slots: vec![LockedSlot {
+                    id: first_id,
+                    wrapped,
+                    detail,
+                }],
+            },
+        }
+    }
+
+    /// Locked slots for each spec, in order.
+    pub(crate) fn from_specs(vault_key: &[u8; KEY_LEN], specs: &[KeySpec<'_>]) -> Result<Self> {
+        let (first, rest) = specs
+            .split_first()
+            .ok_or(Error::Invalid("at least one key slot is needed"))?;
+        let mut slots = Self::from_single(KeySlot::wrap(vault_key, first)?);
+        for spec in rest {
+            slots.add(vault_key, spec)?;
+        }
+        Ok(slots)
+    }
+
+    /// The id the next added slot gets.
+    pub(crate) fn next_id(&self) -> Option<SlotId> {
+        match self {
+            Self::Open { .. } => None,
+            Self::Locked { next_id, .. } => SlotId::new(*next_id),
         }
     }
 
@@ -331,67 +497,122 @@ impl KeySlots {
         }
     }
 
-    pub(crate) fn unlock(&self, unlock: &Unlock<'_>) -> Result<Zeroizing<[u8; KEY_LEN]>> {
-        let slots = match (self, unlock) {
-            (Self::Open { vault_key, .. }, Unlock::None) => return Ok(vault_key.clone()),
-            (Self::Open { .. }, _) => return Err(Error::NotProtected),
-            (Self::Locked { .. }, Unlock::None) => return Err(Error::CredentialsRequired),
-            (Self::Locked { slots, .. }, _) => slots,
+    /// Unlocks the vault key with the first credential and slot that fit.
+    pub(crate) fn unlock<'a>(&self, request: &UnlockRequest<'_, 'a>) -> Result<Unlocked<'a>> {
+        let slots = match self {
+            Self::Open { vault_key, .. } if request.credentials.is_empty() => {
+                return Ok(Unlocked {
+                    vault_key: vault_key.clone(),
+                    slot: None,
+                    password: None,
+                });
+            }
+            Self::Open { .. } => return Err(Error::NotProtected),
+            Self::Locked { .. } if request.credentials.is_empty() => {
+                return Err(Error::CredentialsRequired);
+            }
+            Self::Locked { slots, .. } => slots,
         };
-        for slot in slots {
-            let kek = match (unlock, &slot.detail) {
-                (Unlock::Password(password), LockedSlotDetail::Password { kdf, salt }) => {
-                    derive_kek(password, salt, *kdf)?
-                }
-                (Unlock::RawKey(kek), LockedSlotDetail::RawKey { .. }) => Zeroizing::new(**kek),
-                (Unlock::Custom { kek, tag }, LockedSlotDetail::Custom { tag: have, .. })
-                    if tag.to_bytes() == *have =>
-                {
-                    Zeroizing::new(**kek)
-                }
-                (
-                    Unlock::Resolve {
-                        slot: wanted,
-                        resolve,
-                    },
-                    LockedSlotDetail::Custom {
-                        tag,
-                        metadata,
-                        meta_len,
-                    },
-                ) => {
-                    if wanted.is_some_and(|wanted| wanted != slot.id) {
-                        continue;
-                    }
-                    let info = CustomSlotRef {
-                        id: slot.id,
-                        tag: SlotTag::from_bytes(*tag),
-                        metadata: &metadata[..*meta_len as usize],
-                    };
-                    match resolve(&info)? {
-                        Some(kek) => kek,
-                        None => continue,
-                    }
-                }
-                _ => continue,
+        let candidates = || {
+            slots
+                .iter()
+                .filter(|slot| request.only_slot.is_none_or(|only| only == slot.id))
+        };
+        // Why nothing unlocked, most telling first.
+        let mut failure: Option<Error> = None;
+        let mut fitted = false;
+        let note = |error: Error, failure: &mut Option<Error>| {
+            let rank = |e: &Error| match e {
+                Error::Unlocker { .. } => 2,
+                Error::KdfTooExpensive { .. } => 1,
+                _ => 0,
             };
-            if let Ok(key) = slot.unwrap_with_kek(&kek) {
-                return Ok(key);
+            if failure.as_ref().is_none_or(|have| rank(&error) > rank(have)) {
+                *failure = Some(error);
+            }
+        };
+        for credential in request.credentials {
+            for slot in candidates() {
+                let kek = match (*credential, &slot.detail) {
+                    (Credential::Password(password), LockedSlotDetail::Password { kdf, salt }) => {
+                        fitted = true;
+                        if kdf.exceeds(&request.max_kdf) {
+                            note(
+                                Error::KdfTooExpensive {
+                                    slot: slot.id,
+                                    kdf: *kdf,
+                                },
+                                &mut failure,
+                            );
+                            continue;
+                        }
+                        Kek::from(derive_kek(password, salt, *kdf)?)
+                    }
+                    (Credential::RawKey { kek, tag }, LockedSlotDetail::RawKey { tag: have })
+                        if tag.is_none_or(|tag| tag == *have) =>
+                    {
+                        fitted = true;
+                        kek.clone()
+                    }
+                    (Credential::Unlocker(unlocker), LockedSlotDetail::Custom { tag, metadata })
+                        if unlocker.tag() == *tag =>
+                    {
+                        fitted = true;
+                        let slot_ref = CustomSlotRef {
+                            id: slot.id,
+                            tag: *tag,
+                            metadata,
+                        };
+                        match unlocker.unlock(&slot_ref) {
+                            Ok(Some(kek)) => kek,
+                            Ok(None) => continue,
+                            Err(source) => {
+                                note(
+                                    Error::Unlocker {
+                                        slot: slot.id,
+                                        tag: *tag,
+                                        source,
+                                    },
+                                    &mut failure,
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    _ => continue,
+                };
+                if let Some(vault_key) = slot.unwrap_with_kek(&kek) {
+                    return Ok(Unlocked {
+                        vault_key,
+                        slot: Some(slot.id),
+                        password: match credential {
+                            Credential::Password(password) => Some(password),
+                            _ => None,
+                        },
+                    });
+                }
             }
         }
-        Err(Error::WrongKey)
+        if !fitted {
+            return Err(if request.only_slot.is_some() && candidates().next().is_none() {
+                Error::NotFound(Entity::KeySlot)
+            } else {
+                Error::NoMatchingSlot
+            });
+        }
+        Err(failure.unwrap_or(Error::WrongKey))
     }
 
     /// Adds a slot for `spec`, returning its id. An unprotected container
-    /// has exactly one open slot; give it a key with `set_key` instead.
+    /// has exactly one open slot; give it a key with `set_keys` instead.
     pub(crate) fn add(&mut self, vault_key: &[u8; KEY_LEN], spec: &KeySpec<'_>) -> Result<SlotId> {
         let Self::Locked { next_id, slots } = self else {
             return Err(Error::Invalid(
-                "an unprotected container has no key slots to add to; use set_key",
+                "an unprotected container has no key slots to add to; use set_keys",
             ));
         };
         if slots.len() >= MAX_KEY_SLOTS {
-            return Err(Error::Invalid("all key slots are in use"));
+            return Err(Error::Invalid("all 16 key slots are in use"));
         }
         let SlotData::Locked { wrapped, detail } = KeySlot::wrap(vault_key, spec)?.0 else {
             unreachable!("a key spec always wraps the key");
@@ -405,7 +626,30 @@ impl KeySlots {
             wrapped,
             detail,
         });
+        check_meta_area(slots)?;
         Ok(id)
+    }
+
+    /// Replaces slot `id` with one for `spec`, keeping its id and place.
+    pub(crate) fn replace(
+        &mut self,
+        id: SlotId,
+        vault_key: &[u8; KEY_LEN],
+        spec: &KeySpec<'_>,
+    ) -> Result<()> {
+        let Self::Locked { slots, .. } = self else {
+            return Err(Error::NotFound(Entity::KeySlot));
+        };
+        let slot = slots
+            .iter_mut()
+            .find(|slot| slot.id == id)
+            .ok_or(Error::NotFound(Entity::KeySlot))?;
+        let SlotData::Locked { wrapped, detail } = KeySlot::wrap(vault_key, spec)?.0 else {
+            unreachable!("a key spec always wraps the key");
+        };
+        slot.wrapped = wrapped;
+        slot.detail = detail;
+        check_meta_area(slots)
     }
 
     pub(crate) fn remove(&mut self, id: SlotId) -> Result<()> {
@@ -426,99 +670,104 @@ impl KeySlots {
     }
 }
 
-fn wrap_with_kek(kek: &[u8; KEY_LEN], vault_key: &[u8; KEY_LEN]) -> Result<[u8; WRAPPED_LEN]> {
-    seal_blob(kek, vault_key)?
+/// Refuses slots whose metadata together overflow the metadata area.
+fn check_meta_area(slots: &[LockedSlot]) -> Result<()> {
+    let total: usize = slots
+        .iter()
+        .map(|slot| match &slot.detail {
+            LockedSlotDetail::Custom { metadata, .. } => metadata.len(),
+            _ => 0,
+        })
+        .sum();
+    if total > MAX_META_AREA_LEN {
+        return Err(Error::Invalid(
+            "custom key slot metadata exceeds the 28 KiB metadata area",
+        ));
+    }
+    Ok(())
+}
+
+fn wrap_with_kek(kek: &Kek, vault_key: &[u8; KEY_LEN]) -> Result<[u8; WRAPPED_LEN]> {
+    seal_blob(kek.as_bytes(), vault_key)?
         .try_into()
         .map_err(|_| Error::Crypto)
 }
 
-fn pack_custom_meta(meta: &[u8]) -> Result<([u8; MAX_CUSTOM_META_LEN], u8)> {
-    if meta.len() > MAX_CUSTOM_META_LEN {
-        return Err(Error::Invalid("custom key slot metadata exceeds 48 bytes"));
-    }
-    let mut buf = [0_u8; MAX_CUSTOM_META_LEN];
-    buf[..meta.len()].copy_from_slice(meta);
-    Ok((buf, meta.len() as u8))
-}
-
-/// How to protect a container's key: one key slot to create.
+/// How to protect a container's key: one key slot to make, for
+/// [`Options::protect`](crate::Options::protect),
+/// [`Container::add_key_slot`](crate::Container::add_key_slot) and friends.
+///
+/// ```
+/// use nvlhd::{KdfParams, Kek, KeySpec, RecoveryKey, SlotTag};
+/// let recovery = RecoveryKey::generate();
+/// let keychain = Kek::random();
+/// let specs = [
+///     KeySpec::password("hunter2"),
+///     KeySpec::password_with("hunter2", KdfParams::new(256 * 1024, 4, 1)),
+///     KeySpec::recovery(&recovery),
+///     KeySpec::raw_key(&keychain, SlotTag::new("os-keychain")),
+///     KeySpec::custom(&keychain, SlotTag::new("fido2-hmac-v1"), b"credential id"),
+/// ];
+/// ```
 #[derive(Clone, Copy)]
-pub enum KeySpec<'a> {
-    /// The key wrapped under an Argon2id key derived from a password.
-    Password { password: &'a str, kdf: KdfParams },
-    /// The key wrapped directly under a 32-byte key-encryption key (a
-    /// recovery key, OS keychain, DPAPI), with a public `tag`.
+pub struct KeySpec<'a>(pub(crate) Spec<'a>);
+
+#[derive(Clone, Copy)]
+pub(crate) enum Spec<'a> {
+    Password {
+        password: &'a str,
+        kdf: KdfParams,
+    },
     RawKey {
-        kek: &'a [u8; KEY_LEN],
+        kek: &'a Kek,
         tag: SlotTag,
     },
-    /// The key wrapped under a 32-byte key-encryption key from external
-    /// authentication (FIDO2/YubiKey, Touch ID, Windows Hello, KMS, X25519),
-    /// with a public `tag` and up to 48 bytes of public `metadata` (a salt,
-    /// credential id or public key) handed back when unlocking.
     Custom {
-        kek: &'a [u8; KEY_LEN],
+        kek: &'a Kek,
         tag: SlotTag,
         metadata: &'a [u8],
     },
 }
 
 impl<'a> KeySpec<'a> {
-    /// A password slot with the default [`KdfParams`].
+    /// The key wrapped under an Argon2id key derived from `password`, with
+    /// [`KdfParams::DEFAULT`].
     pub fn password(password: &'a str) -> Self {
-        Self::Password {
-            password,
-            kdf: KdfParams::default(),
-        }
+        Self::password_with(password, KdfParams::DEFAULT)
     }
 
-    pub fn raw_key(kek: &'a [u8; KEY_LEN], tag: SlotTag) -> Self {
-        Self::RawKey { kek, tag }
+    /// [`Self::password`] with other key derivation parameters.
+    pub fn password_with(password: &'a str, kdf: KdfParams) -> Self {
+        Self(Spec::Password { password, kdf })
     }
 
-    pub fn custom(kek: &'a [u8; KEY_LEN], tag: SlotTag, metadata: &'a [u8]) -> Self {
-        Self::Custom { kek, tag, metadata }
+    /// The key wrapped directly under `kek`, with a public `tag` naming
+    /// where it comes from (an OS keychain, DPAPI, a key file).
+    pub fn raw_key(kek: &'a Kek, tag: SlotTag) -> Self {
+        Self(Spec::RawKey { kek, tag })
+    }
+
+    /// A recovery key slot: a raw key tagged [`SlotTag::RECOVERY`].
+    pub fn recovery(key: &'a RecoveryKey) -> Self {
+        Self::raw_key(key.kek(), SlotTag::RECOVERY)
+    }
+
+    /// The key wrapped under `kek` from your own authentication, with a
+    /// public `tag` and up to [`MAX_CUSTOM_META_LEN`] bytes of public
+    /// `metadata` (a credential id, salt or public key) that the
+    /// [`Unlocker`] gets back. [`Container::enroll`](crate::Container::enroll)
+    /// makes one from an [`Enroller`](crate::Enroller).
+    pub fn custom(kek: &'a Kek, tag: SlotTag, metadata: &'a [u8]) -> Self {
+        Self(Spec::Custom { kek, tag, metadata })
     }
 }
 
-impl std::fmt::Debug for KeySpec<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Password { kdf, .. } => write!(f, "KeySpec::Password({kdf:?})"),
-            Self::RawKey { tag, .. } => write!(f, "KeySpec::RawKey({tag:?})"),
-            Self::Custom { tag, .. } => write!(f, "KeySpec::Custom({tag:?})"),
-        }
-    }
-}
-
-/// Resolves the key-encryption key of a custom key slot when opening, e.g.
-/// by asking a security key. `None` skips the slot.
-pub type CustomResolver<'a> =
-    &'a dyn Fn(&CustomSlotRef<'_>) -> Result<Option<Zeroizing<[u8; KEY_LEN]>>>;
-
-/// The credentials an open offers.
-#[derive(Clone, Copy)]
-pub(crate) enum Unlock<'a> {
-    None,
-    Password(&'a str),
-    RawKey(&'a [u8; KEY_LEN]),
-    /// A known custom key for the slots tagged `tag`.
-    Custom {
-        kek: &'a [u8; KEY_LEN],
-        tag: SlotTag,
-    },
-    Resolve {
-        slot: Option<SlotId>,
-        resolve: CustomResolver<'a>,
-    },
-}
-
-impl<'a> From<&KeySpec<'a>> for Unlock<'a> {
-    fn from(spec: &KeySpec<'a>) -> Self {
-        match *spec {
-            KeySpec::Password { password, .. } => Self::Password(password),
-            KeySpec::RawKey { kek, .. } => Self::RawKey(kek),
-            KeySpec::Custom { kek, tag, .. } => Self::Custom { kek, tag },
+impl fmt::Debug for KeySpec<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Spec::Password { kdf, .. } => write!(f, "KeySpec::Password({kdf:?})"),
+            Spec::RawKey { tag, .. } => write!(f, "KeySpec::RawKey({tag:?})"),
+            Spec::Custom { tag, .. } => write!(f, "KeySpec::Custom({tag:?})"),
         }
     }
 }
@@ -540,19 +789,11 @@ pub(crate) enum SlotData {
     },
 }
 
-impl std::fmt::Debug for KeySlot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for KeySlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0 {
             SlotData::Open { .. } => f.write_str("KeySlot::Unprotected"),
-            SlotData::Locked { detail, .. } => match detail {
-                LockedSlotDetail::Password { kdf, .. } => write!(f, "KeySlot::Password({kdf:?})"),
-                LockedSlotDetail::RawKey { tag } => {
-                    write!(f, "KeySlot::RawKey({:?})", SlotTag::from_bytes(*tag))
-                }
-                LockedSlotDetail::Custom { tag, .. } => {
-                    write!(f, "KeySlot::Custom({:?})", SlotTag::from_bytes(*tag))
-                }
-            },
+            SlotData::Locked { detail, .. } => write!(f, "KeySlot({:?})", detail.kind()),
         }
     }
 }
@@ -568,6 +809,9 @@ impl KeySlot {
     /// A password slot another store already made: its Argon2id
     /// parameters, salt and wrapped key, in the same layout
     /// (`nonce (12) || ciphertext (32) || tag (16)`, `docs/format.md` §2.2).
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] if `wrapped` is not 60 bytes.
     pub fn wrapped_password(kdf: KdfParams, salt: [u8; SALT_LEN], wrapped: &[u8]) -> Result<Self> {
         Ok(Self(SlotData::Locked {
             wrapped: wrapped
@@ -579,28 +823,24 @@ impl KeySlot {
 
     /// A slot wrapping `vault_key` as `spec` says.
     pub(crate) fn wrap(vault_key: &[u8; KEY_LEN], spec: &KeySpec<'_>) -> Result<Self> {
-        let (kek, detail) = match *spec {
-            KeySpec::Password { password, kdf } => {
+        let (kek, detail) = match spec.0 {
+            Spec::Password { password, kdf } => {
                 let salt: [u8; SALT_LEN] = rand::random();
                 (
-                    derive_kek(password, &salt, kdf)?,
+                    Kek::from(derive_kek(password, &salt, kdf)?),
                     LockedSlotDetail::Password { kdf, salt },
                 )
             }
-            KeySpec::RawKey { kek, tag } => (
-                Zeroizing::new(*kek),
-                LockedSlotDetail::RawKey {
-                    tag: tag.to_bytes(),
-                },
-            ),
-            KeySpec::Custom { kek, tag, metadata } => {
-                let (metadata, meta_len) = pack_custom_meta(metadata)?;
+            Spec::RawKey { kek, tag } => (kek.clone(), LockedSlotDetail::RawKey { tag }),
+            Spec::Custom { kek, tag, metadata } => {
+                if metadata.len() > MAX_CUSTOM_META_LEN {
+                    return Err(Error::Invalid("custom key slot metadata exceeds 4 KiB"));
+                }
                 (
-                    Zeroizing::new(*kek),
+                    kek.clone(),
                     LockedSlotDetail::Custom {
-                        tag: tag.to_bytes(),
-                        metadata,
-                        meta_len,
+                        tag,
+                        metadata: metadata.to_vec(),
                     },
                 )
             }
@@ -614,6 +854,9 @@ impl KeySlot {
 
 /// Derives a password's key-encryption key: what a password slot wraps the
 /// container key under.
+///
+/// # Errors
+/// [`Error::Kdf`] for parameters Argon2 refuses.
 pub fn derive_kek(
     password: &str,
     salt: &[u8; SALT_LEN],
@@ -736,10 +979,57 @@ pub(crate) struct Superblock {
     pub(crate) toc_map: TocMap,
 }
 
+/// A superblock ready to write: its page, and the bytes of its slot
+/// metadata area (empty when no custom slot has metadata).
+pub(crate) struct EncodedSuperblock {
+    pub page: Vec<u8>,
+    pub meta: Vec<u8>,
+}
+
+/// Where superblock slot `index` (0 or 1) keeps its page and its metadata
+/// area, as byte offsets.
+pub(crate) fn slot_offsets(index: usize) -> (u64, u64) {
+    let page = index as u64 * PAGE_SIZE as u64;
+    let meta = (2 + index as u64 * META_AREA_PAGES) * PAGE_SIZE as u64;
+    (page, meta)
+}
+
+/// Writes an encoded superblock to slot `index`: the metadata area first,
+/// then the page that hashes it. The caller syncs.
+pub(crate) fn write_slot(
+    index: usize,
+    encoded: &EncodedSuperblock,
+    mut write_at: impl FnMut(&[u8], u64) -> Result<()>,
+) -> Result<()> {
+    let (page, meta) = slot_offsets(index);
+    if !encoded.meta.is_empty() {
+        write_at(&encoded.meta, meta)?;
+    }
+    write_at(&encoded.page, page)
+}
+
+/// Reads and decodes slot `index`, returning the superblock and its raw
+/// page (for [`Superblock::verify`] once unlocked).
+pub(crate) fn read_slot(
+    index: usize,
+    mut read_at: impl FnMut(&mut [u8], u64) -> Result<()>,
+) -> Result<(Superblock, Vec<u8>)> {
+    let (page, meta) = slot_offsets(index);
+    let mut raw = vec![0_u8; PAGE_SIZE];
+    read_at(&mut raw, page)?;
+    let sb = Superblock::decode(&raw, |len| {
+        let mut bytes = vec![0_u8; len];
+        read_at(&mut bytes, meta)?;
+        Ok(bytes)
+    })?;
+    Ok((sb, raw))
+}
+
 impl Superblock {
     /// Serializes the slot, authenticated under `vault_key`.
-    pub(crate) fn encode(&self, vault_key: &[u8; KEY_LEN]) -> Result<Vec<u8>> {
+    pub(crate) fn encode(&self, vault_key: &[u8; KEY_LEN]) -> Result<EncodedSuperblock> {
         let mut raw = RawSuperblock::new_zeroed();
+        let mut meta = Vec::new();
         raw.magic = MAGIC;
         raw.format_version = FORMAT_VERSION.into();
         raw.superblock_len = (SUPERBLOCK_LEN as u32).into();
@@ -772,6 +1062,11 @@ impl Superblock {
                 for (dst, src) in raw.key_slots.iter_mut().zip(slots) {
                     dst.slot_id = src.id.get().into();
                     dst.wrapped = src.wrapped;
+                    let tagged = |tag: SlotTag| {
+                        let mut p = RawTaggedParams::new_zeroed();
+                        p.tag = tag.to_bytes();
+                        transmute!(p)
+                    };
                     match &src.detail {
                         LockedSlotDetail::Password { kdf, salt } => {
                             dst.kind = SLOT_KIND_PASSWORD;
@@ -784,42 +1079,47 @@ impl Superblock {
                         }
                         LockedSlotDetail::RawKey { tag } => {
                             dst.kind = SLOT_KIND_RAW_KEY;
-                            let mut p = RawCustomParams::new_zeroed();
-                            p.tag = *tag;
-                            dst.params = transmute!(p);
+                            dst.params = tagged(*tag);
                         }
-                        LockedSlotDetail::Custom {
-                            tag,
-                            metadata,
-                            meta_len,
-                        } => {
+                        LockedSlotDetail::Custom { tag, metadata } => {
                             dst.kind = SLOT_KIND_CUSTOM;
-                            dst.meta_len = *meta_len;
-                            let p = RawCustomParams {
-                                tag: *tag,
-                                metadata: *metadata,
-                            };
-                            dst.params = transmute!(p);
+                            dst.meta_len = u16::try_from(metadata.len())
+                                .map_err(|_| Error::Invalid("custom key slot metadata too long"))?
+                                .into();
+                            meta.extend_from_slice(metadata);
+                            dst.params = tagged(*tag);
                         }
                     }
                 }
             }
+        }
+        if meta.len() > MAX_META_AREA_LEN {
+            return Err(Error::Invalid(
+                "custom key slot metadata exceeds the 28 KiB metadata area",
+            ));
         }
         raw.toc_count = (self.toc_map.extents().len() as u32).into();
         for (entry, (start, count)) in raw.toc_map.iter_mut().zip(self.toc_map.extents()) {
             entry.start_page = (*start).into();
             entry.page_count = (*count).into();
         }
+        raw.meta_len = (meta.len() as u32).into();
+        raw.meta_hash = Sha256::digest(&meta).into();
         raw.auth = auth_tag(vault_key, &raw.as_bytes()[..AUTH_AT])?;
         raw.crc32c = crc32c(&raw.as_bytes()[..CRC_AT]).into();
-        let mut out = vec![0_u8; PAGE_SIZE];
-        out[..SUPERBLOCK_LEN].copy_from_slice(raw.as_bytes());
-        Ok(out)
+        let mut page = vec![0_u8; PAGE_SIZE];
+        page[..SUPERBLOCK_LEN].copy_from_slice(raw.as_bytes());
+        meta.resize(meta.len().next_multiple_of(PAGE_SIZE), 0);
+        Ok(EncodedSuperblock { page, meta })
     }
 
-    /// Parses a slot and checks its crc. Authentication needs the vault key
-    /// and happens later, in [`Self::verify`].
-    pub(crate) fn decode(raw: &[u8]) -> Result<Self> {
+    /// Parses a slot and checks its crc, reading its metadata area with
+    /// `read_meta(len)` and checking that against the hash. Authentication
+    /// needs the vault key and happens later, in [`Self::verify`].
+    pub(crate) fn decode(
+        raw: &[u8],
+        read_meta: impl FnOnce(usize) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
         let Ok((sb, _)) = RawSuperblock::ref_from_prefix(raw) else {
             return Err(Error::NotContainer);
         };
@@ -839,6 +1139,19 @@ impl Superblock {
         if required_features & !KNOWN_REQUIRED != 0 {
             return Err(Error::Unsupported("required feature"));
         }
+        let meta_len = sb.meta_len.get() as usize;
+        if meta_len > MAX_META_AREA_LEN {
+            return Err(Error::corrupt("key slot metadata length"));
+        }
+        let meta = if meta_len == 0 {
+            Vec::new()
+        } else {
+            read_meta(meta_len)?
+        };
+        if <[u8; 32]>::from(Sha256::digest(&meta)) != sb.meta_hash {
+            return Err(Error::corrupt("key slot metadata hash"));
+        }
+        let mut meta_at = 0_usize;
         let slot_count = sb.key_slot_count as usize;
         let key_slots = match sb.key_mode {
             MODE_OPEN => {
@@ -863,6 +1176,10 @@ impl Superblock {
                     let id = SlotId::new(raw_slot.slot_id.get())
                         .ok_or_else(|| Error::corrupt("zero slot id"))?;
                     max_id = max_id.max(id.get());
+                    let tag = || {
+                        let p: RawTaggedParams = transmute!(raw_slot.params);
+                        SlotTag::from_bytes(p.tag)
+                    };
                     let detail = match raw_slot.kind {
                         SLOT_KIND_PASSWORD => {
                             let p: RawPasswordParams = transmute!(raw_slot.params);
@@ -875,19 +1192,17 @@ impl Superblock {
                                 salt: p.salt,
                             }
                         }
-                        SLOT_KIND_RAW_KEY => {
-                            let p: RawCustomParams = transmute!(raw_slot.params);
-                            LockedSlotDetail::RawKey { tag: p.tag }
-                        }
+                        SLOT_KIND_RAW_KEY => LockedSlotDetail::RawKey { tag: tag() },
                         SLOT_KIND_CUSTOM => {
-                            if raw_slot.meta_len as usize > MAX_CUSTOM_META_LEN {
-                                return Err(Error::corrupt("custom key slot metadata length"));
-                            }
-                            let p: RawCustomParams = transmute!(raw_slot.params);
+                            let len = raw_slot.meta_len.get() as usize;
+                            let metadata = meta
+                                .get(meta_at..meta_at + len)
+                                .ok_or_else(|| Error::corrupt("key slot metadata length"))?
+                                .to_vec();
+                            meta_at += len;
                             LockedSlotDetail::Custom {
-                                tag: p.tag,
-                                metadata: p.metadata,
-                                meta_len: raw_slot.meta_len,
+                                tag: tag(),
+                                metadata,
                             }
                         }
                         _ => return Err(Error::Unsupported("key slot kind")),
@@ -903,6 +1218,9 @@ impl Superblock {
             }
             _ => return Err(Error::Unsupported("key mode")),
         };
+        if meta_at != meta_len {
+            return Err(Error::corrupt("key slot metadata length"));
+        }
         let wal_extent = PageSpan::new(sb.wal_start.get(), u64::from(sb.wal_pages.get()));
         let toc_count = sb.toc_count.get() as usize;
         if toc_count > MAX_TOC_EXTENTS {
@@ -928,7 +1246,8 @@ impl Superblock {
         })
     }
 
-    /// Checks the slot's HMAC under the unlocked vault key.
+    /// Checks the slot's HMAC under the unlocked vault key. The metadata
+    /// area is covered through its hash.
     pub(crate) fn verify(raw: &[u8], vault_key: &[u8; KEY_LEN]) -> Result<()> {
         let mut mac = superblock_mac(vault_key)?;
         mac.update(&raw[..AUTH_AT]);
@@ -976,30 +1295,36 @@ pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
     !crc
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::unlock_fn;
 
     #[test]
     fn crc32c_known_value() {
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
     }
 
+    fn request<'r, 'a>(credentials: &'r [Credential<'a>]) -> UnlockRequest<'r, 'a> {
+        UnlockRequest {
+            credentials,
+            only_slot: None,
+            max_kdf: KdfParams::DEFAULT_MAX,
+        }
+    }
+
     #[test]
     fn encode_decode_verify_mixed_slots_and_app_id() {
         let key = [4_u8; 32];
-        let kdf = KdfParams {
-            memory_cost_kib: 64,
-            time_cost: 1,
-            parallelism: 1,
-        };
-        let raw_kek = [0xAA_u8; KEY_LEN];
-        let custom_kek = [0xBB_u8; KEY_LEN];
-        let password = KeySpec::Password {
-            password: "pw1",
-            kdf,
-        };
-        let mut slots = KeySlots::from_single(KeySlot::wrap(&key, &password).unwrap());
+        let raw_kek = Kek::from_bytes([0xAA; KEY_LEN]);
+        let custom_kek = Kek::from_bytes([0xBB; KEY_LEN]);
+        let big_meta = vec![7_u8; 3000];
+        let mut slots = KeySlots::from_specs(
+            &key,
+            &[KeySpec::password_with("pw1", KdfParams::INSECURE_FAST)],
+        )
+        .unwrap();
         let raw_id = slots
             .add(&key, &KeySpec::raw_key(&raw_kek, SlotTag::new("recovery")))
             .unwrap();
@@ -1009,8 +1334,15 @@ mod tests {
                 &KeySpec::custom(&custom_kek, SlotTag::new("fido2-hmac"), b"cred-1234"),
             )
             .unwrap();
+        let big_id = slots
+            .add(
+                &key,
+                &KeySpec::custom(&custom_kek, SlotTag::new("tpm2"), &big_meta),
+            )
+            .unwrap();
         assert_eq!(raw_id.get(), 2);
         assert_eq!(custom_id.get(), 3);
+        assert_eq!(big_id.get(), 4);
 
         let app_id = crate::AppId::new("MYAPP-V1").to_bytes();
         let block = Superblock {
@@ -1025,57 +1357,143 @@ mod tests {
             wal_extent: PageSpan::new(1024, 512),
             toc_map: TocMap::new(vec![(16, 256), (900, 32)]).unwrap(),
         };
-        let raw = block.encode(&key).unwrap();
-        assert_eq!(raw.len(), PAGE_SIZE);
-        let back = Superblock::decode(&raw).unwrap();
-        Superblock::verify(&raw, &key).unwrap();
+        let encoded = block.encode(&key).unwrap();
+        assert_eq!(encoded.page.len(), PAGE_SIZE);
+        assert_eq!(encoded.meta.len(), PAGE_SIZE);
+        let meta = encoded.meta.clone();
+        let back = Superblock::decode(&encoded.page, |len| Ok(meta[..len].to_vec())).unwrap();
+        Superblock::verify(&encoded.page, &key).unwrap();
         assert_eq!(back.app_id, app_id);
         assert_eq!(back.toc_map, block.toc_map);
         assert_eq!(back.wal_extent, PageSpan::new(1024, 512));
-        assert_eq!(back.key_slots.infos().len(), 3);
+        let infos = back.key_slots.infos();
+        assert_eq!(infos.len(), 4);
         assert_eq!(
-            *back.key_slots.unlock(&Unlock::Password("pw1")).unwrap(),
-            key
+            infos[3].kind,
+            SlotKind::Custom {
+                tag: SlotTag::new("tpm2"),
+                metadata: big_meta.clone()
+            }
         );
-        assert!(matches!(
-            back.key_slots.unlock(&Unlock::Password("nope")),
-            Err(Error::WrongKey)
-        ));
-        assert_eq!(
-            *back.key_slots.unlock(&Unlock::RawKey(&raw_kek)).unwrap(),
-            key
-        );
+
         let unlocked = back
             .key_slots
-            .unlock(&Unlock::Resolve {
-                slot: Some(custom_id),
-                resolve: &|info| {
-                    assert_eq!(info.metadata, b"cred-1234");
-                    assert_eq!(info.tag, SlotTag::new("fido2-hmac"));
-                    Ok(Some(Zeroizing::new(custom_kek)))
-                },
-            })
+            .unlock(&request(&[Credential::Password("pw1")]))
             .unwrap();
-        assert_eq!(*unlocked, key);
-        let known = Unlock::Custom {
-            kek: &custom_kek,
-            tag: SlotTag::new("fido2-hmac"),
+        assert_eq!(*unlocked.vault_key, key);
+        assert_eq!(unlocked.slot, SlotId::new(1));
+        assert_eq!(unlocked.password, Some("pw1"));
+        assert!(matches!(
+            back.key_slots
+                .unlock(&request(&[Credential::Password("nope")])),
+            Err(Error::WrongKey)
+        ));
+        let raw = Credential::RawKey {
+            kek: &raw_kek,
+            tag: None,
         };
-        assert_eq!(*back.key_slots.unlock(&known).unwrap(), key);
+        assert_eq!(*back.key_slots.unlock(&request(&[raw])).unwrap().vault_key, key);
 
-        // Removing slot 1 keeps slot 2 and slot 3 IDs stable; cannot remove last slot.
+        // An unlocker sees only its tag's slots, with their metadata.
+        let fido = unlock_fn(SlotTag::new("fido2-hmac"), |slot| {
+            assert_eq!(slot.metadata, b"cred-1234");
+            Ok(Some(Kek::from_bytes([0xBB; KEY_LEN])))
+        });
+        let unlocked = back
+            .key_slots
+            .unlock(&request(&[
+                Credential::Password("wrong"),
+                Credential::Unlocker(&fido),
+            ]))
+            .unwrap();
+        assert_eq!(unlocked.slot, Some(custom_id));
+
+        // Tampering with the metadata area fails its hash.
+        let mut bad = meta.clone();
+        bad[0] ^= 1;
+        assert!(matches!(
+            Superblock::decode(&encoded.page, |len| Ok(bad[..len].to_vec())),
+            Err(Error::Corrupt(_))
+        ));
+
+        // Removing slot 1 keeps the other ids stable; the last cannot go.
         let mut mut_slots = back.key_slots;
         mut_slots.remove(SlotId::new(1).unwrap()).unwrap();
         mut_slots.remove(raw_id).unwrap();
+        mut_slots.remove(big_id).unwrap();
         assert!(mut_slots.remove(custom_id).is_err());
 
         // Tampering with app_id fails CRC and HMAC.
-        let mut tampered = raw.clone();
+        let mut tampered = encoded.page.clone();
         tampered[48] ^= 1;
-        assert!(Superblock::decode(&tampered).is_err());
+        let read = |len: usize| Ok(meta[..len].to_vec());
+        assert!(Superblock::decode(&tampered, read).is_err());
         let crc = crc32c(&tampered[..CRC_AT]);
         tampered[CRC_AT..SUPERBLOCK_LEN].copy_from_slice(&crc.to_le_bytes());
-        assert!(Superblock::decode(&tampered).is_ok());
+        assert!(Superblock::decode(&tampered, read).is_ok());
         assert!(Superblock::verify(&tampered, &key).is_err());
+    }
+
+    #[test]
+    fn unlock_errors_say_what_went_wrong() {
+        let key = [9_u8; 32];
+        let kek = Kek::random();
+        let slots = KeySlots::from_specs(&key, &[KeySpec::raw_key(&kek, SlotTag::RECOVERY)])
+            .unwrap();
+        // A password for a container without password slots.
+        assert!(matches!(
+            slots.unlock(&request(&[Credential::Password("pw")])),
+            Err(Error::NoMatchingSlot)
+        ));
+        assert!(matches!(
+            slots.unlock(&request(&[])),
+            Err(Error::CredentialsRequired)
+        ));
+        // An unlocker's error beats a plain wrong key.
+        let failing = unlock_fn(SlotTag::new("x"), |_| Err("device unplugged".into()));
+        let custom = KeySlots::from_specs(&key, &[KeySpec::custom(&kek, SlotTag::new("x"), b"")])
+            .unwrap();
+        let error = custom
+            .unlock(&request(&[Credential::Unlocker(&failing)]))
+            .err()
+            .unwrap();
+        assert!(matches!(error, Error::Unlocker { .. }), "{error:?}");
+        assert!(error.to_string().contains("device unplugged"));
+
+        // A password slot above the cost ceiling is refused, not derived.
+        let costly = KdfParams::new(KdfParams::DEFAULT_MAX.memory_cost_kib + 1, 1, 1);
+        let mut slots = KeySlots::from_specs(&key, &[KeySpec::raw_key(&kek, SlotTag::RECOVERY)])
+            .unwrap();
+        if let KeySlots::Locked { slots, .. } = &mut slots {
+            slots.push(LockedSlot {
+                id: SlotId::new(2).unwrap(),
+                wrapped: [0; WRAPPED_LEN],
+                detail: LockedSlotDetail::Password {
+                    kdf: costly,
+                    salt: [0; SALT_LEN],
+                },
+            });
+        }
+        assert!(matches!(
+            slots.unlock(&request(&[Credential::Password("pw")])),
+            Err(Error::KdfTooExpensive { kdf, .. }) if kdf == costly
+        ));
+    }
+
+    #[test]
+    fn slot_kind_debug_is_readable() {
+        let text = SlotKind::Custom {
+            tag: SlotTag::new("t"),
+            metadata: b"challenge:laptop".to_vec(),
+        };
+        assert_eq!(
+            format!("{text:?}"),
+            r#"Custom { tag: SlotTag("t"), metadata: "challenge:laptop" }"#
+        );
+        let binary = SlotKind::Custom {
+            tag: SlotTag::new("t"),
+            metadata: vec![0, 255],
+        };
+        assert!(format!("{binary:?}").contains("0x00ff"));
     }
 }

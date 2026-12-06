@@ -1245,6 +1245,7 @@ dependencies = [
  "rand",
  "ring",
  "rusqlite",
+ "serde",
  "sha2",
  "tempfile",
  "thiserror",

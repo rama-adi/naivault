@@ -12,9 +12,10 @@ use nvlhd::rusqlite::params;
 use nvlhd::{CheckDepth, Migration, NewObject};
 
 /// Schema steps, in order: a container at version `n` has run the first
-/// `n`. Append new steps; never edit or reorder shipped ones.
+/// `n`. Append new steps; never rename, edit or reorder shipped ones (the
+/// container records the names and refuses a mismatch).
 const MIGRATIONS: &[Migration] = &[
-    |tx| {
+    Migration::new("bookmarks table", |tx| {
         tx.raw_execute_batch(
             "CREATE TABLE app_bookmarks (
                  id        TEXT PRIMARY KEY,
@@ -22,18 +23,23 @@ const MIGRATIONS: &[Migration] = &[
                  note      TEXT NOT NULL
              );",
         )
-    },
-    |tx| tx.raw_execute_batch("CREATE INDEX app_idx_bookmarks_object ON app_bookmarks(object_id);"),
+    }),
+    Migration::new("bookmarks by object", |tx| {
+        tx.raw_execute_batch("CREATE INDEX app_idx_bookmarks_object ON app_bookmarks(object_id);")
+    }),
 ];
 
 fn main() -> nvlhd::Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("app.nvlhd");
-    let mut c = Container::options().create(&path)?;
-
     // ---- migrations -------------------------------------------------------
-    // Each step runs in its own transaction, which records the new version.
-    assert_eq!(c.migrate(MIGRATIONS)?, 2);
+    // `migrations` runs the due steps on every open (or create), each in its
+    // own transaction, which records the new version.
+    let mut c = Container::options()
+        .unprotected()
+        .migrations(MIGRATIONS)
+        .open_or_create(&path)?;
+    assert!(c.is_new());
     assert_eq!(c.migrate(MIGRATIONS)?, 0); // already at version 2
     println!("app schema version: {}", c.app_schema_version()?);
 
@@ -126,7 +132,7 @@ fn main() -> nvlhd::Result<()> {
 
     // Turn the open container into a password-protected one. Only the key
     // slot changes; no data page is rewritten.
-    c.set_key(KeySpec::password("s3cret"))?;
+    c.set_keys(&[KeySpec::password("s3cret")])?;
     c.close()?;
     assert!(Container::peek(&path)?.has_password());
 

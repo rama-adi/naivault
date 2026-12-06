@@ -11,9 +11,9 @@ use std::io::{Read, Seek, SeekFrom};
 
 use nvlhd::prelude::*;
 use nvlhd::{
-    Access, Alloc, AppId, CheckDepth, CustomSlotRef, Entity, Error, KEY_LEN, KdfParams, Membership,
-    Migration, NewCollection, NewObject, NewTag, ObjectIdBuf, SlotKind, SlotTag, Sort, StreamOrder,
-    Zeroizing, content_digest,
+    Access, Alloc, AppId, BoxError, CheckDepth, CustomSlotRef, Enroller, Entity, Error, ErrorKind,
+    KdfParams, Kek, Membership, Migration, NewCollection, NewObject, NewTag, ObjectIdBuf,
+    RecoveryKey, SlotTag, Sort, StreamOrder, Unlocker,
 };
 
 // ---- the application's identity and schema ---------------------------------
@@ -22,43 +22,58 @@ use nvlhd::{
 /// derivation.
 const APP: AppId = AppId::new("KITCHEN-SINK");
 
-/// Tags the recovery-key slot so the app can find it again.
-const RECOVERY: SlotTag = SlotTag::new("recovery");
-
-/// Tags slots unlocked by a hardware token (FIDO2 `hmac-secret`, Touch ID,
-/// Windows Hello, a KMS...). Version it: the tag says how to derive the key.
-const TOKEN: SlotTag = SlotTag::new("token-hmac-v1");
-
-/// Stands in for a hardware token: it turns the challenge stored in the
-/// slot into a 32-byte key-encryption key, using a secret that never
-/// leaves the device.
+/// Stands in for a hardware token (FIDO2 `hmac-secret`, Touch ID, Windows
+/// Hello, a KMS...): it turns the challenge stored in a slot into a
+/// key-encryption key, using a secret that never leaves the device.
 struct Token {
     secret: &'static [u8],
 }
 
 impl Token {
-    fn derive(&self, challenge: &[u8]) -> [u8; KEY_LEN] {
-        content_digest(&[self.secret, challenge].concat())
+    /// Tags the slots tokens unlock. Version it: the tag says how to
+    /// derive the key.
+    const TAG: SlotTag = SlotTag::new("token-hmac-v1");
+
+    fn derive(&self, challenge: &[u8]) -> Kek {
+        Kek::derive(&[self.secret, challenge].concat(), "kitchen-sink token v1")
     }
 }
 
-/// One entry per schema version, run in order, each in its own
-/// transaction. Never edit or reorder one that has shipped: append.
+/// Asked about each slot tagged `Token::TAG` when opening; `Ok(None)`
+/// skips one (a device that is not plugged in, a cancelled prompt).
+impl Unlocker for Token {
+    fn tag(&self) -> SlotTag {
+        Self::TAG
+    }
+
+    fn unlock(&self, slot: &CustomSlotRef<'_>) -> Result<Option<Kek>, BoxError> {
+        println!("  asking the token about slot #{}", slot.id);
+        Ok(Some(self.derive(slot.metadata)))
+    }
+}
+
+/// Makes new slots: a fresh challenge each, kept as the slot's public
+/// metadata (up to 4 KiB) and handed back to `unlock`.
+impl Enroller for Token {
+    fn enroll(&self) -> Result<(Kek, Vec<u8>), BoxError> {
+        let challenge = Kek::random().as_bytes().to_vec();
+        Ok((self.derive(&challenge), challenge))
+    }
+}
+
+/// One named step per schema version, run in order, each in its own
+/// transaction. Never rename, edit or reorder one that has shipped: append.
 const MIGRATIONS: &[Migration] = &[
-    |tx| {
+    Migration::new("albums seen", |tx| {
         tx.raw_execute_batch(
             "CREATE TABLE albums_seen (object_id TEXT PRIMARY KEY, views INTEGER NOT NULL)",
         )
-    },
-    |tx| tx.set_app_setting("theme", "dark"),
+    }),
+    Migration::new("dark theme", |tx| tx.set_app_setting("theme", "dark")),
 ];
 
-/// Fast Argon2 for the demo; real apps keep `KdfParams::default()`.
-const DEMO_KDF: KdfParams = KdfParams {
-    memory_cost_kib: 1024,
-    time_cost: 1,
-    parallelism: 1,
-};
+/// Fast Argon2 for the demo; real apps leave `kdf` out.
+const DEMO_KDF: KdfParams = KdfParams::new(1024, 1, 1);
 
 // ---- an application error type, for `try_write` -----------------------------
 
@@ -90,14 +105,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = dir.path().join("kitchen.nvlhd");
 
     // ---- create & migrate --------------------------------------------------
+    // Opens the file, or creates it with a password slot, and runs the
+    // migrations that are due either way.
     let mut c = Container::options()
-        .key(KeySpec::Password {
-            password: "hunter2",
-            kdf: DEMO_KDF,
-        })
+        .password("hunter2")
+        .kdf(DEMO_KDF)
         .app_id(APP)
-        .create(&path)?;
-    let ran = c.migrate(MIGRATIONS)?;
+        .migrations(MIGRATIONS)
+        .open_or_create(&path)?;
+    let ran = c.app_schema_version()?;
     println!("created {} (ran {ran} migrations)", path.display());
 
     // ---- write: the closure form -------------------------------------------
@@ -308,26 +324,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // ---- key slots: LUKS-style ----------------------------------------------
-    // Add a recovery key next to the password; either unlocks the file.
-    let recovery_key = [7_u8; KEY_LEN];
-    let recovery_slot = c.add_key_slot(KeySpec::raw_key(&recovery_key, RECOVERY))?;
+    // A recovery key next to the password; either unlocks the file. Show it
+    // to the user once.
+    let recovery = RecoveryKey::generate();
+    let recovery_slot = c.add_key_slot(KeySpec::recovery(&recovery))?;
+    println!("recovery key (write it down): {recovery}");
 
-    // A custom slot: the token's key wraps the vault key, and up to 48 bytes
-    // of public metadata (here, the challenge) are stored with the slot and
-    // handed back at unlock time. Enroll one slot per device.
+    // Custom slots: each token's key wraps the vault key, and its public
+    // metadata (a challenge) is stored with the slot and handed back at
+    // unlock time. Enroll one slot per device.
     let laptop_key = Token {
         secret: b"laptop-secure-enclave",
     };
     let yubikey = Token {
         secret: b"yubikey-hmac-secret",
     };
-    for (token, challenge) in [
-        (&laptop_key, &b"challenge:laptop"[..]),
-        (&yubikey, &b"challenge:yubikey"[..]),
-    ] {
-        let kek = token.derive(challenge);
-        c.add_key_slot(KeySpec::custom(&kek, TOKEN, challenge))?;
-    }
+    let laptop_slot = c.enroll(&laptop_key)?;
+    let yubikey_slot = c.enroll(&yubikey)?;
     println!(
         "slots: {:?}",
         c.header()
@@ -372,11 +385,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ---- peek, reopen, and typed errors -------------------------------------
     let header = Container::peek(&path)?;
     println!(
-        "peek: app {}, protected: {}, password: {}, recovery slots: {}",
+        "peek: app {}, protected: {}, password: {}, recovery key: {}",
         header.app_id,
         header.is_protected(),
         header.has_password(),
-        header.slots_tagged(RECOVERY).count()
+        header.has_recovery_key()
     );
     assert!(Container::is_container(&backup)?);
 
@@ -389,76 +402,67 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!(matches!(no_key, Err(Error::CredentialsRequired)));
     let wrong_key = Container::options().password("nope").open(&path);
     assert!(matches!(wrong_key, Err(Error::WrongKey)));
+    // Handle errors by what to do about them, not by variant.
+    assert_eq!(wrong_key.err().map(|e| e.kind()), Some(ErrorKind::Credentials));
 
     // ---- custom auth: unlock with a hardware token ---------------------------
-    // The resolver is called for each custom slot (in slot order) with its
-    // id, tag and metadata. Return the key to try it, or `None` to skip the
-    // slot (another tag, a device that is not plugged in, a cancelled prompt).
-    let plugged_in = &yubikey;
-    let resolve = |slot: &CustomSlotRef<'_>| {
-        if slot.tag != TOKEN {
-            return Ok(None);
-        }
-        println!("  asking the token about slot #{}", slot.id.get());
-        Ok(Some(Zeroizing::new(plugged_in.derive(slot.metadata))))
-    };
+    // The unlocker is asked about each slot with its tag, in slot order.
     let c = Container::options()
-        .resolve_custom(&resolve)
+        .unlock_with(&yubikey)
         .app_id(APP)
         .open(&path)?;
-    println!("unlocked with the plugged-in token");
+    println!("unlocked slot #{:?} with the plugged-in token", c.unlocked_slot());
     drop(c);
 
     // When the UI already knows which slot to use (the user picked
-    // "YubiKey"), offer only that one: the resolver runs once.
-    let yubikey_slot = header
-        .slots_tagged(TOKEN)
-        .find_map(|slot| match &slot.kind {
-            SlotKind::Custom { metadata, .. } if metadata.as_slice() == b"challenge:yubikey" => {
-                Some(slot.id)
-            }
-            _ => None,
-        })
-        .expect("enrolled above");
+    // "YubiKey" from `header.custom_slots(Token::TAG)`), offer only that
+    // one: the token is asked once.
+    assert_eq!(header.custom_slots(Token::TAG).count(), 2);
     let c = Container::options()
-        .resolve_custom(&resolve)
-        .only_slot(yubikey_slot)
+        .unlock_with(&yubikey)
+        .slot(yubikey_slot)
         .app_id(APP)
         .open(&path)?;
+    assert_eq!(c.unlocked_slot(), Some(yubikey_slot));
     drop(c);
 
-    // With the key-encryption key already in hand (cached by the OS
-    // keychain, say), skip the resolver: every slot with the tag is tried.
-    let laptop_kek = laptop_key.derive(b"challenge:laptop");
+    // "Touch your token or type your password": credentials are tried in
+    // the order given, so the first that works wins.
     let c = Container::options()
-        .key(KeySpec::custom(&laptop_kek, TOKEN, &[]))
+        .unlock_with(&laptop_key)
+        .password("hunter2")
         .app_id(APP)
         .open(&path)?;
+    assert_eq!(c.unlocked_slot(), Some(laptop_slot));
     drop(c);
 
     // A token with the wrong secret unlocks nothing.
     let stranger = Token {
         secret: b"someone-else",
     };
-    let stolen =
-        |slot: &CustomSlotRef<'_>| Ok(Some(Zeroizing::new(stranger.derive(slot.metadata))));
     assert!(matches!(
-        Container::options().resolve_custom(&stolen).open(&path),
+        Container::options().unlock_with(&stranger).open(&path),
         Err(Error::WrongKey)
     ));
 
-    // Unlock with the recovery key instead of the password, read-only.
+    // Unlock with the recovery key, as the user types it back, read-only.
+    let typed: RecoveryKey = recovery.to_string().to_lowercase().parse()?;
     let ro = Container::options()
-        .key(KeySpec::raw_key(&recovery_key, RECOVERY))
+        .recovery_key(&typed)
         .app_id(APP)
         .access(Access::ReadOnly)
         .open(&path)?;
     assert!(!ro.is_writable());
+    assert_eq!(ro.unlocked_slot(), Some(recovery_slot));
     assert!(ro.object(ObjectId::new("clip-0001"))?.is_none()); // deleted above
     drop(ro);
 
-    // Rotate credentials: drop the recovery slot, then strip protection.
+    // Rotate credentials: change the password in place (same slot, the
+    // tokens and recovery key untouched), drop the recovery slot, then strip
+    // protection.
     let mut c = Container::options().password("hunter2").open(&path)?;
+    let password_slot = c.unlocked_slot().expect("opened with the password");
+    c.replace_key_slot(password_slot, KeySpec::password_with("hunter3", DEMO_KDF))?;
     c.remove_key_slot(recovery_slot)?;
     assert!(matches!(
         c.remove_key_slot(recovery_slot),
@@ -467,6 +471,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     c.remove_protection()?;
     c.close()?;
     let c = Container::options().open(&path)?; // no credentials needed now
+    // A file anyone can read is never made by accident: creating without
+    // credentials needs `.unprotected()`.
+    let accident = Container::options().create(dir.path().join("oops.nvlhd"));
+    assert!(matches!(accident, Err(Error::CredentialsRequired)));
     println!("reopened unprotected: {} objects", c.query().count()?);
     Ok(())
 }

@@ -8,20 +8,16 @@ use std::process::Command;
 use nvlhd::advanced::{PAGE_SIZE, PAYLOAD_LEN};
 use nvlhd::prelude::*;
 use nvlhd::{
-    Alloc, AppId, CheckDepth, CollectionIdBuf, Entity, Error, IoProfile, KEY_LEN, KdfParams,
-    LockStrategy, Membership, Migration, NewObject, NewTag, ObjectIdBuf, Problem, SlotKind,
-    SlotTag, Sort, WalLocation, Zeroizing,
+    Alloc, AppId, CheckDepth, CollectionIdBuf, Entity, Error, IoProfile, KdfParams, Kek,
+    LockStrategy, Membership, Migration, NewObject, NewTag, ObjectIdBuf, Problem, RecoveryKey,
+    SlotKind, SlotTag, Sort, WalLocation, unlock_fn,
 };
 use rand::{Rng, SeedableRng};
 
-const FAST_KDF: KdfParams = KdfParams {
-    memory_cost_kib: 64,
-    time_cost: 1,
-    parallelism: 1,
-};
+const FAST_KDF: KdfParams = KdfParams::INSECURE_FAST;
 
 fn create(path: &Path) -> Container {
-    Container::options().create(path).unwrap()
+    Container::options().unprotected().create(path).unwrap()
 }
 
 fn open(path: &Path) -> Container {
@@ -112,12 +108,19 @@ fn index_roundtrip_growth_and_reopen() {
 fn passwords_and_peek() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("p.nvlhd");
-    let password = KeySpec::Password {
-        password: "hunter2",
-        kdf: FAST_KDF,
-    };
-    let c = Container::options().key(password).create(&path).unwrap();
-    let fingerprint = c.key_fingerprint(b"id");
+    // Forgetting the password does not make a readable file.
+    assert!(matches!(
+        Container::options().create(&path),
+        Err(Error::CredentialsRequired)
+    ));
+    let c = Container::options()
+        .password("hunter2")
+        .kdf(FAST_KDF)
+        .create(&path)
+        .unwrap();
+    assert!(c.is_new());
+    assert_eq!(c.unlocked_slot(), None);
+    let fingerprint = c.derive_key("id");
     drop(c);
     let header = Container::peek(&path).unwrap();
     assert!(header.is_protected());
@@ -135,7 +138,10 @@ fn passwords_and_peek() {
         .password("hunter2")
         .open(&path)
         .unwrap();
-    assert_eq!(c.key_fingerprint(b"id"), fingerprint);
+    assert_eq!(c.derive_key("id"), fingerprint);
+    assert_ne!(c.derive_key("other"), fingerprint);
+    assert!(!c.is_new());
+    assert_eq!(c.unlocked_slot(), nvlhd::SlotId::new(1));
     // Dropping the password keeps the key (and so the fingerprint).
     c.remove_protection().unwrap();
     drop(c);
@@ -144,21 +150,18 @@ fn passwords_and_peek() {
         Err(Error::NotProtected)
     ));
     let mut c = open(&path);
-    assert_eq!(c.key_fingerprint(b"id"), fingerprint);
+    assert_eq!(c.derive_key("id"), fingerprint);
     assert!(!c.header().is_protected());
-    // Adding a slot needs a protected container; set_key protects it.
+    // Adding a slot needs a protected container; set_keys protects it.
     assert!(matches!(
         c.add_key_slot(KeySpec::password("x")),
         Err(Error::Invalid(_))
     ));
-    c.set_key(KeySpec::Password {
-        password: "again",
-        kdf: FAST_KDF,
-    })
-    .unwrap();
+    c.set_keys(&[KeySpec::password_with("again", FAST_KDF)])
+        .unwrap();
     drop(c);
     let c = Container::options().password("again").open(&path).unwrap();
-    assert_eq!(c.key_fingerprint(b"id"), fingerprint);
+    assert_eq!(c.derive_key("id"), fingerprint);
 }
 
 #[test]
@@ -929,7 +932,11 @@ fn migrations_run_once_and_refuse_newer_schemas() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mig.nvlhd");
     let mut c = create(&path);
-    let steps: [Migration; 3] = [create_app_table, insert_m1, insert_m2];
+    let steps = [
+        Migration::new("app table", create_app_table),
+        Migration::new("m1", insert_m1),
+        Migration::new("m2", insert_m2),
+    ];
     assert_eq!(c.app_schema_version().unwrap(), 0);
     assert_eq!(c.migrate(&steps[..2]).unwrap(), 2);
     assert_eq!(c.app_schema_version().unwrap(), 2);
@@ -1141,7 +1148,7 @@ fn crash_mid_stream_writes_reclaims_pages() {
 fn incomplete_containers_need_opt_in() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("i.nvlhd");
-    let c = Container::options().incomplete().create(&path).unwrap();
+    let c = Container::options().unprotected().incomplete().create(&path).unwrap();
     assert!(c.header().incomplete);
     drop(c);
     assert!(Container::peek(&path).unwrap().incomplete);
@@ -1348,7 +1355,7 @@ fn compaction_moves_index_extents_with_unwritten_pages() {
     add_object(&mut c, "big", 3 << 20);
     // ...then grow the index past it, so its next extent lands after the
     // stream with spare (never written) pages at its end.
-    c.migrate(&[create_blobs]).unwrap();
+    c.migrate(&[Migration::new("blobs", create_blobs)]).unwrap();
     c.write(|tx| {
         for n in 0..300_i64 {
             tx.raw_execute(
@@ -1741,53 +1748,52 @@ fn streaming_writes_and_seeking_every_codec() {
 fn multi_key_slots_custom_auth_app_id_and_revocation() {
     const APP: AppId = AppId::new("ACME-VAULT-1");
     const OTHER_APP: AppId = AppId::new("OTHER-APP");
-    const RECOVERY: SlotTag = SlotTag::new("recovery-key");
+    const KEYCHAIN: SlotTag = SlotTag::new("os-keychain");
     const HW: SlotTag = SlotTag::new("fido2-hmac-v1");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("keys.nvlhd");
+    let recovery = RecoveryKey::generate();
     let mut c = Container::options()
-        .key(KeySpec::Password {
-            password: "primary-pw",
-            kdf: FAST_KDF,
-        })
+        .password("primary-pw")
+        .kdf(FAST_KDF)
+        .recovery_key(&recovery)
         .app_id(APP)
         .create(&path)
         .unwrap();
-    let fp = c.key_fingerprint(b"vault");
+    let fp = c.derive_key("vault");
     assert_eq!(c.header().app_id, APP);
-    assert_eq!(c.header().slots.len(), 1);
+    assert_eq!(c.header().slots.len(), 2);
+    assert!(c.header().has_recovery_key());
     let primary_slot_id = c.header().slots[0].id;
+    let recovery_id = c.header().slots[1].id;
 
-    // A second password, a raw 32-byte recovery key, and a custom-auth
-    // (e.g. FIDO2 hmac-secret / Touch ID) slot with metadata.
+    // A second password, a raw keychain key, and a custom-auth (e.g.
+    // FIDO2 hmac-secret) slot with large metadata.
     let pw2_id = c
-        .add_key_slot(KeySpec::Password {
-            password: "backup-pw",
-            kdf: FAST_KDF,
-        })
+        .add_key_slot(KeySpec::password_with("backup-pw", FAST_KDF))
         .unwrap();
-    let recovery_kek = [0x42_u8; KEY_LEN];
-    let recovery_id = c
-        .add_key_slot(KeySpec::raw_key(&recovery_kek, RECOVERY))
-        .unwrap();
-    let hw_salt = b"cred-id-7890:challenge-salt";
-    let hw_kek = nvlhd::content_digest(hw_salt);
+    let keychain = Kek::random();
+    let keychain_id = c.add_key_slot(KeySpec::raw_key(&keychain, KEYCHAIN)).unwrap();
+    let hw_meta = [b"cred-id:".as_slice(), &[0xC3; 200]].concat();
+    let hw = unlock_fn(HW, |slot| {
+        Ok(Some(Kek::derive(slot.metadata, "test hw")))
+    });
+    let hw_kek = Kek::derive(&hw_meta, "test hw");
     let custom_id = c
-        .add_key_slot(KeySpec::custom(&hw_kek, HW, hw_salt))
+        .add_key_slot(KeySpec::custom(&hw_kek, HW, &hw_meta))
         .unwrap();
-    assert_eq!(c.header().slots.len(), 4);
+    assert_eq!(c.header().slots.len(), 5);
     c.close().unwrap();
 
     // Peek shows the app id and every slot, without secrets.
     let header = Container::peek(&path).unwrap();
     assert_eq!(header.app_id, APP);
     assert!(header.is_protected());
-    assert_eq!(header.slots.len(), 4);
-    assert!(matches!(header.slots[2].kind, SlotKind::RawKey { tag } if tag == RECOVERY));
-    assert!(
-        matches!(&header.slots[3].kind, SlotKind::Custom { tag, metadata } if *tag == HW && metadata == hw_salt)
-    );
-    assert_eq!(header.slots_tagged(HW).count(), 1);
+    assert_eq!(header.slots.len(), 5);
+    assert!(matches!(header.slots[3].kind, SlotKind::RawKey { tag } if tag == KEYCHAIN));
+    let custom: Vec<_> = header.custom_slots(HW).collect();
+    assert_eq!(custom.len(), 1);
+    assert_eq!((custom[0].id, custom[0].metadata), (custom_id, hw_meta.as_slice()));
 
     // Another app id is refused before running Argon2id.
     match Container::options()
@@ -1801,31 +1807,37 @@ fn multi_key_slots_custom_auth_app_id_and_revocation() {
         other => panic!("{:?}", other.map(|_| ())),
     }
 
-    // Unlock with the raw key (no KDF).
+    // The recovery key, typed back with a different look, unlocks.
+    let typed: RecoveryKey = recovery.to_string().to_lowercase().parse().unwrap();
     let c = Container::options()
-        .key(KeySpec::raw_key(&recovery_kek, RECOVERY))
+        .recovery_key(&typed)
         .app_id(APP)
         .open(&path)
         .unwrap();
-    assert_eq!(c.key_fingerprint(b"vault"), fp);
+    assert_eq!(c.derive_key("vault"), fp);
+    assert_eq!(c.unlocked_slot(), Some(recovery_id));
     c.close().unwrap();
 
-    // Unlock through a custom resolver offered only custom_id, revoke the
-    // other slots by their stable ids, and the last one cannot go.
-    let resolve = |slot: &nvlhd::CustomSlotRef<'_>| {
-        assert_eq!(slot.id, custom_id);
-        assert_eq!(slot.tag, HW);
-        Ok(Some(Zeroizing::new(nvlhd::content_digest(slot.metadata))))
-    };
-    let mut c = Container::options()
-        .resolve_custom(&resolve)
-        .only_slot(custom_id)
+    // Credentials are tried in order: a wrong password, then the keychain.
+    let c = Container::options()
+        .password("wrong")
+        .raw_key(&keychain, KEYCHAIN)
         .open(&path)
         .unwrap();
-    assert_eq!(c.key_fingerprint(b"vault"), fp);
-    c.remove_key_slot(primary_slot_id).unwrap();
-    c.remove_key_slot(pw2_id).unwrap();
-    c.remove_key_slot(recovery_id).unwrap();
+    assert_eq!(c.unlocked_slot(), Some(keychain_id));
+    c.close().unwrap();
+
+    // Unlock through the custom unlocker offered only custom_id, revoke
+    // the other slots by their stable ids, and the last one cannot go.
+    let mut c = Container::options()
+        .unlock_with(&hw)
+        .slot(custom_id)
+        .open(&path)
+        .unwrap();
+    assert_eq!(c.derive_key("vault"), fp);
+    for id in [primary_slot_id, pw2_id, recovery_id, keychain_id] {
+        c.remove_key_slot(id).unwrap();
+    }
     assert!(matches!(
         c.remove_key_slot(recovery_id),
         Err(Error::NotFound(Entity::KeySlot))
@@ -1837,23 +1849,111 @@ fn multi_key_slots_custom_auth_app_id_and_revocation() {
     ));
     c.close().unwrap();
 
-    // Revoked credentials no longer unlock; the custom slot still does.
+    // Revoked credentials no longer fit any slot; the custom slot unlocks.
     assert!(matches!(
         Container::options().password("primary-pw").open(&path),
-        Err(Error::WrongKey)
+        Err(Error::NoMatchingSlot)
     ));
     assert!(matches!(
-        Container::options()
-            .key(KeySpec::raw_key(&recovery_kek, RECOVERY))
-            .open(&path),
-        Err(Error::WrongKey)
+        Container::options().recovery_key(&recovery).open(&path),
+        Err(Error::NoMatchingSlot)
     ));
-    let c = Container::options()
-        .resolve_custom(&|slot| Ok(Some(Zeroizing::new(nvlhd::content_digest(slot.metadata)))))
-        .open(&path)
-        .unwrap();
-    assert_eq!(c.key_fingerprint(b"vault"), fp);
+    let c = Container::options().unlock_with(&hw).open(&path).unwrap();
+    assert_eq!(c.derive_key("vault"), fp);
     c.close().unwrap();
+}
+
+#[test]
+fn options_refuse_settings_for_the_other_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("modes.nvlhd");
+    let hw = unlock_fn(SlotTag::new("x"), |_| Ok(None));
+    let refused = |result: nvlhd::Result<Container>| matches!(result, Err(Error::Invalid(_)));
+    assert!(refused(Container::options().password("pw").unlock_with(&hw).create(&path)));
+    assert!(refused(Container::options().unprotected().read_only().create(&path)));
+    assert!(refused(
+        Container::options().unprotected().slot(nvlhd::SlotId::new(1).unwrap()).create(&path)
+    ));
+    assert!(refused(
+        Container::options()
+            .password("pw")
+            .unprotected()
+            .create(&path)
+    ));
+    assert!(!path.exists());
+    create(&path).close().unwrap();
+    assert!(refused(Container::options().unprotected().open(&path)));
+    let kek = Kek::random();
+    assert!(refused(
+        Container::options()
+            .protect(KeySpec::raw_key(&kek, SlotTag::new("k")))
+            .open(&path)
+    ));
+}
+
+#[test]
+fn open_or_create_migrates_and_upgrades_kdf() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ooc.nvlhd");
+    const STEPS: &[Migration] = &[Migration::new("app table", create_app_table)];
+    let options = Container::options()
+        .password("pw")
+        .kdf(FAST_KDF)
+        .migrations(STEPS);
+    let c = options.open_or_create(&path).unwrap();
+    assert!(c.is_new());
+    assert_eq!(c.app_schema_version().unwrap(), 1);
+    c.close().unwrap();
+    let c = options.open_or_create(&path).unwrap();
+    assert!(!c.is_new());
+    c.close().unwrap();
+
+    // A renamed step that already ran is caught.
+    const RENAMED: &[Migration] = &[Migration::new("renamed", create_app_table)];
+    assert!(matches!(
+        Container::options().password("pw").migrations(RENAMED).open(&path),
+        Err(Error::MigrationMismatch { version: 0, .. })
+    ));
+    // A read-only open that would need a migration is refused.
+    const MORE: &[Migration] = &[
+        Migration::new("app table", create_app_table),
+        Migration::new("m1", insert_m1),
+    ];
+    assert!(matches!(
+        Container::options().password("pw").read_only().migrations(MORE).open(&path),
+        Err(Error::SchemaTooOld { found: 1, required: 2 })
+    ));
+
+    // A cheap password slot is rewrapped with the target parameters.
+    let target = KdfParams::new(128, 2, 1);
+    Container::options()
+        .password("pw")
+        .upgrade_kdf(target)
+        .open(&path)
+        .unwrap()
+        .close()
+        .unwrap();
+    assert_eq!(Container::peek(&path).unwrap().password_kdf(), Some(target));
+    // And a slot above the ceiling is refused rather than derived.
+    assert!(matches!(
+        Container::options()
+            .password("pw")
+            .max_kdf(KdfParams::new(64, 1, 1))
+            .open(&path),
+        Err(Error::KdfTooExpensive { .. })
+    ));
+
+    // Changing one password keeps the slot id and the other slots.
+    let recovery = RecoveryKey::generate();
+    let mut c = Container::options().password("pw").open(&path).unwrap();
+    let id = c.unlocked_slot().unwrap();
+    c.add_key_slot(KeySpec::recovery(&recovery)).unwrap();
+    c.replace_key_slot(id, KeySpec::password_with("new", FAST_KDF))
+        .unwrap();
+    c.close().unwrap();
+    let c = Container::options().password("new").open(&path).unwrap();
+    assert_eq!(c.unlocked_slot(), Some(id));
+    assert!(c.header().has_recovery_key());
 }
 
 #[test]
@@ -1861,6 +1961,7 @@ fn embedded_single_file_wal_and_network_profile() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nas.nvlhd");
     let mut c = Container::options()
+        .unprotected()
         .io(IoProfile::Network)
         .wal(WalLocation::Embedded)
         .create(&path)

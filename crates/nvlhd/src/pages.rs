@@ -208,10 +208,11 @@ impl Slot {
         }
     }
 
-    pub(crate) fn offset(self) -> u64 {
+    /// 0 for the first slot, 1 for the second.
+    pub(crate) fn index(self) -> usize {
         match self {
             Self::First => 0,
-            Self::Second => PAGE_SIZE as u64,
+            Self::Second => 1,
         }
     }
 }
@@ -633,21 +634,24 @@ impl Core {
         if self.io_profile != IoProfile::Network {
             return Ok(());
         }
-        let mut raw = [0_u8; PAGE_SIZE];
-        self.pread(&mut raw, state.slot.offset())?;
-        let disk = Superblock::decode(&raw)?;
+        let (disk, _) = self.read_superblock(state.slot)?;
         if disk.container_uuid != state.sb.container_uuid || disk.generation != state.sb.generation
         {
             return Err(Error::Locked);
         }
         // Also check the other slot has not overtaken us.
-        self.pread(&mut raw, state.slot.other().offset())?;
-        if let Ok(other) = Superblock::decode(&raw)
+        if let Ok((other, _)) = self.read_superblock(state.slot.other())
             && other.generation > state.sb.generation
         {
             return Err(Error::Locked);
         }
         Ok(())
+    }
+
+    /// Reads and decodes superblock slot `slot`.
+    fn read_superblock(&self, slot: Slot) -> Result<(Superblock, Vec<u8>)> {
+        // A short read leaves zeros, which fail to decode.
+        crate::superblock::read_slot(slot.index(), |buf, at| self.pread(buf, at).map(drop))
     }
 
     /// Writes `sb` (with the next generation) to the slot not in use, then
@@ -659,9 +663,9 @@ impl Core {
     ) -> Result<()> {
         self.verify_fence(state)?;
         sb.generation = state.sb.generation + 1;
-        let raw = sb.encode(self.codec.vault_key())?;
+        let encoded = sb.encode(self.codec.vault_key())?;
         let slot = state.slot.other();
-        self.pwrite(&raw, slot.offset())?;
+        crate::superblock::write_slot(slot.index(), &encoded, |bytes, at| self.pwrite(bytes, at))?;
         self.sync()?;
         self.toc_capacity
             .store(sb.toc_map.capacity_pages(), Ordering::Release);

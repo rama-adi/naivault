@@ -13,6 +13,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 
@@ -62,6 +63,26 @@ pub(crate) fn lockfile_path(path: &Path) -> PathBuf {
     crate::pages::sidecar_path(path, ".lock")
 }
 
+/// [`acquire`], retrying while another handle holds the lock, for up to
+/// `wait` (no retries when zero).
+pub(crate) fn acquire_waiting(
+    file: &File,
+    path: &Path,
+    exclusive: bool,
+    strategy: LockStrategy,
+    wait: Duration,
+) -> Result<Arc<LockToken>> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match acquire(file, path, exclusive, strategy) {
+            Err(Error::Locked) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50).min(wait));
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(crate) fn acquire(
     file: &File,
     path: &Path,
@@ -69,9 +90,7 @@ pub(crate) fn acquire(
     strategy: LockStrategy,
 ) -> Result<Arc<LockToken>> {
     let identity = identity(file)?;
-    let mut open = OPEN
-        .lock()
-        .map_err(|_| Error::corrupt("lock registry poisoned"))?;
+    let mut open = OPEN.lock()?;
     if open
         .get(&identity)
         .is_some_and(|weak| weak.strong_count() > 0)

@@ -42,6 +42,7 @@ mod compact;
 mod container;
 mod error;
 mod ids;
+mod keys;
 mod lock;
 mod model;
 mod options;
@@ -55,6 +56,8 @@ mod recover;
 mod stream;
 mod superblock;
 mod sys;
+#[cfg(feature = "test-util")]
+pub mod testing;
 mod time;
 mod toc;
 mod toc_vfs;
@@ -65,7 +68,7 @@ pub use check::{CheckDepth, CheckReport, Problem};
 pub use codec::{Codec, Encoded, content_digest};
 pub use compact::CompactStats;
 pub use container::{Container, ContainerStats, Migration, Reader};
-pub use error::{Entity, Error, Result};
+pub use error::{BoxError, Entity, Error, ErrorKind, Result};
 pub use ids::{
     AppId, CollectionId, CollectionIdBuf, ObjectId, ObjectIdBuf, SlotTag, TagId, TagIdBuf,
 };
@@ -87,9 +90,8 @@ pub use read::{
 pub use reader::StreamReader;
 pub use rusqlite;
 pub use stream::{Placement, StreamInfo, StreamWrite};
-pub use superblock::{
-    CustomResolver, CustomSlotRef, KdfParams, KeySlot, KeySpec, SlotId, SlotInfo, SlotKind,
-};
+pub use keys::{Enroller, FnUnlocker, Kek, RecoveryKey, Unlocker, unlock_fn};
+pub use superblock::{CustomSlotRef, KdfParams, KeySlot, KeySpec, SlotId, SlotInfo, SlotKind};
 pub use time::Timestamp;
 pub use tx::Tx;
 pub use zeroize::Zeroizing;
@@ -108,5 +110,7 @@ pub mod advanced {
     pub use crate::allocator::{SEGMENT_PAGES, SMALL_LIMIT};
     pub use crate::codec::{SEEKABLE_FRAME_SIZE, ZSTD_LEVEL, ZSTD_MAX_LEVEL};
     pub use crate::page_crypto::{PAGE_SIZE, PAYLOAD_LEN};
-    pub use crate::superblock::{MAGIC, MAX_CUSTOM_META_LEN, MAX_KEY_SLOTS, SALT_LEN, derive_kek};
+    pub use crate::superblock::{
+        MAGIC, MAX_CUSTOM_META_LEN, MAX_KEY_SLOTS, MAX_META_AREA_LEN, SALT_LEN, derive_kek,
+    };
 }

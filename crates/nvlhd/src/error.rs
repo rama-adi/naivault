@@ -107,7 +107,7 @@ pub enum Error {
     ReadersOpen,
     #[error("{0} not found")]
     NotFound(Entity),
-    /// An id given with `with_id` is already taken.
+    /// An id given with `id(..)` is already taken.
     #[error("{0} already exists")]
     AlreadyExists(Entity),
     /// A progress callback asked a long operation to stop. What it already

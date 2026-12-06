@@ -1,132 +1,143 @@
-//! Extensible authentication & app branding:
-//! - Stamping a container with an authenticated `app_id`
-//! - Mixing up to 16 key slots on one container: password (Argon2id),
-//!   direct 32-byte recovery key (`RawKey`), and a custom-auth slot
-//!   (simulating a FIDO2 `hmac-secret` / hardware token / KMS KEK)
-//! - Peeking slot descriptors before unlocking and targeting a specific `SlotId`
-//! - Revoking old slots safely by stable `SlotId`
+//! Your own authentication, next to (or instead of) a password:
+//! - an `Enroller`/`Unlocker` for a hardware token (simulated here; a FIDO2
+//!   `hmac-secret`, Touch ID, Windows Hello or a KMS work the same way)
+//! - a recovery key shown to the user once, typed back with typos forgiven
+//! - credentials tried in order, and which slot unlocked
+//! - peeking at the slots before unlocking, and revoking one by id
 //!
 //! ```text
 //! cargo run -p nvlhd --example custom_auth
 //! ```
 
+use std::cell::Cell;
+
 use nvlhd::prelude::*;
-use nvlhd::{AppId, Error, KEY_LEN, KdfParams, SlotTag, Zeroizing, content_digest};
+use nvlhd::{AppId, BoxError, CustomSlotRef, Enroller, Error, Kek, KdfParams, RecoveryKey,
+    SlotKind, SlotTag, Unlocker};
 
 const MY_APP: AppId = AppId::new("MY-APP-V1");
-const RECOVERY: SlotTag = SlotTag::new("recovery-v1");
-const FIDO2: SlotTag = SlotTag::new("fido2-hmac-v1");
 
-/// Simulates an external authenticator (e.g., YubiKey FIDO2 `hmac-secret`,
-/// Touch ID Secure Enclave, Windows Hello, or a Cloud KMS) deriving a 32-byte
-/// KEK from a hardware secret + the public challenge stored in the slot.
-fn hardware_token_derive(device_secret: &[u8], challenge: &[u8]) -> [u8; KEY_LEN] {
-    let mut input = Vec::with_capacity(device_secret.len() + challenge.len());
-    input.extend_from_slice(device_secret);
-    input.extend_from_slice(challenge);
-    content_digest(&input)
+/// A simulated hardware token: it holds a secret that never leaves it and
+/// answers challenges with an HMAC-like response.
+struct Token {
+    secret: [u8; 32],
+    /// Whether the user touched the token this time.
+    present: Cell<bool>,
+}
+
+impl Token {
+    const TAG: SlotTag = SlotTag::new("token-hmac-v1");
+
+    fn respond(&self, challenge: &[u8]) -> Result<[u8; 32], BoxError> {
+        if !self.present.get() {
+            return Err("token not plugged in".into());
+        }
+        Ok(*Kek::derive(&[&self.secret[..], challenge].concat(), "token response").as_bytes())
+    }
+}
+
+impl Unlocker for Token {
+    fn tag(&self) -> SlotTag {
+        Self::TAG
+    }
+
+    /// The slot's metadata is the challenge it was enrolled with.
+    fn unlock(&self, slot: &CustomSlotRef<'_>) -> Result<Option<Kek>, BoxError> {
+        let response = self.respond(slot.metadata)?;
+        Ok(Some(Kek::derive(&response, "my-app token kek v1")))
+    }
+}
+
+impl Enroller for Token {
+    /// A fresh random challenge per slot, stored as its public metadata.
+    fn enroll(&self) -> Result<(Kek, Vec<u8>), BoxError> {
+        let challenge = Kek::random().as_bytes().to_vec();
+        let response = self.respond(&challenge)?;
+        Ok((Kek::derive(&response, "my-app token kek v1"), challenge))
+    }
 }
 
 fn main() -> nvlhd::Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("custom_auth.nvlhd");
-
-    // 1. Create a container branded with our application's 16-byte app_id.
-    let kdf = KdfParams {
-        memory_cost_kib: 64, // fast KDF for the example; use KdfParams::default() in production
-        time_cost: 1,
-        parallelism: 1,
+    let token = Token {
+        secret: *Kek::random().as_bytes(),
+        present: Cell::new(true),
     };
-    let mut c = Container::options()
-        .key(KeySpec::Password {
-            password: "initial-passphrase",
-            kdf,
-        })
+    let recovery = RecoveryKey::generate();
+
+    // 1. Create with a password, the token and a recovery key: three slots,
+    //    each able to unlock on its own. (A fast KDF for the example; leave
+    //    `kdf` out in production.)
+    let c = Container::options()
+        .password("initial-passphrase")
+        .kdf(KdfParams::INSECURE_FAST)
+        .enroll(&token)
+        .recovery_key(&recovery)
         .app_id(MY_APP)
         .create(&path)?;
-
-    // 2. Enroll a direct 32-byte recovery key (instant unlock, no KDF) AND a
-    //    custom hardware-token slot storing a public 16-byte challenge.
-    let recovery_key: [u8; KEY_LEN] = [0x5A; KEY_LEN];
-    let recovery_slot = c.add_key_slot(KeySpec::raw_key(&recovery_key, RECOVERY))?;
-
-    let device_secret = b"yubikey-internal-hmac-secret";
-    let challenge = b"challenge-nonce-01";
-    let hw_kek = hardware_token_derive(device_secret, challenge);
-    let hw_slot = c.add_key_slot(KeySpec::custom(&hw_kek, FIDO2, challenge))?;
-
-    // Store a seekable compressed stream using constant-memory streaming writes.
-    let body = b"encrypted payload with random-access seekable zstd frames\n".repeat(10_000);
-    let id = c.write(|tx| {
-        let id = tx.create_object("text/plain")?;
-        tx.write_stream(&id, "document")
-            .reader(std::io::Cursor::new(&body), Codec::ZstdSeekable)?;
-        Ok(id)
-    })?;
-
-    println!(
-        "created container with {} key slots (recovery=#{}, fido2=#{})",
-        c.header().slots.len(),
-        recovery_slot.get(),
-        hw_slot.get()
-    );
+    println!("show this recovery key to the user once: {recovery}");
     c.close()?;
 
-    // 3. Peek before unlocking: inspect app_id and available auth methods.
+    // 2. Peek before unlocking: what can open this file?
     let header = Container::peek(&path)?;
-    assert_eq!(header.app_id, MY_APP);
-    println!("peeked {} slots:", header.slots.len());
     for slot in &header.slots {
-        println!("  slot #{}: {:?}", slot.id.get(), slot.kind);
+        println!("  slot #{}: {:?}", slot.id, slot.kind);
     }
+    assert!(header.has_password() && header.has_recovery_key());
+    let token_slot = header.custom_slots(Token::TAG).next().expect("enrolled").id;
 
-    // Wrong app_id is rejected before any key derivation runs.
+    // Another app's id is refused before any key derivation runs.
     let wrong_app = Container::options()
         .password("initial-passphrase")
         .app_id(AppId::new("ANOTHER-APP"))
         .open(&path);
     assert!(matches!(wrong_app, Err(Error::AppIdMismatch { .. })));
 
-    // 4. Find the FIDO2 slot from the peeked header and unlock it directly
-    //    by SlotId.
-    let fido_id = header
-        .slots_tagged(FIDO2)
-        .next()
-        .expect("enrolled above")
-        .id;
-    let resolve = |slot: &nvlhd::CustomSlotRef<'_>| {
-        let kek = hardware_token_derive(device_secret, slot.metadata);
-        Ok(Some(Zeroizing::new(kek)))
-    };
-    let mut c = Container::options()
-        .resolve_custom(&resolve)
-        .only_slot(fido_id)
+    // 3. "Touch your token, or type your password": credentials are tried
+    //    in order. With the token unplugged, the password unlocks.
+    token.present.set(false);
+    let c = Container::options()
+        .unlock_with(&token)
+        .password("initial-passphrase")
         .app_id(MY_APP)
         .open(&path)?;
-
-    // Revoke the original password slot by stable SlotId; recovery & FIDO2 remain.
-    let password_slot_id = header.slots[0].id;
-    c.remove_key_slot(password_slot_id)?;
-    println!(
-        "unlocked via FIDO2 slot #{}, revoked password slot #{}; {} slots remain",
-        fido_id.get(),
-        password_slot_id.get(),
-        c.header().slots.len()
-    );
+    println!("token absent, unlocked slot #{:?} (the password)", c.unlocked_slot());
     c.close()?;
 
-    // 5. Open read-only with the 32-byte recovery key.
-    let ro = Container::options()
-        .key(KeySpec::raw_key(&recovery_key, RECOVERY))
+    // With only the token and it unplugged, the open says why.
+    let failed = Container::options().unlock_with(&token).open(&path);
+    assert!(matches!(failed, Err(Error::Unlocker { .. })));
+    println!("token only, unplugged: {}", failed.err().unwrap());
+
+    // 4. Plug it in: unlock with the token alone, then revoke the password.
+    token.present.set(true);
+    let mut c = Container::options()
+        .unlock_with(&token)
         .app_id(MY_APP)
-        .read_only()
         .open(&path)?;
-    let mut out = Vec::new();
-    assert!(ro.stream(&id, "document").read_into(&mut out)?);
-    assert_eq!(out, body);
-    println!(
-        "verified {} bytes via the RawKey recovery slot, read-only",
-        out.len()
-    );
+    assert_eq!(c.unlocked_slot(), Some(token_slot));
+    let password_slot = header.slots[0].id;
+    c.remove_key_slot(password_slot)?;
+    println!("revoked the password; slots left: {}", c.header().slots.len());
+    c.close()?;
+    // The password now fits no slot at all.
+    let gone = Container::options().password("initial-passphrase").open(&path);
+    assert!(matches!(gone, Err(Error::NoMatchingSlot)));
+
+    // 5. The recovery key, typed back in lowercase with spaces, still
+    //    unlocks; the app can tell and ask for a new password.
+    let typed: RecoveryKey = recovery.to_string().to_lowercase().replace('-', " ").parse()?;
+    let mut c = Container::options().recovery_key(&typed).open(&path)?;
+    let came_in_with = c.unlocked_slot().expect("protected");
+    let recovered = c
+        .header()
+        .slots
+        .iter()
+        .any(|s| s.id == came_in_with && matches!(s.kind, SlotKind::RawKey { tag } if tag == SlotTag::RECOVERY));
+    assert!(recovered);
+    c.add_key_slot(KeySpec::password_with("new-passphrase", KdfParams::INSECURE_FAST))?;
+    println!("recovered with the recovery key and set a new password");
+    c.close()?;
     Ok(())
 }

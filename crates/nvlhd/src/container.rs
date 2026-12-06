@@ -13,23 +13,64 @@ use zeroize::Zeroizing;
 use crate::error::{Error, Result};
 use crate::ids::AppId;
 use crate::lock::{self, LockToken};
-use crate::options::{Credentials, Header, Options};
+use crate::keys::Enroller;
+use crate::options::{Header, InitialKeys, Options};
 use crate::page_crypto::{KEY_LEN, PAGE_SIZE, PageBuf, PageCodec};
 use crate::pages::{ARENA_START, Core, PageSpan, Slot};
 use crate::query::ReadCache;
 use crate::read::ReadOps;
 use crate::superblock::{
-    FEATURE_INCOMPLETE, KeySlot, KeySlots, KeySpec, SlotData, SlotId, Superblock, TocMap,
+    FEATURE_INCOMPLETE, KdfParams, KeySlot, KeySlots, KeySpec, SlotData, SlotId, SlotKind,
+    Superblock, TocMap,
 };
 use crate::sys::sync_dir;
 use crate::tx::Tx;
 use crate::{recover, toc, toc_vfs};
 
-/// One step of an application's schema: see [`Container::migrate`].
-pub type Migration = fn(&mut Tx<'_>) -> Result<()>;
+/// One step of an application's schema, with a name that stays the same
+/// once it ships: see [`Container::migrate`] and
+/// [`Options::migrations`](crate::Options::migrations).
+///
+/// ```
+/// use nvlhd::Migration;
+/// const MIGRATIONS: &[Migration] = &[
+///     Migration::new("albums table", |tx| {
+///         tx.raw_execute_batch("CREATE TABLE albums (id TEXT PRIMARY KEY, title TEXT)")
+///     }),
+///     Migration::new("album covers", |tx| {
+///         tx.raw_execute_batch("ALTER TABLE albums ADD COLUMN cover TEXT")
+///     }),
+/// ];
+/// ```
+#[derive(Clone, Copy)]
+pub struct Migration {
+    name: &'static str,
+    run: fn(&mut Tx<'_>) -> Result<()>,
+}
+
+impl Migration {
+    /// A step called `name`. The container records the names it ran, and
+    /// refuses to open ([`Error::MigrationMismatch`]) if a step it already
+    /// ran was later renamed, reordered or removed.
+    pub const fn new(name: &'static str, run: fn(&mut Tx<'_>) -> Result<()>) -> Self {
+        Self { name, run }
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+}
+
+impl std::fmt::Debug for Migration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Migration").field(&self.name).finish()
+    }
+}
 
 /// Where the application's schema version is kept.
 const SCHEMA_VERSION_KEY: &str = "app_schema_version";
+/// Where the names of the migrations that ran are kept, one per line.
+const SCHEMA_NAMES_KEY: &str = "app_schema_migrations";
 
 /// Space use and fragmentation, from [`ReadOps::stats`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -105,6 +146,10 @@ pub struct Container {
     /// free list; the container then closes unclean so the next open
     /// rebuilds the free lists.
     pub(crate) leaked_pages: Cell<bool>,
+    /// The key slot this session's credentials unlocked.
+    unlocked_slot: Option<SlotId>,
+    /// Created in this session rather than opened.
+    created: bool,
 }
 
 /// A concurrent, read-only, `Send` handle on an open container, from
@@ -132,10 +177,12 @@ pub(crate) fn read_superblocks(file: &File) -> Result<(Superblock, Slot, Vec<u8>
     let mut best: Option<(Superblock, Slot, Vec<u8>)> = None;
     let mut corrupt = None;
     for slot in Slot::BOTH {
-        let mut raw = vec![0_u8; PAGE_SIZE];
-        crate::sys::pread(file, &mut raw, slot.offset())?;
-        match Superblock::decode(&raw) {
-            Ok(sb) => {
+        // A short read leaves zeros, which fail to decode.
+        let read = crate::superblock::read_slot(slot.index(), |buf, at| {
+            crate::sys::pread(file, buf, at).map(drop)
+        });
+        match read {
+            Ok((sb, raw)) => {
                 if best
                     .as_ref()
                     .is_none_or(|(current, _, _)| sb.generation > current.generation)
@@ -224,12 +271,28 @@ pub(crate) fn schema_version_on(conn: &Connection) -> Result<u32> {
         .ok_or_else(|| Error::corrupt("application schema version"))
 }
 
-fn set_schema_version_on(conn: &Connection, version: u32) -> Result<()> {
-    conn.prepare_cached(
+/// The names of the migrations that ran, in order (empty for containers
+/// from before names were kept).
+fn schema_names_on(conn: &Connection) -> Result<Vec<String>> {
+    let stored: Option<Vec<u8>> = conn
+        .prepare_cached("SELECT value FROM nvlhd_settings WHERE key = ?1")?
+        .query_row(params![SCHEMA_NAMES_KEY], |row| row.get(0))
+        .optional()?;
+    let Some(stored) = stored else {
+        return Ok(Vec::new());
+    };
+    let text = String::from_utf8(stored).map_err(|_| Error::corrupt("migration names"))?;
+    Ok(text.lines().map(str::to_owned).collect())
+}
+
+fn set_schema_version_on(conn: &Connection, version: u32, ran: &[Migration]) -> Result<()> {
+    let names: Vec<&str> = ran.iter().map(|step| step.name).collect();
+    let mut upsert = conn.prepare_cached(
         "INSERT INTO nvlhd_settings (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-    )?
-    .execute(params![SCHEMA_VERSION_KEY, version.to_string().as_bytes()])?;
+    )?;
+    upsert.execute(params![SCHEMA_VERSION_KEY, version.to_string().as_bytes()])?;
+    upsert.execute(params![SCHEMA_NAMES_KEY, names.join("\n").as_bytes()])?;
     conn.prepare_cached("DELETE FROM nvlhd_app_settings WHERE key = ?1")?
         .execute(params![SCHEMA_VERSION_KEY])?;
     Ok(())
@@ -239,6 +302,16 @@ impl Container {
     /// How to create or open a container: see [`Options`].
     pub fn options<'a>() -> Options<'a> {
         Options::new()
+    }
+
+    /// An unprotected container in a fresh temporary folder, for tests
+    /// (the `test-util` feature). See [`TempContainer`](crate::testing::TempContainer).
+    ///
+    /// # Errors
+    /// Whatever creating the folder or container returns.
+    #[cfg(feature = "test-util")]
+    pub fn temp() -> Result<crate::testing::TempContainer> {
+        crate::testing::TempContainer::new()
     }
 
     /// The plaintext superblock of the container at `path`: its app id, key
@@ -267,30 +340,25 @@ impl Container {
     }
 
     pub(crate) fn create_with(path: &Path, options: &Options<'_>) -> Result<Self> {
-        let fresh = || Zeroizing::new(rand::random::<[u8; KEY_LEN]>());
-        let (vault_key, key_slot) = match &options.credentials {
-            Credentials::None => {
-                let key = fresh();
-                let slot = KeySlot::unprotected(&key);
-                (key, slot)
+        let keys = options.initial_keys()?;
+        let (vault_key, key_slots) = match &keys {
+            InitialKeys::Unprotected => {
+                let key = Zeroizing::new(rand::random::<[u8; KEY_LEN]>());
+                let slots = KeySlots::from_single(KeySlot::unprotected(&key));
+                (key, slots)
             }
-            Credentials::Key(spec) => {
-                let key = fresh();
-                let slot = KeySlot::wrap(&key, spec)?;
-                (key, slot)
-            }
-            Credentials::Resolve { .. } => {
-                return Err(Error::Invalid(
-                    "a custom resolver unlocks an existing container; create with Options::key",
-                ));
-            }
-            Credentials::Existing { vault_key, slot } => {
+            InitialKeys::Existing(vault_key, slot) => {
                 if let SlotData::Open { vault_key: stored } = &slot.0
                     && **stored != **vault_key
                 {
                     return Err(Error::Invalid("the unprotected key slot holds another key"));
                 }
-                (vault_key.clone(), slot.clone())
+                (vault_key.clone(), KeySlots::from_single(slot.clone()))
+            }
+            InitialKeys::Protected(..) => {
+                let key = Zeroizing::new(rand::random::<[u8; KEY_LEN]>());
+                let slots = keys.specs(|specs| KeySlots::from_specs(&key, specs))?;
+                (key, slots)
             }
         };
         let file = FsOpenOptions::new()
@@ -299,7 +367,13 @@ impl Container {
             .create_new(true)
             .open(path)
             .map_err(|e| Error::io_at(path, e))?;
-        let lock = match lock::acquire(&file, path, true, options.lock_strategy()) {
+        let lock = match lock::acquire_waiting(
+            &file,
+            path,
+            true,
+            options.lock_strategy(),
+            options.lock_timeout,
+        ) {
             Ok(lock) => lock,
             Err(error) => {
                 let _ = std::fs::remove_file(path);
@@ -318,16 +392,17 @@ impl Container {
             generation: 1,
             key_epoch: 1,
             clean: false,
-            key_slots: KeySlots::from_single(key_slot),
+            key_slots,
             wal_extent: None,
             toc_map: TocMap::default(),
         };
         let wal_location = options.wal_location(false);
         let created = (|| {
-            let raw = sb.encode(&vault_key)?;
-            crate::sys::pwrite(&file, &raw, 0)?;
-            crate::sys::pwrite(&file, &vec![0_u8; PAGE_SIZE], PAGE_SIZE as u64)?;
             file.set_len(ARENA_START * PAGE_SIZE as u64)?;
+            let encoded = sb.encode(&vault_key)?;
+            crate::superblock::write_slot(Slot::First.index(), &encoded, |bytes, at| {
+                crate::sys::pwrite(&file, bytes, at)
+            })?;
             crate::sys::sync_file(&file, options.sync)?;
             sync_dir(path, options.sync)?;
             let codec = PageCodec::new(sb.container_uuid, &vault_key, sb.key_epoch)?;
@@ -344,7 +419,8 @@ impl Container {
                 ARENA_START,
                 ARENA_START,
             ));
-            let container = Self::attach(core, lock, true)?;
+            let mut container = Self::attach(core, lock, true)?;
+            container.created = true;
             toc::create(container.conn(), &container.core)?;
             Ok(container)
         })();
@@ -358,7 +434,6 @@ impl Container {
     }
 
     pub(crate) fn open_with(path: &Path, options: &Options<'_>, writable: bool) -> Result<Self> {
-        let unlock = options.unlock()?;
         let file = FsOpenOptions::new()
             .read(true)
             .write(writable)
@@ -374,9 +449,16 @@ impl Container {
         if sb.required_features & FEATURE_INCOMPLETE != 0 && !options.incomplete {
             return Err(Error::Incomplete);
         }
-        let vault_key = sb.key_slots.unlock(&unlock)?;
-        Superblock::verify(&raw, &vault_key)?;
-        let lock = lock::acquire(&file, path, writable, options.lock_strategy())?;
+        let unlocked = sb.key_slots.unlock(&options.unlock_request())?;
+        let vault_key = &unlocked.vault_key;
+        Superblock::verify(&raw, vault_key)?;
+        let lock = lock::acquire_waiting(
+            &file,
+            path,
+            writable,
+            options.lock_strategy(),
+            options.lock_timeout,
+        )?;
         let was_clean = sb.clean;
         let file_pages = file.metadata()?.len().div_ceil(PAGE_SIZE as u64);
         let toc_end = sb.toc_map.end_page();
@@ -389,7 +471,7 @@ impl Container {
             sb.key_epoch
         };
         let wal_location = options.wal_location(sb.wal_extent.is_some());
-        let codec = PageCodec::new(sb.container_uuid, &vault_key, write_epoch)?;
+        let codec = PageCodec::new(sb.container_uuid, vault_key, write_epoch)?;
         let core = Arc::new(Core::new(
             file,
             path.to_path_buf(),
@@ -410,7 +492,8 @@ impl Container {
             next.clean = false;
             core.commit_superblock(&mut state, next)?;
         }
-        let container = Self::attach(core, lock, writable)?;
+        let mut container = Self::attach(core, lock, writable)?;
+        container.unlocked_slot = unlocked.slot;
         toc::check_version(container.conn())?;
         if writable {
             if was_clean {
@@ -418,6 +501,11 @@ impl Container {
             } else {
                 recover::reconcile(&container)?;
             }
+        }
+        if let (Some(target), Some(password), Some(id), true) =
+            (options.upgrade_kdf, unlocked.password, unlocked.slot, writable)
+        {
+            container.upgrade_password_slot(id, password, target)?;
         }
         Ok(container)
     }
@@ -432,6 +520,8 @@ impl Container {
             lock,
             cache: RefCell::new(None),
             leaked_pages: Cell::new(false),
+            unlocked_slot: None,
+            created: false,
         };
         toc::configure(container.conn(), writable)?;
         Ok(container)
@@ -557,14 +647,30 @@ impl Container {
 
     /// Runs the application's schema migrations: `steps[n]` takes the
     /// schema from version `n` to `n + 1`, each in its own transaction that
-    /// also records the new version. Returns how many ran.
+    /// also records the new version and the step's name. Returns how many
+    /// ran. [`Options::migrations`](crate::Options::migrations) runs them
+    /// on every open instead.
     ///
-    /// A container already at `steps.len()` needs no write, so this also
-    /// works read-only then; one past it is refused with
-    /// [`Error::SchemaTooNew`].
+    /// # Errors
+    /// - [`Error::SchemaTooNew`]: the container ran more steps than `steps`
+    ///   has (an older build opening a newer container).
+    /// - [`Error::SchemaTooOld`]: steps are due but the container is open
+    ///   read-only.
+    /// - [`Error::MigrationMismatch`]: a step the container already ran has
+    ///   another name here.
+    /// - [`Error::Invalid`]: two steps share a name.
+    /// - Whatever a step returns; earlier steps stay applied, so fixing the
+    ///   step and opening again resumes there.
     pub fn migrate(&mut self, steps: &[Migration]) -> Result<u32> {
         let target =
             u32::try_from(steps.len()).map_err(|_| Error::Invalid("too many migrations"))?;
+        if steps.is_empty() {
+            return Ok(0);
+        }
+        let mut seen = std::collections::HashSet::new();
+        if !steps.iter().all(|step| seen.insert(step.name)) {
+            return Err(Error::Invalid("two migrations share a name"));
+        }
         let from = self.app_schema_version()?;
         if from > target {
             return Err(Error::SchemaTooNew {
@@ -572,14 +678,29 @@ impl Container {
                 supported: target,
             });
         }
+        let ran = schema_names_on(self.conn())?;
+        for (version, (step, name)) in (0..).zip(steps.iter().zip(&ran)) {
+            if step.name != name {
+                return Err(Error::MigrationMismatch {
+                    version,
+                    expected: step.name.to_owned(),
+                    found: name.clone(),
+                });
+            }
+        }
         if from == target {
             return Ok(0);
         }
-        self.require_writable()?;
+        if !self.is_writable() {
+            return Err(Error::SchemaTooOld {
+                found: from,
+                required: target,
+            });
+        }
         for (version, step) in (from..).zip(&steps[from as usize..]) {
             self.write(|tx| {
-                step(tx)?;
-                set_schema_version_on(tx.conn(), version + 1)
+                (step.run)(tx)?;
+                set_schema_version_on(tx.conn(), version + 1, &steps[..=version as usize])
             })?;
         }
         Ok(target - from)
@@ -617,27 +738,83 @@ impl Container {
         })
     }
 
-    /// Adds a key slot to a protected container: another password, a raw
-    /// key or a custom slot, unlocking the same key. Returns its id.
+    /// Adds a key slot to a protected container: another password, a
+    /// recovery or raw key, a custom slot. They all unlock the same key.
+    /// Returns its id.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] when the container is unprotected (use
+    /// [`Self::set_keys`]) or all 16 slots are in use.
     pub fn add_key_slot(&mut self, spec: KeySpec<'_>) -> Result<SlotId> {
         let vault_key = Zeroizing::new(*self.core.codec.vault_key());
         self.update_superblock(|sb| sb.key_slots.add(&vault_key, &spec))
     }
 
+    /// Makes a custom key slot with `enroller` (a security key, Touch ID)
+    /// and adds it. Returns its id.
+    ///
+    /// # Errors
+    /// [`Error::Unlocker`] if enrolling fails; see [`Self::add_key_slot`].
+    pub fn enroll(&mut self, enroller: &dyn Enroller) -> Result<SlotId> {
+        let tag = enroller.tag();
+        let slot = self
+            .core
+            .state()?
+            .sb
+            .key_slots
+            .next_id()
+            .ok_or(Error::Invalid(
+                "an unprotected container has no key slots to add to; use set_keys",
+            ))?;
+        let (kek, metadata) = enroller
+            .enroll()
+            .map_err(|source| Error::Unlocker { slot, tag, source })?;
+        self.add_key_slot(KeySpec::custom(&kek, tag, &metadata))
+    }
+
+    /// Replaces key slot `id` with one for `spec`, keeping its id, in one
+    /// superblock write: how to change a password without touching the
+    /// recovery key or security keys.
+    ///
+    /// ```no_run
+    /// # use nvlhd::prelude::*;
+    /// # fn f(c: &mut Container) -> nvlhd::Result<()> {
+    /// let slot = c.unlocked_slot().expect("opened with a password");
+    /// c.replace_key_slot(slot, KeySpec::password("new password"))?;
+    /// # Ok(()) }
+    /// ```
+    pub fn replace_key_slot(&mut self, id: SlotId, spec: KeySpec<'_>) -> Result<()> {
+        let vault_key = Zeroizing::new(*self.core.codec.vault_key());
+        self.update_superblock(|sb| sb.key_slots.replace(id, &vault_key, &spec))
+    }
+
     /// Removes a key slot. The last one cannot go: use
     /// [`Self::remove_protection`] for that.
+    ///
+    /// Removing a slot stops it unlocking this file from now on. It does
+    /// not revoke anyone who already unlocked the container (and so knows
+    /// its key) or who has an older copy of the file: for that, rekey into
+    /// a copy with [`Self::rekey`].
     pub fn remove_key_slot(&mut self, id: SlotId) -> Result<()> {
         self.update_superblock(|sb| sb.key_slots.remove(id))
     }
 
-    /// Replaces every key slot with one: protects an unprotected container,
-    /// or changes the password of a protected one. The key itself does not
-    /// change, so no page is rewritten.
-    pub fn set_key(&mut self, spec: KeySpec<'_>) -> Result<()> {
+    /// Replaces every key slot with these: protects an unprotected
+    /// container, or starts over on a protected one. The container's key
+    /// does not change, so no page is rewritten. To change just one
+    /// credential, see [`Self::replace_key_slot`].
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] for an empty `specs` or more than 16.
+    pub fn set_keys(&mut self, specs: &[KeySpec<'_>]) -> Result<()> {
+        if specs.len() > crate::superblock::MAX_KEY_SLOTS {
+            return Err(Error::Invalid("at most 16 key slots"));
+        }
         let vault_key = Zeroizing::new(*self.core.codec.vault_key());
-        let slot = KeySlot::wrap(&vault_key, &spec)?;
+        let slots = KeySlots::from_specs(&vault_key, specs)?;
+        self.unlocked_slot = None;
         self.update_superblock(|sb| {
-            sb.key_slots = KeySlots::from_single(slot);
+            sb.key_slots = slots;
             Ok(())
         })
     }
@@ -646,10 +823,38 @@ impl Container {
     /// opens without credentials.
     pub fn remove_protection(&mut self) -> Result<()> {
         let slot = KeySlot::unprotected(self.core.codec.vault_key());
+        self.unlocked_slot = None;
         self.update_superblock(|sb| {
             sb.key_slots = KeySlots::from_single(slot);
             Ok(())
         })
+    }
+
+    /// The key slot this session's credentials unlocked, e.g. to tell that
+    /// the user came in with the recovery key and should set a new
+    /// password. `None` if the container was created in this session, is
+    /// unprotected, or its slots were replaced since.
+    pub fn unlocked_slot(&self) -> Option<SlotId> {
+        self.unlocked_slot
+    }
+
+    /// Whether this session created the container (rather than opening
+    /// it), e.g. after [`Options::open_or_create`].
+    pub fn is_new(&self) -> bool {
+        self.created
+    }
+
+    /// Rewraps password slot `id` with `target` if its parameters are
+    /// weaker.
+    fn upgrade_password_slot(&mut self, id: SlotId, password: &str, target: KdfParams) -> Result<()> {
+        let weaker = header_of(&self.core.state()?.sb)
+            .slots
+            .iter()
+            .any(|slot| slot.id == id && matches!(slot.kind, SlotKind::Password { kdf } if kdf.is_weaker_than(&target)));
+        if weaker {
+            self.replace_key_slot(id, KeySpec::password_with(password, target))?;
+        }
+        Ok(())
     }
 
     // ---- maintenance --------------------------------------------------
@@ -682,10 +887,12 @@ impl Container {
             .open(dest)
             .map_err(|e| Error::io_at(dest, e))?;
         let copied = (|| -> Result<()> {
-            let raw_sb = sb_snapshot.encode(self.core.codec.vault_key())?;
-            crate::sys::pwrite(&out, &raw_sb, 0)?;
-            let zeros = vec![0_u8; (ARENA_START as usize - 1) * PAGE_SIZE];
-            crate::sys::pwrite(&out, &zeros, PAGE_SIZE as u64)?;
+            let zeros = vec![0_u8; ARENA_START as usize * PAGE_SIZE];
+            crate::sys::pwrite(&out, &zeros, 0)?;
+            let encoded = sb_snapshot.encode(self.core.codec.vault_key())?;
+            crate::superblock::write_slot(Slot::First.index(), &encoded, |bytes, at| {
+                crate::sys::pwrite(&out, bytes, at)
+            })?;
             let arena_offset = ARENA_START * PAGE_SIZE as u64;
             if total_len > arena_offset {
                 let mut buf = vec![0_u8; 256 * PAGE_SIZE];

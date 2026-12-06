@@ -31,7 +31,9 @@ use nvlhd::prelude::*; // Container, Reader, Tx, ReadOps, Options, KeySpec, Code
 
 ## 2. Creating, Peeking, and Opening a Container
 
-Every create and open goes through `Container::options()`, a builder that collects credentials and settings and ends in `.create(path)` or `.open(path)`.
+Every create and open goes through `Container::options()`, a builder that collects credentials and settings and ends in `.create(path)`, `.open(path)` or `.open_or_create(path)`.
+
+Credentials work both ways where they can: `.password(pw)`, `.recovery_key(&key)`, `.raw_key(&kek, tag)` and `.enroll(&token)` each add a key slot when creating, and are tried **in the order given** when opening. `.protect(KeySpec)` and `.unprotected()` only create; `.unlock_with(&unlocker)`, `.slot(id)` and `.read_only()` only open. A setting that cannot apply to the call is an `Error::Invalid`, never silently ignored.
 
 ### Create a new container
 
@@ -39,27 +41,32 @@ Every create and open goes through `Container::options()`, a builder that collec
 
 ```rust
 use nvlhd::prelude::*;
+use nvlhd::{KdfParams, RecoveryKey};
 
-// Option A: Password-protected (Argon2id-wrapped vault key, default KDF:
-// 64 MiB, 3 iterations, 1 lane)
+// A password (Argon2id, default 64 MiB, 3 passes) and a recovery key: two
+// slots, either unlocks. Show the recovery key to the user once.
+let recovery = RecoveryKey::generate();
 let c = Container::options()
     .password("correct horse battery staple")
+    .recovery_key(&recovery)
     .create("vault.nvlhd")?;
+println!("your recovery key: {recovery}"); // 7Q2KD-9XFA0-...
 
-// Option B: Unprotected (no credentials). Pages are still encrypted, but the
-// key is stored in the file, so anyone with the file can read it.
-let open_c = Container::options().create("open.nvlhd")?;
+// Unprotected, on purpose. Pages are still encrypted, but the key is stored
+// in the file, so anyone with the file can read it. Without
+// `.unprotected()`, creating with no credentials is Error::CredentialsRequired.
+let open_c = Container::options().unprotected().create("open.nvlhd")?;
 
-// Custom KDF parameters, a raw key or a custom-auth key: pass a KeySpec.
+// Tuned key derivation for the password slots.
 let tuned = Container::options()
-    .key(KeySpec::Password {
-        password: "correct horse battery staple",
-        kdf: nvlhd::KdfParams { memory_cost_kib: 256 * 1024, time_cost: 4, parallelism: 1 },
-    })
+    .password("correct horse battery staple")
+    .kdf(KdfParams::new(256 * 1024, 4, 1))
     .create("tuned.nvlhd")?;
 ```
 
 Use an unprotected container only when you don't need confidentiality. Its checksums catch accidental corruption, not deliberate tampering (see [`format.md`](format.md) §6).
+
+`.open_or_create(path)` opens the file, or creates it when there is none (`c.is_new()` says which): with `.migrations(MIGRATIONS)` (§6) this is the one call most apps need at startup.
 
 `.incomplete()` on create marks a container `INCOMPLETE` (for example, while converting from another store). Opens refuse it with `Error::Incomplete` unless they also pass `.incomplete()`; `c.mark_complete()` clears the flag (and `c.mark_incomplete()` sets it again). `.existing_key(vault_key, slot)` creates a container around a vault key and key slot you already have (`KeySlot::unprotected` or `KeySlot::wrapped_password`).
 
@@ -82,8 +89,10 @@ if Container::is_container("vault.nvlhd")? {
         header.clean,
         header.incomplete,
     );
-    // header.password_kdf() holds the Argon2id parameters of a password slot;
-    // header.slots lists every key slot (see §7).
+    // header.slots lists every key slot (see §7): offer a password prompt
+    // only if header.has_password(), a "use recovery key" link if
+    // header.has_recovery_key(), and one button per enrolled security key
+    // from header.custom_slots(TAG).
 }
 ```
 
@@ -119,13 +128,13 @@ let nas = Container::options()
     .open("vault.nvlhd")?;
 ```
 
-Opening an unprotected container without credentials just works; passing a password to one returns `Error::NotProtected`, and opening a protected one without credentials returns `Error::CredentialsRequired`.
+Opening an unprotected container without credentials just works; passing a password to one returns `Error::NotProtected`, and opening a protected one without credentials returns `Error::CredentialsRequired`. A credential that fits no slot at all (a password for a container only a security key opens) is `Error::NoMatchingSlot`; one that fits but is wrong is `Error::WrongKey`. Password slots that ask for more than `.max_kdf(..)` (default `KdfParams::DEFAULT_MAX`: 1 GiB, 16 passes) are refused with `Error::KdfTooExpensive` instead of derived, so a hostile file cannot hang the open. `.lock_timeout(Duration)` waits for another handle to close the container instead of failing at once with `Error::Locked`.
 
 > **Recommended — set an `app_id` for custom apps:** If your application adds custom SQL tables, custom key-slot authenticators, or app-specific stream/metadata conventions, stamp every container with your own 16-byte `app_id` (`const MY_APP: AppId = AppId::new("MY-APP-V1");` then `.app_id(MY_APP)` on create) and require it on open (`.app_id(MY_APP)` on open). That way different apps using `.nvlhd` never accidentally open each other's containers (`Error::AppIdMismatch { expected, found }` before any KDF runs), while generic `nvlhd` tools (`peek`, `check`, `compact`, `repair`) still recognize the file.
 >
 > **Other tips:**
 > - On macOS/Apple platforms, pass `.sync(SyncMode::Full)` for `F_FULLFSYNC` durability across power loss.
-> - Use LUKS-style mixed key slots (`Password`, `RawKey`, `Custom`) to combine passwords, recovery keys, OS keychains, and hardware tokens on one container — see [§7 LUKS-style key slots](#luks-style-key-slots--custom-authentication) and [`examples/custom_auth.rs`](../examples/custom_auth.rs).
+> - Mix up to 16 key slots (passwords, recovery keys, OS keychains, hardware tokens) on one container — see [§7 Key slots](#key-slots--custom-authentication) and [`examples/custom_auth.rs`](../examples/custom_auth.rs).
 
 A writable open takes an exclusive OS lock. A read-only open takes a shared lock, so several processes can read the same container while nobody is writing it. Within one process, a file can be open through only one `Container` at a time; a second open returns `Error::Locked`.
 
@@ -176,7 +185,7 @@ let encoded_thumb = Encoded::plain(thumb_bytes);
 
 let id = c.write(|tx| {
     // A time-ordered UUID v7 id and the current time, unless you say otherwise:
-    // NewObject::new("image/png").with_id(ObjectId::new("my-id")).created_at(ts)
+    // NewObject::new("image/png").id(ObjectId::new("my-id")).created_at(ts)
     let id = tx.create_object(NewObject::new("image/png").created_at(unix_now()))?;
 
     // Streams whose stored (post-compression) size is >= 64 KiB go to arena
@@ -250,7 +259,7 @@ c.write(|tx| {
 
 Linking the same `(object, tag, qualifier)` twice is a no-op (`link_tag` returns `false`), so you can link every token of a caption without deduplicating first. Tag text is matched after trimming and lowercasing, so `tx.ensure_tag(("camera", " fujifilm x-t5"))` returns the same tag as above.
 
-Other tag and collection operations: `unlink_tag` (every qualifier of one tag), `unlink_tags` (every tag of an object), `delete_orphaned_tags`, `clear_tags`, `remove_from_collection`, `delete_collection` (objects stay). To keep existing IDs and timestamps when importing, pass the builders: `NewTag::new(ns, text).with_id(..).created_at(..)` and `NewCollection::new(title).with_id(..).created_at(..)`. Linking to an object, tag or collection that does not exist returns `Error::NotFound(Entity::..)`.
+Other tag and collection operations: `unlink_tag` (every qualifier of one tag), `unlink_tags` (every tag of an object), `delete_orphaned_tags`, `clear_tags`, `remove_from_collection`, `delete_collection` (objects stay). To keep existing IDs and timestamps when importing, pass the builders: `NewTag::new(ns, text).id(..).created_at(..)` and `NewCollection::new(title).id(..).created_at(..)`. Linking to an object, tag or collection that does not exist returns `Error::NotFound(Entity::..)`.
 
 ---
 
@@ -354,20 +363,29 @@ You can store your own SQLite tables and key-value settings in the same encrypte
 use nvlhd::Migration;
 use nvlhd::rusqlite::params;
 
-/// Schema steps, in order: a container at version `n` has run the first `n`.
-/// Append new steps; never edit or reorder shipped ones.
+/// Named schema steps, in order: a container at version `n` has run the
+/// first `n`. Append new steps; never rename, edit or reorder shipped ones.
 const MIGRATIONS: &[Migration] = &[
-    |tx| tx.raw_execute_batch(
-        "CREATE TABLE app_bookmarks (
-            id TEXT PRIMARY KEY,
-            object_id TEXT NOT NULL,
-            note TEXT NOT NULL
-        );",
-    ),
-    |tx| tx.raw_execute_batch("CREATE INDEX app_idx_bookmarks_obj ON app_bookmarks(object_id);"),
+    Migration::new("bookmarks table", |tx| {
+        tx.raw_execute_batch(
+            "CREATE TABLE app_bookmarks (
+                id TEXT PRIMARY KEY,
+                object_id TEXT NOT NULL,
+                note TEXT NOT NULL
+            );",
+        )
+    }),
+    Migration::new("bookmarks by object", |tx| {
+        tx.raw_execute_batch("CREATE INDEX app_idx_bookmarks_obj ON app_bookmarks(object_id);")
+    }),
 ];
 
-let ran = c.migrate(MIGRATIONS)?; // how many steps ran (0 when up to date)
+// Run the due steps on every open (or create):
+let mut c = Container::options()
+    .password(pw)
+    .migrations(MIGRATIONS)
+    .open_or_create("vault.nvlhd")?;
+// or by hand: c.migrate(MIGRATIONS)? returns how many ran.
 
 // Write to application tables & app settings inside a transaction
 c.write(|tx| {
@@ -394,64 +412,91 @@ let theme = c.app_setting_str("ui_theme")?;
 
 Because application tables cannot reference `nvlhd_*` tables, rows that point at objects are yours to clean up: delete them in the same transaction as the object.
 
-`migrate` runs each step in its own transaction and records the new version with it, so an interrupted migration resumes at the step that failed. It returns `Error::SchemaTooNew { found, supported }` if the container's application schema is newer than your list of steps (an older build opening a newer file). It needs a writable container only when a step has to run. Use `c.app_schema_version()` to read the current version, and `tx.delete_app_setting(key)` to remove a setting.
+Migrations run each step in its own transaction and record the new version and the step's name with it, so an interrupted migration resumes at the step that failed. They fail with:
+- `Error::SchemaTooNew { found, supported }`: the container ran more steps than your list has (an older build opening a newer file);
+- `Error::SchemaTooOld { found, required }`: steps are due but the container is open read-only;
+- `Error::MigrationMismatch { version, expected, found }`: a step the container already ran was renamed, reordered or removed in your list.
+
+Use `c.app_schema_version()` to read the current version, and `tx.delete_app_setting(key)` to remove a setting. With the `test-util` feature, `nvlhd::testing::validate_migrations(MIGRATIONS)` in a unit test runs every step on a fresh container, twice, and checks the result, and `Container::temp()` gives a throwaway container for your own tests.
 
 ---
 
 ## 7. Maintenance & Operations
 
-### LUKS-style key slots & custom authentication
+### Key slots & custom authentication
 
-Like LUKS, a protected container encrypts all pages under one random `vault_key` and supports up to **16 mixed key slots** in its superblock wrapping that key. Adding or revoking a slot only updates the superblock—no data pages are rewritten. Each kind is a `KeySpec`, used both to add a slot and to open with it:
+Like LUKS, a protected container encrypts all pages under one random vault key and keeps up to **16 key slots** in its superblock, each wrapping that key under a different credential. Adding, changing or revoking a slot only updates the superblock; no data page is rewritten. A `KeySpec` describes a slot to make:
 
-- **`KeySpec::Password` / `KeySpec::password(pw)`** — Argon2id-derived KEK (`.password(pw)` on the options builder is the shorthand).
-- **`KeySpec::raw_key(&kek, tag)`** — direct 32-byte KEK with a 16-byte `SlotTag` and no KDF cost, ideal for recovery keys, OS keychains, or DPAPI.
-- **`KeySpec::custom(&kek, tag, metadata)`** — 16-byte authenticator tag + up to 48 bytes of public metadata (e.g. FIDO2 `hmac-secret` challenge, credential ID, ephemeral X25519 pubkey, or KMS key ID). To open, `.resolve_custom(&resolver)` derives the KEK from each custom slot's public metadata.
+- **`KeySpec::password(pw)`** / **`password_with(pw, kdf)`**: an Argon2id-derived key-encryption key.
+- **`KeySpec::recovery(&RecoveryKey)`**: a random key written for people (`7Q2KD-9XFA0-…`, with a checksum that catches typos before any unlock is tried).
+- **`KeySpec::raw_key(&Kek, tag)`**: a 32-byte key under a public `SlotTag`, with no KDF cost: OS keychains, DPAPI, key files.
+- **`KeySpec::custom(&Kek, tag, metadata)`**: your own authentication, with up to 4 KiB of public metadata (a FIDO2 credential id and salt, a sealed KMS blob, a TPM blob) handed back at unlock time. Usually made by an `Enroller`.
 
-Each slot has a stable `SlotId` (revoking one slot never shifts another slot's ID), and removing the last remaining slot is refused (`Error::Invalid`) so a protected container cannot be orphaned.
+Hardware tokens, biometrics and KMSs plug in through two traits. An `Unlocker` handles the custom slots with its tag; an `Enroller` also makes them:
 
 ```rust
 use nvlhd::prelude::*;
-use nvlhd::{SlotTag, Zeroizing};
+use nvlhd::{BoxError, CustomSlotRef, Enroller, Kek, SlotTag, Unlocker};
 
-const RECOVERY: SlotTag = SlotTag::new("recovery-v1");
-const FIDO2: SlotTag = SlotTag::new("fido2-hmac-v1");
+struct YubiKey { /* device handle */ }
 
-// Enroll a 32-byte recovery key and a custom FIDO2/hardware-token slot alongside a password:
-let recovery_id = c.add_key_slot(KeySpec::raw_key(&recovery_kek, RECOVERY))?;
-let hw_id = c.add_key_slot(KeySpec::custom(&hw_kek, FIDO2, challenge))?;
+impl Unlocker for YubiKey {
+    fn tag(&self) -> SlotTag { SlotTag::new("fido2-hmac-v1") }
+    /// The slot's metadata holds the salt it was enrolled with.
+    fn unlock(&self, slot: &CustomSlotRef<'_>) -> Result<Option<Kek>, BoxError> {
+        let Some(device) = find_device()? else { return Ok(None) }; // skip: not plugged in
+        Ok(Some(Kek::derive(&device.hmac_secret(slot.metadata)?, "my-app fido2 v1")))
+    }
+}
 
-// Inspect available slots before unlocking (no secrets exposed):
-let header = Container::peek("vault.nvlhd")?;
-// header.slots lists each SlotId and kind (with tags and custom metadata);
-// header.slots_tagged(FIDO2) finds the ones with a tag.
+impl Enroller for YubiKey {
+    fn enroll(&self) -> Result<(Kek, Vec<u8>), BoxError> {
+        let salt = Kek::random().as_bytes().to_vec();
+        let kek = Kek::derive(&find_device()?.unwrap().hmac_secret(&salt)?, "my-app fido2 v1");
+        Ok((kek, salt))
+    }
+}
 
-// Unlock through one specific custom slot:
-let resolve = |slot: &nvlhd::CustomSlotRef<'_>| {
-    Ok(Some(Zeroizing::new(derive_from_token(slot.metadata))))
-};
-let mut c = Container::options()
-    .resolve_custom(&resolve)
-    .only_slot(hw_id)
+// Enroll the token, add a recovery key:
+let slot = c.enroll(&yubikey)?;
+let recovery = RecoveryKey::generate();
+c.add_key_slot(KeySpec::recovery(&recovery))?;
+
+// "Touch your key or type your password": tried in this order.
+let c = Container::options()
+    .unlock_with(&yubikey)
+    .password(&typed)
     .open("vault.nvlhd")?;
-
-// Revoke a compromised credential by its stable SlotId:
-c.remove_key_slot(recovery_id)?;
+// Which one worked: e.g. came in with the recovery key → ask for a new password.
+let used = c.unlocked_slot();
 ```
 
-A resolver returns `Ok(None)` to skip a slot it cannot unlock. Credentials that unlock no slot return `Error::WrongKey`. See [`examples/custom_auth.rs`](../examples/custom_auth.rs) for a complete runnable walkthrough.
+For a one-off unlocker, `nvlhd::unlock_fn(tag, |slot| ...)` turns a closure into one. Unlockers return `Ok(None)` to skip a slot (device absent, prompt cancelled); an `Err` is reported as `Error::Unlocker { slot, tag, source }` if nothing else unlocks. `Container::peek` lists the slots before unlocking (`header.custom_slots(tag)` gives each token's id and metadata), and `.slot(id)` offers only the one the user picked.
 
-### Replace all slots or remove protection
+Each slot has a stable `SlotId` (revoking one never shifts another's), and removing the last slot is refused (`Error::Invalid`) so a protected container cannot be orphaned.
 
-`set_key` replaces every key slot with a single one without re-encrypting any data pages; on an unprotected container it adds protection. `remove_protection` replaces every slot with an unprotected one, which stores the key in the file in plaintext. Because the vault key itself does not change, an older copy of the file still opens with its old credentials.
+### Changing credentials
 
 ```rust
-// Replace all slots with one password
-c.set_key(KeySpec::password("new passphrase"))?;
+// Change the password in place: same slot id, the other slots untouched.
+let slot = c.unlocked_slot().expect("opened with the password");
+c.replace_key_slot(slot, KeySpec::password("new passphrase"))?;
 
-// Remove protection (anyone with the file can then read it)
+// Revoke a lost token by its id.
+c.remove_key_slot(token_slot)?;
+
+// Start over with exactly these slots, or remove protection (anyone with
+// the file can then read it).
+c.set_keys(&[KeySpec::password("new passphrase"), KeySpec::recovery(&recovery)])?;
 c.remove_protection()?;
+
+// On open: rewrap a password slot made with weaker parameters.
+let c = Container::options().password(pw).upgrade_kdf(KdfParams::DEFAULT).open(path)?;
 ```
+
+None of these changes the vault key, so they are instant, and an older copy of the file still opens with its old credentials; so does anyone who already unlocked the container and kept its key. Removing a slot is not revocation. To revoke for real, rekey into a copy (§7, backups): every page is re-encrypted under a new key, and the old one opens nothing in the copy.
+
+`c.derive_key(context)` gives 32 bytes derived from the vault key for one purpose: a stable vault id, or key material for your own encryption. It stays the same through every change above.
 
 ### Compact & trim
 
@@ -502,28 +547,42 @@ c.repair()?;
 
 ## 8. Error Handling & Threading
 
-### Common `nvlhd::Error` variants
+### Handling errors by kind
 
-| Error | Typical meaning |
+Most code only needs to know what to do about an error, so match on `e.kind()` (an `ErrorKind`, like `std::io::ErrorKind`) and keep the variant for details or logs:
+
+```rust
+use nvlhd::ErrorKind;
+
+match Container::options().password(&typed).app_id(APP).open(path) {
+    Ok(c) => c,
+    Err(e) => match e.kind() {
+        ErrorKind::Credentials => ask_again(),             // wrong password, no slot for it, token failed
+        ErrorKind::NotContainer | ErrorKind::Incompatible => not_ours(e), // another app's file, newer format
+        ErrorKind::Corrupt => offer_repair(e),
+        ErrorKind::Busy => already_open(),                // open elsewhere (see .lock_timeout)
+        ErrorKind::ReadOnly => open_read_only(),
+        _ => return Err(e.into()),
+    },
+}
+```
+
+| Kind | Variants |
 | --- | --- |
-| `Error::NotContainer` | Neither superblock slot starts with the `NVLHD` magic bytes |
-| `Error::AppIdMismatch { expected, found }` | The container's `app_id` did not match the one passed to `.app_id(..)` on open |
-| `Error::Unsupported(&'static str)` | Newer format version, unknown required feature or key slot kind, newer index schema, or the index extent map is full |
-| `Error::CredentialsRequired` | The container is protected and no credentials were given |
-| `Error::NotProtected` | Credentials were given for an unprotected container |
-| `Error::WrongKey` | The password, raw key or custom key unlocked no key slot |
-| `Error::Locked` | The container is already open in this process, or locked by another process |
-| `Error::ReadOnly` | Write attempted on a read-only container |
-| `Error::Incomplete` | The container has `INCOMPLETE` set (e.g. an unfinished conversion) and `.incomplete()` was not passed |
-| `Error::ReadersOpen` | `close()` ran while a `Reader` was open; the next open recovers the file |
-| `Error::NotFound(Entity)` | A write named an object, tag, collection or key slot that does not exist |
-| `Error::Invalid(&'static str)` | Bad argument, e.g. invalid KDF parameters or removing the last key slot |
-| `Error::Denied(String)` | Raw SQL broke the authorizer rules |
-| `Error::SchemaTooNew { found, supported }` | The application schema is newer than the migrations passed to `migrate` |
-| `Error::Corrupt(String)` | A page or the superblock failed authentication, structural corruption, or a failed decompression / seal check |
-| `Error::Db` / `Error::Io` | Underlying SQLite or file-system error (e.g. a constraint violation in your own SQL) |
+| `Credentials` | `WrongKey` (a credential fit a slot but is wrong), `NoMatchingSlot` (no slot of that kind), `CredentialsRequired`, `NotProtected`, `InvalidRecoveryKey`, `Unlocker { slot, tag, source }` |
+| `NotContainer` | `NotContainer` |
+| `Incompatible` | `AppIdMismatch { expected, found }`, `Unsupported(..)`, `SchemaTooNew`, `SchemaTooOld`, `MigrationMismatch`, `KdfTooExpensive { slot, kdf }` |
+| `Incomplete` | `Incomplete` (an unfinished conversion; open with `.incomplete()`) |
+| `Corrupt` | `Corrupt(..)`: a page or the superblock failed authentication, or the structure is damaged |
+| `Busy` | `Locked`, `ReadersOpen` |
+| `ReadOnly` | `ReadOnly`, or a permission / read-only file system / SQLite read-only error |
+| `NotFound(Entity)` / `AlreadyExists(Entity)` | A write named a missing object, tag, collection, stream or key slot; an id given with `.id(..)` is taken |
+| `Cancelled` | A progress callback stopped a long operation |
+| `InvalidInput` | `Invalid(..)` (a bad argument), `Denied(..)` (raw SQL broke the authorizer rules) |
+| `External` | `External(..)`: your own error passed through (`Error::external(e)`, read back with `e.downcast_ref::<YourError>()`) |
+| `Io` / `Internal` | Other file system or SQLite errors (an I/O error about a file names it); `Compression`, `Kdf`, `Crypto`, `Poisoned` |
 
-Lookups that may legitimately miss return `Option` instead: `c.object(id)`, `c.meta(..)`, `c.stream(..).read()`, `c.stream(..).info()`, `c.find_tag(..)`, `c.app_setting(..)`. `Error::is_read_only()` tells whether an error means the container or its folder cannot be written.
+Lookups that may legitimately miss return `Option` instead: `c.object(id)`, `c.meta(..)`, `c.stream(..).read()`, `c.stream(..).info()`, `c.find_tag(..)`, `c.app_setting(..)`.
 
 ### Multi-threaded usage & concurrent readers
 

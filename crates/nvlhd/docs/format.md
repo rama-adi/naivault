@@ -18,16 +18,21 @@ All multi-byte integers in binary structures are **little-endian** (`LE`).
 | `PAYLOAD_LEN` | `4064` bytes | Plaintext capacity per physical page (`PAGE_SIZE - TRAILER_LEN`) |
 | `ARENA_START` | `16` | First encrypted page (byte offset `65536`) |
 | `MAX_TOC_EXTENTS` | `128` | Maximum entries in `superblock.toc_map` |
+| `META_AREA_PAGES` | `7` | Pages of key slot metadata per superblock slot (`MAX_META_AREA_LEN` = 28,672 bytes) |
+| `MAX_CUSTOM_META_LEN` | `4096` | Most public metadata one custom key slot keeps |
 | `SMALL_LIMIT` | `65536` bytes (64 KiB) | Non-empty streams whose **stored** (post-compression) size is strictly smaller than this are placed in small-object segments |
 | `SEGMENT_PAGES` | `256` pages (1 MiB) | Size of one small-object segment |
 
 ```text
 container.nvlhd   (array of 4,096-byte physical pages)
 +--------------------------------------------------+ page 0       (offset 0)
-| Superblock slot A (plaintext, 3784 B + zero pad) |
+| Superblock slot A (plaintext, 3820 B + zero pad) |
 +--------------------------------------------------+ page 1       (offset 4096)
-| Superblock slot B (plaintext, 3784 B + zero pad) |
-+--------------------------------------------------+ pages 2..15  (reserved, zeroed)
+| Superblock slot B (plaintext, 3820 B + zero pad) |
++--------------------------------------------------+ pages 2..8   (offset 8192)
+| Key slot metadata area of slot A (plaintext)     |
++--------------------------------------------------+ pages 9..15  (offset 36864)
+| Key slot metadata area of slot B (plaintext)     |
 +--------------------------------------------------+ page 16      (offset 65536, ARENA_START)
 | Encrypted arena:                                 |
 |   - Embedded SQLite index (TOC) extents          |
@@ -41,15 +46,15 @@ container.nvlhd   (array of 4,096-byte physical pages)
 
 ## 2. Superblock
 
-Pages 0 and 1 hold two alternating superblock slots. A writer always encodes into the **inactive** slot with `generation = current.generation + 1`, writes all 4,096 bytes, and syncs the file.
+Pages 0 and 1 hold two alternating superblock slots, and each has its own key slot metadata area (pages 2..8 for slot A, 9..15 for slot B). A writer always encodes into the **inactive** slot with `generation = current.generation + 1`: it writes that slot's metadata area (when non-empty), then all 4,096 bytes of its superblock page, and syncs the file. The page holds the area's length and SHA-256, so a crash that leaves either one half-written makes the slot fail to decode, and the other slot (the previous generation) is used.
 
-### 2.1 Binary Layout (3,784 bytes used, zero-padded to 4,096)
+### 2.1 Binary Layout (3,820 bytes used, zero-padded to 4,096)
 
 | Offset | Size | Field | Type / Notes |
 | ---: | ---: | --- | --- |
 | `0` | 8 | `magic` | `[u8; 8]`, must equal `"NVLHD\r\n\x1a"` |
 | `8` | 4 | `format_version` | `u32`, must equal `1` |
-| `12` | 4 | `superblock_len` | `u32`, `3784` (bytes covered, `crc32c` included) |
+| `12` | 4 | `superblock_len` | `u32`, `3820` (bytes covered, `crc32c` included) |
 | `16` | 8 | `required_features` | `u64` bitmask (unknown set bit → refuse to open; bit 0 `0x1`: `INCOMPLETE`) |
 | `24` | 8 | `compat_features` | `u64` bitmask (reserved `0`; unknown bits may be ignored) |
 | `32` | 16 | `container_uuid` | `[u8; 16]`, random UUID v4 generated at creation, bound into page AAD |
@@ -66,22 +71,24 @@ Pages 0 and 1 hold two alternating superblock slots. A writer always encodes int
 | `96` | 2112 | `key_slots` | Up to 16 × 132-byte key slots (see §2.2); unused entries zeroed |
 | `2208` | 4 | `toc_count` | `u32`, active entries in `toc_map` (`0..=128`) |
 | `2212` | 1536 | `toc_map` | 128 × `(start_page: u64, page_count: u32)` = 12 bytes each; entries `toc_count..128` are zero |
-| `3748` | 32 | `auth` | HMAC-SHA256 over bytes `0..3748` using `sb_hmac_key` (§3.1) |
-| `3780` | 4 | `crc32c` | Castagnoli CRC32C (polynomial `0x82F63B78`) over bytes `0..3780` |
+| `3748` | 4 | `meta_len` | `u32`, bytes of this slot's metadata area in use (`0..=28672`) |
+| `3752` | 32 | `meta_hash` | SHA-256 of those `meta_len` bytes (of the empty string when `0`) |
+| `3784` | 32 | `auth` | HMAC-SHA256 over bytes `0..3784` using `sb_hmac_key` (§3.1); covers the metadata area through `meta_hash` |
+| `3816` | 4 | `crc32c` | Castagnoli CRC32C (polynomial `0x82F63B78`) over bytes `0..3816` |
 
 ### 2.2 Key Slots (`offset 96`, up to 16 × 132 bytes)
 
 Each 132-byte `RawKeySlot` has a uniform header:
 - `0..4`: `slot_id` (`u32 LE`, non-zero stable identifier)
 - `4`: `kind` (`0` = Open, `1` = Password, `2` = RawKey, `3` = Custom)
-- `5`: `meta_len` (`u8`, active metadata length `0..=48` for `Custom`; `0` otherwise)
-- `6..8`: `reserved` (`[u8; 2]`, zeroed)
+- `5`: `reserved` (`u8`, zeroed)
+- `6..8`: `meta_len` (`u16`, bytes of the metadata area this slot owns, `0..=4096`, for `Custom`; `0` otherwise)
 - `8..68`: `wrapped` (`[u8; 60]`): for `Open`, raw 32-byte `vault_key` + 28 zero bytes; for locked kinds, `nonce (12) || ciphertext (32) || tag (16)` where `ciphertext || tag` is `AES-256-GCM(key=KEK, nonce=nonce, aad="", plaintext=vault_key)`
 - `68..132`: `params` (`[u8; 64]`):
   - **`kind == 0` (Open, `key_mode == 0`, `key_slot_count == 1`):** zeroed.
   - **`kind == 1` (Password, `key_mode == 1`):** `memory_cost_kib (u32)`, `time_cost (u32)`, `parallelism (u32)`, `salt ([u8; 16])`, 36 zero bytes. `KEK = Argon2id v0x13(password, salt, ...)`.
-  - **`kind == 2` (RawKey, `key_mode == 1`):** `tag ([u8; 16])` (caller label, e.g. `"recovery-key"`), 48 zero bytes. `KEK` is the caller-supplied 32-byte key directly.
-  - **`kind == 3` (Custom, `key_mode == 1`):** `tag ([u8; 16])` (authenticator type, e.g. `"fido2-hmac-v1"`), `metadata ([u8; 48])` (first `meta_len` bytes hold public parameters such as challenge/credential ID/ephemeral pubkey). `KEK` is supplied by the caller's custom resolver (`Options::resolve_custom`).
+  - **`kind == 2` (RawKey, `key_mode == 1`):** `tag ([u8; 16])` (caller label; `"nvlhd-recovery"` marks a recovery key), 48 zero bytes. `KEK` is the caller-supplied 32-byte key directly.
+  - **`kind == 3` (Custom, `key_mode == 1`):** `tag ([u8; 16])` (authenticator type, e.g. `"fido2-hmac-v1"`), 48 zero bytes. The slot's public metadata (credential id, salt, sealed blob) is its `meta_len` bytes of the metadata area: the area is the concatenation of every custom slot's metadata, in slot order. `KEK` comes from the caller's `Unlocker`.
 
 Open and locked slots cannot be mixed, and a locked container always has `1..=16` active slots (removing the last remaining slot is refused).
 
@@ -91,15 +98,16 @@ Open and locked slots cannot be mixed, and a locked container always has `1..=16
 2. Decode each slot, rejecting it if:
    - `magic` does not match (`NotContainer`),
    - `format_version != 1` (`Unsupported`),
-   - `superblock_len != 3784` or `crc32c(slot[0..3780]) != slot[3780..3784]` (`Corrupt`),
+   - `superblock_len != 3820` or `crc32c(slot[0..3816]) != slot[3816..3820]` (`Corrupt`),
+   - `meta_len > 28672`, the SHA-256 of the slot's metadata area does not match `meta_hash`, or the custom slots' `meta_len`s do not add up to `meta_len` (`Corrupt`),
    - any unknown `required_features` bit is set (`Unsupported`),
    - `key_mode` is not `0` or `1`, or any active slot's `kind` is unknown (`Unsupported`),
    - `toc_count > 128` (`Corrupt`).
 3. Choose the decoded slot with the highest `generation`. If neither slot decodes, return `NotContainer` when neither has `magic`, otherwise the error of the slot that failed.
 4. If the caller passed an `app_id` (`Options::app_id`) and it does not match `app_id`, refuse with `AppIdMismatch`.
 5. If `INCOMPLETE` is set and caller did not set `allow_incomplete`, refuse with `Incomplete`.
-6. Unlock `vault_key` from the matching slot (`Open`, `Password`, `RawKey`, or `Custom` resolver).
-7. Derive `sb_hmac_key` (§3.1) and verify `HMAC-SHA256(sb_hmac_key, slot[0..3748]) == slot[3748..3780]` in constant time. A mismatch fails the open with `Corrupt`; there is no fallback to the other slot.
+6. Unlock `vault_key`: for each credential in the order given, try each slot it fits (passwords fit `Password` slots, raw keys `RawKey` slots with their tag, unlockers `Custom` slots with their tag). A password slot whose KDF parameters exceed the caller's ceiling is skipped (`KdfTooExpensive` if nothing unlocks). No fitting slot is `NoMatchingSlot`; fitting slots that all fail is `WrongKey`.
+7. Derive `sb_hmac_key` (§3.1) and verify `HMAC-SHA256(sb_hmac_key, slot[0..3784]) == slot[3784..3816]` in constant time. A mismatch fails the open with `Corrupt`; there is no fallback to the other slot.
 8. When opening for writing, write a new slot with `key_epoch + 1` and `clean = 0` before any arena page is written.
 
 ---
@@ -327,7 +335,7 @@ The `vault_key` is stored unwrapped in the superblock, so anyone with a copy of 
 Pages are still AES-256-GCM encrypted and the superblock is still covered by `auth`. This keeps one code path for both modes and catches accidental corruption (torn writes, bit rot, misplaced pages). Because the key travels with the file, these checks do **not** stop deliberate tampering: an attacker can re-encrypt pages and recompute `auth`. Use a password if you need confidentiality or protection against tampering.
 
 ### Password changes do not rotate the vault key
-`Container::set_key` re-wraps the same `vault_key`; no page is re-encrypted. An older copy of the file still opens with the old password, and anyone who learned the `vault_key` (or an open-mode copy of the file) can still decrypt every page of the current file.
+`Container::set_keys` (like `add_key_slot`, `replace_key_slot` and `remove_key_slot`) re-wraps the same `vault_key`; no page is re-encrypted. An older copy of the file still opens with the old password, and anyone who learned the `vault_key` (or an open-mode copy of the file) can still decrypt every page of the current file.
 
 ### Explicit Non-Goals (Format v1)
 - **Rollback protection:** An attacker with write access to storage can replace the entire file with an older valid snapshot, or replace a single page with an older valid version of that same page. Full stream reads verify the stream's seal (§5), catching mixed old/new pages within a stream; `StreamReader`s do not. Whole-container rollback protection (e.g. a Merkle root in the superblock) is not part of format v1.

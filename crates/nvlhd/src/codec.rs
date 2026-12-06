@@ -1,7 +1,7 @@
 //! Stream and metadata codecs. Compression runs above the page layer, and
 //! callers can encode outside any lock and hand the result to a write.
 
-use ring::digest::{Context, SHA256, digest};
+use ring::digest::{Context, SHA256};
 
 use crate::error::{Error, Result};
 
@@ -258,10 +258,6 @@ impl Encoded {
     pub fn digest(&self) -> [u8; 32] {
         content_digest(self.bytes())
     }
-}
-
-pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
-    digest(&SHA256, bytes).as_ref().try_into().unwrap()
 }
 
 /// From this many bytes on, a digest is hashed on every core, and while

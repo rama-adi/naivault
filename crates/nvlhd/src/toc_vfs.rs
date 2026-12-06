@@ -1705,6 +1705,7 @@ mod tests {
     fn a_torn_flush_leaves_the_synced_journal_or_the_new_one() {
         let dir = tempfile::tempdir().unwrap();
         let c = Container::options()
+            .unprotected()
             .create(dir.path().join("c.nvlhd"))
             .unwrap();
         let core = c.core.clone();

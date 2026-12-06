@@ -25,7 +25,7 @@ For detailed documentation, see:
 
 - **Pure userspace, no kernel drivers:** Runs entirely inside your application on macOS, Linux, and Windows with no OS filesystem driver (NTFS/exFAT/APFS), FUSE/WinFsp install, mounting, or admin privileges required. You *can* build a virtual-filesystem driver on top of `nvlhd` if you ever want a mounted folder view, but you don't have to.
 - **Full-container page encryption:** Every page after the superblock (index and payloads alike) is encrypted with AES-256-GCM (`ring`) using a fresh random 12-byte nonce per write and AAD bound to the container UUID, domain, page number, and key epoch.
-- **LUKS-style multi-key slots (up to 16 mixed slots):** Like LUKS, a single vault key encrypts all pages while up to **16 independent key slots** in the dual-slot superblock wrap that vault key—so enrolling, rotating, or revoking credentials never re-encrypts data pages. Mix `Password` (Argon2id), direct 32-byte `RawKey` (recovery keys, OS keychain, DPAPI), and extensible `Custom` slots (16-byte tag + up to 48 bytes of public metadata for FIDO2/YubiKey `hmac-secret`, Touch ID, Windows Hello, KMS, or X25519), each tracked by a stable `SlotId` and inspectable via `Container::peek()` before unlock.
+- **LUKS-style multi-key slots (up to 16 mixed slots):** Like LUKS, a single vault key encrypts all pages while up to **16 independent key slots** in the dual-slot superblock wrap that vault key—so enrolling, rotating, or revoking credentials never re-encrypts data pages. Mix `Password` (Argon2id), direct 32-byte `RawKey` (recovery keys, OS keychain, DPAPI), and extensible `Custom` slots (16-byte tag + up to 4 KiB of public metadata, unlocked by your own `Unlocker`: FIDO2/YubiKey `hmac-secret`, Touch ID, Windows Hello, KMS, or X25519), printable `RecoveryKey`s, each tracked by a stable `SlotId` and inspectable via `Container::peek()` before unlock.
 - **Dual-slot superblock & authenticated `app_id`:** Two alternating plaintext header slots protected by CRC32C and HMAC-SHA256, with a 16-byte `app_id` field (`AppId::new("MY-APP-V1")`) so applications can brand and isolate their own `.nvlhd` containers while staying compatible with generic `nvlhd` tooling. **If you add custom SQL tables, custom auth slots, or app-specific conventions, set your own `app_id` and pass it on open too** (`Container::options().app_id(MY_APP)`) so your app refuses containers created by other apps cleanly (`Error::AppIdMismatch`).
 - **Embedded SQLite index & concurrent in-process readers:** Runs bundled SQLite (`rusqlite`, no system SQLite or OpenSSL required) over a custom VFS with write-combining checkpoints, in-memory VFS SHM (zero `-shm` files on disk), and an encrypted WAL (`WalLocation::Sidecar` or strictly single-file `WalLocation::Embedded`). Get `Send` read-only `Reader` handles from `Container::reader()` to query consistent WAL snapshots concurrently while the writer commits.
 - **Objects, streams, tags, and collections:** Flat object namespace with named streams (extent-allocated, with automatic 1 MiB small-object segment packing under 64 KiB), compression (`Codec::None`, `Codec::Zstd`, `Codec::ZstdMax`, and framed `Codec::ZstdSeekable` for O(log F) random-access seeking inside compressed streams), constant-memory streaming writes (`tx.write_stream(..).reader(..)`), buffer-reusing reads (`stream(..).read_into(..)`), inline metadata blobs, collections, namespaced tags, and a CSR/SOA in-memory `ReadCache`.
@@ -54,7 +54,7 @@ use nvlhd::prelude::*;
 use nvlhd::Sort;
 
 fn main() -> nvlhd::Result<()> {
-    // Create a password-protected container (leave out `.password` for none).
+    // Create a password-protected container (`.unprotected()` for none).
     let mut c = Container::options()
         .password("correct horse battery staple")
         .create("example.nvlhd")?;
@@ -65,7 +65,7 @@ fn main() -> nvlhd::Result<()> {
     // Write objects, streams, metadata, tags, and collections in one atomic commit.
     let (obj_id, fav_id) = c.write(|tx| {
         let fav = tx.create_collection("Favorites")?;
-        // A time-ordered UUID v7 id; NewObject::new(kind).with_id(..) picks one.
+        // A time-ordered UUID v7 id; NewObject::new(kind).id(..) picks one.
         let id = tx.create_object("text/plain")?;
 
         tx.write_stream(&id, "body").encoded(&payload)?;
@@ -162,7 +162,7 @@ Authorizer rules enforced on `raw_*` methods:
 - **Compaction:** `c.compact()` (or `c.compact_with_progress(|stats| { ... })`) relocates live streams, small-object segments, and index extents toward the front of the file and truncates trailing free space. `c.trim()` truncates trailing free space without moving extents.
 - **Verification:** `c.check(CheckDepth::Quick)` checks SQLite integrity, foreign keys, extent bounds, and non-overlapping page ranges. `c.check(CheckDepth::Deep)` also decrypts every stream, authenticating each of its pages and verifying both its seal and the BLAKE3 content digest of its stored bytes.
 - **Repair:** `c.repair()` rebuilds the free lists from live index references and trims trailing free pages (the same reconciliation run automatically when opening an uncleanly closed container for writing).
-- **Password & key slot management:** `c.add_key_slot(KeySpec::..)` and `c.remove_key_slot(slot_id)` manage up to 16 mixed key slots without rewriting data pages. `c.set_key(KeySpec::..)` replaces all slots with a single one, and `c.remove_protection()` makes the container unprotected. None of these rotate the vault key, so older copies of the file still open with their old credentials.
+- **Password & key slot management:** `c.add_key_slot(KeySpec::..)` and `c.remove_key_slot(slot_id)` manage up to 16 mixed key slots without rewriting data pages. `c.enroll(&unlocker)` adds a custom slot, `c.replace_key_slot(id, KeySpec::..)` swaps one, `c.set_keys(&[..])` replaces them all, and `c.remove_protection()` makes the container unprotected. None of these rotate the vault key, so older copies of the file still open with their old credentials.
 - **Stats & online backups:** `c.stats()` returns live/free page counts and `fragmentation()`. `c.backup_to(dest)` checkpoints the WAL and writes a clean standalone single-file copy without closing the container.
 
 ## Container Layout & Security Notes

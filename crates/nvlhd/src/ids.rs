@@ -283,7 +283,7 @@ macro_rules! fixed_name {
             }
 
             /// The name as text, when it is UTF-8 followed only by NUL padding.
-            pub fn as_str(&self) -> Option<&str> {
+            pub fn to_str(&self) -> Option<&str> {
                 let end = self.0.iter().position(|&b| b == 0).unwrap_or(16);
                 if self.0[end..].iter().any(|&b| b != 0) {
                     return None;
@@ -294,7 +294,7 @@ macro_rules! fixed_name {
 
         impl fmt::Debug for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                match self.as_str() {
+                match self.to_str() {
                     Some(name) => write!(f, "{}({name:?})", stringify!($name)),
                     None => write!(f, "{}({:02x?})", stringify!($name), self.0),
                 }
@@ -303,7 +303,7 @@ macro_rules! fixed_name {
 
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                match self.as_str() {
+                match self.to_str() {
                     Some(name) => f.write_str(name),
                     None => {
                         for byte in self.0 {
@@ -335,6 +335,12 @@ impl AppId {
     pub const GENERIC: Self = Self([0; 16]);
 }
 
+impl SlotTag {
+    /// The tag of recovery key slots
+    /// ([`KeySpec::recovery`](crate::KeySpec::recovery)).
+    pub const RECOVERY: Self = Self::new("nvlhd-recovery");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,12 +361,12 @@ mod tests {
     fn fixed_names_pad_and_print() {
         const APP: AppId = AppId::new("NAIVAULT-V1");
         assert_eq!(&APP.to_bytes()[..11], b"NAIVAULT-V1");
-        assert_eq!(APP.as_str(), Some("NAIVAULT-V1"));
+        assert_eq!(APP.to_str(), Some("NAIVAULT-V1"));
         assert_eq!(APP.to_string(), "NAIVAULT-V1");
-        assert_eq!(AppId::GENERIC.as_str(), Some(""));
+        assert_eq!(AppId::GENERIC.to_str(), Some(""));
         assert!(AppId::try_new("seventeen bytes!!").is_err());
         let odd = SlotTag::from_bytes([0xff; 16]);
-        assert_eq!(odd.as_str(), None);
+        assert_eq!(odd.to_str(), None);
         assert_eq!(odd.to_string().len(), 32);
     }
 }

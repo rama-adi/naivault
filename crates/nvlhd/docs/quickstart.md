@@ -438,6 +438,37 @@ c.write(|tx| {
 # Ok::<(), nvlhd::Error>(())
 ```
 
+### Default times and ids
+
+Rows made without `created_at` (or streams without `written_at`) get the time from the container's `Clock`, and rows made without an id get one from its `IdGenerator`. The defaults are `SystemClock` and `UuidV7` (time-ordered UUIDs). Replace either when opening or creating. Neither is stored in the file, so pass them on every open:
+
+```rust
+use nvlhd::{Container, Entity, IdGenerator, ManualClock, MemoryStorage, ReadOps, Timestamp};
+
+#[derive(Debug)]
+struct Prefixed;
+
+impl IdGenerator for Prefixed {
+    fn new_id(&self, kind: Entity) -> String {
+        format!("{kind}_{}", uuid::Uuid::now_v7().simple())
+    }
+}
+
+let clock = ManualClock::new(Timestamp::from_unix_secs(1_700_000_000));
+let mut c = Container::options()
+    .unprotected()
+    .clock(clock.clone()) // a test clock; keep a clone to move it
+    .ids(Prefixed)
+    .create(MemoryStorage::new())?;
+let id = c.write(|tx| tx.create_object("note"))?;
+assert!(id.as_str().starts_with("object_"));
+clock.advance(std::time::Duration::from_secs(60));
+# let _ = c.object(&id)?;
+# Ok::<(), nvlhd::Error>(())
+```
+
+The random source is deliberately not pluggable: page nonces and generated keys always come from the operating system.
+
 ---
 
 ## 4. Collections and Namespaced Tags

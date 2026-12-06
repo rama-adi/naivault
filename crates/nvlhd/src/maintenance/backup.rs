@@ -415,6 +415,8 @@ impl Container {
             .sync(self.core.sync_mode)
             .io(self.core.io_profile)
             .wal(self.core.wal_location);
+        options.clock = self.clock.clone();
+        options.ids = self.ids.clone();
         // Written while the container is open, which is then closed before
         // the copy replaces it.
         let mut open = Some(self);

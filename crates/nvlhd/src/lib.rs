@@ -85,7 +85,8 @@ pub use format::superblock::{
     CustomSlotRef, KdfParams, KeySlot, KeySpec, SlotId, SlotInfo, SlotKind,
 };
 pub use ids::{
-    AppId, CollectionId, CollectionIdBuf, ObjectId, ObjectIdBuf, SlotTag, TagId, TagIdBuf,
+    AppId, CollectionId, CollectionIdBuf, IdGenerator, ObjectId, ObjectIdBuf, SlotTag, TagId,
+    TagIdBuf, UuidV7,
 };
 pub use index::model::{
     CollectionInfo, NewCollection, NewObject, NewTag, ObjectInfo, TagInfo, TagLink, normalize,
@@ -109,7 +110,7 @@ pub use storage::{
 };
 pub use stream::reader::StreamReader;
 pub use stream::{Expect, Placement, StreamInfo, StreamWrite, StreamWriter};
-pub use time::Timestamp;
+pub use time::{Clock, ManualClock, SystemClock, Timestamp};
 pub use zeroize::Zeroizing;
 
 /// The types most programs use, and [`ReadOps`] so its methods resolve.

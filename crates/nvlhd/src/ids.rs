@@ -296,10 +296,63 @@ id_types!(
     "a collection"
 );
 
-/// A fresh time-ordered id: new rows append to the index instead of
-/// landing at random.
-pub(crate) fn new_id() -> String {
-    uuid::Uuid::now_v7().to_string()
+/// Makes the ids of objects, tags and collections created without one.
+/// Set it with [`Options::ids`](crate::Options::ids).
+///
+/// The default is [`UuidV7`]. A replacement can prefix ids by kind
+/// (`obj_…`), use a different sortable scheme such as ULIDs, or count up
+/// deterministically in tests. Ids must be unique within their kind;
+/// creating a row under an id that is taken fails with
+/// [`Error::AlreadyExists`]. Ids that sort by creation time keep new rows
+/// at the end of the index, which keeps inserts cheap.
+///
+/// ```
+/// use std::sync::atomic::{AtomicU64, Ordering};
+/// use nvlhd::{Container, Entity, IdGenerator, MemoryStorage};
+///
+/// #[derive(Debug, Default)]
+/// struct Counter(AtomicU64);
+///
+/// impl IdGenerator for Counter {
+///     fn new_id(&self, kind: Entity) -> String {
+///         let n = self.0.fetch_add(1, Ordering::Relaxed);
+///         format!("{kind}-{n}")
+///     }
+/// }
+///
+/// let mut c = Container::options()
+///     .unprotected()
+///     .ids(Counter::default())
+///     .create(MemoryStorage::new())?;
+/// let id = c.write(|tx| tx.create_object("note"))?;
+/// assert_eq!(id.as_str(), "object-0");
+/// # Ok::<(), nvlhd::Error>(())
+/// ```
+pub trait IdGenerator: Send + Sync + fmt::Debug {
+    /// A new id for a row of `kind`: [`Entity::Object`], [`Entity::Tag`]
+    /// or [`Entity::Collection`].
+    ///
+    /// [`Entity::Object`]: crate::Entity::Object
+    /// [`Entity::Tag`]: crate::Entity::Tag
+    /// [`Entity::Collection`]: crate::Entity::Collection
+    fn new_id(&self, kind: crate::Entity) -> String;
+}
+
+impl<G: IdGenerator + ?Sized> IdGenerator for std::sync::Arc<G> {
+    fn new_id(&self, kind: crate::Entity) -> String {
+        (**self).new_id(kind)
+    }
+}
+
+/// Time-ordered UUID v7 strings, so new rows append to the index instead
+/// of landing at random. The default [`IdGenerator`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UuidV7;
+
+impl IdGenerator for UuidV7 {
+    fn new_id(&self, _kind: crate::Entity) -> String {
+        uuid::Uuid::now_v7().to_string()
+    }
 }
 
 macro_rules! fixed_name {

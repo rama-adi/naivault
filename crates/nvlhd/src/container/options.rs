@@ -15,7 +15,8 @@ use crate::format::superblock::{
     Credential, CustomSlotRef, KdfParams, KeySlot, KeySpec, SlotId, SlotInfo, SlotKind,
     UnlockRequest,
 };
-use crate::ids::{AppId, SlotTag};
+use crate::ids::{AppId, IdGenerator, SlotTag, UuidV7};
+use crate::time::{Clock, SystemClock};
 use crate::pages::{IoProfile, SyncMode, WalLocation};
 use crate::storage::{IntoStorage, Storage};
 
@@ -90,6 +91,8 @@ pub struct Options<'a> {
     /// Opens with this vault key instead of unlocking a slot (reopening
     /// after [`Container::rekey`]).
     pub(crate) known_key: Option<Zeroizing<[u8; KEY_LEN]>>,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) ids: Arc<dyn IdGenerator>,
     /// The first setting only opening uses, for refusing it on create.
     open_only: Option<&'static str>,
     /// The first setting only creating uses, for refusing it on open.
@@ -133,6 +136,8 @@ impl<'a> Options<'a> {
             wal: None,
             migrations: &[],
             known_key: None,
+            clock: Arc::new(SystemClock),
+            ids: Arc::new(UuidV7),
             open_only: None,
             create_only: None,
         }
@@ -327,6 +332,34 @@ impl<'a> Options<'a> {
     /// that part is [`Error::Invalid`].
     pub fn wal(mut self, wal: WalLocation) -> Self {
         self.wal = Some(wal);
+        self
+    }
+
+    /// The [`Clock`] for `created_at` and `written_at` when a write gives
+    /// none. Default: [`SystemClock`]. Not stored in the container: give
+    /// it again on every open.
+    ///
+    /// ```
+    /// use nvlhd::{Container, ManualClock, MemoryStorage, ReadOps, Timestamp};
+    /// let clock = ManualClock::new(Timestamp::from_unix_secs(1_700_000_000));
+    /// let mut c = Container::options()
+    ///     .unprotected()
+    ///     .clock(clock.clone())
+    ///     .create(MemoryStorage::new())?;
+    /// let id = c.write(|tx| tx.create_object("note"))?;
+    /// assert_eq!(c.object(&id)?.unwrap().created_at, Timestamp::from_unix_secs(1_700_000_000));
+    /// # Ok::<(), nvlhd::Error>(())
+    /// ```
+    pub fn clock(mut self, clock: impl Clock + 'static) -> Self {
+        self.clock = Arc::new(clock);
+        self
+    }
+
+    /// The [`IdGenerator`] for objects, tags and collections created
+    /// without an id. Default: [`UuidV7`]. Not stored in the container:
+    /// give it again on every open.
+    pub fn ids(mut self, ids: impl IdGenerator + 'static) -> Self {
+        self.ids = Arc::new(ids);
         self
     }
 
@@ -536,6 +569,8 @@ impl fmt::Debug for Options<'_> {
             .field("io", &self.io)
             .field("lock_timeout", &self.lock_timeout)
             .field("wal", &self.wal)
+            .field("clock", &self.clock)
+            .field("ids", &self.ids)
             .finish_non_exhaustive()
     }
 }

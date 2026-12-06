@@ -1,6 +1,9 @@
-//! [`Timestamp`]: a point in time, stored as whole Unix seconds.
+//! [`Timestamp`]: a point in time, stored as whole Unix seconds, and the
+//! [`Clock`] a container reads it from.
 
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
@@ -87,6 +90,89 @@ impl fmt::Display for Timestamp {
     /// Unix seconds.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
+    }
+}
+
+/// Where a container gets the time it records when the caller gives none:
+/// an object's, tag's or collection's `created_at` and a stream's
+/// `written_at`. Set it with [`Options::clock`](crate::Options::clock).
+///
+/// The default is [`SystemClock`]. Swap it for a [`ManualClock`] in tests,
+/// or for a trusted or monotonic time source in an application that has
+/// one. Nothing in the file format or the encryption depends on the clock;
+/// it only fills in those fields.
+pub trait Clock: Send + Sync + fmt::Debug {
+    /// The current time.
+    fn now(&self) -> Timestamp;
+}
+
+impl<C: Clock + ?Sized> Clock for Arc<C> {
+    fn now(&self) -> Timestamp {
+        (**self).now()
+    }
+}
+
+impl<C: Clock + ?Sized> Clock for &'static C {
+    fn now(&self) -> Timestamp {
+        (**self).now()
+    }
+}
+
+/// The operating system's wall clock, [`Timestamp::now`]. The default
+/// [`Clock`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::now()
+    }
+}
+
+/// A [`Clock`] that says what it is told: for tests, and for replaying
+/// writes at their original times. Clones share one time, so keep a clone
+/// to move the time of a container it was given to.
+///
+/// ```
+/// use nvlhd::{Clock, ManualClock, Timestamp};
+/// let clock = ManualClock::new(Timestamp::from_unix_secs(1_000));
+/// let handle = clock.clone();
+/// handle.advance(std::time::Duration::from_secs(60));
+/// assert_eq!(clock.now(), Timestamp::from_unix_secs(1_060));
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct ManualClock(Arc<AtomicI64>);
+
+impl ManualClock {
+    /// A clock stopped at `at`.
+    #[must_use]
+    pub fn new(at: Timestamp) -> Self {
+        Self(Arc::new(AtomicI64::new(at.0)))
+    }
+
+    /// Moves the clock to `at`, which may be in the past.
+    pub fn set(&self, at: Timestamp) {
+        self.0.store(at.0, Ordering::Relaxed);
+    }
+
+    /// Moves the clock forward by whole seconds of `by` (saturating).
+    pub fn advance(&self, by: Duration) {
+        let secs = i64::try_from(by.as_secs()).unwrap_or(i64::MAX);
+        let mut now = self.0.load(Ordering::Relaxed);
+        while let Err(seen) = self.0.compare_exchange_weak(
+            now,
+            now.saturating_add(secs),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            now = seen;
+        }
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> Timestamp {
+        Timestamp(self.0.load(Ordering::Relaxed))
     }
 }
 

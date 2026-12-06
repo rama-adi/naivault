@@ -530,7 +530,7 @@ impl StreamWriter<'_, '_> {
             digest: written.digest,
             content_hash: Some(content_hash),
             content_type: self.attrs.content_type.clone(),
-            written_at: self.attrs.written_at.unwrap_or_else(Timestamp::now),
+            written_at: self.attrs.written_at.unwrap_or_else(|| self.tx.c.clock.now()),
         };
         self.tx
             .record_stream(self.oid, self.name, &info, &written, &self.attrs.expect)?;
@@ -908,7 +908,7 @@ impl Tx<'_> {
             digest,
             content_hash,
             content_type: attrs.content_type.clone(),
-            written_at: attrs.written_at.unwrap_or_else(Timestamp::now),
+            written_at: attrs.written_at.unwrap_or_else(|| self.c.clock.now()),
         };
         let written = Written {
             placement,

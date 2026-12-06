@@ -7,9 +7,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::container::tx::Tx;
 use crate::error::{Entity, Error, Result};
 use crate::format::codec::{Codec, Encoded};
-use crate::ids::{CollectionId, CollectionIdBuf, ObjectId, ObjectIdBuf, TagId, TagIdBuf, new_id};
+use crate::ids::{CollectionId, CollectionIdBuf, ObjectId, ObjectIdBuf, TagId, TagIdBuf};
 use crate::stream::Placement;
-use crate::time::Timestamp;
+use crate::time::{Clock, Timestamp};
 
 /// How tag text is compared: trimmed and lowercased.
 #[must_use]
@@ -282,13 +282,13 @@ impl Tx<'_> {
         let object = object.into();
         let id = object
             .id
-            .map_or_else(|| ObjectIdBuf::new(new_id()), ObjectId::to_owned);
+            .map_or_else(|| ObjectIdBuf::new(self.c.ids.new_id(Entity::Object)), ObjectId::to_owned);
         self.conn()
             .prepare_cached("INSERT INTO nvlhd_objects (id, kind, created_at) VALUES (?1, ?2, ?3)")?
             .execute(params![
                 id,
                 object.kind,
-                object.created_at.unwrap_or_else(Timestamp::now)
+                object.created_at.unwrap_or_else(|| self.c.clock.now())
             ])
             .map_err(|e| exists_as(e, Entity::Object))?;
         if let Some(changes) = self.changes() {
@@ -436,7 +436,7 @@ impl Tx<'_> {
         }
         let id = tag
             .id
-            .map_or_else(|| TagIdBuf::new(new_id()), TagId::to_owned);
+            .map_or_else(|| TagIdBuf::new(self.c.ids.new_id(Entity::Tag)), TagId::to_owned);
         self.conn()
             .prepare_cached(
                 "INSERT INTO nvlhd_tags (id, namespace, text, text_norm, created_at)
@@ -447,7 +447,7 @@ impl Tx<'_> {
                 tag.namespace,
                 tag.text,
                 norm,
-                tag.created_at.unwrap_or_else(Timestamp::now)
+                tag.created_at.unwrap_or_else(|| self.c.clock.now())
             ])
             .map_err(|e| exists_as(e, Entity::Tag))?;
         if let Some(changes) = self.changes() {
@@ -623,7 +623,7 @@ impl Tx<'_> {
         let collection = collection.into();
         let id = collection
             .id
-            .map_or_else(|| CollectionIdBuf::new(new_id()), CollectionId::to_owned);
+            .map_or_else(|| CollectionIdBuf::new(self.c.ids.new_id(Entity::Collection)), CollectionId::to_owned);
         self.conn()
             .prepare_cached(
                 "INSERT INTO nvlhd_collections (id, title, created_at) VALUES (?1, ?2, ?3)",
@@ -631,7 +631,7 @@ impl Tx<'_> {
             .execute(params![
                 id,
                 collection.title,
-                collection.created_at.unwrap_or_else(Timestamp::now)
+                collection.created_at.unwrap_or_else(|| self.c.clock.now())
             ])
             .map_err(|e| exists_as(e, Entity::Collection))?;
         if let Some(changes) = self.changes() {

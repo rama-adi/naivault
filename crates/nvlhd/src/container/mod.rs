@@ -26,7 +26,8 @@ use crate::format::superblock::{
     FEATURE_INCOMPLETE, KdfParams, KeySlot, KeySlots, KeySpec, SlotData, SlotId, SlotKind,
     Superblock, TocMap, Unlocked,
 };
-use crate::ids::AppId;
+use crate::ids::{AppId, IdGenerator, UuidV7};
+use crate::time::{Clock, SystemClock};
 use crate::index::query::ReadCache;
 use crate::pages::{ARENA_START, Core, IoProfile, PageSpan, Slot};
 use crate::storage::{IntoStorage, OpenMode, Part, Storage, StorageFile, StorageLock};
@@ -135,6 +136,10 @@ pub struct Container {
     unlocked_slot: Option<SlotId>,
     /// Created in this session rather than opened.
     created: bool,
+    /// Fills in `created_at` and `written_at` ([`Options::clock`]).
+    pub(crate) clock: Arc<dyn Clock>,
+    /// Names new rows ([`Options::ids`]).
+    pub(crate) ids: Arc<dyn IdGenerator>,
 }
 
 const _: fn() = || {
@@ -412,6 +417,8 @@ impl Container {
             ));
             let mut container = Self::attach(core, lock, true)?;
             container.created = true;
+            container.clock = options.clock.clone();
+            container.ids = options.ids.clone();
             toc::create(container.conn(), &container.core)?;
             Ok(container)
         })();
@@ -490,6 +497,8 @@ impl Container {
         }
         let mut container = Self::attach(core, lock, writable)?;
         container.unlocked_slot = unlocked.slot;
+        container.clock = options.clock.clone();
+        container.ids = options.ids.clone();
         toc::check_version(container.conn())?;
         if writable {
             if was_clean {
@@ -522,6 +531,8 @@ impl Container {
             leaked_pages: Cell::new(false),
             unlocked_slot: None,
             created: false,
+            clock: Arc::new(SystemClock),
+            ids: Arc::new(UuidV7),
         };
         toc::configure(container.conn(), writable)?;
         Ok(container)

@@ -19,6 +19,7 @@ For exact byte offsets, cryptographic parameters, and SQL DDL, see [`format.md`]
 | `src/stream/` | Stream writes and full reads, and the detached `StreamReader` |
 | `src/maintenance/` | Check, compact, repair, stats, backup and their shared progress callback |
 | `src/storage/` | Where the bytes live: the `Storage` and `StorageFile` traits (`mod.rs`), `FileStorage` with file I/O, syncs and locks (`file.rs`), and `MemoryStorage` (`memory.rs`) |
+| `src/` (root) | `lib.rs`, errors (`error.rs`), typed ids and the `IdGenerator` that makes them (`ids.rs`), `Timestamp` and the `Clock` that reads it (`time.rs`), test helpers (`testing.rs`) |
 
 ## 1. The Core Problem & Design Idea
 

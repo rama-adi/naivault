@@ -244,7 +244,8 @@ impl Container {
     /// The plaintext superblock of the container at `path`: its app id, key
     /// slots and flags, readable without a key.
     pub fn peek(path: impl AsRef<Path>) -> Result<Header> {
-        let file = File::open(path)?;
+        let path = path.as_ref();
+        let file = File::open(path).map_err(|e| Error::io_at(path, e))?;
         let (sb, _, _) = read_superblocks(&file)?;
         Ok(header_of(&sb))
     }
@@ -252,10 +253,11 @@ impl Container {
     /// Whether `path` is an NVLHD container (`false` if it does not exist).
     /// A container this build cannot read, or a damaged one, still is one.
     pub fn is_container(path: impl AsRef<Path>) -> Result<bool> {
+        let path = path.as_ref();
         let file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(Error::io_at(path, error)),
         };
         match read_superblocks(&file) {
             Ok(_) | Err(Error::Corrupt(_) | Error::Unsupported(_)) => Ok(true),
@@ -295,7 +297,8 @@ impl Container {
             .read(true)
             .write(true)
             .create_new(true)
-            .open(path)?;
+            .open(path)
+            .map_err(|e| Error::io_at(path, e))?;
         let lock = match lock::acquire(&file, path, true, options.lock_strategy()) {
             Ok(lock) => lock,
             Err(error) => {
@@ -356,7 +359,11 @@ impl Container {
 
     pub(crate) fn open_with(path: &Path, options: &Options<'_>, writable: bool) -> Result<Self> {
         let unlock = options.unlock()?;
-        let file = FsOpenOptions::new().read(true).write(writable).open(path)?;
+        let file = FsOpenOptions::new()
+            .read(true)
+            .write(writable)
+            .open(path)
+            .map_err(|e| Error::io_at(path, e))?;
         let (sb, slot, raw) = read_superblocks(&file)?;
         if let Some(expected) = options.app_id {
             let found = AppId::from_bytes(sb.app_id);
@@ -672,7 +679,8 @@ impl Container {
             .read(true)
             .write(true)
             .create_new(true)
-            .open(dest)?;
+            .open(dest)
+            .map_err(|e| Error::io_at(dest, e))?;
         let copied = (|| -> Result<()> {
             let raw_sb = sb_snapshot.encode(self.core.codec.vault_key())?;
             crate::sys::pwrite(&out, &raw_sb, 0)?;

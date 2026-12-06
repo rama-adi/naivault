@@ -90,6 +90,9 @@ pub(crate) fn info_from_row(row: &rusqlite::Row<'_>, at: usize) -> Result<Stream
 /// with [`Self::alloc`], then write it with one of [`Self::bytes`],
 /// [`Self::encoded`] or [`Self::reader`]. Any previous stream of that name
 /// is replaced (its pages are freed when the transaction commits).
+///
+/// A write that fails changes nothing: the previous stream stays, and the
+/// transaction can carry on and commit.
 #[must_use = "a stream write does nothing until bytes, encoded or reader runs"]
 pub struct StreamWrite<'t, 'c> {
     tx: &'t mut Tx<'c>,
@@ -114,16 +117,22 @@ impl StreamWrite<'_, '_> {
     /// Writes bytes already encoded, e.g. compressed off the writer's
     /// thread or copied from another store.
     pub fn encoded(self, data: &Encoded) -> Result<StreamInfo> {
-        let (oid, policy) = self.tx.replace_stream(self.object, self.name, self.alloc)?;
-        self.tx.put_encoded(oid, self.name, data, policy)
+        let Self { tx, object, name, alloc } = self;
+        tx.savepoint(|tx| {
+            let (oid, policy) = tx.replace_stream(object, name, alloc)?;
+            tx.put_encoded(oid, name, data, policy)
+        })
     }
 
     /// Writes everything `reader` yields, encoding it with `codec` on the
     /// fly in constant memory (about 2 MiB): for payloads too large to
     /// hold in memory.
     pub fn reader(self, reader: impl Read, codec: Codec) -> Result<StreamInfo> {
-        let (oid, policy) = self.tx.replace_stream(self.object, self.name, self.alloc)?;
-        self.tx.put_reader(oid, self.name, codec, policy, reader)
+        let Self { tx, object, name, alloc } = self;
+        tx.savepoint(|tx| {
+            let (oid, policy) = tx.replace_stream(object, name, alloc)?;
+            tx.put_reader(oid, name, codec, policy, reader)
+        })
     }
 }
 
@@ -356,7 +365,7 @@ impl Tx<'_> {
                     },
                     level,
                 )
-                .map_err(|_| Error::Invalid("compression failed"))?;
+                .map_err(Error::Io)?;
                 let mut buf = vec![0_u8; 64 * 1024];
                 loop {
                     let n = encoder.read(&mut buf)?;
@@ -391,7 +400,7 @@ impl Tx<'_> {
                     }
                     plain_size += filled as u64;
                     let compressed = zstd::bulk::compress(&frame_buf[..filled], ZSTD_LEVEL)
-                        .map_err(|_| Error::Invalid("compression failed"))?;
+                        .map_err(Error::Compression)?;
                     let comp_len = u32::try_from(compressed.len())
                         .map_err(|_| Error::Invalid("compressed frame too large"))?;
                     entries.push((comp_len, filled as u32));

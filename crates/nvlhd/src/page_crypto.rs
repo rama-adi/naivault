@@ -73,7 +73,7 @@ impl PageCodec {
     }
 
     fn older_key(&self, epoch: u32) -> Result<Arc<LessSafeKey>> {
-        let mut older = self.older.lock().map_err(|_| Error::Crypto)?;
+        let mut older = self.older.lock()?;
         if let Some(key) = older.get(&epoch) {
             return Ok(key.clone());
         }

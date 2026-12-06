@@ -1,32 +1,70 @@
+//! [`Error`], and [`ErrorKind`] for handling errors by category.
+
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use crate::ids::AppId;
+use crate::ids::{AppId, SlotTag};
+use crate::superblock::{KdfParams, SlotId};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// An error from code outside nvlhd: an [`Unlocker`](crate::Unlocker), a
+/// migration or another callback.
+pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
+
+/// Everything that can go wrong. Match on [`Error::kind`] to handle errors
+/// by category ("ask for the password again", "not one of ours"), or on a
+/// variant for the details.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// The embedded index failed. Constraint violations nvlhd knows about
+    /// arrive as [`Error::AlreadyExists`] instead.
     #[error("index error: {0}")]
     Db(#[from] rusqlite::Error),
+    /// A file operation failed. Errors about a specific file name it.
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
-    /// The credentials unlocked no key slot: a wrong password, raw key or
-    /// custom key.
+
+    // ---- credentials --------------------------------------------------
+    /// The credentials fit a key slot but unlocked none: a wrong password,
+    /// raw key, recovery key or custom key.
     #[error("wrong password or key")]
     WrongKey,
     /// The container is protected and no credentials were given.
     #[error("this container needs a password or key to open")]
     CredentialsRequired,
+    /// None of the credentials given is for a kind of key slot the
+    /// container has, e.g. a password for a container that only a security
+    /// key unlocks. [`Header::slots`](crate::Header::slots) says which
+    /// kinds it has.
+    #[error("none of the given credentials fits a key slot of this container")]
+    NoMatchingSlot,
     /// Credentials were given for a container that has no protection.
     #[error("this container is not protected; open it without a password or key")]
     NotProtected,
-    /// A cryptographic primitive failed (a wrong key is [`Error::WrongKey`];
-    /// a page that fails to authenticate is [`Error::Corrupt`]).
-    #[error("crypto operation failed")]
-    Crypto,
+    /// Text that is not a [`RecoveryKey`](crate::RecoveryKey): a wrong
+    /// length, a character outside its alphabet or a failed checksum.
+    #[error("not a valid recovery key (check for typos)")]
+    InvalidRecoveryKey,
+    /// A password slot asks for more memory or time than
+    /// [`Options::max_kdf`](crate::Options::max_kdf) allows: a hostile
+    /// file, or one made on a much bigger machine.
+    #[error("key slot {slot:?} needs a more expensive key derivation than allowed ({kdf:?})")]
+    KdfTooExpensive { slot: SlotId, kdf: KdfParams },
+    /// An [`Unlocker`](crate::Unlocker) failed (not "skipped"): the security
+    /// key returned an error, the keychain was unavailable.
+    #[error("unlocking key slot {slot:?} ({tag}) failed: {source}")]
+    Unlocker {
+        slot: SlotId,
+        tag: SlotTag,
+        #[source]
+        source: BoxError,
+    },
+
+    // ---- the file -----------------------------------------------------
     #[error("not an NVLHD container")]
     NotContainer,
     #[error("container belongs to another application ({found}, expected {expected})")]
@@ -35,15 +73,33 @@ pub enum Error {
     Unsupported(&'static str),
     #[error("corrupt container: {0}")]
     Corrupt(String),
+    /// The container's conversion has not finished. Open it with
+    /// [`Options::incomplete`](crate::Options::incomplete) to resume it.
+    #[error("the container is incomplete")]
+    Incomplete,
+    /// The container's application schema is newer than the migrations
+    /// this build knows.
+    #[error("application schema {found} is newer than this build supports ({supported})")]
+    SchemaTooNew { found: u32, supported: u32 },
+    /// The container needs migrations, but is open read-only.
+    #[error("application schema {found} needs migrating to {required}, but the container is read-only")]
+    SchemaTooOld { found: u32, required: u32 },
+    /// A migration the container already ran is not the one this build
+    /// has at that position: migrations were reordered, renamed or removed
+    /// after shipping.
+    #[error("migration {version} is {found:?} in the container but {expected:?} in this build")]
+    MigrationMismatch {
+        version: u32,
+        expected: String,
+        found: String,
+    },
+
+    // ---- state ----------------------------------------------------------
     /// Another handle, in this or another process, has the container open.
     #[error("the container is already open")]
     Locked,
     #[error("the container is open read-only")]
     ReadOnly,
-    /// The container's conversion has not finished. Open it with
-    /// [`Options::incomplete`](crate::Options::incomplete) to resume it.
-    #[error("the container is incomplete")]
-    Incomplete,
     /// [`Container::close`](crate::Container::close) ran while a
     /// [`Reader`](crate::Reader) was still open. The file is left as after
     /// a crash: the next open recovers it.
@@ -51,19 +107,41 @@ pub enum Error {
     ReadersOpen,
     #[error("{0} not found")]
     NotFound(Entity),
+    /// An id given with `with_id` is already taken.
+    #[error("{0} already exists")]
+    AlreadyExists(Entity),
+    /// A progress callback asked a long operation to stop. What it already
+    /// did is kept.
+    #[error("cancelled")]
+    Cancelled,
+
+    // ---- arguments and internals ----------------------------------------
     #[error("invalid argument: {0}")]
     Invalid(&'static str),
     /// Raw SQL tried something only the container itself may do, such as
     /// touching an `nvlhd_*` table.
     #[error("not allowed through raw SQL: {0}")]
     Denied(String),
-    /// The container's application schema is newer than the migrations
-    /// this build knows.
-    #[error("application schema {found} is newer than this build supports ({supported})")]
-    SchemaTooNew { found: u32, supported: u32 },
+    /// Compressing or decompressing a stream failed.
+    #[error("compression failed: {0}")]
+    Compression(#[source] std::io::Error),
+    /// Deriving a password's key failed (bad parameters).
+    #[error("key derivation failed: {0}")]
+    Kdf(#[source] argon2::Error),
+    /// A cryptographic primitive failed (a wrong key is [`Error::WrongKey`];
+    /// a page that fails to authenticate is [`Error::Corrupt`]).
+    #[error("crypto operation failed")]
+    Crypto,
+    /// An earlier panic left shared state unusable.
+    #[error("an earlier panic left the container's state poisoned")]
+    Poisoned,
+    /// An error from your own code, passed through: a migration or another
+    /// callback. Get it back with [`Error::downcast_ref`].
+    #[error(transparent)]
+    External(BoxError),
 }
 
-/// What [`Error::NotFound`] did not find.
+/// What [`Error::NotFound`] did not find, or [`Error::AlreadyExists`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Entity {
@@ -71,6 +149,7 @@ pub enum Entity {
     Tag,
     Collection,
     KeySlot,
+    Stream,
 }
 
 impl fmt::Display for Entity {
@@ -80,8 +159,46 @@ impl fmt::Display for Entity {
             Self::Tag => "tag",
             Self::Collection => "collection",
             Self::KeySlot => "key slot",
+            Self::Stream => "stream",
         })
     }
+}
+
+/// The category of an [`Error`], in the style of [`std::io::ErrorKind`]:
+/// what an application does about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// Ask for credentials (again): [`Error::WrongKey`],
+    /// [`Error::CredentialsRequired`], [`Error::NoMatchingSlot`],
+    /// [`Error::NotProtected`], [`Error::InvalidRecoveryKey`],
+    /// [`Error::Unlocker`].
+    Credentials,
+    /// Not a container at all.
+    NotContainer,
+    /// A container this build or application cannot use: another app's,
+    /// a newer format or schema, a too-expensive key slot, mismatched
+    /// migrations.
+    Incompatible,
+    /// A conversion has not finished ([`Error::Incomplete`]).
+    Incomplete,
+    /// Damaged: [`Error::Corrupt`].
+    Corrupt,
+    /// In use elsewhere: [`Error::Locked`], [`Error::ReadersOpen`].
+    Busy,
+    /// The container, or its file or folder, cannot be written.
+    ReadOnly,
+    NotFound(Entity),
+    AlreadyExists(Entity),
+    Cancelled,
+    /// A bad argument or a refused raw SQL statement: a bug in the caller.
+    InvalidInput,
+    /// Another file system or index error.
+    Io,
+    /// [`Error::External`] or [`Error::Unlocker`]'s source: your own error.
+    External,
+    /// A bug or broken invariant inside nvlhd.
+    Internal,
 }
 
 impl From<crate::page_crypto::PageFailed> for Error {
@@ -90,9 +207,71 @@ impl From<crate::page_crypto::PageFailed> for Error {
     }
 }
 
+impl<T> From<std::sync::PoisonError<T>> for Error {
+    fn from(_: std::sync::PoisonError<T>) -> Self {
+        Self::Poisoned
+    }
+}
+
 impl Error {
     pub(crate) fn corrupt(message: impl Into<String>) -> Self {
         Self::Corrupt(message.into())
+    }
+
+    /// Wraps an error from your own code, e.g. to return it from a
+    /// migration.
+    pub fn external(error: impl Into<BoxError>) -> Self {
+        Self::External(error.into())
+    }
+
+    /// An I/O error about `path`: its message names the file, and its
+    /// [`std::io::ErrorKind`] is kept.
+    pub(crate) fn io_at(path: &Path, error: std::io::Error) -> Self {
+        Self::Io(std::io::Error::new(
+            error.kind(),
+            PathError {
+                path: path.to_path_buf(),
+                source: error,
+            },
+        ))
+    }
+
+    /// Which category this error is in; see [`ErrorKind`].
+    pub fn kind(&self) -> ErrorKind {
+        if self.is_read_only() {
+            return ErrorKind::ReadOnly;
+        }
+        match self {
+            Self::WrongKey
+            | Self::CredentialsRequired
+            | Self::NoMatchingSlot
+            | Self::NotProtected
+            | Self::InvalidRecoveryKey
+            | Self::Unlocker { .. } => ErrorKind::Credentials,
+            Self::NotContainer => ErrorKind::NotContainer,
+            Self::AppIdMismatch { .. }
+            | Self::Unsupported(_)
+            | Self::SchemaTooNew { .. }
+            | Self::SchemaTooOld { .. }
+            | Self::MigrationMismatch { .. }
+            | Self::KdfTooExpensive { .. } => ErrorKind::Incompatible,
+            Self::Incomplete => ErrorKind::Incomplete,
+            Self::Corrupt(_) => ErrorKind::Corrupt,
+            Self::Db(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt) => {
+                ErrorKind::Corrupt
+            }
+            Self::Locked | Self::ReadersOpen => ErrorKind::Busy,
+            Self::NotFound(entity) => ErrorKind::NotFound(*entity),
+            Self::AlreadyExists(entity) => ErrorKind::AlreadyExists(*entity),
+            Self::Cancelled => ErrorKind::Cancelled,
+            Self::Invalid(_) | Self::Denied(_) => ErrorKind::InvalidInput,
+            Self::Io(_) | Self::Db(_) => ErrorKind::Io,
+            Self::External(_) => ErrorKind::External,
+            Self::ReadOnly => ErrorKind::ReadOnly,
+            Self::Compression(_) | Self::Kdf(_) | Self::Crypto | Self::Poisoned => {
+                ErrorKind::Internal
+            }
+        }
     }
 
     /// Whether the container, or the folder it is in, cannot be written:
@@ -108,5 +287,38 @@ impl Error {
             Self::Db(error) => error.sqlite_error_code() == Some(rusqlite::ErrorCode::ReadOnly),
             _ => false,
         }
+    }
+
+    /// Whether this is a credentials problem: ask for the password again.
+    pub fn is_credentials(&self) -> bool {
+        self.kind() == ErrorKind::Credentials
+    }
+
+    /// Your own error, if this passes one through ([`Error::External`] or
+    /// [`Error::Unlocker`]) and it is an `E`.
+    pub fn downcast_ref<E: std::error::Error + 'static>(&self) -> Option<&E> {
+        match self {
+            Self::External(source) | Self::Unlocker { source, .. } => source.downcast_ref(),
+            _ => None,
+        }
+    }
+}
+
+/// An I/O error and the file it was about, in the style of `fs-err`.
+#[derive(Debug)]
+struct PathError {
+    path: PathBuf,
+    source: std::io::Error,
+}
+
+impl fmt::Display for PathError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.path.display(), self.source)
+    }
+}
+
+impl std::error::Error for PathError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
     }
 }

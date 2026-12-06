@@ -85,7 +85,7 @@ enum EncodedData {
 }
 
 fn zstd_compress(plain: &[u8], level: i32) -> Result<Vec<u8>> {
-    zstd::bulk::compress(plain, level).map_err(|_| Error::Invalid("compression failed"))
+    zstd::bulk::compress(plain, level).map_err(Error::Compression)
 }
 
 /// Encodes `plain` as independent [`SEEKABLE_FRAME_SIZE`] zstd frames with a
@@ -95,7 +95,7 @@ pub(crate) fn encode_zstd_seekable(plain: &[u8]) -> Result<Vec<u8>> {
     let mut entries: Vec<(u32, u32)> = Vec::new();
     for chunk in plain.chunks(SEEKABLE_FRAME_SIZE) {
         let compressed = zstd::bulk::compress(chunk, ZSTD_LEVEL)
-            .map_err(|_| Error::Invalid("compression failed"))?;
+            .map_err(Error::Compression)?;
         let comp_len = u32::try_from(compressed.len())
             .map_err(|_| Error::Invalid("compressed frame too large"))?;
         let plain_len = chunk.len() as u32;

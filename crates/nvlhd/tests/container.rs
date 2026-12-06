@@ -41,8 +41,8 @@ fn add_object(c: &mut Container, object: &str, image_len: usize) {
     c.write(|tx| {
         let object = tx.create_object(
             NewObject::new("image/png")
-                .with_id(id(object))
-                .created_at(1),
+                .id(id(object))
+                .created_at(Timestamp::from_unix_secs(1)),
         )?;
         tx.write_stream(&object, "image")
             .bytes(&bytes(image_len as u64, image_len), Codec::None)?;
@@ -199,7 +199,7 @@ fn streams_roundtrip_and_codecs() {
     let text = b"hello hello hello hello hello hello hello hello".repeat(1000);
     let a = c
         .write(|tx| {
-            let a = tx.create_object(NewObject::new("image/png").created_at(5))?;
+            let a = tx.create_object(NewObject::new("image/png").created_at(Timestamp::from_unix_secs(5)))?;
             let info = tx.write_stream(&a, "image").bytes(&big, Codec::None)?;
             assert_eq!(info.plain_size, big.len() as u64);
             tx.write_stream(&a, "text").bytes(&text, Codec::Zstd)?;
@@ -209,7 +209,7 @@ fn streams_roundtrip_and_codecs() {
             Ok(a)
         })
         .unwrap();
-    assert_eq!(c.object(&a).unwrap().unwrap().created_at, 5);
+    assert_eq!(c.object(&a).unwrap().unwrap().created_at, Timestamp::from_unix_secs(5));
     assert_eq!(c.stream(&a, "image").read().unwrap().unwrap(), big);
     assert_eq!(c.stream(&a, "text").read().unwrap().unwrap(), text);
     assert!(c.stream(&a, "empty").read().unwrap().unwrap().is_empty());
@@ -345,8 +345,8 @@ fn allocator_never_overlaps_and_reuses_space() {
             c.write(|tx| {
                 let o = tx.create_object(
                     NewObject::new("x")
-                        .with_id(id(&object))
-                        .created_at(round as i64),
+                        .id(id(&object))
+                        .created_at(Timestamp::from_unix_secs(round as i64)),
                 )?;
                 tx.write_stream(&o, "image").bytes(&image, Codec::None)?;
                 tx.write_stream(&o, "thumb").bytes(&thumb, Codec::None)?;
@@ -402,7 +402,7 @@ fn failed_write_rolls_back_and_returns_pages() {
     let mut c = create(&path);
     add_object(&mut c, "keep", 50_000);
     let result: nvlhd::Result<()> = c.write(|tx| {
-        let gone = tx.create_object(NewObject::new("x").with_id(id("gone")))?;
+        let gone = tx.create_object(NewObject::new("x").id(id("gone")))?;
         tx.write_stream(&gone, "image")
             .bytes(&bytes(9, 900_000), Codec::None)?;
         tx.delete_object(id("keep"))?;
@@ -418,6 +418,98 @@ fn failed_write_rolls_back_and_returns_pages() {
     // The superblock area, the first index extent and one small-object
     // segment (whose tail the old file had not reached yet).
     assert!(c.file_size().unwrap() <= (16 + 256 + 256) * PAGE_SIZE as u64);
+}
+
+/// Yields `ok` bytes, then fails.
+struct FailingReader {
+    ok: usize,
+}
+
+impl std::io::Read for FailingReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.ok == 0 {
+            return Err(std::io::Error::other("network went away"));
+        }
+        let n = buf.len().min(self.ok);
+        buf[..n].fill(0x5A);
+        self.ok -= n;
+        Ok(n)
+    }
+}
+
+/// Free pages a repair would find that the free lists do not have.
+fn leaked_pages(c: &mut Container) -> u64 {
+    let before = c.stats().unwrap();
+    c.repair().unwrap();
+    let after = c.stats().unwrap();
+    (after.free_pages + after.small_free_pages + (before.arena_pages - after.arena_pages))
+        .saturating_sub(before.free_pages + before.small_free_pages)
+}
+
+#[test]
+fn a_failed_stream_write_keeps_the_old_stream_and_leaks_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = create(&dir.path().join("sw.nvlhd"));
+    add_object(&mut c, "a", 300_000);
+    let old = read(&c, "a", "image");
+    for codec in [Codec::None, Codec::Zstd, Codec::ZstdSeekable] {
+        c.write(|tx| {
+            let failed = tx
+                .write_stream(id("a"), "image")
+                .reader(FailingReader { ok: 2_500_000 }, codec);
+            assert!(matches!(failed, Err(Error::Io(_))), "{failed:?}");
+            // The transaction carries on after the failed write.
+            tx.write_stream(id("a"), "note").bytes(b"still here", Codec::None)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(read(&c, "a", "image"), old);
+        assert_eq!(read(&c, "a", "note"), b"still here");
+        assert_clean(&c);
+        assert_eq!(leaked_pages(&mut c), 0, "{codec:?}");
+    }
+}
+
+#[test]
+fn savepoints_roll_back_one_item_of_a_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = create(&dir.path().join("sp.nvlhd"));
+    let tag = c.write(|tx| tx.ensure_tag(("kind", "photo"))).unwrap();
+    let mut skipped = 0;
+    c.write(|tx| {
+        for n in 0..6_u64 {
+            let imported = tx.savepoint(|tx| {
+                let object = tx.create_object(NewObject::new("x").id(id(&format!("o{n}"))))?;
+                tx.write_stream(&object, "image")
+                    .bytes(&bytes(n, 200_000 + n as usize * 70_000), Codec::None)?;
+                tx.link_tag(&object, &tag)?;
+                // Nested: the inner one fails, the outer one keeps going.
+                let inner = tx.savepoint(|tx| {
+                    tx.write_stream(&object, "thumb").bytes(&bytes(n, 9_000), Codec::None)?;
+                    Err::<(), _>(Error::Invalid("inner"))
+                });
+                assert!(inner.is_err());
+                if n % 2 == 1 {
+                    return Err(Error::Invalid("odd"));
+                }
+                Ok(())
+            });
+            if imported.is_err() {
+                skipped += 1;
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(skipped, 3);
+    for n in 0..6 {
+        let object = format!("o{n}");
+        assert_eq!(c.object(id(&object)).unwrap().is_some(), n % 2 == 0);
+        assert!(!c.stream(id(&object), "thumb").exists().unwrap());
+    }
+    assert_eq!(c.query().tag("kind", "photo").count().unwrap(), 3);
+    assert_clean(&c);
+    assert_eq!(leaked_pages(&mut c), 0);
 }
 
 #[test]
@@ -436,7 +528,7 @@ fn try_write_carries_the_callers_error_and_rolls_back() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = create(&dir.path().join("try.nvlhd"));
     let result: Result<(), AppError> = c.try_write(|tx| {
-        tx.create_object(NewObject::new("x").with_id(id("gone")))?;
+        tx.create_object(NewObject::new("x").id(id("gone")))?;
         Err(AppError::Refused)
     });
     assert!(matches!(result, Err(AppError::Refused)));
@@ -444,8 +536,8 @@ fn try_write_carries_the_callers_error_and_rolls_back() {
 
     // nvlhd errors inside the body convert into the caller's type.
     let result: Result<(), AppError> = c.try_write(|tx| {
-        tx.create_object(NewObject::new("x").with_id(id("dup")))?;
-        tx.create_object(NewObject::new("x").with_id(id("dup")))?;
+        tx.create_object(NewObject::new("x").id(id("dup")))?;
+        tx.create_object(NewObject::new("x").id(id("dup")))?;
         Ok(())
     });
     let Err(AppError::Container(error)) = result else {
@@ -471,7 +563,7 @@ fn dropped_transactions_roll_back_and_see_their_own_writes() {
     {
         let mut tx = c.transaction().unwrap();
         let gone = tx
-            .create_object(NewObject::new("x").with_id(id("gone")))
+            .create_object(NewObject::new("x").id(id("gone")))
             .unwrap();
         tx.write_stream(&gone, "image")
             .bytes(&bytes(5, 2_000_000), Codec::None)
@@ -506,7 +598,7 @@ fn dropped_transactions_roll_back_and_see_their_own_writes() {
     let tx = c.transaction().unwrap();
     tx.rollback();
     let mut tx = c.transaction().unwrap();
-    tx.create_object(NewObject::new("x").with_id(id("kept")))
+    tx.create_object(NewObject::new("x").id(id("kept")))
         .unwrap();
     tx.commit().unwrap();
     assert!(c.object(id("kept")).unwrap().is_some());
@@ -528,8 +620,8 @@ fn tags_collections_and_queries() {
             for (index, object) in ["a", "b", "c", "d"].iter().enumerate() {
                 tx.create_object(
                     NewObject::new("image/png")
-                        .with_id(id(object))
-                        .created_at(100 + index as i64),
+                        .id(id(object))
+                        .created_at(Timestamp::from_unix_secs(100 + index as i64)),
                 )?;
             }
             let blue = tx.ensure_tag(("generic", "Blue Hair"))?;
@@ -621,11 +713,11 @@ fn tags_collections_and_queries() {
     let page = c.query().text("blue").limit(1).page().unwrap();
     assert_eq!((page.hits.len(), page.total), (1, 2));
     assert_eq!(
-        ids(c.query().created_since(102).fetch().unwrap()),
+        ids(c.query().created_since(Timestamp::from_unix_secs(102)).fetch().unwrap()),
         ["d", "c"]
     );
     assert_eq!(
-        ids(c.query().created_before(102).fetch().unwrap()),
+        ids(c.query().created_before(Timestamp::from_unix_secs(102)).fetch().unwrap()),
         ["b", "a"]
     );
     assert_eq!(
@@ -671,10 +763,8 @@ fn tags_collections_and_queries() {
     assert!(c.find_tag("generic", "1girl").unwrap().is_some());
     assert!(c.write(|tx| tx.delete_collection(&fav)).unwrap());
     assert_eq!(c.collections().unwrap().len(), 1);
-    assert!(
-        c.write(|tx| tx.rename_collection(&other, "Renamed"))
-            .unwrap()
-    );
+    c.write(|tx| tx.rename_collection(&other, "Renamed"))
+        .unwrap();
     assert_eq!(
         ids(c.query().text("renamed").fetch().unwrap()),
         Vec::<String>::new()
@@ -733,7 +823,7 @@ fn linking_a_tag_twice_stores_one_link() {
     let path = dir.path().join("links.nvlhd");
     let mut c = create(&path);
     c.write(|tx| {
-        let a = tx.create_object(NewObject::new("image/png").with_id(id("a")))?;
+        let a = tx.create_object(NewObject::new("image/png").id(id("a")))?;
         // A caption that repeats a token, or two tokens that normalize alike.
         let tag = tx.ensure_tag(("generic", "blue hair"))?;
         assert_eq!(tx.ensure_tag(("generic", " Blue Hair "))?, tag);
@@ -956,7 +1046,7 @@ fn run_child_scenario() -> bool {
             let _: nvlhd::Result<()> = c.write(|tx| {
                 for index in 0..20 {
                     let object = format!("crash{index}");
-                    let o = tx.create_object(NewObject::new("x").with_id(id(&object)))?;
+                    let o = tx.create_object(NewObject::new("x").id(id(&object)))?;
                     tx.write_stream(&o, "image")
                         .bytes(&bytes(index, 300_000), Codec::None)?;
                 }
@@ -1156,7 +1246,7 @@ fn stream_readers_seek_decode_and_pin_their_pages() {
     let big = bytes(11, 900_000);
     let text = b"the quick brown fox ".repeat(20_000);
     c.write(|tx| {
-        let a = tx.create_object(NewObject::new("x").with_id(id("a")))?;
+        let a = tx.create_object(NewObject::new("x").id(id("a")))?;
         tx.write_stream(&a, "big").bytes(&big, Codec::None)?;
         tx.write_stream(&a, "text").bytes(&text, Codec::Zstd)?;
         Ok(())
@@ -1303,7 +1393,7 @@ fn reads_across_extent_boundaries() {
     .unwrap();
     let data = bytes(9, 10_000_000);
     c.write(|tx| {
-        let s = tx.create_object(NewObject::new("blob").with_id(id("s")))?;
+        let s = tx.create_object(NewObject::new("blob").id(id("s")))?;
         tx.write_stream(&s, "data")
             .alloc(Alloc::Front)
             .encoded(&Encoded::plain(data.clone()))
@@ -1350,7 +1440,7 @@ fn full_reads_refuse_an_older_page_put_back() {
     let put = |c: &mut Container, seed: u64| {
         c.write(|tx| {
             if tx.object(id("a"))?.is_none() {
-                tx.create_object(NewObject::new("k").with_id(id("a")))?;
+                tx.create_object(NewObject::new("k").id(id("a")))?;
             }
             tx.write_stream(id("a"), "s")
                 .bytes(&bytes(seed, 10_000), Codec::None)
@@ -1398,7 +1488,7 @@ fn concurrent_readers_and_detached_stream_readers_work_across_threads() {
     let mut c = create(&path);
     let initial = bytes(77, 300_000);
     c.write(|tx| {
-        let seed = tx.create_object(NewObject::new("blob").with_id(id("seed")))?;
+        let seed = tx.create_object(NewObject::new("blob").id(id("seed")))?;
         tx.write_stream(&seed, "data")
             .bytes(&initial, Codec::None)
             .map(drop)
@@ -1444,8 +1534,8 @@ fn concurrent_readers_and_detached_stream_readers_work_across_threads() {
         c.write(|tx| {
             let o = tx.create_object(
                 NewObject::new("blob")
-                    .with_id(id(&format!("obj-{i:03}")))
-                    .created_at(10 + i as i64),
+                    .id(id(&format!("obj-{i:03}")))
+                    .created_at(Timestamp::from_unix_secs(10 + i as i64)),
             )?;
             tx.write_stream(&o, "thumb")
                 .bytes(&bytes(i as u64, 8_000), Codec::None)
@@ -1524,7 +1614,7 @@ fn streaming_writes_and_seeking_every_codec() {
 
     c.write(|tx| {
         let doc =
-            tx.create_object(NewObject::new("application/octet-stream").with_id(id("doc")))?;
+            tx.create_object(NewObject::new("application/octet-stream").id(id("doc")))?;
         let raw = tx
             .write_stream(&doc, "raw")
             .reader(Cursor::new(&big_plain), Codec::None)?;
@@ -1794,8 +1884,8 @@ fn embedded_single_file_wal_and_network_profile() {
         for i in 0..30 {
             let o = tx.create_object(
                 NewObject::new("image/png")
-                    .with_id(id(&format!("n-{i:02}")))
-                    .created_at(i as i64),
+                    .id(id(&format!("n-{i:02}")))
+                    .created_at(Timestamp::from_unix_secs(i as i64)),
             )?;
             tx.write_stream(&o, "img").bytes(&payload, Codec::None)?;
         }
@@ -1874,8 +1964,8 @@ fn stats_backup_and_prepared_raw_sql() {
         for i in 0..20 {
             let o = tx.create_object(
                 NewObject::new("blob")
-                    .with_id(id(&format!("o{i}")))
-                    .created_at(i),
+                    .id(id(&format!("o{i}")))
+                    .created_at(Timestamp::from_unix_secs(i)),
             )?;
             tx.write_stream(&o, "data")
                 .bytes(&bytes(i as u64, 100_000), Codec::None)?;

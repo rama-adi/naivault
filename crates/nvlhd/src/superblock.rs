@@ -626,11 +626,11 @@ pub fn derive_kek(
         kdf.parallelism,
         Some(KEY_LEN),
     )
-    .map_err(|_| Error::Invalid("kdf parameters"))?;
+    .map_err(Error::Kdf)?;
     let mut out = Zeroizing::new([0_u8; KEY_LEN]);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into(password.as_bytes(), salt, out.as_mut())
-        .map_err(|_| Error::Crypto)?;
+        .map_err(Error::Kdf)?;
     Ok(out)
 }
 

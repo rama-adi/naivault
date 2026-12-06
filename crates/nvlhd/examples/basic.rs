@@ -11,7 +11,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
 use nvlhd::prelude::*;
-use nvlhd::{CheckDepth, NewObject, Sort, unix_now};
+use nvlhd::{CheckDepth, NewObject, Sort};
 
 const PASSWORD: &str = "correct horse battery staple";
 
@@ -52,9 +52,9 @@ fn main() -> nvlhd::Result<()> {
         let favorites = tx.create_collection("Favorites")?;
         let mut ids = Vec::new();
         for (index, ((title, _, tags), (image, thumb))) in PHOTOS.iter().zip(&encoded).enumerate() {
-            // A time-ordered UUID v7 id; `.with_id(..)` picks one.
+            // A time-ordered UUID v7 id; `.id(..)` picks one.
             let id = tx
-                .create_object(NewObject::new("image/png").created_at(unix_now() + index as i64))?;
+                .create_object(NewObject::new("image/png").created_at(Timestamp::from_unix_secs(Timestamp::now().unix_secs() + index as i64)))?;
             // >= 64 KiB stored: arena extents. < 64 KiB: packed into segments.
             tx.write_stream(&id, "image").encoded(image)?;
             tx.write_stream(&id, "thumb").encoded(thumb)?;

@@ -106,10 +106,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let video = Encoded::encode(&pixels(2, 900_000), Codec::ZstdSeekable)?;
 
     let (sunset, clip, trips) = c.write(|tx| {
-        let trips = tx.create_collection(NewCollection::new("Trips").created_at(1_700_000_000))?;
+        let trips = tx.create_collection(NewCollection::new("Trips").created_at(Timestamp::from_unix_secs(1_700_000_000)))?;
 
         // A generated, time-ordered id...
-        let sunset = tx.create_object(NewObject::new("image/png").created_at(1_700_000_100))?;
+        let sunset = tx.create_object(NewObject::new("image/png").created_at(Timestamp::from_unix_secs(1_700_000_100)))?;
         tx.write_stream(&sunset, "image").encoded(&photo)?;
         tx.write_stream(&sunset, "thumb")
             .bytes(&pixels(3, 6_000), Codec::None)?; // small: packed into a segment
@@ -118,8 +118,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // ...or one you pick.
         let clip = tx.create_object(
             NewObject::new("video/mp4")
-                .with_id(ObjectId::new("clip-0001"))
-                .created_at(1_700_000_200),
+                .id(ObjectId::new("clip-0001"))
+                .created_at(Timestamp::from_unix_secs(1_700_000_200)),
         )?;
         // Streams can come from any `Read`, in constant memory.
         tx.write_stream(&clip, "video")
@@ -128,7 +128,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Tags are get-or-create by (namespace, text); text matching ignores
         // case and surrounding space.
         let sky = tx.ensure_tag(("subject", "Sky"))?;
-        let beach = tx.ensure_tag(NewTag::new("place", "beach").created_at(1_700_000_000))?;
+        let beach = tx.ensure_tag(NewTag::new("place", "beach").created_at(Timestamp::from_unix_secs(1_700_000_000)))?;
         let alice = tx.ensure_tag(("person", "alice"))?;
         tx.link_tag(&sunset, &sky)?;
         tx.link_tag(&sunset, &beach)?;
@@ -221,7 +221,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .query()
         .tag("place", "BEACH") // case-insensitive
         .membership(Membership::AnyOf(vec![trips.clone()]))
-        .created_since(1_700_000_000)
+        .created_since(Timestamp::from_unix_secs(1_700_000_000))
         .sort(Sort::Oldest)
         .offset(0)
         .limit(20)

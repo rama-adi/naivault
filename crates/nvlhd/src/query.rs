@@ -18,6 +18,7 @@ use std::ops::Range;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
+use crate::time::Timestamp;
 use crate::error::{Error, Result};
 use crate::ids::{CollectionId, CollectionIdBuf, ObjectId, ObjectIdBuf, TagIdBuf};
 use crate::model::normalize;
@@ -31,7 +32,7 @@ pub struct CachedTag {
     pub text: String,
     /// Lowercase `text`.
     pub lower: String,
-    pub created_at: i64,
+    pub created_at: Timestamp,
     key: i64,
 }
 
@@ -42,7 +43,7 @@ pub struct CachedCollection {
     pub title: String,
     /// Lowercase `title`.
     pub lower: String,
-    pub created_at: i64,
+    pub created_at: Timestamp,
     key: i64,
 }
 
@@ -280,7 +281,7 @@ struct ObjectEntry {
 }
 
 /// Tag order everywhere: namespace ASC, created_at DESC, insertion DESC.
-fn tag_order(tag: &CachedTag) -> (&str, Reverse<i64>, Reverse<i64>) {
+fn tag_order(tag: &CachedTag) -> (&str, Reverse<Timestamp>, Reverse<i64>) {
     (
         tag.namespace.as_str(),
         Reverse(tag.created_at),
@@ -948,7 +949,7 @@ pub enum Membership {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
     pub id: ObjectIdBuf,
-    pub created_at: i64,
+    pub created_at: Timestamp,
 }
 
 /// One page of a [`Query`]: the hits in its offset and limit, and how many
@@ -973,8 +974,8 @@ pub struct QueryPage {
 #[must_use]
 pub struct Query<'a> {
     src: &'a dyn Source,
-    created_since: Option<i64>,
-    created_before: Option<i64>,
+    created_since: Option<Timestamp>,
+    created_before: Option<Timestamp>,
     kind: Option<String>,
     membership: Membership,
     within: Vec<CollectionIdBuf>,
@@ -1014,14 +1015,14 @@ impl<'a> Query<'a> {
     }
 
     /// Created at or after `ts`.
-    pub fn created_since(mut self, ts: i64) -> Self {
-        self.created_since = Some(ts);
+    pub fn created_since(mut self, ts: impl Into<Timestamp>) -> Self {
+        self.created_since = Some(ts.into());
         self
     }
 
     /// Created before `ts`.
-    pub fn created_before(mut self, ts: i64) -> Self {
-        self.created_before = Some(ts);
+    pub fn created_before(mut self, ts: impl Into<Timestamp>) -> Self {
+        self.created_before = Some(ts.into());
         self
     }
 
@@ -1126,11 +1127,11 @@ impl<'a> Query<'a> {
         let mut values = Vec::new();
         if let Some(ts) = self.created_since {
             clauses.push("o.created_at >= ?".to_owned());
-            values.push(Value::Integer(ts));
+            values.push(Value::Integer(ts.unix_secs()));
         }
         if let Some(ts) = self.created_before {
             clauses.push("o.created_at < ?".to_owned());
-            values.push(Value::Integer(ts));
+            values.push(Value::Integer(ts.unix_secs()));
         }
         if let Some(kind) = &self.kind {
             clauses.push("o.kind = ?".to_owned());

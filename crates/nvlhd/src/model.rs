@@ -1,7 +1,6 @@
 //! Objects, small metadata blobs, tags and collections.
 
 use std::borrow::Cow;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -9,15 +8,8 @@ use crate::codec::{Codec, Encoded};
 use crate::error::{Entity, Error, Result};
 use crate::ids::{CollectionId, CollectionIdBuf, ObjectId, ObjectIdBuf, TagId, TagIdBuf, new_id};
 use crate::stream::Placement;
+use crate::time::Timestamp;
 use crate::tx::Tx;
-
-/// Seconds since the Unix epoch.
-pub fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
 
 /// How tag text is compared: trimmed and lowercased.
 pub fn normalize(text: &str) -> String {
@@ -42,23 +34,25 @@ pub(crate) fn normalize_cow(text: &str) -> Cow<'_, str> {
 pub struct ObjectInfo {
     pub id: ObjectIdBuf,
     pub kind: String,
-    pub created_at: i64,
+    pub created_at: Timestamp,
 }
 
 /// A new object for [`Tx::create_object`]: its kind, and optionally the id
 /// and creation time to give it. A `&str` is an object of that kind.
 ///
 /// ```
-/// # use nvlhd::{NewObject, ObjectId};
+/// # use nvlhd::{NewObject, ObjectId, Timestamp};
 /// let fresh = NewObject::new("image/png");
-/// let carried = NewObject::new("image/png").with_id(ObjectId::new("a1")).created_at(1_700_000_000);
+/// let carried = NewObject::new("image/png")
+///     .id(ObjectId::new("a1"))
+///     .created_at(Timestamp::from_unix_secs(1_700_000_000));
 /// ```
 #[derive(Debug, Clone, Copy)]
 #[must_use]
 pub struct NewObject<'a> {
     kind: &'a str,
     id: Option<&'a ObjectId>,
-    created_at: Option<i64>,
+    created_at: Option<Timestamp>,
 }
 
 impl<'a> NewObject<'a> {
@@ -72,14 +66,14 @@ impl<'a> NewObject<'a> {
     }
 
     /// Keep this id (e.g. carried over from another store).
-    pub fn with_id(mut self, id: &'a ObjectId) -> Self {
+    pub fn id(mut self, id: &'a ObjectId) -> Self {
         self.id = Some(id);
         self
     }
 
     /// Created at this time (seconds since the Unix epoch) instead of now.
-    pub fn created_at(mut self, created_at: i64) -> Self {
-        self.created_at = Some(created_at);
+    pub fn created_at(mut self, created_at: impl Into<Timestamp>) -> Self {
+        self.created_at = Some(created_at.into());
         self
     }
 }
@@ -95,7 +89,7 @@ pub struct TagInfo {
     pub id: TagIdBuf,
     pub namespace: String,
     pub text: String,
-    pub created_at: i64,
+    pub created_at: Timestamp,
 }
 
 /// A tag for [`Tx::ensure_tag`]: `(namespace, text)`, and optionally the id
@@ -107,7 +101,7 @@ pub struct NewTag<'a> {
     namespace: &'a str,
     text: &'a str,
     id: Option<&'a TagId>,
-    created_at: Option<i64>,
+    created_at: Option<Timestamp>,
 }
 
 impl<'a> NewTag<'a> {
@@ -121,14 +115,14 @@ impl<'a> NewTag<'a> {
     }
 
     /// The id to create the tag with (e.g. carried over).
-    pub fn with_id(mut self, id: &'a TagId) -> Self {
+    pub fn id(mut self, id: &'a TagId) -> Self {
         self.id = Some(id);
         self
     }
 
     /// The creation time to create the tag with, instead of now.
-    pub fn created_at(mut self, created_at: i64) -> Self {
-        self.created_at = Some(created_at);
+    pub fn created_at(mut self, created_at: impl Into<Timestamp>) -> Self {
+        self.created_at = Some(created_at.into());
         self
     }
 }
@@ -151,7 +145,7 @@ pub struct TagLink {
 pub struct CollectionInfo {
     pub id: CollectionIdBuf,
     pub title: String,
-    pub created_at: i64,
+    pub created_at: Timestamp,
     /// How many objects it holds.
     pub objects: u64,
 }
@@ -164,7 +158,7 @@ pub struct CollectionInfo {
 pub struct NewCollection<'a> {
     title: &'a str,
     id: Option<&'a CollectionId>,
-    created_at: Option<i64>,
+    created_at: Option<Timestamp>,
 }
 
 impl<'a> NewCollection<'a> {
@@ -176,13 +170,13 @@ impl<'a> NewCollection<'a> {
         }
     }
 
-    pub fn with_id(mut self, id: &'a CollectionId) -> Self {
+    pub fn id(mut self, id: &'a CollectionId) -> Self {
         self.id = Some(id);
         self
     }
 
-    pub fn created_at(mut self, created_at: i64) -> Self {
-        self.created_at = Some(created_at);
+    pub fn created_at(mut self, created_at: impl Into<Timestamp>) -> Self {
+        self.created_at = Some(created_at.into());
         self
     }
 }
@@ -248,8 +242,9 @@ impl Tx<'_> {
             .execute(params![
                 id,
                 object.kind,
-                object.created_at.unwrap_or_else(unix_now)
-            ])?;
+                object.created_at.unwrap_or_else(Timestamp::now)
+            ])
+            .map_err(|e| exists_as(e, Entity::Object))?;
         Ok(id)
     }
 
@@ -370,8 +365,9 @@ impl Tx<'_> {
                 tag.namespace,
                 tag.text,
                 norm,
-                tag.created_at.unwrap_or_else(unix_now)
-            ])?;
+                tag.created_at.unwrap_or_else(Timestamp::now)
+            ])
+            .map_err(|e| exists_as(e, Entity::Tag))?;
         Ok(id)
     }
 
@@ -500,22 +496,25 @@ impl Tx<'_> {
             .execute(params![
                 id,
                 collection.title,
-                collection.created_at.unwrap_or_else(unix_now)
-            ])?;
+                collection.created_at.unwrap_or_else(Timestamp::now)
+            ])
+            .map_err(|e| exists_as(e, Entity::Collection))?;
         Ok(id)
     }
 
-    /// Renames a collection; returns whether it exists.
-    pub fn rename_collection(&mut self, id: &CollectionId, title: &str) -> Result<bool> {
+    /// Renames a collection, which must exist
+    /// ([`Error::NotFound`]`(`[`Entity::Collection`]`)`).
+    pub fn rename_collection(&mut self, id: &CollectionId, title: &str) -> Result<()> {
         let changed = self
             .conn()
             .prepare_cached("UPDATE nvlhd_collections SET title = ?2 WHERE id = ?1")?
             .execute(params![id, title])?
             > 0;
-        if changed {
-            self.reload_cache();
+        if !changed {
+            return Err(Error::NotFound(Entity::Collection));
         }
-        Ok(changed)
+        self.reload_cache();
+        Ok(())
     }
 
     /// Deletes a collection and its memberships; its objects stay. Returns
@@ -577,6 +576,15 @@ impl Tx<'_> {
 }
 
 // ---- reads, shared by every handle -----------------------------------
+
+/// A unique-constraint failure inserting `entity` means its id is taken.
+fn exists_as(error: rusqlite::Error, entity: Entity) -> Error {
+    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
+        Error::AlreadyExists(entity)
+    } else {
+        error.into()
+    }
+}
 
 pub(crate) fn object_on(conn: &Connection, id: &ObjectId) -> Result<Option<ObjectInfo>> {
     Ok(conn

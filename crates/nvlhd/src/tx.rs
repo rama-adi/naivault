@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use rusqlite::{Connection, params};
 
 use crate::container::Container;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::ids::{ObjectId, ObjectIdBuf};
 use crate::page_crypto::PageBuf;
 use crate::pages::PageSpan;
@@ -37,7 +37,17 @@ pub struct Tx<'c> {
     /// Tags that lost a link in this transaction (`tid`s), for
     /// [`Tx::delete_orphaned_tags`].
     pub(crate) unlinked_tags: Vec<i64>,
+    /// Open savepoints, for naming the next one.
+    savepoints: u32,
     finished: bool,
+}
+
+/// Where a savepoint started in the transaction's own bookkeeping.
+struct Mark {
+    freed: usize,
+    small_freed: usize,
+    arena_taken: usize,
+    unlinked_tags: usize,
 }
 
 /// How the read cache catches up with a transaction's writes.
@@ -89,6 +99,7 @@ impl<'c> Tx<'c> {
             pending: RefCell::new(CachePatch::default()),
             links_changed: false,
             unlinked_tags: Vec::new(),
+            savepoints: 0,
             finished: false,
         })
     }
@@ -118,6 +129,101 @@ impl<'c> Tx<'c> {
 
     /// Rolls the transaction back, the same as dropping it.
     pub fn rollback(self) {}
+
+    /// Runs `body` as a nested transaction: if it fails, only what it did
+    /// is rolled back and the transaction carries on. For importing a batch
+    /// in one commit while skipping the items that fail:
+    ///
+    /// ```no_run
+    /// # use nvlhd::prelude::*;
+    /// # fn f(c: &mut Container, files: &[(&str, Vec<u8>)]) -> nvlhd::Result<()> {
+    /// let mut skipped = Vec::new();
+    /// c.write(|tx| {
+    ///     for (name, png) in files {
+    ///         let imported = tx.savepoint(|tx| {
+    ///             let id = tx.create_object("image/png")?;
+    ///             tx.write_stream(&id, "image").bytes(png, Codec::None)?;
+    ///             Ok(id)
+    ///         });
+    ///         if let Err(error) = imported {
+    ///             skipped.push((name, error)); // the rest of the batch still commits
+    ///         }
+    ///     }
+    ///     Ok(())
+    /// })?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// Savepoints nest. For a body with its own error type, see
+    /// [`Self::try_savepoint`].
+    pub fn savepoint<T>(&mut self, body: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.try_savepoint(body)
+    }
+
+    /// [`Self::savepoint`] for a body that returns its own error type `E`,
+    /// like [`Container::try_write`](crate::Container::try_write).
+    pub fn try_savepoint<T, E: From<Error>>(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let mark = self.begin_savepoint()?;
+        match body(self) {
+            Ok(value) => {
+                self.release_savepoint()?;
+                Ok(value)
+            }
+            Err(error) => {
+                self.rollback_savepoint(mark)?;
+                Err(error)
+            }
+        }
+    }
+
+    fn savepoint_name(&self) -> String {
+        format!("nvlhd_sp{}", self.savepoints)
+    }
+
+    fn begin_savepoint(&mut self) -> Result<Mark> {
+        self.savepoints += 1;
+        let name = self.savepoint_name();
+        if let Err(error) = self.conn().execute_batch(&format!("SAVEPOINT {name}")) {
+            self.savepoints -= 1;
+            return Err(error.into());
+        }
+        Ok(Mark {
+            freed: self.freed.len(),
+            small_freed: self.small_freed.len(),
+            arena_taken: self.arena_taken.len(),
+            unlinked_tags: self.unlinked_tags.len(),
+        })
+    }
+
+    fn release_savepoint(&mut self) -> Result<()> {
+        let name = self.savepoint_name();
+        self.savepoints -= 1;
+        self.conn().execute_batch(&format!("RELEASE {name}"))?;
+        Ok(())
+    }
+
+    /// Undoes everything since `mark`: the index rows through SQLite, and
+    /// this transaction's page bookkeeping by hand.
+    fn rollback_savepoint(&mut self, mark: Mark) -> Result<()> {
+        let name = self.savepoint_name();
+        self.savepoints -= 1;
+        self.conn()
+            .execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}"))?;
+        // Pages freed since are referenced again by the restored rows.
+        self.freed.truncate(mark.freed);
+        self.small_freed.truncate(mark.small_freed);
+        self.unlinked_tags.truncate(mark.unlinked_tags);
+        // Pages taken from the arena end since are referenced by nothing:
+        // free them on commit. They stay in `arena_taken`, which returns
+        // them if the whole transaction rolls back instead.
+        let taken = self.arena_taken[mark.arena_taken..].to_vec();
+        self.freed.extend(taken);
+        self.reload_cache();
+        Ok(())
+    }
 
     /// Notes that an object's tag or collection links changed.
     pub(crate) fn touched(&mut self, object: &ObjectId) {

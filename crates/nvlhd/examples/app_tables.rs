@@ -42,8 +42,8 @@ fn main() -> nvlhd::Result<()> {
     let id = c.write(|tx| {
         let id = tx.create_object(
             NewObject::new("application/octet-stream")
-                .with_id(ObjectId::new("doc-1"))
-                .created_at(1_700_000_000),
+                .id(ObjectId::new("doc-1"))
+                .created_at(Timestamp::from_unix_secs(1_700_000_000)),
         )?;
         tx.write_stream(&id, "body").encoded(&payload)?;
         tx.raw_execute(
@@ -101,7 +101,7 @@ fn main() -> nvlhd::Result<()> {
     let ids = c.write(|tx| {
         (0..20)
             .map(|n| {
-                let id = tx.create_object(NewObject::new("blob").created_at(n))?;
+                let id = tx.create_object(NewObject::new("blob").created_at(Timestamp::from_unix_secs(n)))?;
                 tx.write_stream(&id, "data")
                     .bytes(&vec![n as u8; 100_000], Codec::None)?;
                 Ok(id)

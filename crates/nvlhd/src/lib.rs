@@ -55,6 +55,7 @@ mod recover;
 mod stream;
 mod superblock;
 mod sys;
+mod time;
 mod toc;
 mod toc_vfs;
 mod tx;
@@ -71,7 +72,6 @@ pub use ids::{
 pub use lock::LockStrategy;
 pub use model::{
     CollectionInfo, NewCollection, NewObject, NewTag, ObjectInfo, TagInfo, TagLink, normalize,
-    unix_now,
 };
 pub use options::{Access, Header, Options};
 pub use page_crypto::KEY_LEN;
@@ -90,6 +90,7 @@ pub use stream::{Placement, StreamInfo, StreamWrite};
 pub use superblock::{
     CustomResolver, CustomSlotRef, KdfParams, KeySlot, KeySpec, SlotId, SlotInfo, SlotKind,
 };
+pub use time::Timestamp;
 pub use tx::Tx;
 pub use zeroize::Zeroizing;
 
@@ -97,7 +98,7 @@ pub use zeroize::Zeroizing;
 pub mod prelude {
     pub use crate::{
         Codec, CollectionId, Container, Encoded, KeySpec, ObjectId, Options, ReadOps, Reader,
-        TagId, Tx,
+        TagId, Timestamp, Tx,
     };
 }
 

@@ -16,9 +16,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::container::tx::{Mark, Tx};
 use crate::crypto::page_crypto::{PAYLOAD_LEN, PageBuf, TrailerBuf};
 use crate::error::{Error, Result};
+use crate::format::codec::custom::SharedBuf;
 use crate::format::codec::{
-    Codec, Encoded, SEEKABLE_FRAME_SIZE, Seal, TagSink, ZSTD_LEVEL, append_seek_table,
-    digest_alongside, plain_hash_of,
+    Codec, EncodeWrite, Encoded, SEEKABLE_FRAME_SIZE, Seal, StreamCodec, TagSink, ZSTD_LEVEL,
+    append_seek_table, digest_alongside, plain_hash_of,
 };
 use crate::ids::ObjectId;
 use crate::pages::allocator::{Alloc, Policy, SMALL_LIMIT};
@@ -121,9 +122,15 @@ pub(crate) fn info_from_row(row: &rusqlite::Row<'_>, at: usize) -> Result<Stream
     let hash = |bytes: Vec<u8>, what: &str| {
         <[u8; 32]>::try_from(bytes).map_err(|_| Error::corrupt(format!("stream {what} length")))
     };
+    let codec = match row.get_ref(at + 1)? {
+        rusqlite::types::ValueRef::Text(name) => Codec::from_sql(
+            std::str::from_utf8(name).map_err(|_| Error::corrupt("stream codec name"))?,
+        )?,
+        _ => return Err(Error::corrupt("stream codec is not a name")),
+    };
     Ok(StreamInfo {
         placement: Placement::from_code(row.get(at)?)?,
-        codec: Codec::from_code(row.get(at + 1)?)?,
+        codec,
         plain_size: row.get::<_, i64>(at + 2)? as u64,
         stored_size: row.get::<_, i64>(at + 3)? as u64,
         digest: hash(digest, "digest")?,
@@ -262,8 +269,10 @@ impl<'t, 'c> StreamWrite<'t, 'c> {
     /// # Errors
     ///
     /// [`Error::NotFound`] if the object does not exist,
-    /// [`Error::ContentMismatch`] if [`Self::expect`] does not hold, or an
-    /// I/O error. The previous stream stays either way.
+    /// [`Error::ContentMismatch`] if [`Self::expect`] does not hold,
+    /// [`Error::Invalid`] for a [`Codec::Custom`] not registered with
+    /// [`Options::codec`](crate::Options::codec), or an I/O error. The
+    /// previous stream stays either way.
     pub fn bytes(self, plain: &[u8], codec: Codec) -> Result<StreamInfo> {
         if codec == Codec::None {
             let Self {
@@ -278,7 +287,10 @@ impl<'t, 'c> StreamWrite<'t, 'c> {
                 tx.put_stored(oid, name, Stored::plain(plain), policy, &attrs)
             });
         }
-        let encoded = Encoded::encode(plain, codec)?;
+        let encoded = match self.tx.c.core.codecs.for_write(codec)? {
+            Some(custom) => Encoded::encode_with(plain, &**custom)?,
+            None => Encoded::encode(plain, codec)?,
+        };
         self.encoded(&encoded)
     }
 
@@ -296,6 +308,7 @@ impl<'t, 'c> StreamWrite<'t, 'c> {
             alloc,
             attrs,
         } = self;
+        tx.c.core.codecs.for_write(data.codec())?;
         tx.savepoint(|tx| {
             let (oid, policy) = tx.resolve_stream(object, name, alloc)?;
             let stored = Stored {
@@ -348,7 +361,9 @@ impl<'t, 'c> StreamWrite<'t, 'c> {
     ///
     /// # Errors
     ///
-    /// [`Error::NotFound`] if the object does not exist.
+    /// [`Error::NotFound`] if the object does not exist; [`Error::Invalid`]
+    /// for a [`Codec::Custom`] not registered with
+    /// [`Options::codec`](crate::Options::codec).
     pub fn writer(self, codec: Codec) -> Result<StreamWriter<'t, 'c>> {
         let Self {
             tx,
@@ -357,6 +372,7 @@ impl<'t, 'c> StreamWrite<'t, 'c> {
             alloc,
             attrs,
         } = self;
+        let encoder = Encoder::new(codec, tx.c.core.codecs.for_write(codec)?.map(|c| &**c))?;
         let (oid, policy) = tx.resolve_stream(object, name, alloc)?;
         let mark = tx.begin_savepoint()?;
         Ok(StreamWriter {
@@ -367,7 +383,7 @@ impl<'t, 'c> StreamWrite<'t, 'c> {
             attrs,
             mark: Some(mark),
             codec,
-            encoder: Encoder::new(codec)?,
+            encoder,
             plain_hasher: (codec != Codec::None).then(blake3::Hasher::new),
             plain_size: 0,
             sink: Sink::new(policy),
@@ -578,6 +594,11 @@ enum Encoder {
     Plain,
     Zstd(Box<zstd::stream::write::Encoder<'static, Vec<u8>>>),
     Seekable(Box<SeekableEncoder>),
+    /// A [`StreamCodec`]'s encoder, writing into `out`.
+    Custom {
+        encoder: Box<dyn EncodeWrite>,
+        out: SharedBuf,
+    },
 }
 
 struct SeekableEncoder {
@@ -608,9 +629,21 @@ impl SeekableEncoder {
 }
 
 impl Encoder {
-    fn new(codec: Codec) -> Result<Self> {
+    /// The encoder for `codec`; `custom` is its implementation for a
+    /// [`Codec::Custom`].
+    fn new(codec: Codec, custom: Option<&dyn StreamCodec>) -> Result<Self> {
         Ok(match codec {
             Codec::None => Self::Plain,
+            Codec::Custom(_) => {
+                let custom = custom.ok_or(Error::Invalid(
+                    "custom codec not registered with Options::codec",
+                ))?;
+                let out = SharedBuf::default();
+                let encoder = custom
+                    .encoder(Box::new(out.clone()))
+                    .map_err(Error::Compression)?;
+                Self::Custom { encoder, out }
+            }
             Codec::Zstd | Codec::ZstdMax => {
                 let level = codec.level().unwrap_or(ZSTD_LEVEL);
                 let encoder = zstd::stream::write::Encoder::new(Vec::new(), level)
@@ -650,6 +683,10 @@ impl Encoder {
                 }
                 Ok(())
             }
+            Self::Custom { encoder, out } => {
+                encoder.write_all(plain).map_err(Error::Compression)?;
+                out.drain(emit)
+            }
         }
     }
 
@@ -666,6 +703,10 @@ impl Encoder {
                 let mut table = Vec::with_capacity(seekable.entries.len() * 8 + 17);
                 append_seek_table(&mut table, &seekable.entries)?;
                 emit(&table)
+            }
+            Self::Custom { encoder, out } => {
+                encoder.finish().map_err(Error::Compression)?;
+                out.drain(emit)
             }
         }
     }
@@ -897,7 +938,9 @@ impl Tx<'_> {
             (Codec::None, _) => Some(digest),
             (_, Some(hash)) => Some(hash),
             // Only hashed when the write must match a hash.
-            (_, None) if attrs.expect.content_hash.is_some() => Some(plain_hash_of(bytes, codec)?),
+            (_, None) if attrs.expect.content_hash.is_some() => {
+                Some(plain_hash_of(bytes, codec, &self.c.core.codecs)?)
+            }
             (_, None) => None,
         };
         let info = StreamInfo {
@@ -944,7 +987,7 @@ impl Tx<'_> {
             oid,
             name,
             info.placement.code(),
-            info.codec.code(),
+            info.codec.to_sql(),
             info.plain_size as i64,
             info.stored_size as i64,
             info.digest.as_slice(),
@@ -1414,6 +1457,8 @@ pub(crate) fn read_stream_into_on(
     else {
         return Ok(false);
     };
+    // Before reading anything: a custom codec must be at hand.
+    core.codecs.for_read(info.codec)?;
     let size = stored_len(&info)?;
     if info.codec == Codec::None {
         out.resize(size, 0);
@@ -1425,7 +1470,8 @@ pub(crate) fn read_stream_into_on(
     }
     let mut stored = vec![0_u8; size];
     read_sealed(core, &extents, &seal, &mut stored)?;
-    let decoded = Encoded::from_parts(info.codec, stored, info.plain_size, None)?.decode()?;
+    let decoded =
+        Encoded::from_parts(info.codec, stored, info.plain_size, None)?.decode_in(&core.codecs)?;
     out.extend_from_slice(&decoded);
     Ok(true)
 }

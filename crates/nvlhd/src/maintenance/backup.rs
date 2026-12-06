@@ -415,6 +415,7 @@ impl Container {
             .sync(self.core.sync_mode)
             .io(self.core.io_profile)
             .wal(self.core.wal_location);
+        options.codecs = self.core.codecs.list();
         // Written while the container is open, which is then closed before
         // the copy replaces it.
         let mut open = Some(self);
@@ -674,6 +675,7 @@ fn recover_copy(
         Slot::First,
         arena_end,
         file_pages,
+        c.core.codecs.clone(),
     ));
     let mut copy = Container::attach(core, lock, true)?;
     toc::check_version(copy.conn())?;

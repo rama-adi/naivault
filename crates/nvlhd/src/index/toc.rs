@@ -130,7 +130,7 @@ CREATE INDEX nvlhd_idx_objects_created ON nvlhd_objects(created_at DESC, id DESC
 CREATE TABLE nvlhd_meta (
     oid        INTEGER NOT NULL REFERENCES nvlhd_objects(oid) ON DELETE CASCADE,
     name       TEXT NOT NULL,
-    codec      INTEGER NOT NULL,
+    codec      TEXT NOT NULL,
     plain_size INTEGER NOT NULL,
     value      BLOB NOT NULL,
     PRIMARY KEY (oid, name)
@@ -141,7 +141,7 @@ CREATE TABLE nvlhd_streams (
     oid         INTEGER NOT NULL REFERENCES nvlhd_objects(oid) ON DELETE CASCADE,
     name        TEXT NOT NULL,
     placement   INTEGER NOT NULL,
-    codec       INTEGER NOT NULL,
+    codec       TEXT NOT NULL,
     plain_size  INTEGER NOT NULL,
     stored_size INTEGER NOT NULL,
     digest      BLOB NOT NULL,

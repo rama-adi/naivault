@@ -346,7 +346,9 @@ impl Tx<'_> {
     /// # Errors
     ///
     /// [`Error::NotFound`]`(`[`Entity::Object`]`)` if the object does not
-    /// exist; [`Error::Compression`] if `codec` fails; index errors.
+    /// exist; [`Error::Compression`] if `codec` fails; [`Error::Invalid`]
+    /// for a [`Codec::Custom`] not registered with
+    /// [`Options::codec`](crate::Options::codec); index errors.
     pub fn put_meta(
         &mut self,
         object: &ObjectId,
@@ -354,7 +356,11 @@ impl Tx<'_> {
         plain: &[u8],
         codec: Codec,
     ) -> Result<()> {
-        self.put_meta_encoded(object, name, &Encoded::encode(plain, codec)?)
+        let encoded = match self.c.core.codecs.for_write(codec)? {
+            Some(custom) => Encoded::encode_with(plain, &**custom)?,
+            None => Encoded::encode(plain, codec)?,
+        };
+        self.put_meta_encoded(object, name, &encoded)
     }
 
     /// Stores already-encoded metadata.
@@ -362,13 +368,16 @@ impl Tx<'_> {
     /// # Errors
     ///
     /// [`Error::NotFound`]`(`[`Entity::Object`]`)` if the object does not
-    /// exist; index errors.
+    /// exist; [`Error::Invalid`] if it is in a [`Codec::Custom`] not
+    /// registered with [`Options::codec`](crate::Options::codec); index
+    /// errors.
     pub fn put_meta_encoded(
         &mut self,
         object: &ObjectId,
         name: &str,
         value: &Encoded,
     ) -> Result<()> {
+        self.c.core.codecs.for_write(value.codec())?;
         let oid = self.require_object(object)?;
         self.conn()
             .prepare_cached(
@@ -382,7 +391,7 @@ impl Tx<'_> {
             .execute(params![
                 oid,
                 name,
-                value.codec().code(),
+                value.codec().to_sql(),
                 value.plain_size() as i64,
                 value.as_bytes()
             ])?;
@@ -780,7 +789,7 @@ pub(crate) fn meta_encoded_on(
     object: &ObjectId,
     name: &str,
 ) -> Result<Option<Encoded>> {
-    let row: Option<(i64, i64, Vec<u8>)> = conn
+    let row: Option<(String, i64, Vec<u8>)> = conn
         .prepare_cached(
             "SELECT m.codec, m.plain_size, m.value
              FROM nvlhd_objects o JOIN nvlhd_meta m ON m.oid = o.oid
@@ -791,7 +800,7 @@ pub(crate) fn meta_encoded_on(
         })
         .optional()?;
     row.map(|(codec, plain_size, value)| {
-        Encoded::from_parts(Codec::from_code(codec)?, value, plain_size as u64, None)
+        Encoded::from_parts(Codec::from_sql(&codec)?, value, plain_size as u64, None)
     })
     .transpose()
 }

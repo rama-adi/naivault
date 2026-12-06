@@ -80,12 +80,13 @@ pub use container::{Container, ContainerStats, Migration};
 pub use crypto::keys::{Enroller, FnUnlocker, Kek, RecoveryKey, Unlocker, unlock_fn};
 pub use crypto::page_crypto::KEY_LEN;
 pub use error::{BoxError, Entity, Error, ErrorKind, Result};
-pub use format::codec::{Codec, Encoded, content_digest};
+pub use format::codec::{Codec, EncodeWrite, Encoded, StreamCodec, content_digest};
 pub use format::superblock::{
     CustomSlotRef, KdfParams, KeySlot, KeySpec, SlotId, SlotInfo, SlotKind,
 };
 pub use ids::{
-    AppId, CollectionId, CollectionIdBuf, ObjectId, ObjectIdBuf, SlotTag, TagId, TagIdBuf,
+    AppId, CodecName, CollectionId, CollectionIdBuf, ObjectId, ObjectIdBuf, SlotTag, TagId,
+    TagIdBuf,
 };
 pub use index::model::{
     CollectionInfo, NewCollection, NewObject, NewTag, ObjectInfo, TagInfo, TagLink, normalize,

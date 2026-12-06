@@ -19,7 +19,7 @@ use crate::crypto::page_crypto::{
     ZERO_FILE_ID, is_blank, page_tag, trailer_tag,
 };
 use crate::error::{Error, Result};
-use crate::format::codec::{Seal, TagSink};
+use crate::format::codec::{Codecs, Seal, TagSink};
 use crate::format::superblock::Superblock;
 use crate::index::toc_vfs::{DbLockState, ShmState, Sidecar};
 use crate::storage::{
@@ -160,6 +160,8 @@ pub(crate) struct Core {
     pub(crate) sync_mode: SyncMode,
     pub(crate) io_profile: IoProfile,
     pub(crate) wal_location: WalLocation,
+    /// The custom stream codecs it was opened with.
+    pub(crate) codecs: Codecs,
     state: Mutex<CoreState>,
     /// Mirrors `state.sb.toc_map.capacity_pages()` so commit-time checks
     /// and `xFileSize` avoid acquiring the state lock on the fast path.
@@ -246,6 +248,7 @@ impl Core {
         slot: Slot,
         arena_end: u64,
         file_pages: u64,
+        codecs: Codecs,
     ) -> Self {
         let toc_capacity = AtomicU64::new(sb.toc_map.capacity_pages());
         Self {
@@ -258,6 +261,7 @@ impl Core {
             sync_mode,
             io_profile,
             wal_location,
+            codecs,
             toc_capacity,
             known_file_pages: AtomicU64::new(file_pages),
             toc_staged: Mutex::new(BTreeMap::new()),

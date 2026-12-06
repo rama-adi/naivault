@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::crypto::page_crypto::PAYLOAD_LEN;
 use crate::error::{Error, Result};
-use crate::format::codec::{Codec, SEEKABLE_FOOTER_LEN, SEEKABLE_FOOTER_MAGIC, TagSink};
+use crate::format::codec::{
+    Codec, SEEKABLE_FOOTER_LEN, SEEKABLE_FOOTER_MAGIC, StreamCodec, TagSink,
+};
 use crate::pages::{Core, PageSpan, PinId};
 use crate::stream::{Extent, Layout, StreamInfo, Verifier, fill_from_extents_on};
 
@@ -27,8 +29,9 @@ use crate::stream::{Extent, Layout, StreamInfo, Verifier, fill_from_extents_on};
 ///
 /// Every codec reads as plain bytes. Seeking is cheap for [`Codec::None`]
 /// and [`Codec::ZstdSeekable`] (only the frame holding the position is
-/// decompressed); for [`Codec::Zstd`] and [`Codec::ZstdMax`] a seek
-/// decompresses up to its target, from the start when it goes backwards.
+/// decompressed); for [`Codec::Zstd`], [`Codec::ZstdMax`] and a
+/// [`Codec::Custom`] a seek decodes up to its target, from the start when
+/// it goes backwards.
 ///
 /// # Verification
 ///
@@ -45,6 +48,8 @@ pub struct StreamReader {
     stored: Arc<StoredPages>,
     /// The frames of a [`Codec::ZstdSeekable`] stream (empty otherwise).
     frames: Arc<[Frame]>,
+    /// The implementation of a [`Codec::Custom`] stream's codec.
+    custom: Option<Arc<dyn StreamCodec>>,
     /// The sequential reader: `Read`, `BufRead` and `Seek`.
     body: Body,
     check: Check,
@@ -52,8 +57,9 @@ pub struct StreamReader {
     positional: AtomicBool,
     /// The frame [`Self::read_at`] decompressed last.
     frame_cache: Mutex<Option<(usize, Arc<Vec<u8>>)>>,
-    /// [`Self::read_at`]'s own decoder for a single-frame zstd stream.
-    zstd_at: Mutex<Option<ZstdReader>>,
+    /// [`Self::read_at`]'s own decoder for a stream decoded in order (a
+    /// single-frame zstd stream or a custom codec's).
+    decoding_at: Mutex<Option<Body>>,
 }
 
 /// Where the sequential check of the whole stream stands.
@@ -72,16 +78,18 @@ enum Check {
 enum Body {
     Plain(PageReader),
     Frames(FrameReader),
-    Zstd(ZstdReader),
+    Zstd(Decoding<ZstdSource>),
+    Custom(Decoding<CustomSource>),
 }
 
 impl Body {
-    /// The page reader the sequential reads go through.
-    fn pages_mut(&mut self) -> Option<&mut PageReader> {
+    /// Runs `f` on the page reader the sequential reads go through.
+    fn with_pages<R>(&mut self, f: impl FnOnce(&mut PageReader) -> R) -> Option<R> {
         match self {
-            Self::Plain(reader) => Some(reader),
-            Self::Frames(reader) => Some(&mut reader.inner),
-            Self::Zstd(reader) => reader.pages_mut(),
+            Self::Plain(reader) => Some(f(reader)),
+            Self::Frames(reader) => Some(f(&mut reader.inner)),
+            Self::Zstd(reader) => reader.source.with_pages(f),
+            Self::Custom(reader) => reader.source.with_pages(f),
         }
     }
 
@@ -90,14 +98,18 @@ impl Body {
             Self::Plain(reader) => reader.pos,
             Self::Frames(reader) => reader.pos,
             Self::Zstd(reader) => reader.pos,
+            Self::Custom(reader) => reader.pos,
         }
     }
+}
 
+impl BufRead for Body {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         match self {
             Self::Plain(reader) => reader.fill_buf(),
             Self::Frames(reader) => reader.fill_buf(),
             Self::Zstd(reader) => reader.fill_buf(),
+            Self::Custom(reader) => reader.fill_buf(),
         }
     }
 
@@ -106,20 +118,31 @@ impl Body {
             Self::Plain(reader) => reader.consume(amount),
             Self::Frames(reader) => reader.consume(amount),
             Self::Zstd(reader) => reader.consume(amount),
+            Self::Custom(reader) => reader.consume(amount),
         }
     }
+}
 
+impl Read for Body {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        read_buffered(self, out)
+    }
+}
+
+impl Seek for Body {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
         match self {
             Self::Plain(reader) => reader.seek(to),
             Self::Frames(reader) => reader.seek(to),
             Self::Zstd(reader) => reader.seek(to),
+            Self::Custom(reader) => reader.seek(to),
         }
     }
 }
 
 impl StreamReader {
     pub(crate) fn open(core: Arc<Core>, layout: Layout) -> Result<Self> {
+        let custom = core.codecs.for_read(layout.info.codec)?.cloned();
         let verifier = Verifier::new(&layout);
         let Layout { info, extents, .. } = layout;
         let stored = Arc::new(StoredPages::new(core, &info, extents));
@@ -131,17 +154,18 @@ impl StreamReader {
                 frames = read_seek_table(&mut pages, info.plain_size)?.into();
                 Body::Frames(FrameReader::new(pages, frames.clone(), info.plain_size)?)
             }
-            Codec::Zstd | Codec::ZstdMax => Body::Zstd(ZstdReader::new(pages, info.plain_size)?),
+            _ => decoding(pages, info.plain_size, custom.as_ref())?,
         };
         Ok(Self {
             info,
             stored,
             frames,
+            custom,
             body,
             check: Check::Running,
             positional: AtomicBool::new(false),
             frame_cache: Mutex::new(None),
-            zstd_at: Mutex::new(None),
+            decoding_at: Mutex::new(None),
         })
     }
 
@@ -172,9 +196,8 @@ impl StreamReader {
     #[must_use]
     pub fn read_ahead_pages(mut self, pages: u64) -> Self {
         let pages = pages.clamp(1, 1024);
-        if let Some(reader) = self.body.pages_mut() {
-            reader.read_ahead_pages = pages;
-        }
+        self.body
+            .with_pages(|reader| reader.read_ahead_pages = pages);
         self
     }
 
@@ -185,9 +208,10 @@ impl StreamReader {
     ///
     /// Cost per codec: [`Codec::None`] reads just the pages holding the
     /// range; [`Codec::ZstdSeekable`] decompresses the frames holding it
-    /// (keeping the last one for the next call); [`Codec::Zstd`] and
-    /// [`Codec::ZstdMax`] decompress from the start, or from where the
-    /// previous `read_at` ended when it is ahead, one call at a time.
+    /// (keeping the last one for the next call); [`Codec::Zstd`],
+    /// [`Codec::ZstdMax`] and a [`Codec::Custom`] decode from the start,
+    /// or from where the previous `read_at` ended when it is ahead, one
+    /// call at a time.
     ///
     /// Pages are authenticated, but the stream's seal is not checked, and
     /// a reader that ran `read_at` no longer verifies its sequential reads.
@@ -212,16 +236,18 @@ impl StreamReader {
                     .map_err(io::Error::other)?;
             }
             Codec::ZstdSeekable => self.frames_at(out, offset)?,
-            Codec::Zstd | Codec::ZstdMax => {
+            _ => {
                 let mut slot = self
-                    .zstd_at
+                    .decoding_at
                     .lock()
                     .map_err(|_| io::Error::other(Error::Poisoned))?;
                 let reader = match slot.as_mut() {
                     Some(reader) => reader,
                     None => {
                         let pages = PageReader::new(self.stored.clone(), None);
-                        slot.insert(ZstdReader::new(pages, len).map_err(io::Error::other)?)
+                        let body =
+                            decoding(pages, len, self.custom.as_ref()).map_err(io::Error::other)?;
+                        slot.insert(body)
                     }
                 };
                 reader.seek(SeekFrom::Start(offset))?;
@@ -296,9 +322,7 @@ impl StreamReader {
     /// Stops the sequential check after a seek or a positional read.
     fn stop_check(&mut self) {
         if self.check == Check::Running {
-            if let Some(pages) = self.body.pages_mut() {
-                pages.verifier = None;
-            }
+            self.body.with_pages(|pages| pages.verifier = None);
             self.check = Check::Off;
         }
     }
@@ -316,8 +340,8 @@ impl StreamReader {
         }
         let Some(mut verifier) = self
             .body
-            .pages_mut()
-            .and_then(|pages| pages.verifier.take())
+            .with_pages(|pages| pages.verifier.take())
+            .flatten()
         else {
             self.check = Check::Off;
             return Ok(());
@@ -717,17 +741,194 @@ impl Seek for FrameReader {
 
 type Decoder = zstd::stream::read::Decoder<'static, PageReader>;
 
-/// Plain bytes a [`ZstdReader`] decompresses at a time.
-const ZSTD_CHUNK: usize = 128 * 1024;
+/// Plain bytes a [`Decoding`] reader decodes at a time.
+const DECODE_CHUNK: usize = 128 * 1024;
 
-/// A single-frame zstd stream: decompressed in order. A seek moves a
-/// target; the next read decompresses up to it, from the start when it lies
-/// behind.
-struct ZstdReader {
+/// The reader of a stream decoded in order: a single-frame zstd stream, or
+/// a custom codec's (`custom`).
+fn decoding(
+    pages: PageReader,
+    plain_size: u64,
+    custom: Option<&Arc<dyn StreamCodec>>,
+) -> Result<Body> {
+    Ok(match custom {
+        Some(codec) => Body::Custom(Decoding::new(
+            CustomSource::new(codec.clone(), pages)?,
+            plain_size,
+        )),
+        None => Body::Zstd(Decoding::new(ZstdSource::new(pages)?, plain_size)),
+    })
+}
+
+/// A decoder of a stream's stored bytes that can start over.
+trait Source: Read {
+    /// Decodes from the first stored byte again.
+    fn restart(&mut self) -> io::Result<()>;
+
+    /// Runs `f` on the page reader under the decoder.
+    fn with_pages<R>(&mut self, f: impl FnOnce(&mut PageReader) -> R) -> Option<R>;
+}
+
+/// A single-frame zstd stream's decoder.
+struct ZstdSource {
     /// `None` only while being restarted.
     decoder: Option<Decoder>,
+}
+
+fn decoder(pages: PageReader) -> Result<Decoder> {
+    zstd::stream::read::Decoder::with_buffer(pages).map_err(|_| Error::corrupt("stream decoder"))
+}
+
+impl ZstdSource {
+    fn new(pages: PageReader) -> Result<Self> {
+        Ok(Self {
+            decoder: Some(decoder(pages)?),
+        })
+    }
+}
+
+impl Read for ZstdSource {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.decoder
+            .as_mut()
+            .ok_or_else(|| corrupt_io("stream decoder lost"))?
+            .read(out)
+    }
+}
+
+impl Source for ZstdSource {
+    fn restart(&mut self) -> io::Result<()> {
+        let decoder = self
+            .decoder
+            .take()
+            .ok_or_else(|| corrupt_io("stream decoder lost"))?;
+        let mut pages = decoder.finish();
+        pages.seek(SeekFrom::Start(0))?;
+        self.decoder = Some(decoder_io(pages)?);
+        Ok(())
+    }
+
+    fn with_pages<R>(&mut self, f: impl FnOnce(&mut PageReader) -> R) -> Option<R> {
+        self.decoder.as_mut().map(|decoder| f(decoder.get_mut()))
+    }
+}
+
+fn decoder_io(pages: PageReader) -> io::Result<Decoder> {
+    decoder(pages).map_err(io::Error::other)
+}
+
+/// A custom codec's decoder. Its page reader is shared with the decoder's
+/// input, so the sequential check and the read-ahead setting reach it.
+struct CustomSource {
+    codec: Arc<dyn StreamCodec>,
+    pages: Arc<Mutex<PageReader>>,
+    /// In a mutex only to be `Sync`: reached through `&mut self`.
+    decoder: Mutex<Box<dyn Read + Send>>,
+}
+
+impl CustomSource {
+    fn new(codec: Arc<dyn StreamCodec>, pages: PageReader) -> Result<Self> {
+        let pages = Arc::new(Mutex::new(pages));
+        let decoder = custom_decoder(&*codec, &pages)?;
+        Ok(Self {
+            codec,
+            pages,
+            decoder: Mutex::new(decoder),
+        })
+    }
+}
+
+fn custom_decoder(
+    codec: &dyn StreamCodec,
+    pages: &Arc<Mutex<PageReader>>,
+) -> Result<Box<dyn Read + Send>> {
+    codec
+        .decoder(Box::new(SharedPages {
+            pages: pages.clone(),
+            buf: Vec::new(),
+            at: 0,
+        }))
+        .map_err(|error| Error::corrupt(format!("stream decoder: {error}")))
+}
+
+fn poisoned() -> io::Error {
+    io::Error::other(Error::Poisoned)
+}
+
+impl Read for CustomSource {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.decoder
+            .get_mut()
+            .map_err(|_| poisoned())?
+            .read(out)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::Interrupted => error,
+                _ if error.get_ref().is_some_and(|inner| inner.is::<Error>()) => error,
+                _ => io::Error::other(Error::corrupt(format!("stream failed to decode: {error}"))),
+            })
+    }
+}
+
+impl Source for CustomSource {
+    fn restart(&mut self) -> io::Result<()> {
+        let (stored, read_ahead_pages) = {
+            let pages = self.pages.lock().map_err(|_| poisoned())?;
+            (pages.stored.clone(), pages.read_ahead_pages)
+        };
+        // A restart follows a seek, which stopped the sequential check.
+        let mut pages = PageReader::new(stored, None);
+        pages.read_ahead_pages = read_ahead_pages;
+        self.pages = Arc::new(Mutex::new(pages));
+        *self.decoder.get_mut().map_err(|_| poisoned())? =
+            custom_decoder(&*self.codec, &self.pages).map_err(io::Error::other)?;
+        Ok(())
+    }
+
+    fn with_pages<R>(&mut self, f: impl FnOnce(&mut PageReader) -> R) -> Option<R> {
+        self.pages.lock().ok().map(|mut pages| f(&mut pages))
+    }
+}
+
+/// A custom decoder's input: the stored bytes of a shared [`PageReader`],
+/// a window at a time.
+struct SharedPages {
+    pages: Arc<Mutex<PageReader>>,
+    /// A copy of the page reader's last window, from `at` on unread.
+    buf: Vec<u8>,
+    at: usize,
+}
+
+impl BufRead for SharedPages {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.at >= self.buf.len() {
+            let mut pages = self.pages.lock().map_err(|_| poisoned())?;
+            let window = pages.fill_buf()?;
+            self.buf.clear();
+            self.buf.extend_from_slice(window);
+            let taken = window.len();
+            pages.consume(taken);
+            self.at = 0;
+        }
+        Ok(&self.buf[self.at..])
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.at = (self.at + amount).min(self.buf.len());
+    }
+}
+
+impl Read for SharedPages {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        read_buffered(self, out)
+    }
+}
+
+/// A stream decoded in order. A seek moves a target; the next read decodes
+/// up to it, from the start when it lies behind.
+struct Decoding<S> {
+    source: S,
     plain_size: u64,
-    /// Plain bytes the decoder has produced.
+    /// Plain bytes the source has produced.
     decoded: u64,
     /// Where the next read starts.
     pos: u64,
@@ -735,47 +936,27 @@ struct ZstdReader {
     buf: Vec<u8>,
 }
 
-fn decoder(pages: PageReader) -> Result<Decoder> {
-    zstd::stream::read::Decoder::with_buffer(pages).map_err(|_| Error::corrupt("stream decoder"))
-}
-
-impl ZstdReader {
-    fn new(pages: PageReader, plain_size: u64) -> Result<Self> {
-        Ok(Self {
-            decoder: Some(decoder(pages)?),
+impl<S: Source> Decoding<S> {
+    fn new(source: S, plain_size: u64) -> Self {
+        Self {
+            source,
             plain_size,
             decoded: 0,
             pos: 0,
             buf: Vec::new(),
-        })
+        }
     }
 
-    fn pages_mut(&mut self) -> Option<&mut PageReader> {
-        self.decoder.as_mut().map(Decoder::get_mut)
-    }
-
-    fn decoder(&mut self) -> io::Result<&mut Decoder> {
-        self.decoder
-            .as_mut()
-            .ok_or_else(|| corrupt_io("stream decoder lost"))
-    }
-
-    /// Brings the decoder to `pos`, with nothing buffered.
+    /// Brings the source to `pos`, with nothing buffered.
     fn catch_up(&mut self) -> io::Result<()> {
         if self.pos < self.decoded - self.buf.len() as u64 {
-            let decoder = self
-                .decoder
-                .take()
-                .ok_or_else(|| corrupt_io("stream decoder lost"))?;
-            let mut pages = decoder.finish();
-            pages.seek(SeekFrom::Start(0))?;
-            self.decoder = Some(decoder_io(pages)?);
+            self.source.restart()?;
             self.decoded = 0;
         }
         self.buf.clear();
         let skip = self.pos.min(self.plain_size) - self.decoded;
         if skip > 0 {
-            let copied = io::copy(&mut self.decoder()?.take(skip), &mut io::sink())?;
+            let copied = io::copy(&mut (&mut self.source).take(skip), &mut io::sink())?;
             self.decoded += copied;
             if copied < skip {
                 return Err(corrupt_io("stream shorter than recorded"));
@@ -785,11 +966,7 @@ impl ZstdReader {
     }
 }
 
-fn decoder_io(pages: PageReader) -> io::Result<Decoder> {
-    decoder(pages).map_err(io::Error::other)
-}
-
-impl BufRead for ZstdReader {
+impl<S: Source> BufRead for Decoding<S> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         if self.pos >= self.plain_size {
             return Ok(&[]);
@@ -797,11 +974,11 @@ impl BufRead for ZstdReader {
         let start = self.decoded - self.buf.len() as u64;
         if self.pos < start || self.pos >= self.decoded {
             self.catch_up()?;
-            let want = (self.plain_size - self.decoded).min(ZSTD_CHUNK as u64) as usize;
+            let want = (self.plain_size - self.decoded).min(DECODE_CHUNK as u64) as usize;
             let mut buf = std::mem::take(&mut self.buf);
             buf.resize(want, 0);
             let read = loop {
-                match self.decoder()?.read(&mut buf) {
+                match self.source.read(&mut buf) {
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     read => break read,
                 }
@@ -823,13 +1000,13 @@ impl BufRead for ZstdReader {
     }
 }
 
-impl Read for ZstdReader {
+impl<S: Source> Read for Decoding<S> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         read_buffered(self, out)
     }
 }
 
-impl Seek for ZstdReader {
+impl<S> Seek for Decoding<S> {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
         self.pos = seek_target(to, self.pos, self.plain_size)?;
         Ok(self.pos)

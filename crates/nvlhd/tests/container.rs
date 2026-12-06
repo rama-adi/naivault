@@ -1215,7 +1215,14 @@ fn compaction_shrinks_the_file_and_keeps_every_byte() {
     }
     let before = c.file_size().unwrap();
     let mut calls = 0;
-    let stats = c.compact_with_progress(|_| calls += 1).unwrap();
+    let stats = c
+        .compact()
+        .progress(|_| {
+            calls += 1;
+            std::ops::ControlFlow::Continue(())
+        })
+        .run()
+        .unwrap();
     assert!(calls > 0);
     assert!(stats.streams_moved > 0, "{stats:?}");
     assert!(stats.file_size < before, "{stats:?} vs {before}");
@@ -1361,7 +1368,7 @@ fn compaction_moves_index_extents_with_unwritten_pages() {
     .unwrap();
     c.write(|tx| tx.delete_object(id("big"))).unwrap();
 
-    let stats = c.compact().unwrap();
+    let stats = c.compact().run().unwrap();
     assert!(stats.index_extents_moved > 0, "{stats:?}");
     assert_clean(&c);
     c.close().unwrap();
@@ -2013,7 +2020,7 @@ fn stats_backup_and_prepared_raw_sql() {
     assert!(before_stats.fragmentation() > 0.2);
 
     // An online backup while open.
-    c.backup_to(&backup).unwrap();
+    c.backup().to_path(&backup).unwrap();
     assert!(Container::peek(&backup).unwrap().clean);
 
     let b_ro = Container::options().read_only().open(&backup).unwrap();
@@ -2026,7 +2033,7 @@ fn stats_backup_and_prepared_raw_sql() {
     b_rw.close().unwrap();
 
     // Compaction lowers fragmentation.
-    c.compact().unwrap();
+    c.compact().run().unwrap();
     let after_stats = c.stats().unwrap();
     assert!(after_stats.fragmentation() < before_stats.fragmentation());
     assert_clean(&c);

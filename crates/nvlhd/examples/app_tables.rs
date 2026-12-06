@@ -115,7 +115,7 @@ fn main() -> nvlhd::Result<()> {
         Ok(())
     })?;
     let before = c.file_size()?;
-    let stats = c.compact()?;
+    let stats = c.compact().run()?;
     println!(
         "compacted: {} streams moved, {} -> {} bytes",
         stats.streams_moved, before, stats.file_size

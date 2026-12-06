@@ -14,7 +14,7 @@ use crate::error::{Error, Result};
 use crate::ids::AppId;
 use crate::lock::{self, LockToken};
 use crate::options::{Credentials, Header, Options};
-use crate::page_crypto::{KEY_LEN, PAGE_SIZE, PageBuf, PageCodec};
+use crate::page_crypto::{KEY_LEN, PAGE_SIZE, PageCodec};
 use crate::pages::{ARENA_START, Core, PageSpan, Slot};
 use crate::query::ReadCache;
 use crate::read::ReadOps;
@@ -31,32 +31,8 @@ pub type Migration = fn(&mut Tx<'_>) -> Result<()>;
 /// Where the application's schema version is kept.
 const SCHEMA_VERSION_KEY: &str = "app_schema_version";
 
-/// Space use and fragmentation, from [`ReadOps::stats`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ContainerStats {
-    pub file_size: u64,
-    pub arena_pages: u64,
-    pub index_mapped_pages: u64,
-    pub index_used_pages: u64,
-    pub stream_pages: u64,
-    pub small_segment_pages: u64,
-    pub small_free_pages: u64,
-    pub free_pages: u64,
-    pub objects: u64,
-    pub streams: u64,
-    pub wal_bytes: u64,
-}
-
-impl ContainerStats {
-    /// The share of the arena that is free (`0.0..=1.0`): a hint for when
-    /// to [`Container::compact`].
-    pub fn fragmentation(&self) -> f64 {
-        if self.arena_pages == 0 {
-            return 0.0;
-        }
-        (self.free_pages + self.small_free_pages) as f64 / self.arena_pages as f64
-    }
-}
+pub use crate::stats::ContainerStats;
+pub(crate) use crate::stats::stats_on;
 
 /// Makes a container's [`Core`] openable by SQLite under a unique name for
 /// as long as any connection to it may exist: the container's own and
@@ -161,46 +137,6 @@ pub(crate) fn header_of(sb: &Superblock) -> Header {
         incomplete: sb.required_features & FEATURE_INCOMPLETE != 0,
         clean: sb.clean,
     }
-}
-
-pub(crate) fn stats_on(core: &Core, conn: &Connection) -> Result<ContainerStats> {
-    let file_size = core.file_len()?;
-    let (arena_end, index_mapped_pages) = {
-        let state = core.state()?;
-        (state.arena_end, state.sb.toc_map.capacity_pages())
-    };
-    let count = |sql: &str| -> Result<u64> {
-        let value: i64 = conn.prepare_cached(sql)?.query_row([], |row| row.get(0))?;
-        Ok(value.max(0) as u64)
-    };
-    let wal_bytes = core
-        .shared_wal
-        .lock()
-        .ok()
-        .and_then(|slot| {
-            slot.as_ref()
-                .and_then(|w| w.read().ok().map(|s| s.len() as u64))
-        })
-        .unwrap_or(0);
-    Ok(ContainerStats {
-        file_size,
-        arena_pages: arena_end.saturating_sub(ARENA_START),
-        index_mapped_pages,
-        index_used_pages: count("PRAGMA page_count")?,
-        stream_pages: count(
-            "SELECT COALESCE(SUM(e.page_count), 0)
-             FROM nvlhd_extents e JOIN nvlhd_streams s ON s.sid = e.sid
-             WHERE s.placement = 0",
-        )?,
-        small_segment_pages: count(
-            "SELECT COALESCE(SUM(page_count), 0) FROM nvlhd_small_segments",
-        )?,
-        small_free_pages: count("SELECT COALESCE(SUM(page_count), 0) FROM nvlhd_small_free")?,
-        free_pages: count("SELECT COALESCE(SUM(page_count), 0) FROM nvlhd_free")?,
-        objects: count("SELECT COUNT(*) FROM nvlhd_objects")?,
-        streams: count("SELECT COUNT(*) FROM nvlhd_streams")?,
-        wal_bytes,
-    })
 }
 
 /// The application schema version: 0 before the first migration.
@@ -422,7 +358,7 @@ impl Container {
         Ok(container)
     }
 
-    fn attach(core: Arc<Core>, lock: Arc<LockToken>, writable: bool) -> Result<Self> {
+    pub(crate) fn attach(core: Arc<Core>, lock: Arc<LockToken>, writable: bool) -> Result<Self> {
         let vfs = VfsName::register(core.clone())?;
         let conn = vfs.connect(writable)?;
         let container = Self {
@@ -657,91 +593,6 @@ impl Container {
     /// Drops the read cache; the next cached read rebuilds it.
     pub fn clear_cache(&mut self) {
         self.cache.replace(None);
-    }
-
-    /// Writes a consistent, clean, single-file copy of the container to
-    /// `dest`, which must not exist, while it stays open.
-    pub fn backup_to(&self, dest: impl AsRef<Path>) -> Result<()> {
-        let dest = dest.as_ref();
-        if self.core.writable {
-            toc::checkpoint(self.conn())?;
-            self.core.sync()?;
-        }
-        let sb_snapshot = {
-            let state = self.core.state()?;
-            let mut sb = state.sb.clone();
-            sb.clean = true;
-            sb.wal_extent = None;
-            sb
-        };
-        let total_len = self.core.file_len()?;
-        let out = FsOpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(dest)
-            .map_err(|e| Error::io_at(dest, e))?;
-        let copied = (|| -> Result<()> {
-            let raw_sb = sb_snapshot.encode(self.core.codec.vault_key())?;
-            crate::sys::pwrite(&out, &raw_sb, 0)?;
-            let zeros = vec![0_u8; (ARENA_START as usize - 1) * PAGE_SIZE];
-            crate::sys::pwrite(&out, &zeros, PAGE_SIZE as u64)?;
-            let arena_offset = ARENA_START * PAGE_SIZE as u64;
-            if total_len > arena_offset {
-                let mut buf = vec![0_u8; 256 * PAGE_SIZE];
-                let mut pos = arena_offset;
-                while pos < total_len {
-                    let take = ((total_len - pos) as usize).min(buf.len());
-                    let read = self.core.pread(&mut buf[..take], pos)?;
-                    crate::sys::pwrite(&out, &buf[..take], pos)?;
-                    if read < take {
-                        break;
-                    }
-                    pos += take as u64;
-                }
-            }
-            // Rewrite SQLite page 1's header from WAL (2, 2) to rollback
-            // (1, 1) so the copy opens as a clean single-file container.
-            if let Some(phys0) = sb_snapshot.toc_map.physical(0) {
-                let mut page: PageBuf = [0_u8; PAGE_SIZE];
-                crate::sys::pread(&out, &mut page, phys0 * PAGE_SIZE as u64)?;
-                if !crate::page_crypto::is_blank(&page) {
-                    self.core.codec.open(
-                        crate::page_crypto::Domain::Arena,
-                        phys0,
-                        &crate::page_crypto::ZERO_FILE_ID,
-                        &mut page,
-                    )?;
-                    if page[18] == 2 && page[19] == 2 {
-                        page[18] = 1;
-                        page[19] = 1;
-                        self.core.codec.seal(
-                            crate::page_crypto::Domain::Arena,
-                            phys0,
-                            &crate::page_crypto::ZERO_FILE_ID,
-                            &mut page,
-                        )?;
-                        crate::sys::pwrite(&out, &page, phys0 * PAGE_SIZE as u64)?;
-                    }
-                }
-            }
-            out.set_len(total_len.max(arena_offset))?;
-            crate::sys::sync_file(&out, self.core.sync_mode)?;
-            sync_dir(dest, self.core.sync_mode)?;
-            Ok(())
-        })();
-        if copied.is_err() {
-            let _ = std::fs::remove_file(dest);
-        }
-        copied
-    }
-
-    /// Rebuilds both free lists from what the index references and trims
-    /// the file after the last used page: the recovery an unclean open
-    /// runs. It repairs lost or doubly free space, not overlapping data.
-    pub fn repair(&mut self) -> Result<()> {
-        self.require_writable()?;
-        recover::reconcile(self)
     }
 
     /// Test hook: sets an index pragma (e.g. a tiny `cache_size` so a

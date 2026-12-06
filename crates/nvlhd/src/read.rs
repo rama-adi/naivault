@@ -11,7 +11,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, Params, Row, params_from_iter};
 use zeroize::Zeroizing;
 
-use crate::check::{CheckDepth, CheckReport};
+use crate::check::{Check, CheckDepth, CheckReport};
 use crate::codec::{Codec, Encoded};
 use crate::container::{Container, ContainerStats, Reader, header_of, schema_version_on, stats_on};
 use crate::error::{Error, Result};
@@ -166,17 +166,49 @@ pub trait ReadOps: Source + Sized {
         self.parts().core.file_len()
     }
 
-    /// Space use and fragmentation.
+    /// Space use: where the pages go, and how much of the file compaction
+    /// and trimming would give back. See [`ContainerStats`].
+    ///
+    /// # Errors
+    ///
+    /// I/O and index errors.
     fn stats(&self) -> Result<ContainerStats> {
         let parts = self.parts();
         stats_on(parts.core, parts.conn)
     }
 
     /// Checks the container's consistency without changing it: see
-    /// [`CheckDepth`].
+    /// [`CheckDepth`] for how far it looks, and [`CheckReport`] for what it
+    /// found. For a progress callback, use [`Self::check_with`].
+    ///
+    /// ```no_run
+    /// # use nvlhd::prelude::*;
+    /// # use nvlhd::CheckDepth;
+    /// # fn main() -> nvlhd::Result<()> {
+    /// # let mut c = Container::options().open("photos.nvlhd")?;
+    /// let report = c.check(CheckDepth::Deep)?;
+    /// if report.needs_repair() {
+    ///     c.repair()?;
+    /// }
+    /// for (object, stream) in report.damaged_streams() {
+    ///     eprintln!("damaged: {object}/{stream}");
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Only when the check cannot run (I/O or index errors). Problems it
+    /// finds are in the report.
     fn check(&self, depth: CheckDepth) -> Result<CheckReport> {
+        self.check_with(depth).run()
+    }
+
+    /// [`Self::check`] with a progress callback that can stop it: see
+    /// [`Check`].
+    fn check_with(&self, depth: CheckDepth) -> Check<'_> {
         let parts = self.parts();
-        crate::check::check_on(parts.core, parts.conn, depth)
+        Check::new(parts.conn, parts.core, depth)
     }
 
     // ---- objects ------------------------------------------------------

@@ -3,6 +3,10 @@
 //! the OS. Every move goes through the page layer, so pages are re-sealed
 //! under their new position; digests do not change.
 
+use std::fmt;
+use std::ops::ControlFlow;
+use std::time::{Duration, Instant};
+
 use rusqlite::{OptionalExtension, params};
 use zerocopy::IntoBytes;
 
@@ -11,7 +15,9 @@ use crate::container::Container;
 use crate::error::{Error, Result};
 use crate::ids::ObjectIdBuf;
 use crate::page_crypto::{Domain, PAGE_SIZE, PageBuf, PageFailed, ZERO_FILE_ID};
-use crate::pages::{IO_PAGES, PageSpan};
+use crate::pages::{IO_PAGES, PageSpan, pages_for};
+use crate::progress::{Phase, Progress, ProgressFn, Reporter, debug_callback};
+use crate::read::ReadOps;
 use crate::recover::trim_tail;
 use crate::stream::{StreamInfo, info_from_row};
 use crate::tx::Tx;
@@ -30,17 +36,144 @@ pub(crate) struct PositionedStream {
     pub(crate) object: ObjectIdBuf,
     pub(crate) name: String,
     pub(crate) first_page: u64,
-    #[allow(dead_code)]
     pub(crate) info: StreamInfo,
 }
 
-/// What a compaction moved, and the file size after it.
+/// Streams moved per transaction, at most: each batch commits on its own.
+pub(crate) const BATCH_STREAMS: usize = 64;
+/// Pages moved per transaction, about: a batch stops once it has this many,
+/// so a time budget is kept to within one batch (8 MiB).
+pub(crate) const BATCH_PAGES: u64 = 2048;
+
+/// What a compaction moved, from [`Compact::run`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CompactStats {
+    /// Extent-placed streams moved toward the front.
     pub streams_moved: u64,
+    /// Small-object segments moved toward the front.
     pub segments_moved: u64,
+    /// Index extents moved toward the front.
     pub index_extents_moved: u64,
+    /// Pages rewritten by the moves: the I/O the compaction did.
+    pub pages_moved: u64,
+    /// File size in bytes before the compaction.
+    pub file_size_before: u64,
+    /// File size in bytes after it.
     pub file_size: u64,
+    /// Whether it compacted everything it could. `false` when its
+    /// [`Compact::budget`] ran out first: run it again later to go on.
+    pub completed: bool,
+}
+
+impl CompactStats {
+    /// Bytes given back to the OS: `file_size_before - file_size`.
+    pub fn reclaimed_bytes(&self) -> u64 {
+        self.file_size_before.saturating_sub(self.file_size)
+    }
+}
+
+/// A compaction, from [`Container::compact`]; run it with [`Self::run`].
+///
+/// ```no_run
+/// # use nvlhd::prelude::*;
+/// # use std::ops::ControlFlow;
+/// # use std::time::Duration;
+/// # fn main() -> nvlhd::Result<()> {
+/// # let mut c = Container::options().open("photos.nvlhd")?;
+/// // All of it:
+/// let stats = c.compact().run()?;
+///
+/// // Or 50 ms at a time while the app is idle, with a progress bar:
+/// let stats = c
+///     .compact()
+///     .budget(Duration::from_millis(50))
+///     .progress(|p| {
+///         eprint!("\r{}: {:>3.0}%", p.phase, p.fraction() * 100.0);
+///         ControlFlow::Continue(())
+///     })
+///     .run()?;
+/// if !stats.completed {
+///     // schedule another slice
+/// }
+/// # Ok(()) }
+/// ```
+#[must_use = "a compaction does nothing until `.run()`"]
+pub struct Compact<'c> {
+    c: &'c mut Container,
+    progress: Option<ProgressFn<'c>>,
+    budget: Option<Duration>,
+}
+
+impl fmt::Debug for Compact<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Compact")
+            .field("progress", &debug_callback(&self.progress))
+            .field("budget", &self.budget)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'c> Compact<'c> {
+    /// Calls `progress` after each committed batch of moves. Returning
+    /// [`ControlFlow::Break`] stops the compaction: [`Self::run`] returns
+    /// [`Error::Cancelled`], and every batch committed so far stays.
+    pub fn progress(mut self, progress: impl FnMut(&Progress) -> ControlFlow<()> + 'c) -> Self {
+        self.progress = Some(Box::new(progress));
+        self
+    }
+
+    /// Stops starting new batches of moves after `budget`, then trims and
+    /// returns with [`CompactStats::completed`] `false`: a slice of idle
+    /// time, like SQLite's `incremental_vacuum(N)`. A run can overrun the
+    /// budget by about one batch (up to 64 streams or 8 MiB, or one
+    /// segment or index extent). The next run picks up where this one
+    /// left off: what is already at the front does not move again.
+    pub fn budget(mut self, budget: Duration) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    /// Compacts the file: moves streams, small-object segments and index
+    /// extents toward the front, then gives the free tail back to the OS.
+    /// Every batch commits on its own, so an interrupted compaction keeps
+    /// what it did. See [`ContainerStats::reclaimable_bytes`] for how much
+    /// it can give back.
+    ///
+    /// [`ContainerStats::reclaimable_bytes`]: crate::ContainerStats::reclaimable_bytes
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ReadOnly`] on a read-only container; [`Error::Cancelled`]
+    /// when the progress callback stopped it; I/O, index and
+    /// [`Error::Corrupt`] errors from the pages it moves.
+    pub fn run(self) -> Result<CompactStats> {
+        let Self {
+            c,
+            progress,
+            budget,
+        } = self;
+        c.require_writable()?;
+        let deadline = budget.map(|budget| Instant::now() + budget);
+        let before = c.stats()?;
+        let total = before.stream_pages + before.small_segment_pages + before.index_mapped_pages;
+        let mut reporter =
+            Reporter::new(progress, Phase::MovingStreams, total).with_deadline(deadline);
+        let mut stats = CompactStats {
+            file_size_before: before.file_size,
+            ..CompactStats::default()
+        };
+        let completed = c.move_to_front(&mut reporter, &mut stats)?;
+        reporter.phase(Phase::Trimming);
+        reporter.advance(0)?;
+        stats.file_size = c.trim()?;
+        stats.completed = completed;
+        if completed {
+            // Nothing is left to stop: the answer does not matter.
+            let _ = reporter.finish();
+        }
+        Ok(stats)
+    }
 }
 
 impl Container {
@@ -93,14 +226,21 @@ impl Container {
     /// claim the range, copy, flip the superblock, then free the old pages
     /// (`docs/architecture.md` §9). A crash in between leaves pages that the next open's
     /// reconcile returns.
-    pub(crate) fn compact_index(&mut self) -> Result<u64> {
+    /// Returns whether it finished before the reporter ran out of time.
+    fn compact_index(
+        &mut self,
+        reporter: &mut Reporter<'_>,
+        stats: &mut CompactStats,
+    ) -> Result<bool> {
         self.require_writable()?;
         // Index pages still in the log reach their extents first.
         crate::toc::checkpoint(self.conn())?;
         self.core.flush_toc_staged()?;
-        let mut moved = 0;
         let mut scratch: Vec<PageBuf> = Vec::new();
         loop {
+            if reporter.out_of_time() {
+                return Ok(false);
+            }
             let toc_map = self.core.state()?.sb.toc_map.clone();
             let Some((index, (start, count), target)) = toc_map
                 .extents()
@@ -114,7 +254,7 @@ impl Container {
                         .map(|target| (index, (*start, u64::from(*count)), target))
                 })
             else {
-                return Ok(moved);
+                return Ok(true);
             };
             // 1. Claim the target range.
             self.write(|tx| {
@@ -175,12 +315,21 @@ impl Container {
                 tx.free(start, count);
                 Ok(())
             })?;
-            moved += 1;
+            stats.index_extents_moved += 1;
+            stats.pages_moved += count;
+            reporter.advance(0)?;
         }
     }
 
-    /// Hands free space at the end of the file back to the OS. Returns the
-    /// new file size.
+    /// Hands free space at the end of the file back to the OS, without
+    /// moving anything (see [`ContainerStats::trimmable_bytes`]). Returns
+    /// the new file size in bytes.
+    ///
+    /// [`ContainerStats::trimmable_bytes`]: crate::ContainerStats::trimmable_bytes
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ReadOnly`] on a read-only container; I/O and index errors.
     pub fn trim(&mut self) -> Result<u64> {
         self.require_writable()?;
         crate::toc::checkpoint(self.conn())?;
@@ -188,64 +337,144 @@ impl Container {
         self.core.file_len()
     }
 
-    /// Compacts the file: moves streams, small-object segments and index
-    /// pages toward the front, then gives the free tail back to the OS.
-    /// Every batch commits on its own, so an interrupted compaction keeps
-    /// what it did.
-    pub fn compact(&mut self) -> Result<CompactStats> {
-        self.compact_with_progress(|_| {})
+    /// A compaction: moves streams, small-object segments and index pages
+    /// toward the front, then gives the free tail back to the OS. Set a
+    /// progress callback or a time budget on the [`Compact`] it returns,
+    /// then [`Compact::run`] it.
+    pub fn compact(&mut self) -> Compact<'_> {
+        Compact {
+            c: self,
+            progress: None,
+            budget: None,
+        }
     }
 
-    /// [`Self::compact`], calling `progress` after each batch.
-    pub fn compact_with_progress(
+    /// The moves of a compaction, in rounds until one moves nothing: a
+    /// segment or index extent that moves can make room for a stream above
+    /// it. Returns whether it finished before the reporter ran out of time.
+    fn move_to_front(
         &mut self,
-        mut progress: impl FnMut(&CompactStats),
-    ) -> Result<CompactStats> {
-        self.require_writable()?;
-        let mut stats = CompactStats::default();
+        reporter: &mut Reporter<'_>,
+        stats: &mut CompactStats,
+    ) -> Result<bool> {
+        let mut first_round = true;
+        loop {
+            let moved_before = stats.pages_moved;
+            if !self.move_streams(reporter, stats, first_round)?
+                || !self.move_segments(reporter, stats, first_round)?
+            {
+                return Ok(false);
+            }
+            reporter.phase(Phase::MovingIndex);
+            reporter.advance(0)?;
+            let index_pages = self.core.state()?.sb.toc_map.capacity_pages();
+            if !self.compact_index(reporter, stats)? {
+                return Ok(false);
+            }
+            reporter.advance(if first_round { index_pages } else { 0 })?;
+            if stats.pages_moved == moved_before {
+                return Ok(true);
+            }
+            first_round = false;
+        }
+    }
+
+    /// One pass over the extent-placed streams, front to back, in batches.
+    /// A batch's frees land only as it commits, so a stream that finds no
+    /// room after an earlier stream of its batch moved ends the batch and
+    /// is tried again in the next: one pass leaves no stream that fits
+    /// lower. Returns whether it finished before the reporter ran out of
+    /// time.
+    fn move_streams(
+        &mut self,
+        reporter: &mut Reporter<'_>,
+        stats: &mut CompactStats,
+        count_progress: bool,
+    ) -> Result<bool> {
+        reporter.phase(Phase::MovingStreams);
+        reporter.advance(0)?;
         let mut from = 0;
         loop {
-            let batch = self.streams_by_position(from, 64)?;
-            if batch.is_empty() {
-                break;
+            if reporter.out_of_time() {
+                return Ok(false);
             }
-            from = batch.last().map_or(from, |stream| stream.first_page + 1);
-            let moved = self.write(|tx| {
-                let mut moved = 0;
-                for stream in &batch {
+            let mut batch = self.streams_by_position(from, BATCH_STREAMS)?;
+            if batch.is_empty() {
+                return Ok(true);
+            }
+            let mut batch_pages = 0;
+            let keep = batch
+                .iter()
+                .position(|stream| {
+                    batch_pages += pages_for(stream.info.stored_size as usize);
+                    batch_pages >= BATCH_PAGES
+                })
+                .map_or(batch.len(), |last| last + 1);
+            batch.truncate(keep);
+            let (moved, moved_pages, done) = self.write(|tx| {
+                let (mut moved, mut pages) = (0, 0);
+                for (done, stream) in batch.iter().enumerate() {
                     if tx.relocate_stream(&stream.object, &stream.name)? {
                         moved += 1;
+                        pages += pages_for(stream.info.stored_size as usize);
+                    } else if moved > 0 {
+                        return Ok((moved, pages, done));
                     }
                 }
-                Ok(moved)
+                Ok((moved, pages, batch.len()))
             })?;
             stats.streams_moved += moved;
-            progress(&stats);
+            stats.pages_moved += moved_pages;
+            // Go on from the first stream not done (moved ones are lower).
+            from = batch
+                .get(done)
+                .map_or_else(|| batch[done - 1].first_page + 1, |next| next.first_page);
+            let done_pages = batch[..done]
+                .iter()
+                .map(|stream| pages_for(stream.info.stored_size as usize))
+                .sum::<u64>();
+            reporter.advance(if count_progress { done_pages } else { 0 })?;
         }
+    }
+
+    /// Passes over the small-object segments until one moves none. Returns
+    /// whether it finished before the reporter ran out of time.
+    fn move_segments(
+        &mut self,
+        reporter: &mut Reporter<'_>,
+        stats: &mut CompactStats,
+        count_progress: bool,
+    ) -> Result<bool> {
+        reporter.phase(Phase::MovingSegments);
+        reporter.advance(0)?;
+        let mut first_pass = count_progress;
         loop {
-            let segments: Vec<i64> = {
+            let segments: Vec<(i64, i64)> = {
                 let mut stmt = self.conn().prepare_cached(
-                    "SELECT start_page FROM nvlhd_small_segments ORDER BY start_page",
+                    "SELECT start_page, page_count FROM nvlhd_small_segments ORDER BY start_page",
                 )?;
-                stmt.query_map([], |row| row.get(0))?
+                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
                     .collect::<Result<Vec<_>, _>>()?
             };
             let mut moved_any = false;
-            for start in segments {
+            for (start, count) in segments {
+                if reporter.out_of_time() {
+                    return Ok(false);
+                }
+                let count = count.max(0) as u64;
                 if self.write(|tx| tx.relocate_segment(start as u64))? {
                     stats.segments_moved += 1;
+                    stats.pages_moved += count;
                     moved_any = true;
                 }
+                // Later passes go over the same segments again.
+                reporter.advance(if first_pass { count } else { 0 })?;
             }
+            first_pass = false;
             if !moved_any {
-                break;
+                return Ok(true);
             }
-            progress(&stats);
         }
-        stats.index_extents_moved = self.compact_index()?;
-        stats.file_size = self.trim()?;
-        progress(&stats);
-        Ok(stats)
     }
 }
 

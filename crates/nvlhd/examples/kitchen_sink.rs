@@ -7,11 +7,13 @@
 //! cargo run --example kitchen_sink
 //! ```
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::ops::ControlFlow;
 
 use nvlhd::prelude::*;
 use nvlhd::{
-    Access, Alloc, AppId, CheckDepth, CustomSlotRef, Entity, Error, KEY_LEN, KdfParams, Membership,
+    Access, Alloc, AppId, CheckDepth, CustomSlotRef, Entity, Error, ErrorKind, Expect, KEY_LEN,
+    KdfParams, Membership,
     Migration, NewCollection, NewObject, NewTag, ObjectIdBuf, SlotKind, SlotTag, Sort, StreamOrder,
     Zeroizing, content_digest,
 };
@@ -110,7 +112,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // A generated, time-ordered id...
         let sunset = tx.create_object(NewObject::new("image/png").created_at(Timestamp::from_unix_secs(1_700_000_100)))?;
-        tx.write_stream(&sunset, "image").encoded(&photo)?;
+        tx.write_stream(&sunset, "image")
+            .content_type("image/png") // kept in StreamInfo, for serving it
+            .encoded(&photo)?;
         tx.write_stream(&sunset, "thumb")
             .bytes(&pixels(3, 6_000), Codec::None)?; // small: packed into a segment
         tx.put_meta(&sunset, "exif", b"{\"iso\":100}", Codec::Zstd)?;
@@ -121,9 +125,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .id(ObjectId::new("clip-0001"))
                 .created_at(Timestamp::from_unix_secs(1_700_000_200)),
         )?;
-        // Streams can come from any `Read`, in constant memory.
+        // Streams can come from any `Read`, in constant memory...
         tx.write_stream(&clip, "video")
+            .content_type("video/mp4")
             .reader(&pixels(2, 900_000)[..], Codec::ZstdSeekable)?;
+        // ...or be pushed a piece at a time (an upload, an encoder's output)
+        // through a `Write`r, also in constant memory. The writer borrows the
+        // transaction, so it cannot commit with a stream half written;
+        // dropping the writer unfinished keeps the old stream.
+        let mut upload = tx
+            .write_stream(&clip, "poster")
+            .content_type("image/png")
+            .writer(Codec::Zstd)?;
+        for chunk in pixels(4, 120_000).chunks(16 * 1024) {
+            upload.write_all(chunk)?;
+        }
+        let poster = upload.finish()?;
+        assert_eq!(poster.plain_size, 120_000);
 
         // Tags are get-or-create by (namespace, text); text matching ignores
         // case and surrounding space.
@@ -202,7 +220,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     video_reader.read_exact(&mut window)?;
     assert_eq!(window, pixels(2, 900_000)[500_000..500_016]);
     println!("seeked to 500000 of {} video bytes", video_reader.len());
+    // Positional reads take `&self`: one reader (in an `Arc`) serves many
+    // HTTP Range requests at once, without moving its position.
+    video_reader.read_exact_at(&mut window, 100)?;
+    assert_eq!(window, pixels(2, 900_000)[100..116]);
     drop(video_reader);
+
+    // Or, for one range, without a reader (clamped to the stream).
+    let range = c.stream(&clip, "video").read_range(500_000..500_016)?;
+    assert_eq!(range.as_deref(), Some(&pixels(2, 900_000)[500_000..500_016]));
+
+    // Read in order from the start, a reader also checks the whole stream
+    // (seal and digest) as it goes: a mismatch fails the last read with
+    // `InvalidData`. `verify` does the same check without the bytes.
+    let mut whole = c.stream(&clip, "video").open()?.expect("written above");
+    std::io::copy(&mut whole, &mut std::io::sink())?;
+    assert!(whole.is_verified());
+    drop(whole); // a stream reader keeps the file open
+    c.stream(&clip, "video").verify()?;
 
     assert!(c.stream(&clip, "nope").read()?.is_none()); // missing is None, not an error
 
@@ -213,8 +248,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         totals.streams, totals.objects, totals.plain_bytes, totals.stored_bytes
     );
     for entry in c.streams().order(StreamOrder::Position).limit(10).fetch()? {
-        println!("  {}/{} {:?}", entry.object, entry.name, entry.info.codec);
+        println!(
+            "  {}/{} {:?} {}",
+            entry.object,
+            entry.name,
+            entry.info.codec,
+            entry.info.content_type.as_deref().unwrap_or("-")
+        );
     }
+    // Large listings: page with a cursor, or visit rows without a Vec.
+    let mut query = c.streams().name_prefix("video").limit(1);
+    let mut videos = 0;
+    loop {
+        let page = query.page()?;
+        videos += page.entries.len();
+        let Some(next) = page.next else { break };
+        query = query.after(&next);
+    }
+    assert_eq!(videos, 2); // "video" and "video-pre"
+    let mut largest = 0;
+    c.streams().for_each(|entry| {
+        largest = largest.max(entry.info.plain_size);
+        ControlFlow::Continue(())
+    })?;
+    println!("largest stream: {largest} bytes");
+
+    // Every stream records the BLAKE3 hash of its plain bytes, whatever the
+    // codec: find content already imported before storing it again...
+    let incoming = pixels(1, 300_000);
+    let hash = content_digest(&incoming);
+    let existing = c.streams().content_hash(&hash).first()?.expect("the sunset");
+    println!("already imported as {}/{}", existing.object, existing.name);
+    // ...or refuse an upload that does not match the hash it came with. The
+    // failed write changes nothing.
+    let corrupted = c.write(|tx| {
+        tx.write_stream(&sunset, "image")
+            .expect(Expect::content_hash(hash).size(incoming.len() as u64))
+            .bytes(&incoming[..1000], Codec::Zstd)
+    });
+    assert_eq!(corrupted.unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!(c.stream(&sunset, "image").read()?, Some(incoming));
 
     // ---- query ---------------------------------------------------------------
     let page = c

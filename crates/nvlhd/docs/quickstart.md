@@ -134,7 +134,7 @@ let nas = Container::options()
 # Ok::<(), nvlhd::Error>(())
 ```
 
-Opening an unprotected container without credentials just works; passing a password to one returns `Error::NotProtected`, and opening a protected one without credentials returns `Error::CredentialsRequired`. A credential that fits no slot at all (a password for a container only a security key opens) is `Error::NoMatchingSlot`; one that fits but is wrong is `Error::WrongKey`. Password slots that ask for more than `.max_kdf(..)` (default `KdfParams::DEFAULT_MAX`: 1 GiB, 16 passes) are refused with `Error::KdfTooExpensive` instead of derived, so a hostile file cannot hang the open. `.lock_timeout(Duration)` waits for another handle to close the container instead of failing at once with `Error::Locked`.
+Opening an unprotected container without credentials just works; passing a password to one returns `Error::NotProtected`, and opening a protected one without credentials returns `Error::CredentialsRequired`. A credential that fits no slot at all (a password for a container only a security key opens) is `Error::NoMatchingSlot`; one that fits but is wrong is `Error::WrongKey`. Password slots that ask for more than `.max_kdf(..)` (for Argon2id, default `KdfParams::DEFAULT_MAX`: 1 GiB, 16 passes) are refused with `Error::KdfTooExpensive` instead of derived, so a hostile file cannot hang the open. `.lock_timeout(Duration)` waits for another handle to close the container instead of failing at once with `Error::Locked`.
 
 > **Recommended — set an `app_id` for custom apps:** If your application adds custom SQL tables, custom key-slot authenticators, or app-specific stream/metadata conventions, stamp every container with your own 16-byte `app_id` (`const MY_APP: AppId = AppId::new("MY-APP-V1");` then `.app_id(MY_APP)` on create) and require it on open (`.app_id(MY_APP)` on open). That way different apps using `.nvlhd` never accidentally open each other's containers (`Error::AppIdMismatch { expected, found }` before any KDF runs), while generic `nvlhd` tools (`peek`, `check`, `compact`, `repair`) still recognize the file.
 >
@@ -734,7 +734,7 @@ Use `c.app_schema_version()` to read the current version, and `tx.delete_setting
 
 Like LUKS, a protected container encrypts all pages under one random vault key and keeps up to **16 key slots** in its superblock, each wrapping that key under a different credential. Adding, changing or revoking a slot only updates the superblock; no data page is rewritten. A `KeySpec` describes a slot to make:
 
-- **`KeySpec::password(pw)`** / **`password_with(pw, kdf)`**: an Argon2id-derived key-encryption key.
+- **`KeySpec::password(pw)`** / **`password_with(pw, kdf)`**: a key-encryption key derived from the password, with Argon2id unless `kdf` names another algorithm ([Choosing the password KDF](#choosing-the-password-kdf)).
 - **`KeySpec::recovery(&RecoveryKey)`**: a random key written for people (`7Q2KD-9XFA0-…`, with a checksum that catches typos before any unlock is tried).
 - **`KeySpec::raw_key(&Kek, tag)`**: a 32-byte key under a public `SlotTag`, with no KDF cost: OS keychains, DPAPI, key files.
 - **`KeySpec::custom(&Kek, tag, metadata)`**: your own authentication, with up to 4 KiB of public metadata (a FIDO2 credential id and salt, a sealed KMS blob, a TPM blob) handed back at unlock time. Usually made by an `Enroller`.
@@ -820,6 +820,43 @@ let c = Container::options().password(pw).upgrade_kdf(KdfParams::DEFAULT).open(p
 None of these changes the vault key, so they are instant, and an older copy of the file still opens with its old credentials; so does anyone who already unlocked the container and kept its key. Removing a slot is not revocation. To revoke for real, write a rekeyed copy ([Revoking a key](#revoking-a-key-rekeyed-copies)): every page is re-encrypted under a new key, and the old one opens nothing in the copy.
 
 `c.derive_key(context)` gives 32 bytes derived from the vault key for one purpose: a stable vault id, or key material for your own encryption. It stays the same through every change above.
+
+### Choosing the password KDF
+
+Password slots derive their key with a `PasswordKdf`. `Argon2id` is built in and the default; `KdfParams` picks the algorithm and its three costs (`KdfParams::new(m, t, p)` is Argon2id). Another algorithm, for a FIPS requirement or keys shared with another system, is a type implementing the trait. Register it with `.password_kdf(..)` and select it with `KdfParams::for_algorithm(name, ..)`:
+
+```rust,no_run
+use nvlhd::prelude::*;
+use nvlhd::advanced::SALT_LEN;
+use nvlhd::{BoxError, KdfName, KdfParams, Kek, PasswordKdf};
+
+/// PBKDF2-HMAC-SHA256; `time_cost` is the iteration count.
+#[derive(Debug)]
+struct Pbkdf2;
+
+impl PasswordKdf for Pbkdf2 {
+    fn name(&self) -> KdfName { KdfName::new("pbkdf2-sha256") }
+    fn derive(&self, password: &[u8], salt: &[u8; SALT_LEN], params: &KdfParams)
+        -> Result<Kek, BoxError>
+    {
+        let iterations = std::num::NonZeroU32::new(params.time_cost).ok_or("no iterations")?;
+        let mut key = [0_u8; 32];
+        ring::pbkdf2::derive(ring::pbkdf2::PBKDF2_HMAC_SHA256, iterations, salt, password, &mut key);
+        Ok(Kek::from_bytes(key))
+    }
+}
+
+let pbkdf2 = KdfParams::for_algorithm(Pbkdf2.name(), 0, 600_000, 0);
+let c = Container::options().password_kdf(Pbkdf2).password("pw").kdf(pbkdf2).create("v.nvlhd")?;
+# c.close()?;
+// Opening needs it registered too; without it, Error::KdfUnavailable { slot, name }.
+let c = Container::options().password_kdf(Pbkdf2).password("pw").open("v.nvlhd")?;
+# Ok::<(), nvlhd::Error>(())
+```
+
+Each password slot stores its algorithm's name, so one container can mix algorithms, and `Container::peek` shows each slot's `KdfParams`. Making a slot with an algorithm that is not registered is `Error::Invalid`; the container keeps the KDFs its options registered for `add_key_slot`, `replace_key_slot`, `set_keys` and `rekey`. `.upgrade_kdf(target)` also rewraps a slot of another algorithm, which moves it to the target's (from PBKDF2 to Argon2id, say).
+
+Costs only compare within one algorithm. A ceiling from `.max_kdf(max)` binds `max`'s algorithm; an algorithm without one uses its KDF's `default_max()` (`KdfParams::DEFAULT_MAX` for Argon2id, none unless the implementation says so). Override `exceeds` and `is_weaker_than` when your costs do not simply grow with the numbers.
 
 ### Progress and cancellation
 
@@ -1029,7 +1066,7 @@ let c = match Container::options().password(typed).app_id(APP).open(path) {
 | --- | --- |
 | `Credentials` | `WrongKey` (a credential fit a slot but is wrong), `NoMatchingSlot` (no slot of that kind), `CredentialsRequired`, `NotProtected`, `InvalidRecoveryKey`, `Unlocker { slot, tag, source }` |
 | `NotContainer` | `NotContainer` |
-| `Incompatible` | `AppIdMismatch { expected, found }`, `Unsupported(..)`, `SchemaTooNew`, `SchemaTooOld`, `MigrationMismatch`, `KdfTooExpensive { slot, kdf }` |
+| `Incompatible` | `AppIdMismatch { expected, found }`, `Unsupported(..)`, `SchemaTooNew`, `SchemaTooOld`, `MigrationMismatch`, `KdfTooExpensive { slot, kdf }`, `KdfUnavailable { slot, name }` |
 | `Incomplete` | `Incomplete` (an unfinished conversion; open with `.incomplete()`) |
 | `Corrupt` | `Corrupt(..)`: a page or the superblock failed authentication, or the structure is damaged |
 | `Busy` | `Locked`, `ReadersOpen` |

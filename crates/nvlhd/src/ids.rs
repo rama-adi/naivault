@@ -444,6 +444,21 @@ fixed_name!(
     "slot tag"
 );
 
+fixed_name!(
+    /// The name of a password key derivation function, stored in each
+    /// password slot so an open knows which
+    /// [`PasswordKdf`](crate::PasswordKdf) to derive it with, e.g.
+    /// [`KdfName::ARGON2ID`].
+    KdfName,
+    "KDF name"
+);
+
+impl KdfName {
+    /// Argon2id (RFC 9106, version 0x13): the built-in
+    /// [`Argon2id`](crate::Argon2id) and the default.
+    pub const ARGON2ID: Self = Self::new("argon2id");
+}
+
 impl AppId {
     /// No particular application: all zero, the id of a container created
     /// without [`Options::app_id`](crate::Options::app_id).

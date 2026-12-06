@@ -3,8 +3,9 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::format::superblock::{KdfParams, SlotId};
-use crate::ids::{AppId, SlotTag};
+use crate::crypto::kdf::KdfParams;
+use crate::format::superblock::SlotId;
+use crate::ids::{AppId, KdfName, SlotTag};
 
 /// A `Result` whose error is nvlhd's [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -48,15 +49,27 @@ pub enum Error {
     /// length, a character outside its alphabet or a failed checksum.
     #[error("not a valid recovery key (check for typos)")]
     InvalidRecoveryKey,
-    /// A password slot asks for more memory or time than
-    /// [`Options::max_kdf`](crate::Options::max_kdf) allows: a hostile
-    /// file, or one made on a much bigger machine.
+    /// A password slot asks for more memory or time than its algorithm's
+    /// ceiling allows ([`Options::max_kdf`](crate::Options::max_kdf), else
+    /// the KDF's [`default_max`](crate::PasswordKdf::default_max)): a
+    /// hostile file, or one made on a much bigger machine.
     #[error("key slot {slot:?} needs a more expensive key derivation than allowed ({kdf:?})")]
     KdfTooExpensive {
         /// The slot that was refused.
         slot: SlotId,
         /// The parameters it asks for.
         kdf: KdfParams,
+    },
+    /// A password slot was made with a key derivation function that is
+    /// not registered: register it with
+    /// [`Options::password_kdf`](crate::Options::password_kdf). The
+    /// password may well be right.
+    #[error("key slot {slot:?} needs the password KDF {name:?}, which is not registered")]
+    KdfUnavailable {
+        /// The slot that could not be derived.
+        slot: SlotId,
+        /// The algorithm it names.
+        name: KdfName,
     },
     /// An [`Unlocker`](crate::Unlocker) failed (not "skipped"): the security
     /// key returned an error, the keychain was unavailable.
@@ -184,9 +197,16 @@ pub enum Error {
     /// Compressing or decompressing a stream failed.
     #[error("compression failed: {0}")]
     Compression(#[source] std::io::Error),
-    /// Deriving a password's key failed (bad parameters).
-    #[error("key derivation failed: {0}")]
-    Kdf(#[source] argon2::Error),
+    /// Deriving a password's key failed: parameters the
+    /// [`PasswordKdf`](crate::PasswordKdf) refuses.
+    #[error("key derivation ({name}) failed: {source}")]
+    Kdf {
+        /// The algorithm that failed.
+        name: KdfName,
+        /// Its error.
+        #[source]
+        source: BoxError,
+    },
     /// A cryptographic primitive failed (a wrong key is [`Error::WrongKey`];
     /// a page that fails to authenticate is [`Error::Corrupt`]).
     #[error("crypto operation failed")]
@@ -247,8 +267,8 @@ pub enum ErrorKind {
     /// Not a container at all.
     NotContainer,
     /// A container this build or application cannot use: another app's,
-    /// a newer format or schema, a too-expensive key slot, mismatched
-    /// migrations.
+    /// a newer format or schema, a too-expensive key slot or one whose
+    /// password KDF is not registered, mismatched migrations.
     Incompatible,
     /// A conversion has not finished ([`Error::Incomplete`]).
     Incomplete,
@@ -320,7 +340,8 @@ impl Error {
             | Self::SchemaTooNew { .. }
             | Self::SchemaTooOld { .. }
             | Self::MigrationMismatch { .. }
-            | Self::KdfTooExpensive { .. } => ErrorKind::Incompatible,
+            | Self::KdfTooExpensive { .. }
+            | Self::KdfUnavailable { .. } => ErrorKind::Incompatible,
             Self::Incomplete => ErrorKind::Incomplete,
             Self::Corrupt(_) => ErrorKind::Corrupt,
             Self::Db(error)
@@ -338,7 +359,7 @@ impl Error {
             Self::Io(_) | Self::Db(_) => ErrorKind::Io,
             Self::External(_) => ErrorKind::External,
             Self::ReadOnly => ErrorKind::ReadOnly,
-            Self::Compression(_) | Self::Kdf(_) | Self::Crypto | Self::Poisoned => {
+            Self::Compression(_) | Self::Kdf { .. } | Self::Crypto | Self::Poisoned => {
                 ErrorKind::Internal
             }
             Self::ContentMismatch(_) => ErrorKind::InvalidInput,
@@ -367,12 +388,14 @@ impl Error {
         self.kind() == ErrorKind::Credentials
     }
 
-    /// Your own error, if this passes one through ([`Error::External`] or
-    /// [`Error::Unlocker`]) and it is an `E`.
+    /// Your own error, if this passes one through ([`Error::External`],
+    /// [`Error::Unlocker`] or [`Error::Kdf`]) and it is an `E`.
     #[must_use]
     pub fn downcast_ref<E: std::error::Error + 'static>(&self) -> Option<&E> {
         match self {
-            Self::External(source) | Self::Unlocker { source, .. } => source.downcast_ref(),
+            Self::External(source) | Self::Unlocker { source, .. } | Self::Kdf { source, .. } => {
+                source.downcast_ref()
+            }
             _ => None,
         }
     }

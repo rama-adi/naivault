@@ -77,15 +77,14 @@ pub use container::read::{
 pub use container::shared::{ReadPool, Reader, Shared, SharedGuard};
 pub use container::tx::{Durability, Tx};
 pub use container::{Container, ContainerStats, Migration};
+pub use crypto::kdf::{Argon2id, KdfParams, PasswordKdf};
 pub use crypto::keys::{Enroller, FnUnlocker, Kek, RecoveryKey, Unlocker, unlock_fn};
 pub use crypto::page_crypto::KEY_LEN;
 pub use error::{BoxError, Entity, Error, ErrorKind, Result};
 pub use format::codec::{Codec, Encoded, content_digest};
-pub use format::superblock::{
-    CustomSlotRef, KdfParams, KeySlot, KeySpec, SlotId, SlotInfo, SlotKind,
-};
+pub use format::superblock::{CustomSlotRef, KeySlot, KeySpec, SlotId, SlotInfo, SlotKind};
 pub use ids::{
-    AppId, CollectionId, CollectionIdBuf, ObjectId, ObjectIdBuf, SlotTag, TagId, TagIdBuf,
+    AppId, CollectionId, CollectionIdBuf, KdfName, ObjectId, ObjectIdBuf, SlotTag, TagId, TagIdBuf,
 };
 pub use index::model::{
     CollectionInfo, NewCollection, NewObject, NewTag, ObjectInfo, TagInfo, TagLink, normalize,
@@ -126,7 +125,7 @@ pub mod advanced {
     pub use crate::crypto::page_crypto::{PAGE_SIZE, PAYLOAD_LEN};
     pub use crate::format::codec::{SEEKABLE_FRAME_SIZE, ZSTD_LEVEL, ZSTD_MAX_LEVEL};
     pub use crate::format::superblock::{
-        MAGIC, MAX_CUSTOM_META_LEN, MAX_KEY_SLOTS, MAX_META_AREA_LEN, SALT_LEN, derive_kek,
+        MAGIC, MAX_CUSTOM_META_LEN, MAX_KEY_SLOTS, MAX_META_AREA_LEN, SALT_LEN,
     };
     pub use crate::pages::allocator::{SEGMENT_PAGES, SMALL_LIMIT};
 }

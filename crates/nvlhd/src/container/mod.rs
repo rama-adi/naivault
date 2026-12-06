@@ -19,12 +19,13 @@ use crate::container::options::{Header, InitialKeys, Options};
 use crate::container::read::ReadOps;
 use crate::container::shared::{Hub, Reader};
 use crate::container::tx::Tx;
+use crate::crypto::kdf::{KdfParams, PasswordKdfs};
 use crate::crypto::keys::Enroller;
 use crate::crypto::page_crypto::{KEY_LEN, PAGE_SIZE, PageCodec};
 use crate::error::{Error, Result};
 use crate::format::superblock::{
-    FEATURE_INCOMPLETE, KdfParams, KeySlot, KeySlots, KeySpec, SlotData, SlotId, SlotKind,
-    Superblock, TocMap, Unlocked,
+    FEATURE_INCOMPLETE, KeySlot, KeySlots, KeySpec, SlotData, SlotId, SlotKind, Superblock, TocMap,
+    Unlocked,
 };
 use crate::ids::AppId;
 use crate::index::query::ReadCache;
@@ -135,6 +136,9 @@ pub struct Container {
     unlocked_slot: Option<SlotId>,
     /// Created in this session rather than opened.
     created: bool,
+    /// The password KDFs its [`Options`] registered, for the key slot
+    /// methods.
+    pub(crate) password_kdfs: PasswordKdfs,
 }
 
 const _: fn() = || {
@@ -358,7 +362,8 @@ impl Container {
             }
             InitialKeys::Protected(..) => {
                 let key = Zeroizing::new(rand::random::<[u8; KEY_LEN]>());
-                let slots = keys.specs(|specs| KeySlots::from_specs(&key, specs))?;
+                let slots =
+                    keys.specs(|specs| KeySlots::from_specs(&key, specs, &options.password_kdfs))?;
                 (key, slots)
             }
         };
@@ -412,6 +417,7 @@ impl Container {
             ));
             let mut container = Self::attach(core, lock, true)?;
             container.created = true;
+            container.password_kdfs = options.password_kdfs.clone();
             toc::create(container.conn(), &container.core)?;
             Ok(container)
         })();
@@ -432,6 +438,9 @@ impl Container {
         } else {
             OpenMode::Read
         };
+        if let Some(target) = options.upgrade_kdf {
+            options.password_kdfs.require(target.algorithm)?;
+        }
         let file = storage.open(Part::Main, mode)?;
         let (sb, slot, raw) = read_superblocks(&*file)?;
         if let Some(expected) = options.app_id {
@@ -490,6 +499,7 @@ impl Container {
         }
         let mut container = Self::attach(core, lock, writable)?;
         container.unlocked_slot = unlocked.slot;
+        container.password_kdfs = options.password_kdfs.clone();
         toc::check_version(container.conn())?;
         if writable {
             if was_clean {
@@ -522,6 +532,7 @@ impl Container {
             leaked_pages: Cell::new(false),
             unlocked_slot: None,
             created: false,
+            password_kdfs: PasswordKdfs::default(),
         };
         toc::configure(container.conn(), writable)?;
         Ok(container)
@@ -758,12 +769,18 @@ impl Container {
     /// recovery or raw key, a custom slot. They all unlock the same key.
     /// Returns its id.
     ///
+    /// A password slot can use any KDF the container's [`Options`]
+    /// registered with [`Options::password_kdf`].
+    ///
     /// # Errors
     /// [`Error::Invalid`] when the container is unprotected (use
-    /// [`Self::set_keys`]) or all 16 slots are in use.
+    /// [`Self::set_keys`]), all 16 slots are in use, or a password's KDF
+    /// is not registered; [`Error::Kdf`] for password parameters the KDF
+    /// refuses.
     pub fn add_key_slot(&mut self, spec: KeySpec<'_>) -> Result<SlotId> {
         let vault_key = Zeroizing::new(*self.core.codec.vault_key());
-        self.update_superblock(|sb| sb.key_slots.add(&vault_key, &spec))
+        let kdfs = self.password_kdfs.clone();
+        self.update_superblock(|sb| sb.key_slots.add(&vault_key, &spec, &kdfs))
     }
 
     /// Makes a custom key slot with `enroller` (a security key, Touch ID)
@@ -805,13 +822,15 @@ impl Container {
     ///
     /// [`Error::NotFound`]`(`[`Entity::KeySlot`](crate::Entity::KeySlot)`)`
     /// if there is no slot `id`; [`Error::Invalid`] if custom slot metadata
-    /// would not fit;
-    /// [`Error::Kdf`] for password parameters Argon2 refuses;
+    /// would not fit or a password's KDF is not registered
+    /// ([`Options::password_kdf`]); [`Error::Kdf`] for password parameters
+    /// the KDF refuses;
     /// [`Error::ReadOnly`] on a read-only container; an I/O error writing
     /// the superblock.
     pub fn replace_key_slot(&mut self, id: SlotId, spec: KeySpec<'_>) -> Result<()> {
         let vault_key = Zeroizing::new(*self.core.codec.vault_key());
-        self.update_superblock(|sb| sb.key_slots.replace(id, &vault_key, &spec))
+        let kdfs = self.password_kdfs.clone();
+        self.update_superblock(|sb| sb.key_slots.replace(id, &vault_key, &spec, &kdfs))
     }
 
     /// Removes a key slot. The last one cannot go: use
@@ -838,13 +857,15 @@ impl Container {
     /// credential, see [`Self::replace_key_slot`].
     ///
     /// # Errors
-    /// [`Error::Invalid`] for an empty `specs` or more than 16.
+    /// [`Error::Invalid`] for an empty `specs`, more than 16, or a
+    /// password whose KDF is not registered ([`Options::password_kdf`]);
+    /// [`Error::Kdf`] for password parameters the KDF refuses.
     pub fn set_keys(&mut self, specs: &[KeySpec<'_>]) -> Result<()> {
         if specs.len() > crate::format::superblock::MAX_KEY_SLOTS {
             return Err(Error::Invalid("at most 16 key slots"));
         }
         let vault_key = Zeroizing::new(*self.core.codec.vault_key());
-        let slots = KeySlots::from_specs(&vault_key, specs)?;
+        let slots = KeySlots::from_specs(&vault_key, specs, &self.password_kdfs)?;
         self.unlocked_slot = None;
         self.update_superblock(|sb| {
             sb.key_slots = slots;
@@ -883,18 +904,20 @@ impl Container {
     }
 
     /// Rewraps password slot `id` with `target` if its parameters are
-    /// weaker.
+    /// weaker or of another algorithm.
     fn upgrade_password_slot(
         &mut self,
         id: SlotId,
         password: &str,
         target: KdfParams,
     ) -> Result<()> {
-        let weaker = header_of(&self.core.state()?.sb).slots.iter().any(|slot| {
+        let kdf = self.password_kdfs.require(target.algorithm)?;
+        let outdated = header_of(&self.core.state()?.sb).slots.iter().any(|slot| {
             slot.id == id
-                && matches!(slot.kind, SlotKind::Password { kdf } if kdf.is_weaker_than(&target))
+                && matches!(slot.kind, SlotKind::Password { kdf: have }
+                    if have.algorithm != target.algorithm || kdf.is_weaker_than(&have, &target))
         });
-        if weaker {
+        if outdated {
             self.replace_key_slot(id, KeySpec::password_with(password, target))?;
         }
         Ok(())

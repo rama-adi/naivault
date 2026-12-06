@@ -16,11 +16,7 @@ use nvlhd::{
 };
 use rand::{Rng, SeedableRng};
 
-const FAST_KDF: KdfParams = KdfParams {
-    memory_cost_kib: 64,
-    time_cost: 1,
-    parallelism: 1,
-};
+const FAST_KDF: KdfParams = KdfParams::new(64, 1, 1);
 
 fn create(path: &Path) -> Container {
     Container::options().unprotected().create(path).unwrap()

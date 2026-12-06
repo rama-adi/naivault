@@ -85,6 +85,7 @@ const NETWORK_TOC_READAHEAD: usize = 32;
 
 /// How hard `sync` pushes data to stable storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum SyncMode {
     /// `fsync`, what SQLite does by default.
     #[default]
@@ -96,6 +97,7 @@ pub enum SyncMode {
 /// Tunes I/O batching, read-ahead, locking defaults, and generation fencing
 /// for either local flash/disk or a network-mounted filesystem (SMB/NFS/FUSE).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum IoProfile {
     /// Local SSD / NVMe: vectored `preadv` (on Unix), 256 KiB stream read-ahead.
     #[default]
@@ -125,6 +127,7 @@ impl IoProfile {
 
 /// Where SQLite's write-ahead log lives while the container is open for writing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum WalLocation {
     /// Separate encrypted `<container>-wal` sidecar file next to the container.
     #[default]

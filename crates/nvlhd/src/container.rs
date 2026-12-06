@@ -3,7 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::fs::{File, OpenOptions as FsOpenOptions};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 use crate::ids::AppId;
-use crate::lock::{self, LockToken};
+use crate::lock::{self, LockStrategy, LockToken};
 use crate::keys::Enroller;
 use crate::options::{Header, InitialKeys, Options};
 use crate::page_crypto::{KEY_LEN, PAGE_SIZE, PageBuf, PageCodec};
@@ -339,6 +339,40 @@ impl Container {
         }
     }
 
+    /// Deletes the container at `path` and the files it keeps next to
+    /// itself (its write-ahead log and journal). Missing files are fine, so
+    /// this also cleans up after an interrupted create.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Locked`] while a handle, in this or another process, has
+    /// the container open; [`Error::Io`] if a file cannot be removed.
+    pub fn remove(path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
+        match File::open(path) {
+            Ok(file) => {
+                if crate::lock::lockfile_path(path).exists() {
+                    return Err(Error::Locked);
+                }
+                // Only to check that nobody has it open; released before
+                // deleting, which Windows refuses on an open file.
+                drop(crate::lock::acquire(&file, path, true, LockStrategy::OsLock)?);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::io_at(path, error)),
+        }
+        let sidecars = ["-wal", "-journal"].map(|suffix| crate::pages::sidecar_path(path, suffix));
+        for file in sidecars.iter().map(PathBuf::as_path).chain([path]) {
+            match std::fs::remove_file(file) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(Error::io_at(file, error));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn create_with(path: &Path, options: &Options<'_>) -> Result<Self> {
         let keys = options.initial_keys()?;
         let (vault_key, key_slots) = match &keys {
@@ -425,10 +459,7 @@ impl Container {
             Ok(container)
         })();
         if created.is_err() {
-            let _ = std::fs::remove_file(path);
-            for suffix in ["-wal", "-journal"] {
-                let _ = std::fs::remove_file(crate::pages::sidecar_path(path, suffix));
-            }
+            let _ = Self::remove(path);
         }
         created
     }

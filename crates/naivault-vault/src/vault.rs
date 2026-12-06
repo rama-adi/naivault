@@ -137,7 +137,7 @@ impl Vault {
         &mut self.c
     }
 
-    pub fn path(&self) -> &Path {
+    pub fn path(&self) -> Option<&Path> {
         self.c.path()
     }
 

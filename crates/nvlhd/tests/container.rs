@@ -1566,6 +1566,7 @@ fn concurrent_readers_and_detached_stream_readers_work_across_threads() {
     assert_eq!(r1.query().count().unwrap(), 41);
     assert_eq!(r2.stats().unwrap().objects, 41);
     assert_eq!(r2.path(), c.path());
+    assert!(c.path().is_some());
 
     // Drop the readers, close cleanly, and reopen read-only.
     drop(r1);
@@ -2132,4 +2133,20 @@ fn stats_backup_and_prepared_raw_sql() {
     assert!(after_stats.fragmentation() < before_stats.fragmentation());
     assert_clean(&c);
     c.close().unwrap();
+}
+
+#[test]
+fn remove_deletes_the_container_and_its_sidecars_but_not_while_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gone.nvlhd");
+    let c = create(&path);
+    assert!(matches!(Container::remove(&path), Err(Error::Locked)));
+    assert!(path.exists());
+    drop(c);
+    let wal = dir.path().join("gone.nvlhd-wal");
+    std::fs::write(&wal, b"stale").unwrap();
+    Container::remove(&path).unwrap();
+    assert!(!path.exists() && !wal.exists());
+    // Nothing left to remove is fine.
+    Container::remove(&path).unwrap();
 }

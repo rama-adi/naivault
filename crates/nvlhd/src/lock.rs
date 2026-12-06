@@ -20,6 +20,7 @@ use crate::error::{Error, Result};
 /// How exclusive access to a container file is coordinated across processes
 /// and hosts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum LockStrategy {
     /// OS advisory file locks (`flock` on Unix, `LockFileEx` on Windows).
     /// Fast and automatically released on process crash; best for local disks.

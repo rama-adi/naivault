@@ -220,7 +220,17 @@ Rows refer to each other by integer keys (`oid`, `sid`, `tid`, `cid`). The text 
 
 `nvlhd_object_tags` stores `Option<i64>` qualifiers as `(has_qualifier, qualifier)` (`(0, 0)` for `None`, `(1, q)` for `Some(q)`), so the table is `WITHOUT ROWID` with one composite primary key and one reverse index (`tid, oid`) rather than separate rowid/partial-unique B-trees.
 
-Stream `codec` codes: `0` = `None`, `1` = `Zstd` (level 3), `2` = `ZstdMax` (level 19), `3` = `ZstdSeekable` (independent 256 KiB zstd frames followed by a standard zstd seekable skippable-frame table).
+The `codec` column of `nvlhd_streams` and `nvlhd_meta` holds the codec's name as text:
+
+| Name | Codec | Stored bytes |
+| --- | --- | --- |
+| `none` | `Codec::None` | the plain bytes |
+| `zstd` | `Codec::Zstd` | one zstd frame, level 3 |
+| `zstd-max` | `Codec::ZstdMax` | one zstd frame, level 19 |
+| `zstd-seekable` | `Codec::ZstdSeekable` | independent 256 KiB zstd frames followed by a standard zstd seekable skippable-frame table |
+| anything else | `Codec::Custom(name)` | whatever the application's `StreamCodec` of that name writes |
+
+A custom codec's name is its `StreamCodec::name`: 1 to 16 bytes of UTF-8, never one of the four built-in names, and stable forever, since it is the only record of how the bytes were encoded. The container does not record which custom codecs it uses beyond these columns (`SELECT DISTINCT codec FROM nvlhd_streams` lists them). Decoding a custom codec's bytes needs the codec registered with `Options::codec`; the stored bytes, their `digest` and `seal`, compaction, backups and rekeying do not.
 
 Each stream row carries three hashes:
 - `digest`: BLAKE3-256 of the stored (encoded) bytes (`nvlhd::content_digest`), computed when the stream is written, alongside writing it and on every core for large streams. `check(deep)`, `StreamRef::verify` and a `StreamReader` read in order verify it.
@@ -244,7 +254,7 @@ CREATE INDEX nvlhd_idx_objects_created ON nvlhd_objects(created_at DESC, id DESC
 CREATE TABLE nvlhd_meta (
     oid        INTEGER NOT NULL REFERENCES nvlhd_objects(oid) ON DELETE CASCADE,
     name       TEXT NOT NULL,
-    codec      INTEGER NOT NULL,
+    codec      TEXT NOT NULL,
     plain_size INTEGER NOT NULL,
     value      BLOB NOT NULL,
     PRIMARY KEY (oid, name)
@@ -255,7 +265,7 @@ CREATE TABLE nvlhd_streams (
     oid         INTEGER NOT NULL REFERENCES nvlhd_objects(oid) ON DELETE CASCADE,
     name        TEXT NOT NULL,
     placement   INTEGER NOT NULL,
-    codec       INTEGER NOT NULL,
+    codec       TEXT NOT NULL,
     plain_size  INTEGER NOT NULL,
     stored_size INTEGER NOT NULL,
     digest      BLOB NOT NULL,

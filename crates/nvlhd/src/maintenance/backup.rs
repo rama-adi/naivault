@@ -419,6 +419,7 @@ impl Container {
         options.clock = self.clock.clone();
         options.ids = self.ids.clone();
         options.password_kdfs = self.password_kdfs.clone();
+        options.codecs = self.core.codecs.list();
         // Written while the container is open, which is then closed before
         // the copy replaces it.
         let mut open = Some(self);
@@ -678,6 +679,7 @@ fn recover_copy(
         Slot::First,
         arena_end,
         file_pages,
+        c.core.codecs.clone(),
     ));
     let mut copy = Container::attach(core, lock, true)?;
     toc::check_version(copy.conn())?;

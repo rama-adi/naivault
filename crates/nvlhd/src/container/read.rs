@@ -398,10 +398,12 @@ pub trait ReadOps: Source + Sized {
     /// # Errors
     ///
     /// An index error; [`Error::Corrupt`] if the stored bytes fail to
-    /// decode.
+    /// decode; [`Error::CodecUnavailable`] if they are in a custom codec
+    /// the container was not opened with.
     fn meta(&self, object: &ObjectId, name: &str) -> Result<Option<Vec<u8>>> {
+        let codecs = &self.parts().core.codecs;
         self.meta_encoded(object, name)?
-            .map(Encoded::decode)
+            .map(|encoded| encoded.decode_in(codecs))
             .transpose()
     }
 
@@ -667,9 +669,14 @@ impl StreamRef<'_> {
     /// # Errors
     ///
     /// [`Error::Corrupt`] if a page fails to authenticate, the pages do not
-    /// match the seal or the bytes fail to decode.
+    /// match the seal or the bytes fail to decode;
+    /// [`Error::CodecUnavailable`] if the stream is in a custom codec the
+    /// container was not opened with.
     pub fn read(&self) -> Result<Option<Vec<u8>>> {
-        self.read_encoded()?.map(Encoded::decode).transpose()
+        let codecs = &self.parts.core.codecs;
+        self.read_encoded()?
+            .map(|encoded| encoded.decode_in(codecs))
+            .transpose()
     }
 
     /// The plain bytes into `out`, reusing its allocation (no other
@@ -690,11 +697,13 @@ impl StreamRef<'_> {
         )
     }
 
-    /// The bytes as stored, still encoded.
+    /// The bytes as stored, still encoded. Needs no codec: a stream in a
+    /// custom codec the container was not opened with reads too.
     ///
     /// # Errors
     ///
-    /// As for [`Self::read`].
+    /// [`Error::Corrupt`] if a page fails to authenticate or the pages do
+    /// not match the seal.
     pub fn read_encoded(&self) -> Result<Option<Encoded>> {
         let _scope = self.parts.read_scope()?;
         Ok(
@@ -768,8 +777,9 @@ impl StreamRef<'_> {
     ///
     /// # Errors
     ///
-    /// An index error, or [`Error::Corrupt`] if a seekable stream's seek
-    /// table is damaged.
+    /// An index error, [`Error::Corrupt`] if a seekable stream's seek
+    /// table is damaged, or [`Error::CodecUnavailable`] if the stream is in
+    /// a custom codec the container was not opened with.
     pub fn open(&self) -> Result<Option<StreamReader>> {
         let _scope = self.parts.read_scope()?;
         stream::stream_layout_on(self.parts.conn, self.object, self.name)?
@@ -1017,11 +1027,11 @@ impl<'a> StreamQuery<'a> {
         }
         if let Some(codec) = self.codec {
             clauses.push("s.codec = ?".to_owned());
-            values.push(Value::Integer(codec.code()));
+            values.push(Value::Text(codec.to_sql()));
         }
         if let Some(codec) = self.not_codec {
             clauses.push("s.codec != ?".to_owned());
-            values.push(Value::Integer(codec.code()));
+            values.push(Value::Text(codec.to_sql()));
         }
         if let Some(hash) = &self.content_hash {
             clauses.push("s.content_hash = ?".to_owned());

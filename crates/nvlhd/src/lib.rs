@@ -81,11 +81,11 @@ pub use crypto::kdf::{Argon2id, KdfParams, PasswordKdf};
 pub use crypto::keys::{Enroller, FnUnlocker, Kek, RecoveryKey, Unlocker, unlock_fn};
 pub use crypto::page_crypto::KEY_LEN;
 pub use error::{BoxError, Entity, Error, ErrorKind, Result};
-pub use format::codec::{Codec, Encoded, content_digest};
+pub use format::codec::{Codec, EncodeWrite, Encoded, StreamCodec, content_digest};
 pub use format::superblock::{CustomSlotRef, KeySlot, KeySpec, SlotId, SlotInfo, SlotKind};
 pub use ids::{
-    AppId, CollectionId, CollectionIdBuf, IdGenerator, KdfName, ObjectId, ObjectIdBuf, SlotTag,
-    TagId, TagIdBuf, UuidV7,
+    AppId, CodecName, CollectionId, CollectionIdBuf, IdGenerator, KdfName, ObjectId, ObjectIdBuf,
+    SlotTag, TagId, TagIdBuf, UuidV7,
 };
 pub use index::model::{
     CollectionInfo, NewCollection, NewObject, NewTag, ObjectInfo, TagInfo, TagLink, normalize,

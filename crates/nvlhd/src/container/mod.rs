@@ -23,6 +23,7 @@ use crate::crypto::kdf::{KdfParams, PasswordKdfs};
 use crate::crypto::keys::Enroller;
 use crate::crypto::page_crypto::{KEY_LEN, PAGE_SIZE, PageCodec};
 use crate::error::{Error, Result};
+use crate::format::codec::Codecs;
 use crate::format::superblock::{
     FEATURE_INCOMPLETE, KeySlot, KeySlots, KeySpec, SlotData, SlotId, SlotKind, Superblock, TocMap,
     Unlocked,
@@ -350,6 +351,7 @@ impl Container {
     }
 
     pub(crate) fn create_with(storage: &Arc<dyn Storage>, options: &Options<'_>) -> Result<Self> {
+        let codecs = Codecs::new(&options.codecs)?;
         let keys = options.initial_keys()?;
         let (vault_key, key_slots) = match &keys {
             InitialKeys::Unprotected => {
@@ -419,6 +421,7 @@ impl Container {
                 Slot::First,
                 ARENA_START,
                 ARENA_START,
+                codecs,
             ));
             let mut container = Self::attach(core, lock, true)?;
             container.created = true;
@@ -440,6 +443,7 @@ impl Container {
         options: &Options<'_>,
         writable: bool,
     ) -> Result<Self> {
+        let codecs = Codecs::new(&options.codecs)?;
         let mode = if writable {
             OpenMode::ReadWrite
         } else {
@@ -496,6 +500,7 @@ impl Container {
             slot,
             file_pages.max(toc_end).max(wal_end).max(ARENA_START),
             file_pages,
+            codecs,
         ));
         if writable {
             let mut state = core.state()?;

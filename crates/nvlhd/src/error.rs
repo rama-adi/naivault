@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::crypto::kdf::KdfParams;
 use crate::format::superblock::SlotId;
-use crate::ids::{AppId, KdfName, SlotTag};
+use crate::ids::{AppId, CodecName, KdfName, SlotTag};
 
 /// A `Result` whose error is nvlhd's [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -103,6 +103,14 @@ pub enum Error {
     /// it does not know, or a limit of the format that was reached.
     #[error("unsupported NVLHD container: {0}")]
     Unsupported(&'static str),
+    /// Data is encoded with a custom codec that is not registered: open
+    /// the container with the codec of this name
+    /// ([`Options::codec`](crate::Options::codec)) to decode it. Reads
+    /// of the stored bytes ([`StreamRef::read_encoded`](crate::StreamRef::read_encoded),
+    /// [`StreamRef::verify`](crate::StreamRef::verify)), checks, compaction
+    /// and backups work without it.
+    #[error("stream codec {0} is not registered with this container")]
+    CodecUnavailable(CodecName),
     /// The container is damaged: a page or the superblock failed to
     /// authenticate, or its structure is inconsistent (described here).
     #[error("corrupt container: {0}")]
@@ -268,7 +276,8 @@ pub enum ErrorKind {
     NotContainer,
     /// A container this build or application cannot use: another app's,
     /// a newer format or schema, a too-expensive key slot or one whose
-    /// password KDF is not registered, mismatched migrations.
+    /// password KDF is not registered, mismatched migrations, or data in a
+    /// custom codec it was not given ([`Error::CodecUnavailable`]).
     Incompatible,
     /// A conversion has not finished ([`Error::Incomplete`]).
     Incomplete,
@@ -341,7 +350,8 @@ impl Error {
             | Self::SchemaTooOld { .. }
             | Self::MigrationMismatch { .. }
             | Self::KdfTooExpensive { .. }
-            | Self::KdfUnavailable { .. } => ErrorKind::Incompatible,
+            | Self::KdfUnavailable { .. }
+            | Self::CodecUnavailable(_) => ErrorKind::Incompatible,
             Self::Incomplete => ErrorKind::Incomplete,
             Self::Corrupt(_) => ErrorKind::Corrupt,
             Self::Db(error)

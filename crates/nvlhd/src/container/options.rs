@@ -12,6 +12,7 @@ use crate::crypto::kdf::{KdfParams, PasswordKdf, PasswordKdfs};
 use crate::crypto::keys::{Enroller, Kek, RecoveryKey, Unlocker};
 use crate::crypto::page_crypto::KEY_LEN;
 use crate::error::{Error, Result};
+use crate::format::codec::StreamCodec;
 use crate::format::superblock::{
     Credential, CustomSlotRef, KeySlot, KeySpec, SlotId, SlotInfo, SlotKind, UnlockRequest,
 };
@@ -91,6 +92,8 @@ pub struct Options<'a> {
     pub(crate) lock_timeout: Duration,
     wal: Option<WalLocation>,
     pub(crate) migrations: &'a [Migration],
+    /// Custom stream codecs, in the order given.
+    pub(crate) codecs: Vec<Arc<dyn StreamCodec>>,
     /// Opens with this vault key instead of unlocking a slot (reopening
     /// after [`Container::rekey`]).
     pub(crate) known_key: Option<Zeroizing<[u8; KEY_LEN]>>,
@@ -139,6 +142,7 @@ impl<'a> Options<'a> {
             lock_timeout: Duration::ZERO,
             wal: None,
             migrations: &[],
+            codecs: Vec::new(),
             known_key: None,
             clock: Arc::new(SystemClock),
             ids: Arc::new(UuidV7),
@@ -299,6 +303,22 @@ impl<'a> Options<'a> {
     /// needs them is [`Error::SchemaTooOld`].
     pub fn migrations(mut self, migrations: &'a [Migration]) -> Self {
         self.migrations = migrations;
+        self
+    }
+
+    /// A custom stream codec, to write and read streams and metadata with
+    /// [`Codec::Custom`](crate::Codec::Custom)`(codec.name())`. Add one
+    /// call per codec. Every [`Reader`](crate::Reader),
+    /// [`ReadPool`](crate::ReadPool) and
+    /// [`StreamReader`](crate::StreamReader) of the container uses it.
+    ///
+    /// Without it, data in that codec still copies, compacts, backs up and
+    /// checks; decoding it fails with [`Error::CodecUnavailable`]. Creating
+    /// or opening with an invalid name (see
+    /// [`StreamCodec::name`](crate::StreamCodec::name)), or two codecs of
+    /// one name, is [`Error::Invalid`].
+    pub fn codec(mut self, codec: Arc<dyn StreamCodec>) -> Self {
+        self.codecs.push(codec);
         self
     }
 
@@ -597,6 +617,7 @@ impl fmt::Debug for Options<'_> {
             .field("access", &self.access)
             .field("incomplete", &self.incomplete)
             .field("migrations", &self.migrations.len())
+            .field("codecs", &self.codecs)
             .field("sync", &self.sync)
             .field("io", &self.io)
             .field("lock_timeout", &self.lock_timeout)

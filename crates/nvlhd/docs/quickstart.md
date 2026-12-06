@@ -392,6 +392,75 @@ Every stream write is atomic this way: a write that fails (an I/O error, a reade
 
 **Already imported?** Every stream records its content hash in an indexed column, so finding a duplicate is one lookup: `c.streams().content_hash(&nvlhd::content_digest(&bytes)).first()?`. Content is not deduplicated on disk: each stream keeps pages of its own. `Encoded::encode` and `Encoded::compress` carry the hash of the bytes they were given (`encoded.content_hash()`); `Encoded::from_parts(codec, bytes, plain_size, hash)` takes one if you have it, and a stream written from parts without one records none.
 
+### Custom codecs
+
+Besides the built-in codecs, a stream (or a metadata blob) can be stored with a codec you bring: implement `StreamCodec` (a name, a streaming encoder and a streaming decoder), register it with `Options::codec`, and write with `Codec::Custom(name)`. Every write path, read path, `Reader`, `ReadPool` and `StreamReader` of that container then uses it.
+
+```rust
+use std::io::{self, BufRead, Read, Write};
+use std::sync::Arc;
+use nvlhd::{CodecName, EncodeWrite, StreamCodec};
+# use nvlhd::prelude::*;
+
+/// Flips every bit: a stand-in for a real codec (LZ4, Brotli, ...).
+#[derive(Debug)]
+struct Flip;
+
+const FLIP: CodecName = CodecName::new("flip-v1"); // recorded in the index: never change it
+
+struct FlipWriter<'w>(Box<dyn Write + Send + 'w>);
+impl Write for FlipWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let flipped: Vec<u8> = buf.iter().map(|b| !b).collect();
+        self.0.write_all(&flipped)?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> { self.0.flush() }
+}
+impl EncodeWrite for FlipWriter<'_> {
+    fn finish(mut self: Box<Self>) -> io::Result<()> { self.0.flush() }
+}
+
+struct FlipReader<'r>(Box<dyn BufRead + Send + 'r>);
+impl Read for FlipReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(out)?;
+        out[..n].iter_mut().for_each(|b| *b = !*b);
+        Ok(n)
+    }
+}
+
+impl StreamCodec for Flip {
+    fn name(&self) -> CodecName { FLIP }
+    fn encoder<'w>(&self, out: Box<dyn Write + Send + 'w>) -> io::Result<Box<dyn EncodeWrite + 'w>> {
+        Ok(Box::new(FlipWriter(out)))
+    }
+    fn decoder<'r>(&self, input: Box<dyn BufRead + Send + 'r>) -> io::Result<Box<dyn Read + Send + 'r>> {
+        Ok(Box::new(FlipReader(input)))
+    }
+}
+
+# let dir = tempfile::tempdir()?;
+# let path = dir.path().join("c.nvlhd");
+let mut c = Container::options().codec(Arc::new(Flip)).unprotected().create(&path)?;
+let id = c.write(|tx| {
+    let id = tx.create_object("text/plain")?;
+    tx.write_stream(&id, "body").bytes(b"hello", Codec::Custom(FLIP))?;
+    Ok(id)
+})?;
+assert_eq!(c.stream(&id, "body").read()?.unwrap(), b"hello");
+
+// Outside any container: encode ahead of a write, like `Encoded::encode`.
+let encoded = Encoded::encode_with(b"hello", &Flip)?;
+assert_eq!(encoded.codec(), Codec::Custom(FLIP));
+# drop(c);
+# let c = Container::options().open(&path)?;
+# assert!(matches!(c.stream(&id, "body").read(), Err(nvlhd::Error::CodecUnavailable(_))));
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+A codec's name is recorded with each stream in the index, so keep it stable and put a version in it. Writing with a `Codec::Custom` the container was not opened with is `Error::Invalid`. A container opened without a codec it holds data in still opens: decoding that data fails with `Error::CodecUnavailable(name)` (kind `Incompatible`), while `read_encoded`, `verify`, `check`, `compact`, backups and rekeying work, since they never decode. A custom stream seeks the way `Codec::Zstd` does: by decoding forward from the start.
+
 ### Batch your imports
 
 Each commit performs one fsync (the index's write-ahead log), plus one more if it wrote streams (their pages must reach storage first; with `SyncMode::Full` on Apple platforms that one is a cheaper write barrier). When importing many files, encode them first (e.g. across worker threads) and commit them in batches of 50–500 objects inside a single `c.write(|tx| { ... })`.
@@ -642,7 +711,7 @@ let exif: Option<Vec<u8>> = c.meta(&id, "exif")?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-Seeking costs depend on the codec: `Codec::None` and `Codec::ZstdSeekable` jump straight to the page or frame that holds the offset; `Zstd` and `ZstdMax` decode forward to it (and restart from the beginning to go backwards), so prefer `ZstdSeekable` for large streams you read at random. The same goes for `read_range` and `read_at`.
+Seeking costs depend on the codec: `Codec::None` and `Codec::ZstdSeekable` jump straight to the page or frame that holds the offset; `Zstd`, `ZstdMax` and custom codecs decode forward to it (and restart from the beginning to go backwards), so prefer `ZstdSeekable` for large streams you read at random. The same goes for `read_range` and `read_at`.
 
 **What is checked.** Every page read is authenticated (AES-GCM). The stream's *seal*, a SHA-256 over the authentication tags of its pages, also catches an older page put back in place; it and the content digest are checked by:
 

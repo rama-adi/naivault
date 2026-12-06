@@ -1,9 +1,18 @@
 //! Stream and metadata codecs. Compression runs above the page layer, and
 //! callers can encode outside any lock and hand the result to a write.
+//!
+//! The built-in codecs ([`Codec::None`] and the zstd ones) have their own
+//! paths; [`StreamCodec`] is how an application brings its own.
+
+pub(crate) mod custom;
 
 use ring::digest::{Context, SHA256};
 
 use crate::error::{Error, Result};
+use crate::ids::CodecName;
+
+pub(crate) use custom::{Codecs, check_custom_name};
+pub use custom::{EncodeWrite, StreamCodec};
 
 /// How a stream's or metadata blob's bytes are compressed before they are
 /// encrypted.
@@ -24,6 +33,12 @@ pub enum Codec {
     /// [`StreamReader`](crate::StreamReader), which then seeks without
     /// decompressing from the start.
     ZstdSeekable,
+    /// A [`StreamCodec`] the application brings, by its
+    /// [name](StreamCodec::name). A container writes and reads it once it
+    /// is registered with [`Options::codec`](crate::Options::codec);
+    /// [`Encoded::encode_with`] encodes with it outside one. A reader seeks
+    /// in it by decoding from the start, as for [`Codec::Zstd`].
+    Custom(CodecName),
 }
 
 /// The zstd level of [`Codec::Zstd`] and [`Codec::ZstdSeekable`].
@@ -38,41 +53,78 @@ pub(crate) const SEEKABLE_FOOTER_MAGIC: u32 = 0x8F92_EAB1;
 pub(crate) const SEEKABLE_FOOTER_LEN: usize = 9;
 
 impl Codec {
-    pub(crate) fn code(self) -> i64 {
+    /// The name the index records the codec under: `"none"`, `"zstd"`,
+    /// `"zstd-max"`, `"zstd-seekable"`, or a custom codec's own name.
+    #[must_use]
+    pub const fn name(self) -> CodecName {
         match self {
-            Self::None => 0,
-            Self::Zstd => 1,
-            Self::ZstdMax => 2,
-            Self::ZstdSeekable => 3,
+            Self::None => CodecName::new("none"),
+            Self::Zstd => CodecName::new("zstd"),
+            Self::ZstdMax => CodecName::new("zstd-max"),
+            Self::ZstdSeekable => CodecName::new("zstd-seekable"),
+            Self::Custom(name) => name,
         }
     }
 
-    pub(crate) fn from_code(code: i64) -> Result<Self> {
-        match code {
-            0 => Ok(Self::None),
-            1 => Ok(Self::Zstd),
-            2 => Ok(Self::ZstdMax),
-            3 => Ok(Self::ZstdSeekable),
-            _ => Err(Error::corrupt(format!("unknown codec {code}"))),
+    /// The codec named `name`: a built-in codec for a built-in name,
+    /// otherwise [`Codec::Custom`].
+    #[must_use]
+    pub fn from_name(name: CodecName) -> Self {
+        name.to_str()
+            .and_then(Self::builtin)
+            .unwrap_or(Self::Custom(name))
+    }
+
+    /// Whether this is a [`Codec::Custom`].
+    #[must_use]
+    pub const fn is_custom(self) -> bool {
+        matches!(self, Self::Custom(_))
+    }
+
+    /// The built-in codec named `name`.
+    pub(crate) fn builtin(name: &str) -> Option<Self> {
+        match name {
+            "none" => Some(Self::None),
+            "zstd" => Some(Self::Zstd),
+            "zstd-max" => Some(Self::ZstdMax),
+            "zstd-seekable" => Some(Self::ZstdSeekable),
+            _ => None,
+        }
+    }
+
+    /// The codec's name as the index's `codec` column holds it.
+    pub(crate) fn to_sql(self) -> String {
+        self.name().to_string()
+    }
+
+    /// The codec an index `codec` column names.
+    pub(crate) fn from_sql(name: &str) -> Result<Self> {
+        if let Some(codec) = Self::builtin(name) {
+            return Ok(codec);
+        }
+        match CodecName::try_new(name) {
+            Ok(name) if !name.to_str().is_some_and(str::is_empty) => Ok(Self::Custom(name)),
+            _ => Err(Error::corrupt(format!("unknown codec name {name:?}"))),
         }
     }
 
     pub(crate) fn level(self) -> Option<i32> {
         match self {
-            Self::None => None,
+            Self::None | Self::Custom(_) => None,
             Self::Zstd | Self::ZstdSeekable => Some(ZSTD_LEVEL),
             Self::ZstdMax => Some(ZSTD_MAX_LEVEL),
         }
     }
 }
 
-/// A non-identity compression codec; used internally so [`Encoded`] cannot
-/// represent uncompressed bytes with a mismatched `plain_size`.
+/// A non-identity codec; used internally so [`Encoded`] cannot represent
+/// uncompressed bytes with a mismatched `plain_size`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Compression {
     Zstd,
     ZstdMax,
     ZstdSeekable,
+    Custom(CodecName),
 }
 
 impl Compression {
@@ -82,6 +134,7 @@ impl Compression {
             Codec::Zstd => Some(Self::Zstd),
             Codec::ZstdMax => Some(Self::ZstdMax),
             Codec::ZstdSeekable => Some(Self::ZstdSeekable),
+            Codec::Custom(name) => Some(Self::Custom(name)),
         }
     }
 
@@ -90,6 +143,7 @@ impl Compression {
             Self::Zstd => Codec::Zstd,
             Self::ZstdMax => Codec::ZstdMax,
             Self::ZstdSeekable => Codec::ZstdSeekable,
+            Self::Custom(name) => Codec::Custom(name),
         }
     }
 }
@@ -179,11 +233,13 @@ pub struct Encoded {
 impl Encoded {
     /// Encodes `plain` with exactly `codec`, even when compressing does not
     /// make it smaller: the stored codec then says how it was processed.
-    /// See [`Self::compress`] to keep the smaller form instead.
+    /// See [`Self::compress`] to keep the smaller form instead, and
+    /// [`Self::encode_with`] for a [`Codec::Custom`].
     ///
     /// # Errors
     ///
-    /// [`Error::Compression`] if zstd fails.
+    /// [`Error::Compression`] if zstd fails; [`Error::Invalid`] for a
+    /// [`Codec::Custom`], which has no implementation here.
     pub fn encode(plain: &[u8], codec: Codec) -> Result<Self> {
         let Some(compression) = Compression::of(codec) else {
             return Ok(Self::plain(plain.to_vec()));
@@ -193,6 +249,9 @@ impl Encoded {
             Compression::Zstd => zstd_compress(plain, ZSTD_LEVEL),
             Compression::ZstdMax => zstd_compress(plain, ZSTD_MAX_LEVEL),
             Compression::ZstdSeekable => encode_zstd_seekable(plain),
+            Compression::Custom(_) => Err(Error::Invalid(
+                "a custom codec encodes with Encoded::encode_with",
+            )),
         })?;
         Ok(Self {
             data: EncodedData::Compressed {
@@ -209,9 +268,50 @@ impl Encoded {
     ///
     /// # Errors
     ///
-    /// [`Error::Compression`] if zstd fails.
+    /// As for [`Self::encode`].
     pub fn compress(plain: &[u8], codec: Codec) -> Result<Self> {
-        let encoded = Self::encode(plain, codec)?;
+        Self::smaller(plain, Self::encode(plain, codec)?)
+    }
+
+    /// Encodes `plain` with exactly the custom `codec`, recorded as
+    /// [`Codec::Custom`]`(codec.name())`, with the content hash of `plain`.
+    /// A container writes it once the same codec is registered with
+    /// [`Options::codec`](crate::Options::codec).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if the codec's name is not a valid custom name
+    /// (see [`StreamCodec::name`]); [`Error::Compression`] if it fails.
+    pub fn encode_with(plain: &[u8], codec: &dyn StreamCodec) -> Result<Self> {
+        let name = codec.name();
+        check_custom_name(name)?;
+        let (hash, bytes) = digest_alongside(plain, || {
+            let mut out = Vec::new();
+            codec.encode(plain, &mut out).map_err(Error::Compression)?;
+            Ok(out)
+        })?;
+        Ok(Self {
+            data: EncodedData::Compressed {
+                compression: Compression::Custom(name),
+                plain_size: plain.len() as u64,
+                bytes,
+            },
+            content_hash: Some(hash),
+        })
+    }
+
+    /// [`Self::encode_with`], keeping `plain` uncompressed
+    /// ([`Codec::None`]) when that is not smaller.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::encode_with`].
+    pub fn compress_with(plain: &[u8], codec: &dyn StreamCodec) -> Result<Self> {
+        Self::smaller(plain, Self::encode_with(plain, codec)?)
+    }
+
+    /// `encoded`, or `plain` as it is when that is not larger.
+    fn smaller(plain: &[u8], encoded: Self) -> Result<Self> {
         if encoded.codec() != Codec::None && encoded.as_bytes().len() >= plain.len() {
             return Ok(Self::plain(plain.to_vec()));
         }
@@ -235,7 +335,8 @@ impl Encoded {
     /// # Errors
     ///
     /// [`Error::Invalid`] for [`Codec::None`] when `plain_size` is not the
-    /// bytes' length or `content_hash` is not theirs.
+    /// bytes' length or `content_hash` is not theirs, or for a
+    /// [`Codec::Custom`] whose name is not a valid custom name.
     pub fn from_parts(
         codec: Codec,
         bytes: Vec<u8>,
@@ -253,6 +354,9 @@ impl Encoded {
             }
             return Ok(Self::plain(bytes));
         };
+        if let Compression::Custom(name) = compression {
+            check_custom_name(name)?;
+        }
         Ok(Self {
             data: EncodedData::Compressed {
                 compression,
@@ -315,14 +419,55 @@ impl Encoded {
         self.content_hash
     }
 
-    /// The plain bytes.
+    /// The plain bytes. A [`Codec::Custom`] decodes with
+    /// [`Self::decode_with`].
     ///
     /// # Errors
     ///
-    /// [`Error::Corrupt`] if the bytes do not decode to the plain size.
+    /// [`Error::Corrupt`] if the bytes do not decode to the plain size;
+    /// [`Error::CodecUnavailable`] for a [`Codec::Custom`].
     pub fn decode(self) -> Result<Vec<u8>> {
+        self.decode_in(&Codecs::default())
+    }
+
+    /// The plain bytes, decoded with `codec` when they are encoded with
+    /// that custom codec (built-in codecs decode as with [`Self::decode`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::CodecUnavailable`] if they are encoded with another custom
+    /// codec; [`Error::Corrupt`] if they do not decode to the plain size.
+    pub fn decode_with(self, codec: &dyn StreamCodec) -> Result<Vec<u8>> {
+        match self.data {
+            EncodedData::Compressed {
+                compression: Compression::Custom(name),
+                plain_size,
+                bytes,
+            } => {
+                if codec.name() != name {
+                    return Err(Error::CodecUnavailable(name));
+                }
+                custom::decode_custom(codec, &bytes, plain_size)
+            }
+            _ => self.decode(),
+        }
+    }
+
+    /// The plain bytes, a custom codec decoding with its implementation in
+    /// `codecs`.
+    pub(crate) fn decode_in(self, codecs: &Codecs) -> Result<Vec<u8>> {
         match self.data {
             EncodedData::Raw(bytes) => Ok(bytes),
+            EncodedData::Compressed {
+                compression: Compression::Custom(name),
+                plain_size,
+                bytes,
+            } => {
+                let codec = codecs
+                    .for_read(Codec::Custom(name))?
+                    .ok_or(Error::CodecUnavailable(name))?;
+                custom::decode_custom(&**codec, &bytes, plain_size)
+            }
             EncodedData::Compressed {
                 compression: Compression::ZstdSeekable,
                 plain_size,
@@ -350,11 +495,14 @@ impl Encoded {
     }
 }
 
-/// BLAKE3 of the plain bytes `stored` decodes to with `codec`, streamed
-/// through the decoder in constant memory.
-pub(crate) fn plain_hash_of(stored: &[u8], codec: Codec) -> Result<[u8; 32]> {
+/// BLAKE3 of the plain bytes `stored` decodes to with `codec` (a custom
+/// one from `codecs`), streamed through the decoder in constant memory.
+pub(crate) fn plain_hash_of(stored: &[u8], codec: Codec, codecs: &Codecs) -> Result<[u8; 32]> {
     if codec == Codec::None {
         return Ok(content_digest(stored));
+    }
+    if let Some(custom) = codecs.for_read(codec)? {
+        return custom::plain_hash_custom(&**custom, stored);
     }
     let mut decoder =
         zstd::stream::read::Decoder::new(stored).map_err(|_| Error::corrupt("stream decoder"))?;

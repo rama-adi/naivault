@@ -512,6 +512,15 @@ impl KdfName {
     pub const ARGON2ID: Self = Self::new("argon2id");
 }
 
+fixed_name!(
+    /// The name a stream codec is recorded under in the index, e.g.
+    /// `"lz4-frame-v1"`: see [`StreamCodec::name`](crate::StreamCodec::name).
+    /// The built-in codecs use `"none"`, `"zstd"`, `"zstd-max"` and
+    /// `"zstd-seekable"`.
+    CodecName,
+    "codec name"
+);
+
 impl AppId {
     /// No particular application: all zero, the id of a container created
     /// without [`Options::app_id`](crate::Options::app_id).

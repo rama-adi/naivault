@@ -187,7 +187,7 @@ fn legacy_vaults_are_refused_then_upgraded() {
 /// core store, as the server's write routes would.
 fn seeded_vault_path(dir: &tempfile::TempDir) -> String {
     let path = dir.path().join("vault.nvlhd");
-    let store = core::Vault::create(&path, core::LockMode::Open, None).unwrap();
+    let mut store = core::Vault::create(&path, core::LockMode::Open, None).unwrap();
     store
         .insert_image(core::ImageInput {
             id: Some("image-1"),

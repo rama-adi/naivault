@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 
-use nvlhd::{CachedCollection, CachedTag, Query, ReadCache, Sort};
+use nvlhd::prelude::*;
+use nvlhd::{
+    CachedCollection, CachedTag, CollectionIdBuf, Hit, Membership, Query, ReadCache, Sort,
+};
 
 use crate::error::StoreError;
 use crate::records::{
@@ -16,7 +19,7 @@ pub const MAX_THUMBNAIL_PAGE_SIZE: usize = 1000;
 
 fn caption_record(tag: &CachedTag, image_id: &str) -> CaptionRecord {
     CaptionRecord {
-        id: tag.id.clone(),
+        id: tag.id.to_string(),
         image_id: image_id.to_owned(),
         text: tag.text.clone(),
         caption_type: tag.namespace.clone(),
@@ -26,7 +29,7 @@ fn caption_record(tag: &CachedTag, image_id: &str) -> CaptionRecord {
 
 fn category_record(collection: &CachedCollection) -> CategoryRecord {
     CategoryRecord {
-        id: collection.id.clone(),
+        id: collection.id.to_string(),
         title: collection.title.clone(),
         created_at: collection.created_at,
         image_count: None,
@@ -35,7 +38,7 @@ fn category_record(collection: &CachedCollection) -> CategoryRecord {
 
 /// The caption a gallery row is titled by: its first generic caption,
 /// else its first caption.
-fn primary_caption<'a>(cache: &'a ReadCache, image_id: &str) -> Option<&'a CachedTag> {
+fn primary_caption<'a>(cache: &'a ReadCache, image_id: &ObjectId) -> Option<&'a CachedTag> {
     let mut first = None;
     for tag in cache.object_tags(image_id) {
         if tag.namespace == "generic" {
@@ -48,17 +51,13 @@ fn primary_caption<'a>(cache: &'a ReadCache, image_id: &str) -> Option<&'a Cache
     first
 }
 
-fn sort_rows_by_caption(
-    cache: &ReadCache,
-    rows: Vec<(String, i64)>,
-    asc: bool,
-) -> Vec<(String, i64)> {
+fn sort_rows_by_caption(cache: &ReadCache, rows: Vec<Hit>, asc: bool) -> Vec<Hit> {
     // Lowercase first approximates the client's locale collation; a missing
     // caption sorts as "". Both sorts are stable.
     let mut keyed = rows
         .into_iter()
         .map(|row| {
-            let key = primary_caption(cache, &row.0)
+            let key = primary_caption(cache, &row.id)
                 .map_or(("", ""), |tag| (tag.lower.as_str(), tag.text.as_str()));
             (key, row)
         })
@@ -73,14 +72,15 @@ fn sort_rows_by_caption(
 
 fn build_summary_page_from_cache(
     cache: &ReadCache,
-    rows: Vec<(String, i64)>,
+    rows: Vec<Hit>,
     total: usize,
     offset: usize,
 ) -> ThumbnailSummaryPage {
     let items = rows
         .into_iter()
-        .map(|(id, created_at)| {
-            let (tags, collections) = cache.object_links(&id);
+        .map(|Hit { id, created_at }| {
+            let links = cache.object_links(&id);
+            let (tags, collections) = (links.tags(), links.collections());
             let mut search_len = 0_usize;
             for tag in tags.clone() {
                 search_len += tag.lower.len() + 1;
@@ -117,7 +117,7 @@ fn build_summary_page_from_cache(
                 primary_caption,
                 search_text,
                 categories,
-                id,
+                id: id.into_string(),
             }
         })
         .collect::<Vec<_>>();
@@ -131,7 +131,7 @@ fn build_summary_page_from_cache(
 
 fn build_compact_page_from_cache(
     cache: &ReadCache,
-    rows: Vec<(String, i64)>,
+    rows: Vec<Hit>,
     total: usize,
     offset: usize,
 ) -> CompactThumbnailPage {
@@ -139,8 +139,9 @@ fn build_compact_page_from_cache(
     let mut categories: Vec<(String, String)> = Vec::new();
     let mut items: Vec<CompactThumbnailRow> = Vec::with_capacity(rows.len());
 
-    for (id, created_at) in rows {
-        let (tags, collections) = cache.object_links(&id);
+    for Hit { id, created_at } in rows {
+        let links = cache.object_links(&id);
+        let (tags, collections) = (links.tags(), links.collections());
         let mut search_len = 0_usize;
         for tag in tags.clone() {
             search_len += tag.lower.len() + 1;
@@ -177,14 +178,14 @@ fn build_compact_page_from_cache(
                 None => {
                     let idx = categories.len() as u32;
                     cat_map.insert(collection.id.as_str(), idx);
-                    categories.push((collection.id.clone(), collection.title.clone()));
+                    categories.push((collection.id.to_string(), collection.title.clone()));
                     idx
                 }
             };
             category_indices.push(idx);
         }
         items.push((
-            id,
+            id.into_string(),
             created_at,
             primary_caption,
             search_text,
@@ -213,21 +214,24 @@ impl Vault {
             _ => Sort::Newest,
         });
         if let Some(min) = filter.min_created_at {
-            query = query.created_after(min);
+            query = query.created_since(min);
         }
-        query = match filter.category_mode {
-            ThumbnailSummaryCategoryMode::Any => query,
-            ThumbnailSummaryCategoryMode::Categorized => query.in_any_collection(),
-            ThumbnailSummaryCategoryMode::Uncategorized => query.in_no_collection(),
-            ThumbnailSummaryCategoryMode::SelectedAny => {
-                query.collections_any(&filter.category_ids)
-            }
-            ThumbnailSummaryCategoryMode::SelectedAll => {
-                query.collections_all(&filter.category_ids)
-            }
+        let selected = || {
+            filter
+                .category_ids
+                .iter()
+                .map(|id| CollectionIdBuf::from(id.as_str()))
+                .collect()
         };
+        query = query.membership(match filter.category_mode {
+            ThumbnailSummaryCategoryMode::Any => Membership::Any,
+            ThumbnailSummaryCategoryMode::Categorized => Membership::InSome,
+            ThumbnailSummaryCategoryMode::Uncategorized => Membership::InNone,
+            ThumbnailSummaryCategoryMode::SelectedAny => Membership::AnyOf(selected()),
+            ThumbnailSummaryCategoryMode::SelectedAll => Membership::AllOf(selected()),
+        });
         if let Some(category_id) = category_id {
-            query = query.within(category_id);
+            query = query.in_collection(CollectionId::new(category_id));
         }
         if let Some(caption) = filter.caption.as_ref() {
             query = query.tag(&caption.caption_type, &caption.text);
@@ -243,23 +247,18 @@ impl Vault {
         image_ids: &[String],
         offset: usize,
         limit: usize,
-    ) -> Result<Vec<(String, i64)>> {
+    ) -> Result<Vec<Hit>> {
         let slice = image_ids.get(offset..).unwrap_or(&[]);
         let take = slice.len().min(limit);
-        if take == 0 {
-            return Ok(Vec::new());
-        }
-        let mut stmt = self
+        Ok(self
             .c
-            .prepare_raw_query("SELECT created_at FROM nvlhd_objects WHERE id = ?1")?;
-        let mut rows = Vec::with_capacity(take);
-        for id in &slice[..take] {
-            let found = stmt.query([id.as_str()], |row| row.get::<_, i64>(0))?;
-            if let Some(&created_at) = found.first() {
-                rows.push((id.clone(), created_at));
-            }
-        }
-        Ok(rows)
+            .objects(slice[..take].iter().map(|id| ObjectId::new(id)))?
+            .into_iter()
+            .map(|object| Hit {
+                id: object.id,
+                created_at: object.created_at,
+            })
+            .collect())
     }
 
     /// Summaries for exactly these images, in the order given (missing ids
@@ -272,9 +271,13 @@ impl Vault {
     ) -> Result<ThumbnailSummaryPage> {
         let limit = limit.clamp(1, MAX_THUMBNAIL_PAGE_SIZE);
         let rows = self.load_objects_by_ids(image_ids, offset, limit)?;
-        Ok(self
-            .c
-            .with_cache(|cache| Ok(build_summary_page_from_cache(cache, rows, image_ids.len(), offset)))?)
+        let cache = self.c.cache()?;
+        Ok(build_summary_page_from_cache(
+            &cache,
+            rows,
+            image_ids.len(),
+            offset,
+        ))
     }
 
     /// Wire-compact summaries for exactly these images, in the order given.
@@ -286,9 +289,13 @@ impl Vault {
     ) -> Result<CompactThumbnailPage> {
         let limit = limit.clamp(1, MAX_THUMBNAIL_PAGE_SIZE);
         let rows = self.load_objects_by_ids(image_ids, offset, limit)?;
-        Ok(self
-            .c
-            .with_cache(|cache| Ok(build_compact_page_from_cache(cache, rows, image_ids.len(), offset)))?)
+        let cache = self.c.cache()?;
+        Ok(build_compact_page_from_cache(
+            &cache,
+            rows,
+            image_ids.len(),
+            offset,
+        ))
     }
 
     pub fn load_filtered_thumbnail_summary(
@@ -305,24 +312,19 @@ impl Vault {
             ThumbnailSummarySort::CaptionAsc | ThumbnailSummarySort::CaptionDesc
         );
         if !caption_sort {
-            let page = query.page(offset, limit)?;
-            return Ok(self.c.with_cache(|cache| {
-                Ok(build_summary_page_from_cache(
-                    cache,
-                    page.rows,
-                    page.total,
-                    offset,
-                ))
-            })?);
+            let page = query.offset(offset).limit(limit).page()?;
+            let cache = self.c.cache()?;
+            return Ok(build_summary_page_from_cache(
+                &cache, page.hits, page.total, offset,
+            ));
         }
-        let rows = query.all()?;
+        let rows = query.fetch()?;
         let asc = filter.sort == ThumbnailSummarySort::CaptionAsc;
-        Ok(self.c.with_cache(|cache| {
-            let sorted = sort_rows_by_caption(cache, rows, asc);
-            let total = sorted.len();
-            let page = sorted.into_iter().skip(offset).take(limit).collect();
-            Ok(build_summary_page_from_cache(cache, page, total, offset))
-        })?)
+        let cache = self.c.cache()?;
+        let sorted = sort_rows_by_caption(&cache, rows, asc);
+        let total = sorted.len();
+        let page = sorted.into_iter().skip(offset).take(limit).collect();
+        Ok(build_summary_page_from_cache(&cache, page, total, offset))
     }
 
     /// Wire-compact filtered gallery page: deduplicates tags and categories
@@ -341,24 +343,19 @@ impl Vault {
             ThumbnailSummarySort::CaptionAsc | ThumbnailSummarySort::CaptionDesc
         );
         if !caption_sort {
-            let page = query.page(offset, limit)?;
-            return Ok(self.c.with_cache(|cache| {
-                Ok(build_compact_page_from_cache(
-                    cache,
-                    page.rows,
-                    page.total,
-                    offset,
-                ))
-            })?);
+            let page = query.offset(offset).limit(limit).page()?;
+            let cache = self.c.cache()?;
+            return Ok(build_compact_page_from_cache(
+                &cache, page.hits, page.total, offset,
+            ));
         }
-        let rows = query.all()?;
+        let rows = query.fetch()?;
         let asc = filter.sort == ThumbnailSummarySort::CaptionAsc;
-        Ok(self.c.with_cache(|cache| {
-            let sorted = sort_rows_by_caption(cache, rows, asc);
-            let total = sorted.len();
-            let page = sorted.into_iter().skip(offset).take(limit).collect();
-            Ok(build_compact_page_from_cache(cache, page, total, offset))
-        })?)
+        let cache = self.c.cache()?;
+        let sorted = sort_rows_by_caption(&cache, rows, asc);
+        let total = sorted.len();
+        let page = sorted.into_iter().skip(offset).take(limit).collect();
+        Ok(build_compact_page_from_cache(&cache, page, total, offset))
     }
 
     /// Images with the caption `(type, text)`, newest first.
@@ -371,78 +368,75 @@ impl Vault {
             .c
             .query()
             .tag(caption_type, normalized_text)
-            .all()?
+            .fetch()?
             .into_iter()
-            .map(|(id, _)| id)
+            .map(|hit| hit.id.into_string())
             .collect())
     }
 
     /// One image's captions in tag order (type ASC, newest first).
     pub fn load_image_captions(&self, image_id: &str) -> Result<Vec<CaptionRecord>> {
-        Ok(self.c.with_cache(|cache| {
-            Ok(cache
-                .object_tags(image_id)
-                .map(|tag| caption_record(tag, ""))
-                .collect())
-        })?)
+        Ok(self
+            .c
+            .cache()?
+            .object_tags(ObjectId::new(image_id))
+            .map(|tag| caption_record(tag, ""))
+            .collect())
     }
 
     /// Every caption link; tests check tag maintenance with it.
     pub fn load_captions(&self) -> Result<Vec<CaptionRecord>> {
-        Ok(self.c.with_cache(|cache| {
-            Ok(cache
-                .linked_tags()
-                .into_iter()
-                .flat_map(|(tag, ids)| ids.into_iter().map(move |id| caption_record(tag, id)))
-                .collect())
-        })?)
-    }
-
-    pub fn load_thumbnail(&self, image_id: &str) -> Result<Option<Vec<u8>>> {
-        match self.c.read_stream(image_id, THUMB_STREAM) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(nvlhd::Error::NotFound(_)) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    /// `(mime type, bytes, created_at)` of the full image.
-    pub fn load_full_image_bytes(&self, image_id: &str) -> Result<(String, Vec<u8>, i64)> {
-        let object = self
-            .c
-            .object(image_id)?
-            .ok_or(StoreError::NotFound("image"))?;
-        let bytes = self.c.read_stream(image_id, IMAGE_STREAM)?;
-        Ok((object.kind, bytes, object.created_at))
-    }
-
-    pub fn load_categories(&self) -> Result<Vec<CategoryRecord>> {
         Ok(self
             .c
-            .collections()?
+            .cache()?
+            .linked_tags()
             .into_iter()
-            .map(|collection| CategoryRecord {
-                id: collection.id,
-                title: collection.title,
-                created_at: collection.created_at,
-                image_count: Some(collection.object_count as u32),
+            .flat_map(|linked| {
+                let tag = linked.tag;
+                linked
+                    .objects
+                    .into_iter()
+                    .map(move |id| caption_record(tag, id.as_str()))
             })
             .collect())
     }
 
+    pub fn load_thumbnail(&self, image_id: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .c
+            .stream(ObjectId::new(image_id), THUMB_STREAM)
+            .read()?)
+    }
+
+    /// `(mime type, bytes, created_at)` of the full image.
+    pub fn load_full_image_bytes(&self, image_id: &str) -> Result<(String, Vec<u8>, i64)> {
+        let id = ObjectId::new(image_id);
+        let object = self.c.object(id)?.ok_or(StoreError::NotFound("image"))?;
+        let bytes = self
+            .c
+            .stream(id, IMAGE_STREAM)
+            .read()?
+            .ok_or(StoreError::NotFound("image"))?;
+        Ok((object.kind, bytes, object.created_at))
+    }
+
+    pub fn load_categories(&self) -> Result<Vec<CategoryRecord>> {
+        crate::vault::categories(&self.c)
+    }
+
     pub fn load_tag_summaries(&self) -> Result<Vec<TagSummaryRecord>> {
-        Ok(self.c.with_cache(|cache| {
-            Ok(cache
-                .linked_tags()
-                .into_iter()
-                .map(|(tag, ids)| TagSummaryRecord {
-                    text: tag.text.clone(),
-                    caption_type: tag.namespace.clone(),
-                    image_count: ids.len() as u32,
-                    image_ids: ids.into_iter().map(str::to_owned).collect(),
-                })
-                .collect())
-        })?)
+        Ok(self
+            .c
+            .cache()?
+            .linked_tags()
+            .into_iter()
+            .map(|linked| TagSummaryRecord {
+                text: linked.tag.text.clone(),
+                caption_type: linked.tag.namespace.clone(),
+                image_count: linked.objects.len() as u32,
+                image_ids: linked.objects.iter().map(|id| id.to_string()).collect(),
+            })
+            .collect())
     }
 
     /// Each tag (text, type) with how many `visible` images it is linked
@@ -451,27 +445,44 @@ impl Vault {
         &self,
         visible: impl Fn(&str) -> bool,
     ) -> Result<Vec<(String, String, u32)>> {
-        Ok(self.c.with_cache(|cache| {
-            Ok(cache
-                .tag_counts(visible)
-                .into_iter()
-                .map(|(tag, count)| (tag.text.clone(), tag.namespace.clone(), count))
-                .collect())
-        })?)
+        Ok(self
+            .c
+            .cache()?
+            .tag_counts(|id| visible(id.as_str()))
+            .into_iter()
+            .map(|entry| {
+                (
+                    entry.tag.text.clone(),
+                    entry.tag.namespace.clone(),
+                    entry.count,
+                )
+            })
+            .collect())
     }
 
     /// Every image id with its creation time, newest first.
     pub fn image_ids(&self) -> Result<Vec<(String, i64)>> {
-        Ok(self.c.query().all()?)
+        Ok(self
+            .c
+            .query()
+            .fetch()?
+            .into_iter()
+            .map(|hit| (hit.id.into_string(), hit.created_at))
+            .collect())
     }
 
     pub fn image_count(&self) -> Result<u64> {
-        Ok(self.c.object_count()?)
+        Ok(self.c.query().count()? as u64)
     }
 
     /// Category ids of one image.
     pub fn image_category_ids(&self, image_id: &str) -> Result<Vec<String>> {
-        Ok(self.c.object_collection_ids(image_id)?)
+        Ok(self
+            .c
+            .collection_ids(ObjectId::new(image_id))?
+            .into_iter()
+            .map(CollectionIdBuf::into_string)
+            .collect())
     }
 
     /// Number of images per category id.
@@ -480,7 +491,7 @@ impl Vault {
             .c
             .collections()?
             .into_iter()
-            .map(|collection| (collection.id, collection.object_count as u32))
+            .map(|collection| (collection.id.into_string(), collection.objects as u32))
             .collect())
     }
 }

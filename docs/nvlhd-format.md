@@ -472,34 +472,37 @@ code and nothing else.
 ### 10.1 `nvlhd` API
 
 ```rust
-let c = Container::open("x.nvlhd", Unlock::Password(pw))?;
+use nvlhd::prelude::*;
+
+let mut c = Container::options().password(pw).app_id(APP).open("x.nvlhd")?;
 
 c.write(|tx| {
-    let obj = tx.create_object(ObjectSpec { kind: "image/png", created_at })?;
-    obj.put_stream("image", &png, Codec::Zstd)?;
-    obj.put_small("thumb", &thumb)?;
-    obj.put_meta("novelai", &json, Codec::Zstd)?;
-    let t = tx.tag("generic", "1girl")?;               // get-or-create
-    tx.link_tag(obj.id(), t, None)?;
-    tx.link_tag(obj.id(), tx.tag("chara", "blue hair")?, Some(0))?;
-    tx.add_to_collection(obj.id(), favorites)?;
+    let id = tx.create_object(NewObject::new("image/png").created_at(ts))?;
+    tx.write_stream(&id, "image").bytes(&png, Codec::Zstd)?;
+    tx.write_stream(&id, "thumb").bytes(&thumb, Codec::None)?;  // small: packed into segments
+    tx.put_meta(&id, "novelai", json.as_bytes(), Codec::Zstd)?;
+    let t = tx.ensure_tag(("generic", "1girl"))?;              // get-or-create
+    tx.link_tag(&id, &t)?;
+    let hair = tx.ensure_tag(("chara", "blue hair"))?;
+    tx.link_tag_qualified(&id, &hair, 0)?;                     // qualifier: character 0
+    tx.add_to_collection(&id, favorites)?;
     Ok(())
-})?;                                                   // one commit for bytes + rows
+})?;                                                            // one commit for bytes + rows
 
 let page = c.query()
-    .collections_all(&[favorites])                     // also any / none
-    .tags_any(&[t1, t2])
-    .text("blue")                                      // substring over tags + collection titles
-    .created_after(ts)
+    .membership(Membership::AllOf(vec![favorites.to_owned()])) // also AnyOf / InSome / InNone
+    .tag("generic", "1girl")
+    .text("blue")                                               // substring over tags + titles
+    .created_since(ts)
     .sort(Sort::Newest)
-    .page(0, 100)
-    .run()?;                                           // ids + small fields; streams load lazily
+    .offset(0).limit(100)
+    .page()?;                                                   // hits + total; streams load lazily
 
-let mut r = c.open_stream(id, "image")?;               // Read + Seek
+let mut r = c.stream(&id, "image").open()?;                     // Option<StreamReader>: Read + Seek
 
-c.raw_sql().query(..)?;                                // read-only; can read every table
-c.write(|tx| tx.raw_sql().execute(..))?;               // writes: application tables only
-c.app_schema_version()?; c.migrate_app(|tx, from| { … })?;
+c.raw_query("SELECT .. FROM app_table", [], |row| ..)?;         // read-only; application tables
+c.write(|tx| tx.raw_execute("UPDATE app_table ..", []))?;       // writes: application tables only
+c.migrate(&[v1, v2])?;                                          // fn(&mut Tx) each, run in order
 ```
 
 The crate also owns the in-memory read cache that replaces today's `link_index`, so every user gets

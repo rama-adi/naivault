@@ -177,6 +177,9 @@ pub(crate) struct Core {
     pub(crate) db_locks: Mutex<DbLockState>,
     /// Number of live [`crate::Reader`] handles attached to this `Core`.
     pub(crate) active_readers: AtomicUsize,
+    /// Bumped by every commit that changed tag or collection links, so a
+    /// [`crate::Reader`]'s read cache knows when it is stale.
+    pub(crate) links_generation: AtomicU64,
 }
 
 pub(crate) struct CoreState {
@@ -261,6 +264,7 @@ impl Core {
             shm: Mutex::new(ShmState::new()),
             db_locks: Mutex::new(DbLockState::new()),
             active_readers: AtomicUsize::new(0),
+            links_generation: AtomicU64::new(0),
             state: Mutex::new(CoreState {
                 sb,
                 slot,
@@ -299,6 +303,14 @@ impl Core {
         self.pins
             .lock()
             .map_or(true, |pins| pins.iter().any(|p| p.span.overlaps(query)))
+    }
+
+    /// The state even after a panic poisoned its lock: for reads that
+    /// cannot fail, like the superblock fields a header reports.
+    pub(crate) fn state_unpoisoned(&self) -> MutexGuard<'_, CoreState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn state(&self) -> Result<MutexGuard<'_, CoreState>> {
@@ -505,7 +517,10 @@ impl Core {
             let (tail_payload, _) = partial.split_at_mut(PAYLOAD_LEN);
             let mut slices = Vec::with_capacity(2 * pages);
             for (payload, trailer) in whole
-                .chunks_exact_mut(PAYLOAD_LEN)
+                .as_chunks_mut::<PAYLOAD_LEN>()
+                .0
+                .iter_mut()
+                .map(<[u8; PAYLOAD_LEN]>::as_mut_slice)
                 .chain((!end.is_empty()).then_some(&mut *tail_payload))
                 .zip(trailers[..pages].iter_mut())
             {
@@ -515,7 +530,10 @@ impl Core {
             pread_vectored(&self.file, page * PAGE_SIZE as u64, &mut slices)?;
             drop(slices);
             for (index, (payload, trailer)) in whole
-                .chunks_exact_mut(PAYLOAD_LEN)
+                .as_chunks_mut::<PAYLOAD_LEN>()
+                .0
+                .iter_mut()
+                .map(<[u8; PAYLOAD_LEN]>::as_mut_slice)
                 .chain((!end.is_empty()).then_some(&mut *tail_payload))
                 .zip(&trailers[..pages])
                 .enumerate()
@@ -618,8 +636,7 @@ impl Core {
         let mut raw = [0_u8; PAGE_SIZE];
         self.pread(&mut raw, state.slot.offset())?;
         let disk = Superblock::decode(&raw)?;
-        if disk.container_uuid != state.sb.container_uuid
-            || disk.generation != state.sb.generation
+        if disk.container_uuid != state.sb.container_uuid || disk.generation != state.sb.generation
         {
             return Err(Error::Locked);
         }

@@ -5,19 +5,23 @@ use std::io::Read;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::allocator::{Alloc, SMALL_LIMIT};
+use crate::allocator::{Alloc, Policy, SMALL_LIMIT};
 use crate::codec::{
     Codec, Encoded, SEEKABLE_FRAME_SIZE, Seal, TagSink, ZSTD_LEVEL, append_seek_table,
     digest_alongside,
 };
-use crate::container::{Container, Tx};
 use crate::error::{Error, Result};
+use crate::ids::ObjectId;
 use crate::page_crypto::{PAYLOAD_LEN, PageBuf, TrailerBuf};
 use crate::pages::{Core, IO_PAGES, pages_for};
+use crate::tx::Tx;
 
+/// Where a stream's pages are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {
+    /// In runs of pages of its own.
     Extents,
+    /// Packed with other small streams in a shared segment.
     Small,
 }
 
@@ -38,6 +42,7 @@ impl Placement {
     }
 }
 
+/// What a stream holds and how it is stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamInfo {
     pub placement: Placement,
@@ -51,7 +56,7 @@ pub struct StreamInfo {
 /// One extent of a stream: `page_count` pages from `start_page`, holding
 /// the stream's pages from `logical_page` on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Extent {
+pub(crate) struct Extent {
     pub logical_page: u64,
     pub start_page: u64,
     pub page_count: u64,
@@ -81,24 +86,117 @@ pub(crate) fn info_from_row(row: &rusqlite::Row<'_>, at: usize) -> Result<Stream
     })
 }
 
-impl Tx<'_> {
-    /// Stores `data` as the object's stream `name`, replacing any previous
-    /// one (its pages are freed when this transaction commits).
-    pub fn put_stream(&mut self, object_id: &str, name: &str, data: &Encoded) -> Result<()> {
-        self.put_stream_with(object_id, name, data, Alloc::BestFit)
+/// A stream write, from [`Tx::write_stream`]: choose where its pages go
+/// with [`Self::alloc`], then write it with one of [`Self::bytes`],
+/// [`Self::encoded`] or [`Self::reader`]. Any previous stream of that name
+/// is replaced (its pages are freed when the transaction commits).
+#[must_use = "a stream write does nothing until bytes, encoded or reader runs"]
+pub struct StreamWrite<'t, 'c> {
+    tx: &'t mut Tx<'c>,
+    object: &'t ObjectId,
+    name: &'t str,
+    alloc: Alloc,
+}
+
+impl StreamWrite<'_, '_> {
+    /// Where to put the stream's pages (default [`Alloc::BestFit`]).
+    pub fn alloc(mut self, alloc: Alloc) -> Self {
+        self.alloc = alloc;
+        self
     }
 
-    pub fn put_stream_with(
+    /// Writes `plain` encoded with exactly `codec`.
+    pub fn bytes(self, plain: &[u8], codec: Codec) -> Result<StreamInfo> {
+        let encoded = Encoded::encode(plain, codec)?;
+        self.encoded(&encoded)
+    }
+
+    /// Writes bytes already encoded, e.g. compressed off the writer's
+    /// thread or copied from another store.
+    pub fn encoded(self, data: &Encoded) -> Result<StreamInfo> {
+        let (oid, policy) = self.tx.replace_stream(self.object, self.name, self.alloc)?;
+        self.tx.put_encoded(oid, self.name, data, policy)
+    }
+
+    /// Writes everything `reader` yields, encoding it with `codec` on the
+    /// fly in constant memory (about 2 MiB): for payloads too large to
+    /// hold in memory.
+    pub fn reader(self, reader: impl Read, codec: Codec) -> Result<StreamInfo> {
+        let (oid, policy) = self.tx.replace_stream(self.object, self.name, self.alloc)?;
+        self.tx.put_reader(oid, self.name, codec, policy, reader)
+    }
+}
+
+impl<'c> Tx<'c> {
+    /// Writes the object's stream `name`; see [`StreamWrite`].
+    ///
+    /// ```no_run
+    /// # use nvlhd::{Codec, ObjectId, Tx};
+    /// # fn f(tx: &mut Tx<'_>, id: &ObjectId) -> nvlhd::Result<()> {
+    /// tx.write_stream(id, "image").bytes(b"...", Codec::Zstd)?;
+    /// # Ok(()) }
+    /// ```
+    pub fn write_stream<'t>(
+        &'t mut self,
+        object: &'t ObjectId,
+        name: &'t str,
+    ) -> StreamWrite<'t, 'c> {
+        StreamWrite {
+            tx: self,
+            object,
+            name,
+            alloc: Alloc::BestFit,
+        }
+    }
+
+    /// Removes a stream; its pages are freed when the transaction commits.
+    /// Returns whether it existed.
+    pub fn delete_stream(&mut self, object: &ObjectId, name: &str) -> Result<bool> {
+        let Some(oid) = self.object_key(object)? else {
+            return Ok(false);
+        };
+        self.delete_stream_by_oid(oid, name)
+    }
+}
+
+impl Tx<'_> {
+    /// Resolves `alloc` against the stream being replaced, then deletes it.
+    fn replace_stream(
         &mut self,
-        object_id: &str,
+        object: &ObjectId,
+        name: &str,
+        alloc: Alloc,
+    ) -> Result<(i64, Policy)> {
+        let oid = self.require_object(object)?;
+        let policy = match alloc {
+            Alloc::BestFit => Policy::BestFit,
+            Alloc::Front => {
+                let first: Option<i64> = self
+                    .conn()
+                    .prepare_cached(
+                        "SELECT e.start_page FROM nvlhd_streams s
+                         JOIN nvlhd_extents e ON e.sid = s.sid AND e.logical_page = 0
+                         WHERE s.oid = ?1 AND s.name = ?2 AND s.placement = 0",
+                    )?
+                    .query_row(params![oid, name], |row| row.get(0))
+                    .optional()?;
+                Policy::LowestBelow(first.map_or(u64::MAX, |page| page as u64))
+            }
+        };
+        self.delete_stream_by_oid(oid, name)?;
+        Ok((oid, policy))
+    }
+
+    fn put_encoded(
+        &mut self,
+        oid: i64,
         name: &str,
         data: &Encoded,
-        policy: Alloc,
-    ) -> Result<()> {
-        let oid = self.c.require_object(object_id)?;
-        self.delete_stream_by_oid(oid, name)?;
-        let pages = pages_for(data.bytes().len());
-        let placement = if !data.bytes().is_empty() && data.bytes().len() < SMALL_LIMIT {
+        policy: Policy,
+    ) -> Result<StreamInfo> {
+        let bytes = data.bytes();
+        let pages = pages_for(bytes.len());
+        let placement = if !bytes.is_empty() && bytes.len() < SMALL_LIMIT {
             Placement::Small
         } else {
             Placement::Extents
@@ -107,13 +205,31 @@ impl Tx<'_> {
             Placement::Small => vec![(self.alloc_small(pages)?, pages)],
             Placement::Extents => self.alloc(pages, policy)?,
         };
-        let bytes = data.bytes();
         let layout = extent_list(&extents);
         let core = &self.c.core;
         let scratch = &mut self.scratch;
         // The content digest is hashed while the pages are sealed and written.
         let (digest, seal) =
             digest_alongside(bytes, || write_extents(core, &layout, bytes, scratch))?;
+        let info = StreamInfo {
+            placement,
+            codec: data.codec(),
+            plain_size: data.plain_size(),
+            stored_size: bytes.len() as u64,
+            digest,
+        };
+        self.insert_stream(oid, name, &info, &seal, &extents)?;
+        Ok(info)
+    }
+
+    fn insert_stream(
+        &mut self,
+        oid: i64,
+        name: &str,
+        info: &StreamInfo,
+        seal: &[u8],
+        extents: &[(u64, u64)],
+    ) -> Result<()> {
         let conn = self.conn();
         conn.prepare_cached(
             "INSERT INTO nvlhd_streams
@@ -123,31 +239,25 @@ impl Tx<'_> {
         .execute(params![
             oid,
             name,
-            placement.code(),
-            data.codec().code(),
-            data.plain_size() as i64,
-            bytes.len() as i64,
-            digest.as_slice(),
-            seal.as_slice(),
+            info.placement.code(),
+            info.codec.code(),
+            info.plain_size as i64,
+            info.stored_size as i64,
+            info.digest.as_slice(),
+            seal,
         ])?;
-        self.insert_extents(conn.last_insert_rowid(), &extents)
+        self.insert_extents(conn.last_insert_rowid(), extents)
     }
 
-    /// Streams bytes from `reader` into the object's stream `name` using
-    /// constant (~2 MiB) memory, compressing on the fly with `codec`, hashing
-    /// BLAKE3, and sealing pages in batches. Suitable for multi-gigabyte
-    /// payloads that should not be buffered in RAM.
-    pub fn put_stream_reader(
+    fn put_reader(
         &mut self,
-        object_id: &str,
+        oid: i64,
         name: &str,
         codec: Codec,
-        policy: Alloc,
+        policy: Policy,
         mut reader: impl Read,
     ) -> Result<StreamInfo> {
         const BATCH_BYTES: usize = IO_PAGES * PAYLOAD_LEN;
-        let oid = self.c.require_object(object_id)?;
-        self.delete_stream_by_oid(oid, name)?;
 
         let mut hasher = blake3::Hasher::new();
         let mut seal = Seal::new();
@@ -156,7 +266,7 @@ impl Tx<'_> {
         let mut plain_size = 0_u64;
         let mut pending = Vec::with_capacity(BATCH_BYTES);
 
-        let flush_batch = |tx: &mut Tx<'_>,
+        let flush_batch = |tx: &mut Self,
                            chunk: &[u8],
                            extents: &mut Vec<(u64, u64)>,
                            hasher: &mut blake3::Hasher,
@@ -185,13 +295,13 @@ impl Tx<'_> {
             Ok(())
         };
 
-        let push_stored = |tx: &mut Tx<'_>,
-                               mut data: &[u8],
-                               pending: &mut Vec<u8>,
-                               extents: &mut Vec<(u64, u64)>,
-                               hasher: &mut blake3::Hasher,
-                               seal: &mut Seal,
-                               stored_size: &mut u64|
+        let push_stored = |tx: &mut Self,
+                           mut data: &[u8],
+                           pending: &mut Vec<u8>,
+                           extents: &mut Vec<(u64, u64)>,
+                           hasher: &mut blake3::Hasher,
+                           seal: &mut Seal,
+                           stored_size: &mut u64|
          -> Result<()> {
             while !data.is_empty() {
                 let space = BATCH_BYTES - pending.len();
@@ -336,37 +446,19 @@ impl Tx<'_> {
             Placement::Extents
         };
 
-        let digest = *hasher.finalize().as_bytes();
-        let seal_bytes = seal.finish();
-        let actual_codec = if stored_size == 0 && plain_size == 0 {
-            Codec::None
-        } else {
-            codec
-        };
-        let conn = self.conn();
-        conn.prepare_cached(
-            "INSERT INTO nvlhd_streams
-                (oid, name, placement, codec, plain_size, stored_size, digest, seal)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        )?
-        .execute(params![
-            oid,
-            name,
-            placement.code(),
-            actual_codec.code(),
-            plain_size as i64,
-            stored_size as i64,
-            digest.as_slice(),
-            seal_bytes.as_slice(),
-        ])?;
-        self.insert_extents(conn.last_insert_rowid(), &extents)?;
-        Ok(StreamInfo {
+        let info = StreamInfo {
             placement,
-            codec: actual_codec,
+            codec: if stored_size == 0 && plain_size == 0 {
+                Codec::None
+            } else {
+                codec
+            },
             plain_size,
             stored_size,
-            digest,
-        })
+            digest: *hasher.finalize().as_bytes(),
+        };
+        self.insert_stream(oid, name, &info, &seal.finish(), &extents)?;
+        Ok(info)
     }
 
     fn insert_extents(&mut self, sid: i64, extents: &[(u64, u64)]) -> Result<()> {
@@ -385,7 +477,9 @@ impl Tx<'_> {
     fn delete_stream_by_oid(&mut self, oid: i64, name: &str) -> Result<bool> {
         let found: Option<(i64, i64)> = self
             .conn()
-            .prepare_cached("SELECT sid, placement FROM nvlhd_streams WHERE oid = ?1 AND name = ?2")?
+            .prepare_cached(
+                "SELECT sid, placement FROM nvlhd_streams WHERE oid = ?1 AND name = ?2",
+            )?
             .query_row(params![oid, name], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
         let Some((sid, placement)) = found else {
@@ -410,19 +504,11 @@ impl Tx<'_> {
         Ok(true)
     }
 
-    /// Removes a stream; its pages are freed when the transaction commits.
-    pub fn delete_stream(&mut self, object_id: &str, name: &str) -> Result<bool> {
-        let Some(oid) = self.c.object_key(object_id)? else {
-            return Ok(false);
-        };
-        self.delete_stream_by_oid(oid, name)
-    }
-
     /// Moves an extent-placed stream to lower free addresses (compaction):
     /// its pages are re-encrypted at their new position, nothing else is
     /// touched. Returns whether it moved.
-    pub fn relocate_stream(&mut self, object_id: &str, name: &str) -> Result<bool> {
-        let Some(layout) = self.c.stream_layout(object_id, name)? else {
+    pub(crate) fn relocate_stream(&mut self, object: &ObjectId, name: &str) -> Result<bool> {
+        let Some(layout) = stream_layout_on(self.conn(), object, name)? else {
             return Ok(false);
         };
         if layout.info.placement != Placement::Extents || layout.extents.is_empty() {
@@ -441,7 +527,7 @@ impl Tx<'_> {
         if (room as u64) < pages {
             return Ok(false);
         }
-        let targets = self.alloc(pages, Alloc::LowestBelow(first))?;
+        let targets = self.alloc(pages, Policy::LowestBelow(first))?;
         // Walk the old and new extents together, moving the overlap of each
         // pair: logical pages keep their order.
         let mut old = layout.extents.iter().map(|e| (e.start_page, e.page_count));
@@ -643,11 +729,7 @@ fn write_extents(
     if threads < 2 {
         write_group(pieces, bytes, &mut seal, scratch)?;
     } else {
-        if let Some(end_page) = extents
-            .iter()
-            .map(|e| e.start_page + e.page_count)
-            .max()
-        {
+        if let Some(end_page) = extents.iter().map(|e| e.start_page + e.page_count).max() {
             core.ensure_file_pages(end_page)?;
         }
         let groups = share_out(pieces, bytes, threads);
@@ -713,7 +795,7 @@ fn push_merged_extent(extents: &mut Vec<(u64, u64)>, start: u64, count: u64) {
 
 pub(crate) fn stream_layout_on(
     conn: &Connection,
-    object_id: &str,
+    object: &ObjectId,
     name: &str,
 ) -> Result<Option<Layout>> {
     let mut stmt = conn.prepare_cached(
@@ -725,7 +807,7 @@ pub(crate) fn stream_layout_on(
          WHERE o.id = ?1 AND s.name = ?2
          ORDER BY e.logical_page",
     )?;
-    let mut rows = stmt.query(params![object_id, name])?;
+    let mut rows = stmt.query(params![object, name])?;
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
@@ -751,7 +833,7 @@ pub(crate) fn stream_layout_on(
 
 pub(crate) fn stream_info_on(
     conn: &Connection,
-    object_id: &str,
+    object: &ObjectId,
     name: &str,
 ) -> Result<Option<StreamInfo>> {
     let mut stmt = conn.prepare_cached(
@@ -759,7 +841,7 @@ pub(crate) fn stream_info_on(
          FROM nvlhd_objects o JOIN nvlhd_streams s ON s.oid = o.oid
          WHERE o.id = ?1 AND s.name = ?2",
     )?;
-    let mut rows = stmt.query(params![object_id, name])?;
+    let mut rows = stmt.query(params![object, name])?;
     rows.next()?.map(|row| info_from_row(row, 0)).transpose()
 }
 
@@ -787,156 +869,72 @@ pub(crate) fn fill_from_extents_on(
     Ok(())
 }
 
-pub(crate) fn read_stream_with_info_on(
+/// The stream's stored bytes, every page authenticated and checked
+/// against the stream's seal.
+pub(crate) fn read_stream_on(
     conn: &Connection,
     core: &Core,
-    object_id: &str,
+    object: &ObjectId,
     name: &str,
-) -> Result<(Encoded, StreamInfo)> {
-    let Layout {
+) -> Result<Option<(Encoded, StreamInfo)>> {
+    let Some(Layout {
         info,
         seal,
         extents,
         ..
-    } = stream_layout_on(conn, object_id, name)?.ok_or(Error::NotFound("stream"))?;
-    let size = usize::try_from(info.stored_size).map_err(|_| Error::corrupt("stream size"))?;
-    let mut bytes = vec![0_u8; size];
-    let mut read = Seal::new();
-    fill_from_extents_on(core, &extents, 0, &mut bytes, Some(&mut read))?;
-    if read.finish().as_slice() != seal {
-        return Err(Error::corrupt("stream pages do not match its seal"));
-    }
-    let encoded = Encoded::stored(bytes, info.codec, info.plain_size)?;
-    Ok((encoded, info))
+    }) = stream_layout_on(conn, object, name)?
+    else {
+        return Ok(None);
+    };
+    let mut bytes = vec![0_u8; stored_len(&info)?];
+    read_sealed(core, &extents, &seal, &mut bytes)?;
+    let encoded = Encoded::from_parts(info.codec, bytes, info.plain_size)?;
+    Ok(Some((encoded, info)))
 }
 
+/// The stream's plain bytes into `out`; whether it exists.
 pub(crate) fn read_stream_into_on(
     conn: &Connection,
     core: &Core,
-    object_id: &str,
+    object: &ObjectId,
     name: &str,
     out: &mut Vec<u8>,
-) -> Result<()> {
-    let Layout {
+) -> Result<bool> {
+    out.clear();
+    let Some(Layout {
         info,
         seal,
         extents,
         ..
-    } = stream_layout_on(conn, object_id, name)?.ok_or(Error::NotFound("stream"))?;
-    let size = usize::try_from(info.stored_size).map_err(|_| Error::corrupt("stream size"))?;
+    }) = stream_layout_on(conn, object, name)?
+    else {
+        return Ok(false);
+    };
+    let size = stored_len(&info)?;
     if info.codec == Codec::None {
-        out.clear();
         out.resize(size, 0);
-        let mut read = Seal::new();
-        fill_from_extents_on(core, &extents, 0, out, Some(&mut read))?;
-        if read.finish().as_slice() != seal {
+        if let Err(error) = read_sealed(core, &extents, &seal, out) {
             out.clear();
-            return Err(Error::corrupt("stream pages do not match its seal"));
+            return Err(error);
         }
-        return Ok(());
+        return Ok(true);
     }
     let mut stored = vec![0_u8; size];
+    read_sealed(core, &extents, &seal, &mut stored)?;
+    let decoded = Encoded::from_parts(info.codec, stored, info.plain_size)?.decode()?;
+    out.extend_from_slice(&decoded);
+    Ok(true)
+}
+
+fn stored_len(info: &StreamInfo) -> Result<usize> {
+    usize::try_from(info.stored_size).map_err(|_| Error::corrupt("stream size"))
+}
+
+fn read_sealed(core: &Core, extents: &[Extent], seal: &[u8], out: &mut [u8]) -> Result<()> {
     let mut read = Seal::new();
-    fill_from_extents_on(core, &extents, 0, &mut stored, Some(&mut read))?;
+    fill_from_extents_on(core, extents, 0, out, Some(&mut read))?;
     if read.finish().as_slice() != seal {
         return Err(Error::corrupt("stream pages do not match its seal"));
     }
-    let decoded = Encoded::stored(stored, info.codec, info.plain_size)?.decode()?;
-    out.clear();
-    out.extend_from_slice(&decoded);
     Ok(())
-}
-
-pub(crate) fn read_stream_range_into_on(
-    conn: &Connection,
-    core: &Core,
-    object_id: &str,
-    name: &str,
-    offset: u64,
-    len: u64,
-    out: &mut Vec<u8>,
-) -> Result<()> {
-    let Layout { info, extents, .. } =
-        stream_layout_on(conn, object_id, name)?.ok_or(Error::NotFound("stream"))?;
-    out.clear();
-    let end = offset.saturating_add(len).min(info.stored_size);
-    if offset >= end {
-        return Ok(());
-    }
-    out.resize((end - offset) as usize, 0);
-    if let Err(error) = fill_from_extents_on(core, &extents, offset, out, None) {
-        out.clear();
-        return Err(error);
-    }
-    Ok(())
-}
-
-impl Container {
-    /// A stream's key, row and extents (in logical order).
-    pub(crate) fn stream_layout(&self, object_id: &str, name: &str) -> Result<Option<Layout>> {
-        stream_layout_on(self.conn(), object_id, name)
-    }
-
-    pub fn stream_info(&self, object_id: &str, name: &str) -> Result<Option<StreamInfo>> {
-        stream_info_on(self.conn(), object_id, name)
-    }
-
-    pub fn stream_extents(&self, object_id: &str, name: &str) -> Result<Vec<Extent>> {
-        Ok(self
-            .stream_layout(object_id, name)?
-            .map(|layout| layout.extents)
-            .unwrap_or_default())
-    }
-
-    /// The stream's stored (encoded) bytes. Every page is authenticated,
-    /// and their tags must match the stream's seal: the pages are exactly
-    /// the ones its last write committed.
-    pub fn read_stream_encoded(&self, object_id: &str, name: &str) -> Result<Encoded> {
-        Ok(self.read_stream_with_info(object_id, name)?.0)
-    }
-
-    pub(crate) fn read_stream_with_info(
-        &self,
-        object_id: &str,
-        name: &str,
-    ) -> Result<(Encoded, StreamInfo)> {
-        read_stream_with_info_on(self.conn(), &self.core, object_id, name)
-    }
-
-    /// The stream's decoded bytes.
-    pub fn read_stream(&self, object_id: &str, name: &str) -> Result<Vec<u8>> {
-        self.read_stream_encoded(object_id, name)?.decode()
-    }
-
-    /// Reads the stream's decoded bytes into `out`, reusing its allocation
-    /// (zero extra allocation for [`Codec::None`]).
-    pub fn read_stream_into(&self, object_id: &str, name: &str, out: &mut Vec<u8>) -> Result<()> {
-        read_stream_into_on(self.conn(), &self.core, object_id, name, out)
-    }
-
-    /// `len` stored bytes from `offset`, reading only the pages that hold
-    /// them. Not digest checked (each page is still authenticated).
-    pub fn read_stream_range(
-        &self,
-        object_id: &str,
-        name: &str,
-        offset: u64,
-        len: u64,
-    ) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        self.read_stream_range_into(object_id, name, offset, len, &mut out)?;
-        Ok(out)
-    }
-
-    /// Like [`Self::read_stream_range`], reusing `out`'s allocation.
-    pub fn read_stream_range_into(
-        &self,
-        object_id: &str,
-        name: &str,
-        offset: u64,
-        len: u64,
-        out: &mut Vec<u8>,
-    ) -> Result<()> {
-        read_stream_range_into_on(self.conn(), &self.core, object_id, name, offset, len, out)
-    }
 }

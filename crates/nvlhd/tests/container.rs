@@ -5,10 +5,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use nvlhd::advanced::{PAGE_SIZE, PAYLOAD_LEN};
+use nvlhd::prelude::*;
 use nvlhd::{
-    Alloc, Codec, Container, CreateOptions, Encoded, Error, IoProfile, KEY_LEN, KdfParams,
-    LockStrategy, NewKey, NewObject, OpenOptions, PAGE_SIZE, Reader, SlotKind, Sort, Unlock,
-    WalLocation, Zeroizing, app_id_from_str, slot_tag_from_str,
+    Alloc, AppId, CheckDepth, CollectionIdBuf, Entity, Error, IoProfile, KEY_LEN, KdfParams,
+    LockStrategy, Membership, Migration, NewObject, NewTag, ObjectIdBuf, Problem, SlotKind,
+    SlotTag, Sort, WalLocation, Zeroizing,
 };
 use rand::{Rng, SeedableRng};
 
@@ -19,11 +21,15 @@ const FAST_KDF: KdfParams = KdfParams {
 };
 
 fn create(path: &Path) -> Container {
-    Container::create(path, NewKey::Open, CreateOptions::default()).unwrap()
+    Container::options().create(path).unwrap()
 }
 
 fn open(path: &Path) -> Container {
-    Container::open(path, Unlock::Open, OpenOptions::default()).unwrap()
+    Container::options().open(path).unwrap()
+}
+
+fn id(id: &str) -> &ObjectId {
+    ObjectId::new(id)
 }
 
 fn bytes(seed: u64, len: usize) -> Vec<u8> {
@@ -31,26 +37,33 @@ fn bytes(seed: u64, len: usize) -> Vec<u8> {
     (0..len).map(|_| rng.r#gen()).collect()
 }
 
-fn add_object(c: &Container, id: &str, image_len: usize) {
+fn add_object(c: &mut Container, object: &str, image_len: usize) {
     c.write(|tx| {
-        tx.create_object(NewObject {
-            id: Some(id),
-            kind: "image/png",
-            created_at: 1,
-        })?;
-        tx.put_stream(
-            id,
-            "image",
-            &Encoded::raw(bytes(image_len as u64, image_len)),
+        let object = tx.create_object(
+            NewObject::new("image/png")
+                .with_id(id(object))
+                .created_at(1),
         )?;
-        tx.put_stream(id, "thumb", &Encoded::raw(bytes(7, 16_000)))?;
+        tx.write_stream(&object, "image")
+            .bytes(&bytes(image_len as u64, image_len), Codec::None)?;
+        tx.write_stream(&object, "thumb")
+            .bytes(&bytes(7, 16_000), Codec::None)?;
         Ok(())
     })
     .unwrap();
 }
 
-fn assert_clean(c: &Container) {
-    let report = c.check(true).unwrap();
+/// `(logical_page, start_page, page_count)` of each extent of a stream.
+fn extents(c: &Container, object: &str, name: &str) -> Vec<(u64, u64, u64)> {
+    c.__stream_extents(id(object), name).unwrap()
+}
+
+fn read(c: &impl ReadOps, object: &str, name: &str) -> Vec<u8> {
+    c.stream(id(object), name).read().unwrap().unwrap()
+}
+
+fn assert_clean(c: &impl ReadOps) {
+    let report = c.check(CheckDepth::Deep).unwrap();
     assert!(report.is_clean(), "{:?}", report.problems);
 }
 
@@ -58,7 +71,7 @@ fn assert_clean(c: &Container) {
 fn index_roundtrip_growth_and_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v.nvlhd");
-    let c = create(&path);
+    let mut c = create(&path);
     // Enough rows to grow the index past its first 256-page extent.
     c.write(|tx| {
         tx.raw_execute_batch("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")?;
@@ -78,11 +91,12 @@ fn index_roundtrip_growth_and_reopen() {
 
     let c = open(&path);
     let count = c
-        .raw_query("SELECT COUNT(*), MAX(length(body)) FROM notes", [], |row| {
+        .raw_query_first("SELECT COUNT(*), MAX(length(body)) FROM notes", [], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
         })
+        .unwrap()
         .unwrap();
-    assert_eq!(count[0].0, 4000);
+    assert_eq!(count.0, 4000);
     assert_clean(&c);
     assert!(!Container::peek(&path).unwrap().clean);
     drop(c);
@@ -98,35 +112,53 @@ fn index_roundtrip_growth_and_reopen() {
 fn passwords_and_peek() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("p.nvlhd");
-    let c = Container::create(
-        &path,
-        NewKey::Password {
-            password: "hunter2",
-            kdf: FAST_KDF,
-        },
-        CreateOptions::default(),
-    )
-    .unwrap();
-    let id = c.key_fingerprint(b"id");
+    let password = KeySpec::Password {
+        password: "hunter2",
+        kdf: FAST_KDF,
+    };
+    let c = Container::options().key(password).create(&path).unwrap();
+    let fingerprint = c.key_fingerprint(b"id");
     drop(c);
     let header = Container::peek(&path).unwrap();
-    assert!(header.password);
+    assert!(header.is_protected());
+    assert!(header.has_password());
+    assert_eq!(header.password_kdf(), Some(FAST_KDF));
     assert!(matches!(
-        Container::open(&path, Unlock::Open, OpenOptions::default()),
-        Err(Error::MissingPassword)
+        Container::options().open(&path),
+        Err(Error::CredentialsRequired)
     ));
     assert!(matches!(
-        Container::open(&path, Unlock::Password("nope"), OpenOptions::default()),
-        Err(Error::Crypto)
+        Container::options().password("nope").open(&path),
+        Err(Error::WrongKey)
     ));
-    let c = Container::open(&path, Unlock::Password("hunter2"), OpenOptions::default()).unwrap();
-    assert_eq!(c.key_fingerprint(b"id"), id);
-    // Dropping the password keeps the key (and so the id).
-    c.set_key(None, FAST_KDF).unwrap();
+    let mut c = Container::options()
+        .password("hunter2")
+        .open(&path)
+        .unwrap();
+    assert_eq!(c.key_fingerprint(b"id"), fingerprint);
+    // Dropping the password keeps the key (and so the fingerprint).
+    c.remove_protection().unwrap();
     drop(c);
-    let c = open(&path);
-    assert_eq!(c.key_fingerprint(b"id"), id);
-    assert!(!c.is_password_protected().unwrap());
+    assert!(matches!(
+        Container::options().password("hunter2").open(&path),
+        Err(Error::NotProtected)
+    ));
+    let mut c = open(&path);
+    assert_eq!(c.key_fingerprint(b"id"), fingerprint);
+    assert!(!c.header().is_protected());
+    // Adding a slot needs a protected container; set_key protects it.
+    assert!(matches!(
+        c.add_key_slot(KeySpec::password("x")),
+        Err(Error::Invalid(_))
+    ));
+    c.set_key(KeySpec::Password {
+        password: "again",
+        kdf: FAST_KDF,
+    })
+    .unwrap();
+    drop(c);
+    let c = Container::options().password("again").open(&path).unwrap();
+    assert_eq!(c.key_fingerprint(b"id"), fingerprint);
 }
 
 #[test]
@@ -135,7 +167,7 @@ fn second_open_is_refused_until_close() {
     let path = dir.path().join("l.nvlhd");
     let c = create(&path);
     assert!(matches!(
-        Container::open(&path, Unlock::Open, OpenOptions::default()),
+        Container::options().open(&path),
         Err(Error::Locked)
     ));
     drop(c);
@@ -143,53 +175,107 @@ fn second_open_is_refused_until_close() {
 }
 
 #[test]
-fn streams_roundtrip_ranges_and_codecs() {
+fn is_container_tells_containers_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("x.nvlhd");
+    assert!(!Container::is_container(&path).unwrap());
+    std::fs::write(&path, b"").unwrap();
+    assert!(!Container::is_container(&path).unwrap());
+    std::fs::write(&path, bytes(1, 20_000)).unwrap();
+    assert!(!Container::is_container(&path).unwrap());
+    assert!(matches!(Container::peek(&path), Err(Error::NotContainer)));
+    std::fs::remove_file(&path).unwrap();
+    drop(create(&path));
+    assert!(Container::is_container(&path).unwrap());
+}
+
+#[test]
+fn streams_roundtrip_and_codecs() {
+    use std::io::{Read, Seek, SeekFrom};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("s.nvlhd");
-    let c = create(&path);
+    let mut c = create(&path);
     let big = bytes(1, 3_000_000);
     let text = b"hello hello hello hello hello hello hello hello".repeat(1000);
-    c.write(|tx| {
-        tx.create_object(NewObject {
-            id: Some("a"),
-            kind: "image/png",
-            created_at: 5,
-        })?;
-        tx.put_stream("a", "image", &Encoded::raw(big.clone()))?;
-        tx.put_stream("a", "text", &Encoded::encode(&text, Codec::Zstd)?)?;
-        tx.put_stream("a", "empty", &Encoded::raw(Vec::new()))?;
-        tx.put_meta("a", "json", b"{\"prompt\":\"x\"}", Codec::Zstd)?;
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(c.read_stream("a", "image").unwrap(), big);
-    assert_eq!(c.read_stream("a", "text").unwrap(), text);
-    assert!(c.read_stream("a", "empty").unwrap().is_empty());
+    let a = c
+        .write(|tx| {
+            let a = tx.create_object(NewObject::new("image/png").created_at(5))?;
+            let info = tx.write_stream(&a, "image").bytes(&big, Codec::None)?;
+            assert_eq!(info.plain_size, big.len() as u64);
+            tx.write_stream(&a, "text").bytes(&text, Codec::Zstd)?;
+            tx.write_stream(&a, "empty")
+                .encoded(&Encoded::plain(Vec::new()))?;
+            tx.put_meta(&a, "json", b"{\"prompt\":\"x\"}", Codec::Zstd)?;
+            Ok(a)
+        })
+        .unwrap();
+    assert_eq!(c.object(&a).unwrap().unwrap().created_at, 5);
+    assert_eq!(c.stream(&a, "image").read().unwrap().unwrap(), big);
+    assert_eq!(c.stream(&a, "text").read().unwrap().unwrap(), text);
+    assert!(c.stream(&a, "empty").read().unwrap().unwrap().is_empty());
+    assert!(c.stream(&a, "missing").read().unwrap().is_none());
+    assert!(!c.stream(&a, "missing").exists().unwrap());
     assert_eq!(
-        c.stream_info("a", "text").unwrap().unwrap().codec,
+        c.stream(&a, "text").info().unwrap().unwrap().codec,
         Codec::Zstd
     );
-    assert_eq!(c.meta("a", "json").unwrap().unwrap(), b"{\"prompt\":\"x\"}");
+    assert_eq!(
+        c.stream(&a, "text")
+            .read_encoded()
+            .unwrap()
+            .unwrap()
+            .codec(),
+        Codec::Zstd
+    );
+    assert_eq!(c.meta(&a, "json").unwrap().unwrap(), b"{\"prompt\":\"x\"}");
+    assert!(c.meta(&a, "nope").unwrap().is_none());
+    let mut reader = c.stream(&a, "image").open().unwrap().unwrap();
     for (offset, len) in [(0, 10), (4063, 3), (100_000, 50_000), (2_999_990, 100)] {
-        let got = c.read_stream_range("a", "image", offset, len).unwrap();
-        let end = (offset + len).min(big.len() as u64) as usize;
-        assert_eq!(got, big[offset as usize..end]);
+        let end = (offset + len).min(big.len());
+        let mut got = Vec::new();
+        reader.seek(SeekFrom::Start(offset as u64)).unwrap();
+        (&mut reader)
+            .take(len as u64)
+            .read_to_end(&mut got)
+            .unwrap();
+        assert_eq!(got, big[offset..end]);
     }
-    // Incompressible data stays uncompressed.
-    let noise = Encoded::encode(&bytes(3, 10_000), Codec::ZstdMax).unwrap();
-    assert_eq!(noise.codec(), Codec::None);
     assert_clean(&c);
+}
+
+#[test]
+fn encode_is_exact_and_compress_keeps_the_smaller_form() {
+    let noise = bytes(3, 10_000);
+    let exact = Encoded::encode(&noise, Codec::ZstdMax).unwrap();
+    assert_eq!(exact.codec(), Codec::ZstdMax);
+    assert!(exact.bytes().len() >= noise.len());
+    assert_eq!(exact.clone().decode().unwrap(), noise);
+    let smaller = Encoded::compress(&noise, Codec::ZstdMax).unwrap();
+    assert_eq!(smaller.codec(), Codec::None);
+    assert_eq!(smaller.bytes(), noise);
+
+    let text = b"abcabcabc".repeat(1000);
+    let compressed = Encoded::compress(&text, Codec::Zstd).unwrap();
+    assert_eq!(compressed.codec(), Codec::Zstd);
+    assert_eq!(compressed.plain_size(), text.len() as u64);
+    let copied =
+        Encoded::from_parts(Codec::Zstd, compressed.bytes().to_vec(), text.len() as u64).unwrap();
+    assert_eq!(copied.decode().unwrap(), text);
+    assert!(matches!(
+        Encoded::from_parts(Codec::None, vec![1, 2, 3], 4),
+        Err(Error::Invalid(_))
+    ));
 }
 
 #[test]
 fn tampered_or_swapped_pages_fail() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("t.nvlhd");
-    let c = create(&path);
-    add_object(&c, "a", 100_000);
-    add_object(&c, "b", 100_000);
-    let a = c.stream_extents("a", "image").unwrap()[0];
-    let b = c.stream_extents("b", "image").unwrap()[0];
+    let mut c = create(&path);
+    add_object(&mut c, "a", 100_000);
+    add_object(&mut c, "b", 100_000);
+    let a = extents(&c, "a", "image")[0].1;
+    let b = extents(&c, "b", "image")[0].1;
     drop(c);
 
     let original = std::fs::read(&path).unwrap();
@@ -197,86 +283,97 @@ fn tampered_or_swapped_pages_fail() {
 
     // A flipped bit.
     let mut flipped = original.clone();
-    flipped[page(a.start_page + 1).start + 17] ^= 0x40;
+    flipped[page(a + 1).start + 17] ^= 0x40;
     std::fs::write(&path, &flipped).unwrap();
     let c = open(&path);
-    assert!(c.read_stream("a", "image").is_err());
-    assert!(c.read_stream("b", "image").is_ok());
+    assert!(c.stream(id("a"), "image").read().is_err());
+    assert!(c.stream(id("b"), "image").read().is_ok());
+    let report = c.check(CheckDepth::Deep).unwrap();
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| matches!(p, Problem::Unreadable { object, .. } if object == "a")),
+        "{:?}",
+        report.problems
+    );
     drop(c);
 
     // Two valid pages swapped.
     let mut swapped = original.clone();
-    let (pa, pb) = (page(a.start_page), page(b.start_page));
+    let (pa, pb) = (page(a), page(b));
     let first = original[pa.clone()].to_vec();
     swapped[pa].copy_from_slice(&original[pb.clone()]);
     swapped[pb].copy_from_slice(&first);
     std::fs::write(&path, &swapped).unwrap();
     let c = open(&path);
-    assert!(c.read_stream("a", "image").is_err());
-    assert!(c.read_stream("b", "image").is_err());
+    assert!(c.stream(id("a"), "image").read().is_err());
+    assert!(c.stream(id("b"), "image").read().is_err());
     drop(c);
 
     // A superblock edited without the key is refused.
     std::fs::write(&path, &original).unwrap();
     let mut edited = std::fs::read(&path).unwrap();
     let header = Container::peek(&path).unwrap();
-    assert!(!header.password);
+    assert!(!header.is_protected());
     // Flip the clean flag in both slots and fix up nothing else: the crc
     // catches it before unlock.
     edited[60] ^= 1;
     edited[PAGE_SIZE + 60] ^= 1;
     std::fs::write(&path, &edited).unwrap();
-    assert!(Container::open(&path, Unlock::Open, OpenOptions::default()).is_err());
+    assert!(Container::options().open(&path).is_err());
 }
 
 #[test]
 fn allocator_never_overlaps_and_reuses_space() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.nvlhd");
-    let c = create(&path);
+    let mut c = create(&path);
     let mut rng = rand::rngs::StdRng::seed_from_u64(42);
     let mut live: Vec<String> = Vec::new();
     let mut expected = std::collections::HashMap::new();
     for round in 0..300 {
         let delete = !live.is_empty() && rng.gen_bool(0.4);
         if delete {
-            let id = live.swap_remove(rng.gen_range(0..live.len()));
-            c.write(|tx| tx.delete_object(&id).map(|_| ())).unwrap();
-            expected.remove(&id);
+            let object = live.swap_remove(rng.gen_range(0..live.len()));
+            assert!(c.write(|tx| tx.delete_object(id(&object))).unwrap());
+            expected.remove(&object);
         } else {
-            let id = format!("o{round}");
+            let object = format!("o{round}");
             let image = bytes(round, rng.gen_range(1..400_000));
             let thumb = bytes(round + 10_000, rng.gen_range(1..60_000));
             c.write(|tx| {
-                tx.create_object(NewObject {
-                    id: Some(&id),
-                    kind: "x",
-                    created_at: round as i64,
-                })?;
-                tx.put_stream(&id, "image", &Encoded::raw(image.clone()))?;
-                tx.put_stream(&id, "thumb", &Encoded::raw(thumb.clone()))?;
+                let o = tx.create_object(
+                    NewObject::new("x")
+                        .with_id(id(&object))
+                        .created_at(round as i64),
+                )?;
+                tx.write_stream(&o, "image").bytes(&image, Codec::None)?;
+                tx.write_stream(&o, "thumb").bytes(&thumb, Codec::None)?;
                 // Rewrite in the same transaction: the first copy's pages
                 // must not be handed out again before commit.
-                tx.put_stream(&id, "thumb", &Encoded::raw(thumb.clone()))?;
+                tx.write_stream(&o, "thumb").bytes(&thumb, Codec::None)?;
                 Ok(())
             })
             .unwrap();
-            expected.insert(id.clone(), (image, thumb));
-            live.push(id);
+            expected.insert(object.clone(), (image, thumb));
+            live.push(object);
         }
     }
     assert_clean(&c);
-    for (id, (image, thumb)) in &expected {
-        assert_eq!(&c.read_stream(id, "image").unwrap(), image);
-        assert_eq!(&c.read_stream(id, "thumb").unwrap(), thumb);
+    for (object, (image, thumb)) in &expected {
+        assert_eq!(&read(&c, object, "image"), image);
+        assert_eq!(&read(&c, object, "thumb"), thumb);
     }
     let size_before = c.file_size().unwrap();
     // Freed space is reused: churn the same amount again without growth.
-    for id in live.clone() {
-        let (image, thumb) = expected[&id].clone();
+    for object in live.clone() {
+        let (image, thumb) = expected[&object].clone();
         c.write(|tx| {
-            tx.put_stream(&id, "image", &Encoded::raw(image.clone()))?;
-            tx.put_stream(&id, "thumb", &Encoded::raw(thumb.clone()))?;
+            tx.write_stream(id(&object), "image")
+                .bytes(&image, Codec::None)?;
+            tx.write_stream(id(&object), "thumb")
+                .bytes(&thumb, Codec::None)?;
             Ok(())
         })
         .unwrap();
@@ -284,8 +381,8 @@ fn allocator_never_overlaps_and_reuses_space() {
     assert_clean(&c);
     assert!(c.file_size().unwrap() <= size_before + 8 * 1024 * 1024);
     // Deleting everything leaves only free space, which close trims.
-    for id in &live {
-        c.write(|tx| tx.delete_object(id).map(|_| ())).unwrap();
+    for object in &live {
+        c.write(|tx| tx.delete_object(id(object))).unwrap();
     }
     assert_clean(&c);
     drop(c);
@@ -302,182 +399,352 @@ fn allocator_never_overlaps_and_reuses_space() {
 fn failed_write_rolls_back_and_returns_pages() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("r.nvlhd");
-    let c = create(&path);
-    add_object(&c, "keep", 50_000);
-    let size = c.file_size().unwrap();
+    let mut c = create(&path);
+    add_object(&mut c, "keep", 50_000);
     let result: nvlhd::Result<()> = c.write(|tx| {
-        tx.create_object(NewObject {
-            id: Some("gone"),
-            kind: "x",
-            created_at: 1,
-        })?;
-        tx.put_stream("gone", "image", &Encoded::raw(bytes(9, 900_000)))?;
-        tx.delete_object("keep")?;
+        let gone = tx.create_object(NewObject::new("x").with_id(id("gone")))?;
+        tx.write_stream(&gone, "image")
+            .bytes(&bytes(9, 900_000), Codec::None)?;
+        tx.delete_object(id("keep"))?;
         Err(Error::Invalid("abort"))
     });
     assert!(result.is_err());
-    assert!(c.object("gone").unwrap().is_none());
-    assert!(c.read_stream("keep", "image").is_ok());
+    assert!(c.object(id("gone")).unwrap().is_none());
+    assert!(c.stream(id("keep"), "image").read().is_ok());
     assert_clean(&c);
     drop(c);
     let c = open(&path);
     assert_clean(&c);
     // The superblock area, the first index extent and one small-object
     // segment (whose tail the old file had not reached yet).
-    let _ = size;
     assert!(c.file_size().unwrap() <= (16 + 256 + 256) * PAGE_SIZE as u64);
+}
+
+#[test]
+fn dropped_transactions_roll_back_and_see_their_own_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tx.nvlhd");
+    let mut c = create(&path);
+    add_object(&mut c, "keep", 10_000);
+    let size = c.file_size().unwrap();
+    {
+        let mut tx = c.transaction().unwrap();
+        let gone = tx
+            .create_object(NewObject::new("x").with_id(id("gone")))
+            .unwrap();
+        tx.write_stream(&gone, "image")
+            .bytes(&bytes(5, 2_000_000), Codec::None)
+            .unwrap();
+        let tag = tx.ensure_tag(("subject", "sky")).unwrap();
+        tx.link_tag(&gone, &tag).unwrap();
+        // Reads through the transaction see its writes, cached ones too.
+        assert!(tx.object(&gone).unwrap().is_some());
+        assert_eq!(
+            tx.stream(&gone, "image").read().unwrap().unwrap().len(),
+            2_000_000
+        );
+        assert_eq!(
+            tx.cache()
+                .unwrap()
+                .object_tags(&gone)
+                .map(|t| t.text.clone())
+                .collect::<Vec<_>>(),
+            ["sky"]
+        );
+        assert_eq!(tx.query().text("sky").count().unwrap(), 1);
+        assert!(tx.delete_object(id("keep")).unwrap());
+        // Dropped without commit.
+    }
+    assert!(c.object(id("gone")).unwrap().is_none());
+    assert!(c.object(id("keep")).unwrap().is_some());
+    assert!(c.find_tag("subject", "sky").unwrap().is_none());
+    assert_eq!(c.query().text("sky").count().unwrap(), 0);
+    assert_clean(&c);
+
+    // An explicit rollback is the same; a commit keeps the writes.
+    let tx = c.transaction().unwrap();
+    tx.rollback();
+    let mut tx = c.transaction().unwrap();
+    tx.create_object(NewObject::new("x").with_id(id("kept")))
+        .unwrap();
+    tx.commit().unwrap();
+    assert!(c.object(id("kept")).unwrap().is_some());
+    drop(c);
+    let c = open(&path);
+    assert_clean(&c);
+    assert!(c.file_size().unwrap() <= size + 256 * PAGE_SIZE as u64);
 }
 
 #[test]
 fn tags_collections_and_queries() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("q.nvlhd");
-    let c = create(&path);
+    let mut c = create(&path);
     let (fav, other) = c
         .write(|tx| {
             let fav = tx.create_collection("Favorites")?;
             let other = tx.create_collection("Other")?;
-            for (index, id) in ["a", "b", "c", "d"].iter().enumerate() {
-                tx.create_object(NewObject {
-                    id: Some(id),
-                    kind: "image/png",
-                    created_at: 100 + index as i64,
-                })?;
+            for (index, object) in ["a", "b", "c", "d"].iter().enumerate() {
+                tx.create_object(
+                    NewObject::new("image/png")
+                        .with_id(id(object))
+                        .created_at(100 + index as i64),
+                )?;
             }
-            let blue = tx.tag("generic", "Blue Hair")?;
-            assert_eq!(tx.tag("generic", "blue hair")?, blue);
-            let girl = tx.tag("generic", "1girl")?;
-            let chara = tx.tag("chara", "blue eyes")?;
-            tx.link_tag("a", &blue, None)?;
-            tx.link_tag("a", &girl, None)?;
-            tx.link_tag("b", &girl, None)?;
-            tx.link_tag("c", &chara, Some(0))?;
-            tx.add_to_collection("a", &fav)?;
-            tx.add_to_collection("b", &fav)?;
-            tx.add_to_collection("b", &other)?;
+            let blue = tx.ensure_tag(("generic", "Blue Hair"))?;
+            assert_eq!(tx.ensure_tag(("generic", "blue hair"))?, blue);
+            let girl = tx.ensure_tag(NewTag::new("generic", "1girl"))?;
+            let chara = tx.ensure_tag(("chara", "blue eyes"))?;
+            tx.link_tag(id("a"), &blue)?;
+            tx.link_tag(id("a"), &girl)?;
+            tx.link_tag(id("b"), &girl)?;
+            tx.link_tag_qualified(id("c"), &chara, 0)?;
+            tx.add_to_collection(id("a"), &fav)?;
+            tx.add_to_collection(id("b"), &fav)?;
+            tx.add_to_collection(id("b"), &other)?;
+            assert!(matches!(
+                tx.add_to_collection(id("zzz"), &fav),
+                Err(Error::NotFound(Entity::Object))
+            ));
+            assert!(matches!(
+                tx.link_tag(id("a"), TagId::new("no-such-tag")),
+                Err(Error::NotFound(Entity::Tag))
+            ));
             Ok((fav, other))
         })
         .unwrap();
 
-    let ids = |page: nvlhd::QueryPage| page.rows.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
-    assert_eq!(ids(c.query().page(0, 10).unwrap()), ["d", "c", "b", "a"]);
+    let ids = |hits: Vec<nvlhd::Hit>| {
+        hits.into_iter()
+            .map(|hit| hit.id.into_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(c.query().fetch().unwrap()), ["d", "c", "b", "a"]);
+    assert_eq!(c.query().count().unwrap(), 4);
     assert_eq!(
-        ids(c.query().sort(Sort::Oldest).page(1, 2).unwrap()),
+        ids(c
+            .query()
+            .sort(Sort::Oldest)
+            .offset(1)
+            .limit(2)
+            .fetch()
+            .unwrap()),
         ["b", "c"]
     );
     assert_eq!(
-        ids(c.query().in_no_collection().page(0, 10).unwrap()),
+        ids(c.query().membership(Membership::InNone).fetch().unwrap()),
         ["d", "c"]
     );
     assert_eq!(
-        ids(c.query().in_any_collection().page(0, 10).unwrap()),
+        ids(c.query().membership(Membership::InSome).fetch().unwrap()),
         ["b", "a"]
     );
     assert_eq!(
         ids(c
             .query()
-            .collections_all(&[fav.clone(), other.clone()])
-            .page(0, 10)
+            .membership(Membership::AllOf(vec![fav.clone(), other.clone()]))
+            .fetch()
             .unwrap()),
         ["b"]
     );
     assert_eq!(
         ids(c
             .query()
-            .collections_any(std::slice::from_ref(&other))
-            .page(0, 10)
+            .membership(Membership::AnyOf(vec![other.clone()]))
+            .fetch()
+            .unwrap()),
+        ["b"]
+    );
+    assert!(
+        c.query()
+            .membership(Membership::AnyOf(Vec::<CollectionIdBuf>::new()))
+            .fetch()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        ids(c
+            .query()
+            .in_collection(&fav)
+            .in_collection(&other)
+            .fetch()
             .unwrap()),
         ["b"]
     );
     assert_eq!(
-        ids(c.query().tag("generic", "1GIRL").page(0, 10).unwrap()),
+        ids(c.query().tag("generic", "1GIRL").fetch().unwrap()),
         ["b", "a"]
     );
-    assert_eq!(ids(c.query().text("blue").page(0, 10).unwrap()), ["c", "a"]);
+    assert_eq!(ids(c.query().text("blue").fetch().unwrap()), ["c", "a"]);
+    assert_eq!(ids(c.query().text("favor").fetch().unwrap()), ["b", "a"]);
+    let page = c.query().text("blue").limit(1).page().unwrap();
+    assert_eq!((page.hits.len(), page.total), (1, 2));
     assert_eq!(
-        ids(c.query().text("favor").page(0, 10).unwrap()),
-        ["b", "a"]
-    );
-    assert_eq!(c.query().text("blue").page(0, 1).unwrap().total, 2);
-    assert_eq!(
-        ids(c.query().created_after(102).page(0, 10).unwrap()),
+        ids(c.query().created_since(102).fetch().unwrap()),
         ["d", "c"]
+    );
+    assert_eq!(
+        ids(c.query().created_before(102).fetch().unwrap()),
+        ["b", "a"]
+    );
+    assert_eq!(
+        ids(c.query().kind("image/png").limit(1).fetch().unwrap()),
+        ["d"]
     );
 
-    c.with_cache(|cache| {
+    {
+        let cache = c.cache().unwrap();
         let tags = cache
-            .object_tags("a")
+            .object_tags(id("a"))
             .map(|t| t.text.as_str())
             .collect::<Vec<_>>();
         // Namespace ASC, then newest first.
         assert_eq!(tags, ["1girl", "Blue Hair"]);
-        assert_eq!(cache.object_collections("b").count(), 2);
-        Ok(())
-    })
-    .unwrap();
+        assert_eq!(cache.object_collections(id("b")).count(), 2);
+        let links = cache.object_links(id("b"));
+        assert_eq!(links.tags().count(), 1);
+        assert!(!links.is_empty());
+        assert!(cache.matches_text(id("a"), "BLUE"));
+        assert!(!cache.matches_text(id("d"), "blue"));
+        let counts = cache.tag_counts(|_| true);
+        let girl = counts.iter().find(|c| c.tag.text == "1girl").unwrap();
+        assert_eq!(girl.count, 2);
+        let linked = cache.linked_tags();
+        let girl = linked.iter().find(|l| l.tag.text == "1girl").unwrap();
+        assert_eq!(girl.objects, [id("a"), id("b")]);
+    }
 
     // Writes patch the cache.
     c.write(|tx| {
-        tx.remove_from_collection("a", &fav)?;
-        let tags = tx.delete_object("b")?.unwrap();
-        for tag in tags {
-            tx.delete_tag_if_unlinked(&tag)?;
-        }
+        assert!(tx.remove_from_collection(id("a"), &fav)?);
+        assert!(tx.delete_object(id("b"))?);
+        // "1girl" is still linked from "a": it stays.
+        assert_eq!(tx.delete_orphaned_tags()?, 0);
+        Ok(())
+    })
+    .unwrap();
+    assert!(c.query().text("favor").fetch().unwrap().is_empty());
+    let collections = c.collections().unwrap();
+    assert_eq!(collections.len(), 2);
+    assert!(collections.iter().all(|col| col.objects == 0));
+    assert!(c.find_tag("generic", "1girl").unwrap().is_some());
+    assert!(c.write(|tx| tx.delete_collection(&fav)).unwrap());
+    assert_eq!(c.collections().unwrap().len(), 1);
+    assert!(
+        c.write(|tx| tx.rename_collection(&other, "Renamed"))
+            .unwrap()
+    );
+    assert_eq!(
+        ids(c.query().text("renamed").fetch().unwrap()),
+        Vec::<String>::new()
+    );
+
+    // Unlinking the last link orphans a tag.
+    c.write(|tx| {
+        assert_eq!(tx.unlink_tags(id("a"))?, 2);
+        assert_eq!(tx.delete_orphaned_tags()?, 2);
+        Ok(())
+    })
+    .unwrap();
+    assert!(c.find_tag("generic", "1girl").unwrap().is_none());
+    assert!(c.find_tag("chara", "blue eyes").unwrap().is_some());
+    assert_eq!(ids(c.query().text("blue").fetch().unwrap()), ["c"]);
+    assert_clean(&c);
+}
+
+#[test]
+fn reader_caches_reload_after_link_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = create(&dir.path().join("cache.nvlhd"));
+    let a = c.write(|tx| tx.create_object("image/png")).unwrap();
+    let r = c.reader().unwrap();
+    assert_eq!(r.cache().unwrap().object_tags(&a).count(), 0);
+    assert_eq!(r.query().text("sky").count().unwrap(), 0);
+    c.write(|tx| {
+        let tag = tx.ensure_tag(("subject", "sky"))?;
+        tx.link_tag(&a, &tag)?;
         Ok(())
     })
     .unwrap();
     assert_eq!(
-        ids(c.query().text("favor").page(0, 10).unwrap()),
-        Vec::<String>::new()
+        r.cache()
+            .unwrap()
+            .object_tags(&a)
+            .map(|t| t.text.clone())
+            .collect::<Vec<_>>(),
+        ["sky"]
     );
-    let collections = c.collections().unwrap();
-    assert_eq!(collections.len(), 2);
-    assert!(collections.iter().all(|col| col.object_count == 0));
-    assert!(c.find_tag("generic", "1girl").unwrap().is_some());
-    c.write(|tx| tx.delete_collection(&fav).map(|_| ()))
+    assert_eq!(r.query().text("sky").count().unwrap(), 1);
+    let fav = c
+        .write(|tx| {
+            let fav = tx.create_collection("Favorites")?;
+            tx.add_to_collection(&a, &fav)?;
+            Ok(fav)
+        })
         .unwrap();
-    assert_eq!(c.collections().unwrap().len(), 1);
+    assert_eq!(r.collection_ids(&a).unwrap(), [fav]);
+    assert_eq!(r.query().text("favor").count().unwrap(), 1);
 }
 
 #[test]
 fn linking_a_tag_twice_stores_one_link() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("links.nvlhd");
-    let c = create(&path);
+    let mut c = create(&path);
     c.write(|tx| {
-        tx.create_object(NewObject {
-            id: Some("a"),
-            kind: "image/png",
-            created_at: 1,
-        })?;
+        let a = tx.create_object(NewObject::new("image/png").with_id(id("a")))?;
         // A caption that repeats a token, or two tokens that normalize alike.
-        let tag = tx.tag("generic", "blue hair")?;
-        assert_eq!(tx.tag("generic", " Blue Hair ")?, tag);
-        for qualifier in [None, None, Some(1), Some(1), None] {
-            tx.link_tag("a", &tag, qualifier)?;
-        }
+        let tag = tx.ensure_tag(("generic", "blue hair"))?;
+        assert_eq!(tx.ensure_tag(("generic", " Blue Hair "))?, tag);
+        assert!(tx.link_tag(&a, &tag)?);
+        assert!(!tx.link_tag(&a, &tag)?);
+        assert!(tx.link_tag_qualified(&a, &tag, 1)?);
+        assert!(!tx.link_tag_qualified(&a, &tag, 1)?);
+        assert!(!tx.link_tag(&a, &tag)?);
         Ok(())
     })
     .unwrap();
-    let mut links = c.object_tag_ids("a").unwrap();
-    links.sort();
+    let mut links = c.tag_links(id("a")).unwrap();
+    links.sort_by_key(|link| link.qualifier);
     assert_eq!(links.len(), 2, "{links:?}");
-    assert_eq!(links[0].1, None);
-    assert_eq!(links[1].1, Some(1));
+    assert_eq!(links[0].qualifier, None);
+    assert_eq!(links[1].qualifier, Some(1));
+    let tag = c.tag(&links[0].tag).unwrap().unwrap();
+    assert_eq!(
+        (tag.namespace.as_str(), tag.text.as_str()),
+        ("generic", "blue hair")
+    );
     assert_clean(&c);
     c.repair().unwrap();
-    assert_eq!(c.object_tag_ids("a").unwrap().len(), 2);
+    assert_eq!(c.tag_links(id("a")).unwrap().len(), 2);
+    assert_eq!(
+        c.write(|tx| tx.unlink_tag(id("a"), &links[0].tag)).unwrap(),
+        2
+    );
+    assert!(c.tag_links(id("a")).unwrap().is_empty());
+}
+
+fn create_app_table(tx: &mut Tx<'_>) -> nvlhd::Result<()> {
+    tx.raw_execute_batch("CREATE TABLE app (id TEXT PRIMARY KEY, v INTEGER)")
+}
+
+fn insert_m1(tx: &mut Tx<'_>) -> nvlhd::Result<()> {
+    tx.raw_execute("INSERT INTO app VALUES ('m1', 1)", [])
+        .map(drop)
+}
+
+fn insert_m2(tx: &mut Tx<'_>) -> nvlhd::Result<()> {
+    tx.raw_execute("INSERT INTO app VALUES ('m2', 2)", [])
+        .map(drop)
 }
 
 #[test]
 fn raw_sql_cannot_touch_container_tables() {
     let dir = tempfile::tempdir().unwrap();
-    let c = create(&dir.path().join("raw.nvlhd"));
+    let mut c = create(&dir.path().join("raw.nvlhd"));
     c.write(|tx| {
-        tx.raw_execute_batch(
-            "CREATE TABLE app (id TEXT PRIMARY KEY, v INTEGER);
-             INSERT INTO app VALUES ('x', 1);",
-        )
+        create_app_table(tx)?;
+        tx.raw_execute_batch("INSERT INTO app VALUES ('x', 1);")
     })
     .unwrap();
     for sql in [
@@ -487,6 +754,7 @@ fn raw_sql_cannot_touch_container_tables() {
         "DROP TABLE nvlhd_streams",
         "CREATE INDEX nvlhd_x ON app(v)",
         "CREATE TRIGGER t AFTER INSERT ON nvlhd_objects BEGIN SELECT 1; END",
+        "INSERT INTO app SELECT id, 1 FROM nvlhd_objects",
         "PRAGMA journal_mode = OFF",
         "COMMIT",
         "ATTACH 'x' AS y",
@@ -503,19 +771,93 @@ fn raw_sql_cannot_touch_container_tables() {
     });
     assert!(result.is_err());
     assert!(c.raw_query("DELETE FROM app", [], |_| Ok(())).is_err());
+    // The container's tables are not readable either: the typed API is.
+    for sql in [
+        "SELECT COUNT(*) FROM nvlhd_objects",
+        "SELECT id FROM nvlhd_tags",
+        "SELECT a.id FROM app a JOIN nvlhd_objects o ON o.id = a.id",
+    ] {
+        let result = c.raw_query(sql, [], |row| row.get::<_, i64>(0));
+        assert!(matches!(result, Err(Error::Denied(_))), "{sql}: {result:?}");
+    }
     let rows = c
-        .raw_query("SELECT COUNT(*) FROM nvlhd_objects", [], |row| {
-            row.get::<_, i64>(0)
+        .raw_query("SELECT COUNT(*) FROM app", [], |row| row.get::<_, i64>(0))
+        .unwrap();
+    assert_eq!(rows, [1]);
+    assert_eq!(
+        c.raw_query_first("SELECT v FROM app WHERE id = 'nope'", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        None
+    );
+    assert_clean(&c);
+}
+
+#[test]
+fn migrations_run_once_and_refuse_newer_schemas() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mig.nvlhd");
+    let mut c = create(&path);
+    let steps: [Migration; 3] = [create_app_table, insert_m1, insert_m2];
+    assert_eq!(c.app_schema_version().unwrap(), 0);
+    assert_eq!(c.migrate(&steps[..2]).unwrap(), 2);
+    assert_eq!(c.app_schema_version().unwrap(), 2);
+    assert_eq!(c.migrate(&steps[..2]).unwrap(), 0);
+    assert_eq!(c.migrate(&steps).unwrap(), 1);
+    assert_eq!(c.app_schema_version().unwrap(), 3);
+    let rows = c
+        .raw_query("SELECT id FROM app ORDER BY id", [], |row| {
+            row.get::<_, String>(0)
         })
         .unwrap();
-    assert_eq!(rows, [0]);
-    c.migrate_app(2, |tx, from| {
-        tx.raw_execute(&format!("INSERT INTO app VALUES ('m{from}', {from})"), [])
-            .map(|_| ())
+    assert_eq!(rows, ["m1", "m2"]);
+    assert!(matches!(
+        c.migrate(&steps[..1]),
+        Err(Error::SchemaTooNew {
+            found: 3,
+            supported: 1
+        })
+    ));
+    // The version is the container's own: the app's settings do not show it.
+    assert!(c.app_setting("app_schema_version").unwrap().is_none());
+    drop(c);
+
+    // Read-only, an up-to-date schema needs no write.
+    let mut c = Container::options().read_only().open(&path).unwrap();
+    assert!(!c.is_writable());
+    assert_eq!(c.migrate(&steps).unwrap(), 0);
+    drop(c);
+
+    // A version recorded in the application settings (older containers) is
+    // read, then moved on the next migration.
+    let path = dir.path().join("legacy.nvlhd");
+    let mut c = create(&path);
+    c.write(|tx| {
+        create_app_table(tx)?;
+        tx.set_app_setting("app_schema_version", "1")
     })
     .unwrap();
+    assert_eq!(c.app_schema_version().unwrap(), 1);
+    assert_eq!(c.migrate(&steps[..2]).unwrap(), 1);
     assert_eq!(c.app_schema_version().unwrap(), 2);
-    assert_clean(&c);
+    assert!(c.app_setting("app_schema_version").unwrap().is_none());
+}
+
+#[test]
+fn app_settings_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = create(&dir.path().join("set.nvlhd"));
+    c.write(|tx| {
+        tx.set_app_setting("theme", "dark")?;
+        tx.set_app_setting("blob", [0xff_u8, 0])
+    })
+    .unwrap();
+    assert_eq!(c.app_setting_str("theme").unwrap().as_deref(), Some("dark"));
+    assert_eq!(c.app_setting("blob").unwrap().unwrap(), [0xff, 0]);
+    assert!(c.app_setting_str("blob").is_err());
+    assert!(c.write(|tx| tx.delete_app_setting("theme")).unwrap());
+    assert!(!c.write(|tx| tx.delete_app_setting("theme")).unwrap());
+    assert!(c.app_setting("theme").unwrap().is_none());
 }
 
 // ---- crash tests ------------------------------------------------------------
@@ -540,7 +882,7 @@ fn run_child_scenario() -> bool {
     };
     let (scenario, path) = spec.split_once('|').unwrap();
     let path = PathBuf::from(path);
-    let c = open(&path);
+    let mut c = open(&path);
     match scenario {
         // Many index rows with a tiny page cache: SQLite spills modified
         // pages into the container before the commit.
@@ -556,7 +898,7 @@ fn run_child_scenario() -> bool {
                 Ok(())
             })
             .unwrap();
-            c.debug_pragma("cache_size", 8).unwrap();
+            c.__set_pragma("cache_size", 8).unwrap();
             let _: nvlhd::Result<()> = c.write(|tx| {
                 for index in 0..3000 {
                     tx.raw_execute(
@@ -572,15 +914,12 @@ fn run_child_scenario() -> bool {
         "streams" => {
             let _: nvlhd::Result<()> = c.write(|tx| {
                 for index in 0..20 {
-                    let id = format!("crash{index}");
-                    tx.create_object(NewObject {
-                        id: Some(&id),
-                        kind: "x",
-                        created_at: 1,
-                    })?;
-                    tx.put_stream(&id, "image", &Encoded::raw(bytes(index, 300_000)))?;
+                    let object = format!("crash{index}");
+                    let o = tx.create_object(NewObject::new("x").with_id(id(&object)))?;
+                    tx.write_stream(&o, "image")
+                        .bytes(&bytes(index, 300_000), Codec::None)?;
                 }
-                tx.delete_object("base0")?;
+                tx.delete_object(id("base0"))?;
                 std::process::abort();
             });
         }
@@ -596,7 +935,7 @@ fn crash_mid_index_transaction_rolls_back() {
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("crash.nvlhd");
-    let c = create(&path);
+    let mut c = create(&path);
     c.write(|tx| {
         tx.raw_execute_batch("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")?;
         for index in 0..200 {
@@ -624,15 +963,7 @@ fn crash_mid_index_transaction_rolls_back() {
 
     // A read-only open sees the committed state without changing the file.
     let before = std::fs::read(&path).unwrap();
-    let c = Container::open(
-        &path,
-        Unlock::Open,
-        OpenOptions {
-            read_only: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let c = Container::options().read_only().open(&path).unwrap();
     assert_eq!(count(&c), [(210, 1)]);
     drop(c);
     assert!(std::fs::read(&path).unwrap() == before);
@@ -651,19 +982,19 @@ fn crash_mid_stream_writes_reclaims_pages() {
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("crash2.nvlhd");
-    let c = create(&path);
+    let mut c = create(&path);
     for index in 0..5 {
-        add_object(&c, &format!("base{index}"), 200_000);
+        add_object(&mut c, &format!("base{index}"), 200_000);
     }
     let size = c.file_size().unwrap();
     drop(c);
     crash_child("crash_mid_stream_writes_reclaims_pages", "streams", &path);
     assert!(std::fs::metadata(&path).unwrap().len() > size + 4_000_000);
 
-    let c = open(&path);
-    assert!(c.object("crash0").unwrap().is_none());
-    assert!(c.read_stream("base0", "image").is_ok());
-    assert_eq!(c.object_count().unwrap(), 5);
+    let mut c = open(&path);
+    assert!(c.object(id("crash0")).unwrap().is_none());
+    assert!(c.stream(id("base0"), "image").read().is_ok());
+    assert_eq!(c.stats().unwrap().objects, 5);
     assert_clean(&c);
     assert!(
         c.file_size().unwrap() <= size,
@@ -671,7 +1002,7 @@ fn crash_mid_stream_writes_reclaims_pages() {
         c.file_size().unwrap()
     );
     // The reclaimed space is usable.
-    add_object(&c, "after", 200_000);
+    add_object(&mut c, "after", 200_000);
     assert_clean(&c);
 }
 
@@ -679,72 +1010,64 @@ fn crash_mid_stream_writes_reclaims_pages() {
 fn incomplete_containers_need_opt_in() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("i.nvlhd");
-    let c = Container::create(
-        &path,
-        NewKey::Open,
-        CreateOptions {
-            incomplete: true,
-            ..CreateOptions::default()
-        },
-    )
-    .unwrap();
+    let c = Container::options().incomplete().create(&path).unwrap();
+    assert!(c.header().incomplete);
     drop(c);
     assert!(Container::peek(&path).unwrap().incomplete);
     assert!(matches!(
-        Container::open(&path, Unlock::Open, OpenOptions::default()),
+        Container::options().open(&path),
         Err(Error::Incomplete)
     ));
-    let c = Container::open(
-        &path,
-        Unlock::Open,
-        OpenOptions {
-            allow_incomplete: true,
-            ..OpenOptions::default()
-        },
-    )
-    .unwrap();
-    c.set_incomplete(false).unwrap();
+    let mut c = Container::options().incomplete().open(&path).unwrap();
+    c.mark_complete().unwrap();
+    assert!(!c.header().incomplete);
     drop(c);
-    drop(open(&path));
+    let mut c = open(&path);
+    c.mark_incomplete().unwrap();
+    drop(c);
+    assert!(Container::peek(&path).unwrap().incomplete);
 }
 
 #[test]
-fn relocation_slides_streams_down() {
+fn alloc_front_slides_a_rewritten_stream_down() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("m.nvlhd");
-    let c = create(&path);
+    let mut c = create(&path);
     for index in 0..6 {
-        add_object(&c, &format!("o{index}"), 300_000);
+        add_object(&mut c, &format!("o{index}"), 300_000);
     }
-    let last = c.stream_extents("o5", "image").unwrap()[0].start_page;
+    let last = extents(&c, "o5", "image")[0].1;
     c.write(|tx| {
-        tx.delete_object("o0")?;
-        tx.delete_object("o1")?;
+        tx.delete_object(id("o0"))?;
+        tx.delete_object(id("o1"))?;
         Ok(())
     })
     .unwrap();
-    let image = c.read_stream("o5", "image").unwrap();
-    assert!(c.write(|tx| tx.relocate_stream("o5", "image")).unwrap());
-    let moved = c.stream_extents("o5", "image").unwrap();
-    assert!(moved[0].start_page < last);
-    assert_eq!(c.read_stream("o5", "image").unwrap(), image);
+    let image = read(&c, "o5", "image");
+    // Best fit is free to land anywhere; front only ever goes lower.
+    c.write(|tx| {
+        tx.write_stream(id("o5"), "image")
+            .alloc(Alloc::Front)
+            .bytes(&image, Codec::None)
+            .map(drop)
+    })
+    .unwrap();
+    let moved = extents(&c, "o5", "image");
+    assert!(moved[0].1 < last, "{moved:?} vs {last}");
+    assert_eq!(read(&c, "o5", "image"), image);
     assert_clean(&c);
-    let _ = Alloc::BestFit;
 }
 
 #[test]
 fn compaction_shrinks_the_file_and_keeps_every_byte() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("c.nvlhd");
-    let c = create(&path);
+    let mut c = create(&path);
     // Enough index rows to need a second index extent later in the file.
-    c.write(|tx| {
-        tx.raw_execute_batch("CREATE TABLE pad (body TEXT)")?;
-        Ok(())
-    })
-    .unwrap();
+    c.write(|tx| tx.raw_execute_batch("CREATE TABLE pad (body TEXT)"))
+        .unwrap();
     for index in 0..40 {
-        add_object(&c, &format!("o{index}"), 150_000 + index * 1000);
+        add_object(&mut c, &format!("o{index}"), 150_000 + index * 1000);
         if index == 20 {
             c.write(|tx| {
                 for _ in 0..1500 {
@@ -756,23 +1079,23 @@ fn compaction_shrinks_the_file_and_keeps_every_byte() {
         }
     }
     for index in (0..40).step_by(2) {
-        c.write(|tx| tx.delete_object(&format!("o{index}")).map(|_| ()))
+        c.write(|tx| tx.delete_object(id(&format!("o{index}"))))
             .unwrap();
     }
     let before = c.file_size().unwrap();
     let mut calls = 0;
-    let stats = c.compact(|_| calls += 1).unwrap();
+    let stats = c.compact_with_progress(|_| calls += 1).unwrap();
     assert!(calls > 0);
     assert!(stats.streams_moved > 0, "{stats:?}");
     assert!(stats.file_size < before, "{stats:?} vs {before}");
     assert_clean(&c);
     for index in (1..40).step_by(2) {
-        let id = format!("o{index}");
+        let object = format!("o{index}");
         assert_eq!(
-            c.read_stream(&id, "image").unwrap(),
-            bytes(150_000 + index * 1000, 150_000 + index as usize * 1000)
+            read(&c, &object, "image"),
+            bytes(150_000 + index as u64 * 1000, 150_000 + index * 1000)
         );
-        assert_eq!(c.read_stream(&id, "thumb").unwrap(), bytes(7, 16_000));
+        assert_eq!(read(&c, &object, "thumb"), bytes(7, 16_000));
     }
     let pad = c
         .raw_query("SELECT COUNT(*) FROM pad", [], |row| row.get::<_, i64>(0))
@@ -788,22 +1111,18 @@ fn compaction_shrinks_the_file_and_keeps_every_byte() {
 fn stream_readers_seek_decode_and_pin_their_pages() {
     use std::io::{Read, Seek, SeekFrom};
     let dir = tempfile::tempdir().unwrap();
-    let c = create(&dir.path().join("r.nvlhd"));
+    let mut c = create(&dir.path().join("r.nvlhd"));
     let big = bytes(11, 900_000);
     let text = b"the quick brown fox ".repeat(20_000);
     c.write(|tx| {
-        tx.create_object(NewObject {
-            id: Some("a"),
-            kind: "x",
-            created_at: 1,
-        })?;
-        tx.put_stream("a", "big", &Encoded::raw(big.clone()))?;
-        tx.put_stream("a", "text", &Encoded::encode(&text, Codec::Zstd)?)?;
+        let a = tx.create_object(NewObject::new("x").with_id(id("a")))?;
+        tx.write_stream(&a, "big").bytes(&big, Codec::None)?;
+        tx.write_stream(&a, "text").bytes(&text, Codec::Zstd)?;
         Ok(())
     })
     .unwrap();
 
-    let mut reader = c.open_stream("a", "big").unwrap();
+    let mut reader = c.stream(id("a"), "big").open().unwrap().unwrap();
     assert_eq!(reader.len(), big.len() as u64);
     let mut all = Vec::new();
     reader.read_to_end(&mut all).unwrap();
@@ -820,31 +1139,32 @@ fn stream_readers_seek_decode_and_pin_their_pages() {
     reader.read_to_end(&mut tail).unwrap();
     assert_eq!(tail, big[big.len() - 5..]);
 
+    // Compressed streams read as plain bytes.
     let mut decoded = Vec::new();
-    c.open_stream("a", "text")
-        .unwrap()
-        .decoded()
-        .unwrap()
-        .read_to_end(&mut decoded)
-        .unwrap();
+    let mut text_reader = c.stream(id("a"), "text").open().unwrap().unwrap();
+    assert_eq!(text_reader.len(), text.len() as u64);
+    text_reader.read_to_end(&mut decoded).unwrap();
     assert_eq!(decoded, text);
+    assert!(c.stream(id("a"), "nope").open().unwrap().is_none());
 
     // Delete the stream under an open reader, then write enough to reuse
     // every free page: the reader still reads what it opened.
     reader.seek(SeekFrom::Start(0)).unwrap();
-    let pinned = c.stream_extents("a", "big").unwrap();
-    c.write(|tx| tx.delete_stream("a", "big").map(|_| ()))
-        .unwrap();
-    c.write(|tx| tx.put_stream("a", "other", &Encoded::raw(bytes(12, 900_000))))
-        .unwrap();
-    let other = c.stream_extents("a", "other").unwrap();
+    let pinned = extents(&c, "a", "big");
+    assert!(c.write(|tx| tx.delete_stream(id("a"), "big")).unwrap());
+    c.write(|tx| {
+        tx.write_stream(id("a"), "other")
+            .bytes(&bytes(12, 900_000), Codec::None)
+            .map(drop)
+    })
+    .unwrap();
+    let other = extents(&c, "a", "other");
     for (o, p) in other
         .iter()
         .flat_map(|o| pinned.iter().map(move |p| (o, p)))
     {
         assert!(
-            o.start_page + o.page_count <= p.start_page
-                || p.start_page + p.page_count <= o.start_page,
+            o.1 + o.2 <= p.1 || p.1 + p.2 <= o.1,
             "a pinned page was reallocated"
         );
     }
@@ -853,10 +1173,14 @@ fn stream_readers_seek_decode_and_pin_their_pages() {
     assert_eq!(again, big);
     drop(reader);
     // Unpinned, the space is reused.
-    c.write(|tx| tx.put_stream("a", "third", &Encoded::raw(bytes(13, 800_000))))
-        .unwrap();
-    let third = c.stream_extents("a", "third").unwrap();
-    assert!(third[0].start_page < other[0].start_page);
+    c.write(|tx| {
+        tx.write_stream(id("a"), "third")
+            .bytes(&bytes(13, 800_000), Codec::None)
+            .map(drop)
+    })
+    .unwrap();
+    let third = extents(&c, "a", "third");
+    assert!(third[0].1 < other[0].1);
     assert_clean(&c);
 }
 
@@ -864,35 +1188,36 @@ fn stream_readers_seek_decode_and_pin_their_pages() {
 fn repair_rebuilds_lost_free_space() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fix.nvlhd");
-    let c = create(&path);
+    let mut c = create(&path);
     for index in 0..4 {
-        add_object(&c, &format!("o{index}"), 200_000);
+        add_object(&mut c, &format!("o{index}"), 200_000);
     }
-    c.write(|tx| tx.delete_object("o1").map(|_| ())).unwrap();
+    c.write(|tx| tx.delete_object(id("o1"))).unwrap();
     c.write(|tx| tx.raw_execute_batch("CREATE TABLE junk (x)"))
         .unwrap();
     let before = c.file_size().unwrap();
     c.repair().unwrap();
     assert_clean(&c);
     assert!(c.file_size().unwrap() <= before);
-    add_object(&c, "after", 200_000);
+    add_object(&mut c, "after", 200_000);
     assert!(c.file_size().unwrap() <= before);
     assert_clean(&c);
+}
+
+fn create_blobs(tx: &mut Tx<'_>) -> nvlhd::Result<()> {
+    tx.raw_execute_batch("CREATE TABLE app_blobs (id INTEGER PRIMARY KEY, data BLOB NOT NULL)")
 }
 
 #[test]
 fn compaction_moves_index_extents_with_unwritten_pages() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("index-move.nvlhd");
-    let c = create(&path);
+    let mut c = create(&path);
     // A large stream right after the first index extent...
-    add_object(&c, "big", 3 << 20);
+    add_object(&mut c, "big", 3 << 20);
     // ...then grow the index past it, so its next extent lands after the
     // stream with spare (never written) pages at its end.
-    c.migrate_app(1, |tx, _| {
-        tx.raw_execute_batch("CREATE TABLE app_blobs (id INTEGER PRIMARY KEY, data BLOB NOT NULL)")
-    })
-    .unwrap();
+    c.migrate(&[create_blobs]).unwrap();
     c.write(|tx| {
         for n in 0..300_i64 {
             tx.raw_execute(
@@ -903,9 +1228,9 @@ fn compaction_moves_index_extents_with_unwritten_pages() {
         Ok(())
     })
     .unwrap();
-    c.write(|tx| tx.delete_object("big").map(|_| ())).unwrap();
+    c.write(|tx| tx.delete_object(id("big"))).unwrap();
 
-    let stats = c.compact(|_| {}).unwrap();
+    let stats = c.compact().unwrap();
     assert!(stats.index_extents_moved > 0, "{stats:?}");
     assert_clean(&c);
     c.close().unwrap();
@@ -923,53 +1248,45 @@ fn reads_across_extent_boundaries() {
     use std::io::{Read, Seek, SeekFrom};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("split.nvlhd");
-    let c = create(&path);
+    let mut c = create(&path);
     // Leave two holes, then fill them (and the arena end) with one stream,
     // big enough that full reads split it across threads.
     for n in 0..5 {
-        add_object(&c, &format!("x{n}"), 3_000_000);
+        add_object(&mut c, &format!("x{n}"), 3_000_000);
     }
     c.write(|tx| {
-        tx.delete_object("x1")?;
-        tx.delete_object("x3")?;
+        tx.delete_object(id("x1"))?;
+        tx.delete_object(id("x3"))?;
         Ok(())
     })
     .unwrap();
     let data = bytes(9, 10_000_000);
     c.write(|tx| {
-        tx.create_object(NewObject {
-            id: Some("s"),
-            kind: "blob",
-            created_at: 1,
-        })?;
-        tx.put_stream_with(
-            "s",
-            "data",
-            &Encoded::raw(data.clone()),
-            Alloc::LowestBelow(u64::MAX),
-        )
+        let s = tx.create_object(NewObject::new("blob").with_id(id("s")))?;
+        tx.write_stream(&s, "data")
+            .alloc(Alloc::Front)
+            .encoded(&Encoded::plain(data.clone()))
+            .map(drop)
     })
     .unwrap();
-    let extents = c.stream_extents("s", "data").unwrap();
+    let extents = extents(&c, "s", "data");
     assert!(extents.len() >= 3, "{extents:?}");
 
-    assert_eq!(c.read_stream("s", "data").unwrap(), data);
-    let payload = nvlhd::PAYLOAD_LEN as u64;
+    assert_eq!(read(&c, "s", "data"), data);
+    let mut into = Vec::new();
+    assert!(c.stream(id("s"), "data").read_into(&mut into).unwrap());
+    assert_eq!(into, data);
+    let payload = PAYLOAD_LEN as u64;
     let mut offsets = vec![0, 1, payload - 1, payload, 9_999_999];
     for extent in &extents[1..] {
-        let boundary = extent.logical_page * payload;
+        let boundary = extent.0 * payload;
         offsets.extend([boundary - 7, boundary - 1, boundary, boundary + 1]);
     }
-    let mut reader = c.open_stream("s", "data").unwrap();
+    let mut reader = c.stream(id("s"), "data").open().unwrap().unwrap();
     for &offset in &offsets {
         for len in [1_u64, 9, payload, 3 * payload + 5, 1_000_000] {
             let end = (offset + len).min(data.len() as u64) as usize;
             let want = &data[offset as usize..end];
-            assert_eq!(
-                c.read_stream_range("s", "data", offset, len).unwrap(),
-                want,
-                "range {offset}+{len}"
-            );
             let mut got = vec![0_u8; want.len()];
             reader.seek(SeekFrom::Start(offset)).unwrap();
             reader.read_exact(&mut got).unwrap();
@@ -984,46 +1301,52 @@ fn reads_across_extent_boundaries() {
 #[cfg(unix)]
 #[test]
 fn full_reads_refuse_an_older_page_put_back() {
+    use std::io::Read;
     use std::os::unix::fs::FileExt;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rollback.nvlhd");
-    let c = create(&path);
-    let put = |seed: u64| {
+    let mut c = create(&path);
+    let put = |c: &mut Container, seed: u64| {
         c.write(|tx| {
-            if c.object("a")?.is_none() {
-                tx.create_object(NewObject {
-                    id: Some("a"),
-                    kind: "k",
-                    created_at: 1,
-                })?;
+            if tx.object(id("a"))?.is_none() {
+                tx.create_object(NewObject::new("k").with_id(id("a")))?;
             }
-            tx.put_stream("a", "s", &Encoded::raw(bytes(seed, 10_000)))
+            tx.write_stream(id("a"), "s")
+                .bytes(&bytes(seed, 10_000), Codec::None)
+                .map(drop)
         })
         .unwrap();
-        c.stream_extents("a", "s").unwrap()[0]
+        extents(c, "a", "s")[0].1
     };
-    let first = put(1);
+    let first = put(&mut c, 1);
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(&path)
         .unwrap();
     let mut old = vec![0_u8; PAGE_SIZE];
-    file.read_exact_at(&mut old, first.start_page * PAGE_SIZE as u64)
+    file.read_exact_at(&mut old, first * PAGE_SIZE as u64)
         .unwrap();
-    c.write(|tx| tx.delete_stream("a", "s").map(drop)).unwrap();
-    let second = put(2);
+    assert!(c.write(|tx| tx.delete_stream(id("a"), "s")).unwrap());
+    let second = put(&mut c, 2);
     // The freed slot is reused, so the old page sits at the same number.
-    assert_eq!(second.start_page, first.start_page);
-    file.write_all_at(&old, first.start_page * PAGE_SIZE as u64)
+    assert_eq!(second, first);
+    file.write_all_at(&old, first * PAGE_SIZE as u64).unwrap();
+    assert!(matches!(
+        c.stream(id("a"), "s").read(),
+        Err(Error::Corrupt(_))
+    ));
+    // Stream readers authenticate pages only, as documented.
+    let mut head = vec![0_u8; 100];
+    c.stream(id("a"), "s")
+        .open()
+        .unwrap()
+        .unwrap()
+        .read_exact(&mut head)
         .unwrap();
-    assert!(matches!(c.read_stream("a", "s"), Err(Error::Corrupt(_))));
-    // Range reads authenticate pages only, as documented.
-    assert_eq!(
-        c.read_stream_range("a", "s", 0, 100).unwrap(),
-        bytes(1, 10_000)[..100]
-    );
-    assert!(!c.check(true).unwrap().is_clean());
+    assert_eq!(head, bytes(1, 10_000)[..100]);
+    assert!(!c.check(CheckDepth::Deep).unwrap().is_clean());
+    assert!(c.check(CheckDepth::Quick).unwrap().is_clean());
 }
 
 #[test]
@@ -1031,21 +1354,24 @@ fn concurrent_readers_and_detached_stream_readers_work_across_threads() {
     use std::io::{Read, Seek, SeekFrom};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("concurrent.nvlhd");
-    let c = create(&path);
+    let mut c = create(&path);
     let initial = bytes(77, 300_000);
     c.write(|tx| {
-        tx.create_object(NewObject {
-            id: Some("seed"),
-            kind: "blob",
-            created_at: 1,
-        })?;
-        tx.put_stream("seed", "data", &Encoded::raw(initial.clone()))
+        let seed = tx.create_object(NewObject::new("blob").with_id(id("seed")))?;
+        tx.write_stream(&seed, "data")
+            .bytes(&initial, Codec::None)
+            .map(drop)
     })
     .unwrap();
 
-    // Spawn a detached StreamReader on a background thread while the writer
+    // A detached StreamReader on a background thread while the writer
     // deletes and rewrites the stream.
-    let mut detached = c.open_stream("seed", "data").unwrap().with_read_ahead_pages(16);
+    let mut detached = c
+        .stream(id("seed"), "data")
+        .open()
+        .unwrap()
+        .unwrap()
+        .with_read_ahead_pages(16);
     let stream_thread = std::thread::spawn(move || {
         detached.seek(SeekFrom::Start(50_000)).unwrap();
         let mut out = vec![0_u8; 100_000];
@@ -1053,26 +1379,21 @@ fn concurrent_readers_and_detached_stream_readers_work_across_threads() {
         out
     });
 
-    // Spawn two concurrent SQLite Readers on background threads while the
-    // writer commits 100 new objects.
+    // Two concurrent Readers on background threads while the writer
+    // commits new objects.
     let r1 = c.reader().unwrap();
     let r2 = c.reader().unwrap();
     let t1 = std::thread::spawn(move || {
-        let mut max_seen = 0_u64;
         for _ in 0..40 {
-            let count = r1.object_count().unwrap();
-            assert!(count >= 1);
-            max_seen = max_seen.max(count);
+            assert!(r1.query().count().unwrap() >= 1);
             std::thread::yield_now();
         }
-        (r1, max_seen)
+        r1
     });
     let t2 = std::thread::spawn(move || {
         let mut buf = Vec::new();
         for _ in 0..20 {
-            if r2.stream_info("seed", "data").unwrap().is_some() {
-                let _ = r2.read_stream_into("seed", "data", &mut buf);
-            }
+            let _ = r2.stream(id("seed"), "data").read_into(&mut buf);
             std::thread::yield_now();
         }
         r2
@@ -1080,143 +1401,206 @@ fn concurrent_readers_and_detached_stream_readers_work_across_threads() {
 
     for i in 0..40 {
         c.write(|tx| {
-            let id = format!("obj-{i:03}");
-            tx.create_object(NewObject {
-                id: Some(&id),
-                kind: "blob",
-                created_at: 10 + i as i64,
-            })?;
-            tx.put_stream(&id, "thumb", &Encoded::raw(bytes(i as u64, 8_000)))
+            let o = tx.create_object(
+                NewObject::new("blob")
+                    .with_id(id(&format!("obj-{i:03}")))
+                    .created_at(10 + i as i64),
+            )?;
+            tx.write_stream(&o, "thumb")
+                .bytes(&bytes(i as u64, 8_000), Codec::None)
+                .map(drop)
         })
         .unwrap();
     }
-    // Rewrite "seed" while detached reader pinned its old pages.
-    c.write(|tx| tx.put_stream("seed", "data", &Encoded::raw(bytes(88, 300_000))))
-        .unwrap();
+    // Rewrite "seed" while the detached reader pins its old pages.
+    c.write(|tx| {
+        tx.write_stream(id("seed"), "data")
+            .bytes(&bytes(88, 300_000), Codec::None)
+            .map(drop)
+    })
+    .unwrap();
 
     let got_slice = stream_thread.join().unwrap();
     assert_eq!(got_slice, initial[50_000..150_000]);
-    let (r1, _max_seen) = t1.join().unwrap();
+    let r1 = t1.join().unwrap();
     let r2 = t2.join().unwrap();
-    // Both readers see the latest committed count.
-    assert_eq!(r1.object_count().unwrap(), 41);
-    assert_eq!(r2.object_count().unwrap(), 41);
+    // Both readers see the latest commit.
+    assert_eq!(r1.query().count().unwrap(), 41);
+    assert_eq!(r2.stats().unwrap().objects, 41);
+    assert_eq!(r2.path(), c.path());
 
-    // Drop concurrent readers, then close cleanly and reopen standalone Reader.
+    // Drop the readers, close cleanly, and reopen read-only.
     drop(r1);
     drop(r2);
     assert_clean(&c);
     c.close().unwrap();
 
-    let ro = Reader::open_read_only(&path, Unlock::Open, OpenOptions::default()).unwrap();
-    assert_eq!(ro.object_count().unwrap(), 41);
-    assert_eq!(ro.read_stream("seed", "data").unwrap(), bytes(88, 300_000));
+    let ro = Container::options().read_only().open(&path).unwrap();
+    assert_eq!(ro.query().count().unwrap(), 41);
+    assert_eq!(read(&ro, "seed", "data"), bytes(88, 300_000));
+    // Readers of a read-only container work too.
+    let r = ro.reader().unwrap();
+    assert_eq!(read(&r, "seed", "data"), bytes(88, 300_000));
 }
 
 #[test]
-fn streaming_writes_seekable_zstd_and_buffer_reusing_reads() {
+fn closing_with_a_reader_open_leaves_a_recoverable_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("readers-open.nvlhd");
+    let mut c = create(&path);
+    add_object(&mut c, "a", 100_000);
+    let r = c.reader().unwrap();
+    assert!(matches!(c.close(), Err(Error::ReadersOpen)));
+    // The reader still reads; the file stays locked until it drops.
+    assert_eq!(read(&r, "a", "image"), bytes(100_000, 100_000));
+    assert!(matches!(
+        Container::options().open(&path),
+        Err(Error::Locked)
+    ));
+    drop(r);
+    assert!(!Container::peek(&path).unwrap().clean);
+    let mut c = open(&path);
+    assert_eq!(read(&c, "a", "image"), bytes(100_000, 100_000));
+    assert_clean(&c);
+    add_object(&mut c, "b", 10_000);
+    c.close().unwrap();
+    assert!(Container::peek(&path).unwrap().clean);
+}
+
+#[test]
+fn streaming_writes_and_seeking_every_codec() {
     use std::io::{Cursor, Read, Seek, SeekFrom};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("streaming.nvlhd");
-    let c = create(&path);
+    let mut c = create(&path);
 
-    // Multi-frame (> 256 KiB * 3) compressible payload for ZstdSeekable + streaming writes.
-    let mut big_plain = Vec::with_capacity(900_000);
-    for i in 0..900_000_usize {
-        big_plain.push(((i / 17) ^ (i % 7)) as u8);
-    }
+    // Multi-frame (> 256 KiB * 3) compressible payload.
+    let big_plain = (0..900_000_usize)
+        .map(|i| ((i / 17) ^ (i % 7)) as u8)
+        .collect::<Vec<_>>();
+    let max_plain = big_plain[..200_000].to_vec();
     let small_plain = b"hello small streaming payload!".repeat(100);
 
     c.write(|tx| {
-        tx.create_object(NewObject {
-            id: Some("doc"),
-            kind: "application/octet-stream",
-            created_at: 1,
-        })?;
-        let raw_info = tx.put_stream_reader(
-            "doc",
-            "raw",
-            Codec::None,
-            Alloc::BestFit,
-            Cursor::new(&big_plain),
-        )?;
-        assert_eq!(raw_info.plain_size, big_plain.len() as u64);
-        assert_eq!(raw_info.stored_size, big_plain.len() as u64);
+        let doc =
+            tx.create_object(NewObject::new("application/octet-stream").with_id(id("doc")))?;
+        let raw = tx
+            .write_stream(&doc, "raw")
+            .reader(Cursor::new(&big_plain), Codec::None)?;
+        assert_eq!(raw.plain_size, big_plain.len() as u64);
+        assert_eq!(raw.stored_size, big_plain.len() as u64);
 
-        let zstd_info = tx.put_stream_reader(
-            "doc",
-            "zstd",
-            Codec::Zstd,
-            Alloc::BestFit,
-            Cursor::new(&big_plain),
-        )?;
-        assert_eq!(zstd_info.plain_size, big_plain.len() as u64);
-        assert!(zstd_info.stored_size < big_plain.len() as u64);
+        let zstd = tx
+            .write_stream(&doc, "zstd")
+            .reader(Cursor::new(&big_plain), Codec::Zstd)?;
+        assert_eq!(zstd.plain_size, big_plain.len() as u64);
+        assert!(zstd.stored_size < big_plain.len() as u64);
 
-        let seek_info = tx.put_stream_reader(
-            "doc",
-            "seekable",
-            Codec::ZstdSeekable,
-            Alloc::BestFit,
-            Cursor::new(&big_plain),
-        )?;
-        assert_eq!(seek_info.codec, Codec::ZstdSeekable);
-        assert_eq!(seek_info.plain_size, big_plain.len() as u64);
-        assert!(seek_info.stored_size < big_plain.len() as u64);
+        let seekable = tx
+            .write_stream(&doc, "seekable")
+            .reader(Cursor::new(&big_plain), Codec::ZstdSeekable)?;
+        assert_eq!(seekable.codec, Codec::ZstdSeekable);
+        assert_eq!(seekable.plain_size, big_plain.len() as u64);
+        assert!(seekable.stored_size < big_plain.len() as u64);
 
-        let small_info = tx.put_stream_reader(
-            "doc",
-            "small",
-            Codec::None,
-            Alloc::BestFit,
-            Cursor::new(&small_plain),
-        )?;
-        assert_eq!(small_info.placement, nvlhd::Placement::Small);
+        let max = tx
+            .write_stream(&doc, "max")
+            .bytes(&max_plain, Codec::ZstdMax)?;
+        assert_eq!(max.codec, Codec::ZstdMax);
+
+        let small = tx
+            .write_stream(&doc, "small")
+            .reader(Cursor::new(&small_plain), Codec::None)?;
+        assert_eq!(small.placement, nvlhd::Placement::Small);
+        let empty = tx
+            .write_stream(&doc, "empty")
+            .reader(std::io::empty(), Codec::Zstd)?;
+        assert_eq!(empty.plain_size, 0);
         Ok(())
     })
     .unwrap();
 
-    // Full reads & buffer-reusing reads.
+    // Full reads into one reused buffer.
     let mut reuse = Vec::new();
-    c.read_stream_into("doc", "raw", &mut reuse).unwrap();
-    assert_eq!(reuse, big_plain);
-    c.read_stream_into("doc", "zstd", &mut reuse).unwrap();
-    assert_eq!(reuse, big_plain);
-    c.read_stream_into("doc", "seekable", &mut reuse).unwrap();
-    assert_eq!(reuse, big_plain);
-    c.read_stream_into("doc", "small", &mut reuse).unwrap();
-    assert_eq!(reuse, small_plain);
-
-    c.read_stream_range_into("doc", "raw", 123_456, 5_000, &mut reuse)
-        .unwrap();
-    assert_eq!(reuse, big_plain[123_456..128_456]);
-
-    // Single-frame Zstd refuses decoded_seekable.
-    assert!(matches!(
-        c.open_stream("doc", "zstd").unwrap().decoded_seekable(),
-        Err(Error::Invalid(_))
-    ));
-
-    // ZstdSeekable supports random-access seeks across frame boundaries.
-    let mut seekable = c.open_stream("doc", "seekable").unwrap().decoded_seekable().unwrap();
-    assert_eq!(seekable.len(), big_plain.len() as u64);
-    for (pos, len) in [
-        (0_u64, 1000_usize),
-        (262_000, 4000), // crosses 256 KiB frame boundary
-        (600_000, 32_768),
-        (899_000, 1000),
-        (10_000, 2048), // backward seek
-    ] {
-        seekable.seek(SeekFrom::Start(pos)).unwrap();
-        let mut buf = vec![0_u8; len];
-        seekable.read_exact(&mut buf).unwrap();
-        assert_eq!(buf, big_plain[pos as usize..pos as usize + len]);
+    for name in ["raw", "zstd", "seekable"] {
+        assert!(c.stream(id("doc"), name).read_into(&mut reuse).unwrap());
+        assert_eq!(reuse, big_plain, "{name}");
     }
-    seekable.seek(SeekFrom::End(-500)).unwrap();
-    let mut tail = vec![0_u8; 500];
-    seekable.read_exact(&mut tail).unwrap();
-    assert_eq!(tail, big_plain[big_plain.len() - 500..]);
-    drop(seekable);
+    assert!(c.stream(id("doc"), "max").read_into(&mut reuse).unwrap());
+    assert_eq!(reuse, max_plain);
+    assert!(c.stream(id("doc"), "small").read_into(&mut reuse).unwrap());
+    assert_eq!(reuse, small_plain);
+    assert!(
+        !c.stream(id("doc"), "missing")
+            .read_into(&mut reuse)
+            .unwrap()
+    );
+    assert!(reuse.is_empty());
+    assert!(c.stream(id("doc"), "empty").read_into(&mut reuse).unwrap());
+    assert!(reuse.is_empty());
+
+    // Every codec seeks over its plain bytes, forwards and backwards.
+    for (name, plain) in [
+        ("raw", &big_plain),
+        ("zstd", &big_plain),
+        ("seekable", &big_plain),
+        ("max", &max_plain),
+    ] {
+        let mut reader = c.stream(id("doc"), name).open().unwrap().unwrap();
+        assert_eq!(reader.len(), plain.len() as u64, "{name}");
+        let len = plain.len() as u64;
+        for (pos, take) in [
+            (0_u64, 1000_usize),
+            (262_000 % len, 4000), // crosses a 256 KiB frame boundary
+            (len - 300_000.min(len - 1), 32_768),
+            (len - 1000, 1000),
+            (10_000, 2048), // backwards
+            (10_000, 2048), // the same place again
+        ] {
+            reader.seek(SeekFrom::Start(pos)).unwrap();
+            let mut buf = vec![0_u8; take];
+            reader.read_exact(&mut buf).unwrap();
+            assert_eq!(
+                buf,
+                plain[pos as usize..pos as usize + take],
+                "{name} {pos}+{take}"
+            );
+        }
+        reader.seek(SeekFrom::End(-500)).unwrap();
+        let mut tail = Vec::new();
+        reader.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, plain[plain.len() - 500..], "{name}");
+        // Past the end reads nothing; before the start is an error.
+        reader.seek(SeekFrom::Start(len + 10)).unwrap();
+        assert_eq!(reader.read(&mut [0_u8; 8]).unwrap(), 0, "{name}");
+        assert!(reader.seek(SeekFrom::Current(-(len as i64) - 100)).is_err());
+    }
+
+    // Stream listings and totals.
+    let all = c.streams().object(id("doc")).fetch().unwrap();
+    assert_eq!(all.len(), 6);
+    let compressed = c.streams().not_codec(Codec::None).totals().unwrap();
+    assert_eq!((compressed.streams, compressed.objects), (4, 1));
+    let named = c
+        .streams()
+        .named("zstd")
+        .named("max")
+        .order(nvlhd::StreamOrder::Position)
+        .fetch()
+        .unwrap();
+    assert_eq!(named.len(), 2);
+    // The empty stream keeps the codec it was written with.
+    let mut zstd_only = c.streams().codec(Codec::Zstd).fetch().unwrap();
+    zstd_only.sort_by(|a, b| a.name.cmp(&b.name));
+    let names = zstd_only
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["empty", "zstd"]);
+    assert_eq!(zstd_only[0].object, "doc");
+    let totals = c.streams().named("raw").totals().unwrap();
+    assert_eq!(totals.plain_bytes, big_plain.len() as u64);
+    assert_eq!(c.streams().limit(2).fetch().unwrap().len(), 2);
 
     assert_clean(&c);
     c.close().unwrap();
@@ -1224,120 +1608,119 @@ fn streaming_writes_seekable_zstd_and_buffer_reusing_reads() {
 
 #[test]
 fn multi_key_slots_custom_auth_app_id_and_revocation() {
+    const APP: AppId = AppId::new("ACME-VAULT-1");
+    const OTHER_APP: AppId = AppId::new("OTHER-APP");
+    const RECOVERY: SlotTag = SlotTag::new("recovery-key");
+    const HW: SlotTag = SlotTag::new("fido2-hmac-v1");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("keys.nvlhd");
-    let app_id = app_id_from_str("ACME-VAULT-1").unwrap();
-    let other_app = app_id_from_str("OTHER-APP").unwrap();
-    let c = Container::create(
-        &path,
-        NewKey::Password {
+    let mut c = Container::options()
+        .key(KeySpec::Password {
             password: "primary-pw",
             kdf: FAST_KDF,
-        },
-        CreateOptions {
-            app_id,
-            ..CreateOptions::default()
-        },
-    )
-    .unwrap();
+        })
+        .app_id(APP)
+        .create(&path)
+        .unwrap();
     let fp = c.key_fingerprint(b"vault");
-    assert_eq!(c.app_id().unwrap(), app_id);
-    assert_eq!(c.key_slot_count().unwrap(), 1);
-    let primary_slot_id = c.key_slots().unwrap()[0].id;
+    assert_eq!(c.header().app_id, APP);
+    assert_eq!(c.header().slots.len(), 1);
+    let primary_slot_id = c.header().slots[0].id;
 
-    // Add a second password slot, a raw 32-byte recovery key slot, and a
-    // custom-auth (e.g. FIDO2 hmac-secret / Touch ID) slot with metadata.
-    let pw2_id = c.add_password_slot("backup-pw", FAST_KDF).unwrap();
+    // A second password, a raw 32-byte recovery key, and a custom-auth
+    // (e.g. FIDO2 hmac-secret / Touch ID) slot with metadata.
+    let pw2_id = c
+        .add_key_slot(KeySpec::Password {
+            password: "backup-pw",
+            kdf: FAST_KDF,
+        })
+        .unwrap();
     let recovery_kek = [0x42_u8; KEY_LEN];
-    let recovery_tag = slot_tag_from_str("recovery-key").unwrap();
-    let recovery_id = c.add_raw_key_slot(&recovery_kek, recovery_tag).unwrap();
-
-    let hw_tag = slot_tag_from_str("fido2-hmac-v1").unwrap();
+    let recovery_id = c
+        .add_key_slot(KeySpec::raw_key(&recovery_kek, RECOVERY))
+        .unwrap();
     let hw_salt = b"cred-id-7890:challenge-salt";
     let hw_kek = nvlhd::content_digest(hw_salt);
-    let custom_id = c.add_custom_slot(&hw_kek, hw_tag, hw_salt).unwrap();
-
-    assert_eq!(c.key_slot_count().unwrap(), 4);
+    let custom_id = c
+        .add_key_slot(KeySpec::custom(&hw_kek, HW, hw_salt))
+        .unwrap();
+    assert_eq!(c.header().slots.len(), 4);
     c.close().unwrap();
 
-    // Peek exposes app_id and all slot descriptors without secrets.
+    // Peek shows the app id and every slot, without secrets.
     let header = Container::peek(&path).unwrap();
-    assert_eq!(header.app_id, app_id);
-    assert!(header.password);
-    assert_eq!(header.key_slot_count, 4);
+    assert_eq!(header.app_id, APP);
+    assert!(header.is_protected());
     assert_eq!(header.slots.len(), 4);
-    assert!(matches!(header.slots[2].kind, SlotKind::RawKey { tag } if tag == recovery_tag));
+    assert!(matches!(header.slots[2].kind, SlotKind::RawKey { tag } if tag == RECOVERY));
     assert!(
-        matches!(&header.slots[3].kind, SlotKind::Custom { tag, metadata } if *tag == hw_tag && metadata == hw_salt)
+        matches!(&header.slots[3].kind, SlotKind::Custom { tag, metadata } if *tag == HW && metadata == hw_salt)
     );
+    assert_eq!(header.slots_tagged(HW).count(), 1);
 
-    // Wrong expected_app_id is rejected before running Argon2id.
-    assert!(matches!(
-        Container::open(
-            &path,
-            Unlock::Password("primary-pw"),
-            OpenOptions {
-                expected_app_id: Some(other_app),
-                ..OpenOptions::default()
-            },
-        ),
-        Err(Error::AppIdMismatch)
-    ));
+    // Another app id is refused before running Argon2id.
+    match Container::options()
+        .password("primary-pw")
+        .app_id(OTHER_APP)
+        .open(&path)
+    {
+        Err(Error::AppIdMismatch { expected, found }) => {
+            assert_eq!((expected, found), (OTHER_APP, APP));
+        }
+        other => panic!("{:?}", other.map(|_| ())),
+    }
 
-    // Unlock via RawKey (instant, no KDF).
-    let c = Container::open(
-        &path,
-        Unlock::RawKey(&recovery_kek),
-        OpenOptions {
-            expected_app_id: Some(app_id),
-            ..OpenOptions::default()
-        },
-    )
-    .unwrap();
+    // Unlock with the raw key (no KDF).
+    let c = Container::options()
+        .key(KeySpec::raw_key(&recovery_kek, RECOVERY))
+        .app_id(APP)
+        .open(&path)
+        .unwrap();
     assert_eq!(c.key_fingerprint(b"vault"), fp);
     c.close().unwrap();
 
-    // Unlock via Custom resolver targeting custom_id, revoke earlier slots by
-    // stable SlotId, and verify removing the last remaining slot is refused.
-    let c = Container::open(
-        &path,
-        Unlock::Custom {
-            slot_id: Some(custom_id),
-            resolve: &|slot| {
-                assert_eq!(slot.id, custom_id);
-                assert_eq!(*slot.tag, hw_tag);
-                Ok(Some(Zeroizing::new(nvlhd::content_digest(slot.metadata))))
-            },
-        },
-        OpenOptions::default(),
-    )
-    .unwrap();
+    // Unlock through a custom resolver offered only custom_id, revoke the
+    // other slots by their stable ids, and the last one cannot go.
+    let resolve = |slot: &nvlhd::CustomSlotRef<'_>| {
+        assert_eq!(slot.id, custom_id);
+        assert_eq!(slot.tag, HW);
+        Ok(Some(Zeroizing::new(nvlhd::content_digest(slot.metadata))))
+    };
+    let mut c = Container::options()
+        .resolve_custom(&resolve)
+        .only_slot(custom_id)
+        .open(&path)
+        .unwrap();
     assert_eq!(c.key_fingerprint(b"vault"), fp);
     c.remove_key_slot(primary_slot_id).unwrap();
     c.remove_key_slot(pw2_id).unwrap();
     c.remove_key_slot(recovery_id).unwrap();
-    assert_eq!(c.key_slot_count().unwrap(), 1);
-    assert!(matches!(c.remove_key_slot(custom_id), Err(Error::Invalid(_))));
+    assert!(matches!(
+        c.remove_key_slot(recovery_id),
+        Err(Error::NotFound(Entity::KeySlot))
+    ));
+    assert_eq!(c.header().slots.len(), 1);
+    assert!(matches!(
+        c.remove_key_slot(custom_id),
+        Err(Error::Invalid(_))
+    ));
     c.close().unwrap();
 
-    // Revoked credentials no longer unlock; custom slot still works.
+    // Revoked credentials no longer unlock; the custom slot still does.
     assert!(matches!(
-        Container::open(&path, Unlock::Password("primary-pw"), OpenOptions::default()),
-        Err(Error::Crypto)
+        Container::options().password("primary-pw").open(&path),
+        Err(Error::WrongKey)
     ));
     assert!(matches!(
-        Container::open(&path, Unlock::RawKey(&recovery_kek), OpenOptions::default()),
-        Err(Error::Crypto)
+        Container::options()
+            .key(KeySpec::raw_key(&recovery_kek, RECOVERY))
+            .open(&path),
+        Err(Error::WrongKey)
     ));
-    let c = Container::open(
-        &path,
-        Unlock::Custom {
-            slot_id: None,
-            resolve: &|slot| Ok(Some(Zeroizing::new(nvlhd::content_digest(slot.metadata)))),
-        },
-        OpenOptions::default(),
-    )
-    .unwrap();
+    let c = Container::options()
+        .resolve_custom(&|slot| Ok(Some(Zeroizing::new(nvlhd::content_digest(slot.metadata)))))
+        .open(&path)
+        .unwrap();
     assert_eq!(c.key_fingerprint(b"vault"), fp);
     c.close().unwrap();
 }
@@ -1346,74 +1729,81 @@ fn multi_key_slots_custom_auth_app_id_and_revocation() {
 fn embedded_single_file_wal_and_network_profile() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nas.nvlhd");
-    let c = Container::create(
-        &path,
-        NewKey::Open,
-        CreateOptions {
-            io: IoProfile::Network,
-            wal: WalLocation::Embedded,
-            ..CreateOptions::default()
-        },
-    )
-    .unwrap();
+    let mut c = Container::options()
+        .io(IoProfile::Network)
+        .wal(WalLocation::Embedded)
+        .create(&path)
+        .unwrap();
 
-    // LockFile is active while open, and NO -wal sidecar file exists on disk.
+    // The lock file exists while open, and no -wal sidecar does.
     assert!(dir.path().join("nas.nvlhd.lock").exists());
     assert!(!dir.path().join("nas.nvlhd-wal").exists());
 
-    // Second open using LockFile is refused.
+    // A second open through the lock file is refused.
     assert!(matches!(
-        Container::open(
-            &path,
-            Unlock::Open,
-            OpenOptions {
-                io: IoProfile::Network,
-                lock: Some(LockStrategy::LockFile),
-                ..OpenOptions::default()
-            },
-        ),
+        Container::options()
+            .io(IoProfile::Network)
+            .lock(LockStrategy::LockFile)
+            .open(&path),
         Err(Error::Locked)
     ));
 
     let payload = bytes(123, 500_000);
     c.write(|tx| {
         for i in 0..30 {
-            let id = format!("n-{i:02}");
-            tx.create_object(NewObject {
-                id: Some(&id),
-                kind: "image/png",
-                created_at: i as i64,
-            })?;
-            tx.put_stream(&id, "img", &Encoded::raw(payload.clone()))?;
+            let o = tx.create_object(
+                NewObject::new("image/png")
+                    .with_id(id(&format!("n-{i:02}")))
+                    .created_at(i as i64),
+            )?;
+            tx.write_stream(&o, "img").bytes(&payload, Codec::None)?;
         }
         Ok(())
     })
     .unwrap();
-    // Still strictly single-file (no -wal sidecar)!
+    // Still a single file.
     assert!(!dir.path().join("nas.nvlhd-wal").exists());
-    assert_eq!(c.read_stream("n-15", "img").unwrap(), payload);
+    assert_eq!(read(&c, "n-15", "img"), payload);
     assert_clean(&c);
     c.close().unwrap();
 
-    // Lockfile removed on close, clean superblock, and embedded WAL reclaimed.
+    // The lock file goes on close, the superblock is clean, and the
+    // embedded log is reclaimed.
     assert!(!dir.path().join("nas.nvlhd.lock").exists());
     assert!(!dir.path().join("nas.nvlhd-wal").exists());
     assert!(Container::peek(&path).unwrap().clean);
 
-    // Reopen in Network profile and verify every stream and TOC read-ahead.
-    let c = Container::open(
-        &path,
-        Unlock::Open,
-        OpenOptions {
-            io: IoProfile::Network,
-            ..OpenOptions::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(c.object_count().unwrap(), 30);
-    assert_eq!(c.read_stream("n-29", "img").unwrap(), payload);
+    let c = Container::options()
+        .io(IoProfile::Network)
+        .open(&path)
+        .unwrap();
+    assert_eq!(c.query().count().unwrap(), 30);
+    assert_eq!(read(&c, "n-29", "img"), payload);
     assert_clean(&c);
     c.close().unwrap();
+}
+
+#[test]
+fn read_only_access_and_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ro.nvlhd");
+    let mut c = create(&path);
+    add_object(&mut c, "a", 10_000);
+    drop(c);
+    let mut c = Container::options()
+        .access(nvlhd::Access::ReadOnly)
+        .open(&path)
+        .unwrap();
+    assert!(!c.is_writable());
+    assert!(matches!(c.transaction(), Err(Error::ReadOnly)));
+    assert!(matches!(c.mark_complete(), Err(Error::ReadOnly)));
+    assert_eq!(read(&c, "a", "image"), bytes(10_000, 10_000));
+    drop(c);
+    let c = Container::options()
+        .access(nvlhd::Access::ReadWriteOrReadOnly)
+        .open(&path)
+        .unwrap();
+    assert!(c.is_writable());
 }
 
 #[test]
@@ -1421,7 +1811,7 @@ fn stats_backup_and_prepared_raw_sql() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ops.nvlhd");
     let backup = dir.path().join("ops.backup.nvlhd");
-    let c = create(&path);
+    let mut c = create(&path);
 
     c.write(|tx| {
         tx.raw_execute_batch("CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER NOT NULL)")?;
@@ -1435,55 +1825,79 @@ fn stats_backup_and_prepared_raw_sql() {
             tx.prepare_raw_execute("DELETE FROM nvlhd_objects"),
             Err(Error::Denied(_))
         ));
+        // Reads through the transaction see its rows.
+        assert_eq!(
+            tx.raw_query_first("SELECT COUNT(*) FROM kv", [], |row| row.get::<_, i64>(0))?,
+            Some(20)
+        );
         for i in 0..20 {
-            let id = format!("o{i}");
-            tx.create_object(NewObject {
-                id: Some(&id),
-                kind: "blob",
-                created_at: i,
-            })?;
-            tx.put_stream(&id, "data", &Encoded::raw(bytes(i as u64, 100_000)))?;
+            let o = tx.create_object(
+                NewObject::new("blob")
+                    .with_id(id(&format!("o{i}")))
+                    .created_at(i),
+            )?;
+            tx.write_stream(&o, "data")
+                .bytes(&bytes(i as u64, 100_000), Codec::None)?;
         }
         Ok(())
     })
     .unwrap();
 
-    // Prepared raw query reused across calls.
-    let mut query = c.prepare_raw_query("SELECT v FROM kv WHERE k = ?1").unwrap();
-    assert_eq!(query.query(["k7"], |row| row.get::<_, i64>(0)).unwrap(), vec![7]);
-    assert_eq!(query.query(["k19"], |row| row.get::<_, i64>(0)).unwrap(), vec![19]);
+    // A prepared query, reused.
+    let mut query = c
+        .prepare_raw_query("SELECT v FROM kv WHERE k = ?1")
+        .unwrap();
+    assert_eq!(
+        query.query(["k7"], |row| row.get::<_, i64>(0)).unwrap(),
+        vec![7]
+    );
+    assert_eq!(
+        query
+            .query_first(["k19"], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        Some(19)
+    );
     drop(query);
+    assert_eq!(
+        c.objects([id("o3"), id("nope"), id("o1")])
+            .unwrap()
+            .into_iter()
+            .map(|o| o.id)
+            .collect::<Vec<_>>(),
+        [ObjectIdBuf::from("o3"), ObjectIdBuf::from("o1")]
+    );
 
-    // Delete half and inspect stats before and after compaction.
+    // Delete half and look at stats before and after compaction.
     c.write(|tx| {
         for i in (0..20).step_by(2) {
-            tx.delete_object(&format!("o{i}"))?;
+            tx.delete_object(id(&format!("o{i}")))?;
         }
         Ok(())
     })
     .unwrap();
     let before_stats = c.stats().unwrap();
-    assert_eq!(before_stats.object_count, 10);
+    assert_eq!(before_stats.objects, 10);
+    assert_eq!(before_stats.streams, 10);
     assert!(before_stats.free_pages > 0);
-    assert!(before_stats.fragmentation_ratio() > 0.2);
+    assert!(before_stats.fragmentation() > 0.2);
 
-    // Online backup while open (without closing `c`).
+    // An online backup while open.
     c.backup_to(&backup).unwrap();
     assert!(Container::peek(&backup).unwrap().clean);
 
-    let b_ro = Reader::open_read_only(&backup, Unlock::Open, OpenOptions::default()).unwrap();
-    assert_eq!(b_ro.object_count().unwrap(), 10);
-    assert_eq!(b_ro.read_stream("o1", "data").unwrap(), bytes(1, 100_000));
+    let b_ro = Container::options().read_only().open(&backup).unwrap();
+    assert_eq!(b_ro.stats().unwrap().objects, 10);
+    assert_eq!(read(&b_ro, "o1", "data"), bytes(1, 100_000));
     drop(b_ro);
 
     let b_rw = open(&backup);
     assert_clean(&b_rw);
     b_rw.close().unwrap();
 
-    // Compact shrinks fragmentation.
-    c.compact(|_| {}).unwrap();
+    // Compaction lowers fragmentation.
+    c.compact().unwrap();
     let after_stats = c.stats().unwrap();
-    assert!(after_stats.fragmentation_ratio() < before_stats.fragmentation_ratio());
+    assert!(after_stats.fragmentation() < before_stats.fragmentation());
     assert_clean(&c);
     c.close().unwrap();
 }

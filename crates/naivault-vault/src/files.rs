@@ -34,15 +34,15 @@ pub fn inspect(path: &Path) -> std::io::Result<VaultFileKind> {
     file.take(16).read_to_end(&mut header)?;
     Ok(if header.is_empty() {
         VaultFileKind::Empty
-    } else if header.starts_with(&nvlhd::MAGIC) {
-        match nvlhd::Container::peek(path) {
-            Ok(info) if info.app_id != crate::NAIVAULT_APP_ID => VaultFileKind::Other,
-            _ => VaultFileKind::Container,
-        }
     } else if header == SQLITE_HEADER {
         VaultFileKind::Legacy
     } else {
-        VaultFileKind::Other
+        match nvlhd::Container::peek(path) {
+            Ok(header) if header.app_id == crate::NAIVAULT_APP_ID => VaultFileKind::Container,
+            Ok(_) | Err(nvlhd::Error::NotContainer) => VaultFileKind::Other,
+            // A container this build cannot read, or a damaged one.
+            Err(_) => VaultFileKind::Container,
+        }
     })
 }
 

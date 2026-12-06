@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use naivault_core as core;
 use naivault_core::vault::{
     ThumbnailSummaryCategoryMode, ThumbnailSummaryFilter, ThumbnailSummarySort, Vault,
-    WithMetadata, nvlhd::OpenOptions,
+    WithMetadata,
+    nvlhd::{Access, CheckDepth, ReadOps},
 };
 
 use crate::args::Tool;
@@ -71,12 +72,13 @@ fn open(path: &Path, passwords: &[String], read_only: bool) -> Result<Vault, Str
             path.display()
         ));
     }
-    let options = OpenOptions {
-        read_only,
-        ..OpenOptions::default()
+    let access = if read_only {
+        Access::ReadOnly
+    } else {
+        Access::ReadWrite
     };
     with_passwords(path, passwords, |password| {
-        Vault::open_with(path, password, options)
+        Vault::open_with(path, password, access)
     })
     .map(|(vault, _)| vault)
 }
@@ -104,16 +106,22 @@ pub(crate) fn upgrade(legacy: &Path, target: &Path, passwords: &[String]) -> Res
 }
 
 fn check(path: &Path, deep: bool, repair: bool, passwords: &[String]) -> Result<i32, String> {
-    let vault = open(path, passwords, !repair)?;
-    let container = vault.container();
+    let mut vault = open(path, passwords, !repair)?;
     if repair {
-        container
+        vault
+            .container_mut()
             .repair()
             .map_err(|error| format!("repair failed: {error}"))?;
         println!("Rebuilt the free-space lists.");
     }
-    let report = container
-        .check(deep)
+    let depth = if deep {
+        CheckDepth::Deep
+    } else {
+        CheckDepth::Quick
+    };
+    let report = vault
+        .container()
+        .check(depth)
         .map_err(|error| format!("check failed: {error}"))?;
     println!(
         "{}: {} images{}",
@@ -329,7 +337,8 @@ mod tests {
     #[test]
     fn export_writes_one_folder_per_category() {
         let dir = tempfile::tempdir().unwrap();
-        let vault = Vault::create(dir.path().join("v.nvlhd"), core::LockMode::Open, None).unwrap();
+        let mut vault =
+            Vault::create(dir.path().join("v.nvlhd"), core::LockMode::Open, None).unwrap();
         let input = |id: &'static str| core::ImageInput {
             id: Some(id),
             metadata_comment_json: r#"{"prompt":"cat"}"#,

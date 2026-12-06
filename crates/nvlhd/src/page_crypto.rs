@@ -125,7 +125,7 @@ impl PageCodec {
         let mut aad = self.aad_template(domain, self.write_epoch, file_id);
         for (offset, (page, src)) in pages
             .iter_mut()
-            .zip(data.chunks_exact(CHUNK_SIZE))
+            .zip(data.as_chunks::<CHUNK_SIZE>().0)
             .enumerate()
         {
             page[..CHUNK_SIZE].copy_from_slice(src);
@@ -154,7 +154,8 @@ impl PageCodec {
         debug_assert_eq!(pages.len(), data.len().div_ceil(PAYLOAD_LEN));
         let mut rng = rand::thread_rng();
         let mut aad = self.aad_template(domain, self.write_epoch, file_id);
-        for (page_no, (page, chunk)) in (first..).zip(pages.iter_mut().zip(data.chunks(PAYLOAD_LEN)))
+        for (page_no, (page, chunk)) in
+            (first..).zip(pages.iter_mut().zip(data.chunks(PAYLOAD_LEN)))
         {
             page[..chunk.len()].copy_from_slice(chunk);
             if chunk.len() < PAYLOAD_LEN {
@@ -256,7 +257,12 @@ impl Opener<'_> {
         } else {
             match &self.last_older {
                 Some((last, _)) if *last == epoch => &self.last_older.as_ref().unwrap().1,
-                _ => &self.last_older.insert((epoch, self.codec.older_key(epoch)?)).1,
+                _ => {
+                    &self
+                        .last_older
+                        .insert((epoch, self.codec.older_key(epoch)?))
+                        .1
+                }
             }
         };
         let mut aad = self.codec.aad_template(domain, epoch, file_id);

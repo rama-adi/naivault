@@ -8,7 +8,7 @@ This document specifies how NVLHD can extend pre-unlock container metadata beyon
 
 ## 1. When to Use Superblock Extensions vs. SQLite
 
-Once a container is unlocked, it already provides a full encrypted SQLite database (`nvlhd_app_settings` and arbitrary application tables).
+Once a container is unlocked, it already provides a full encrypted SQLite database (application settings in `nvlhd_app_settings` and arbitrary application tables).
 
 Only put data in a superblock extension when it **must be read before unlocking `vault_key`** (or before opening SQLite):
 - More than `16` LUKS-style key slots (e.g., team/enterprise vaults with dozens or hundreds of wrapped keys).

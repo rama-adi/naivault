@@ -5,24 +5,39 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::container::Tx;
 use crate::error::{Error, Result};
 use crate::pages::PageSpan;
 use crate::stream::Placement;
+use crate::tx::Tx;
 
 /// Streams below this size go into small-object segments.
 pub const SMALL_LIMIT: usize = 64 * 1024;
 /// Pages per small-object segment (1 MiB).
 pub const SEGMENT_PAGES: u64 = 256;
 
-/// Where to put a stream's pages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Where a stream write puts its pages: see
+/// [`StreamWrite::alloc`](crate::StreamWrite::alloc).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Alloc {
+    /// The smallest free range that holds the stream, else the end of the
+    /// file: one run of pages.
+    #[default]
+    BestFit,
+    /// The lowest free pages first, split across ranges if needed, and only
+    /// below where the stream being replaced starts (anywhere for a new
+    /// one); the rest at the end of the file. Rewriting streams this way
+    /// slides them toward the front, so the file can shrink.
+    Front,
+}
+
+/// How [`Tx::alloc`] picks pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Policy {
     /// Smallest free range that fits, else the arena end. One extent.
     BestFit,
     /// Lowest free addresses first, split across ranges if needed, using
     /// only free space that starts below `below`; the rest goes to the
-    /// arena end. Compaction uses this to slide data toward the front.
+    /// arena end.
     LowestBelow(u64),
 }
 
@@ -147,7 +162,13 @@ fn delete_range(conn: &Connection, table: FreeTable, start: u64) -> Result<()> {
 }
 
 /// Takes `take` pages from the front of the free range at `start`.
-fn take_front(conn: &Connection, table: FreeTable, start: u64, count: u64, take: u64) -> Result<()> {
+fn take_front(
+    conn: &Connection,
+    table: FreeTable,
+    start: u64,
+    count: u64,
+    take: u64,
+) -> Result<()> {
     if take < count {
         conn.prepare_cached(table.update_front_sql())?
             .execute(params![
@@ -192,13 +213,13 @@ fn coalesce_spans(spans: &mut Vec<PageSpan>) -> Result<()> {
 
 impl Tx<'_> {
     /// Allocates `pages` pages for a stream.
-    pub(crate) fn alloc(&mut self, pages: u64, policy: Alloc) -> Result<Vec<(u64, u64)>> {
+    pub(crate) fn alloc(&mut self, pages: u64, policy: Policy) -> Result<Vec<(u64, u64)>> {
         if pages == 0 {
             return Ok(Vec::new());
         }
         let conn = self.conn();
         match policy {
-            Alloc::BestFit => {
+            Policy::BestFit => {
                 let fit = self.first_unpinned(
                     "SELECT start_page, page_count FROM nvlhd_free
                      WHERE page_count >= ?1 ORDER BY page_count, start_page LIMIT 64",
@@ -210,7 +231,7 @@ impl Tx<'_> {
                 }
                 Ok(vec![(self.take_arena_end(pages)?, pages)])
             }
-            Alloc::LowestBelow(below) => {
+            Policy::LowestBelow(below) => {
                 let mut extents = Vec::new();
                 let mut needed = pages;
                 while needed > 0 {
@@ -277,7 +298,7 @@ impl Tx<'_> {
             return Ok(start);
         }
         let segment = SEGMENT_PAGES.max(pages);
-        let (start, _) = self.alloc(segment, Alloc::BestFit)?[0];
+        let (start, _) = self.alloc(segment, Policy::BestFit)?[0];
         conn.prepare_cached(
             "INSERT INTO nvlhd_small_segments (start_page, page_count) VALUES (?1, ?2)",
         )?

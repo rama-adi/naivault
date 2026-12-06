@@ -207,7 +207,7 @@ pub(crate) fn reconcile(c: &Container) -> Result<()> {
     }
     c.core.state()?.arena_end = end;
     c.core.set_len_pages(end)?;
-    c.invalidate_cache();
+    c.cache.replace(None);
     Ok(())
 }
 

@@ -18,13 +18,15 @@ use std::ops::Range;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
-use crate::container::Container;
 use crate::error::{Error, Result};
+use crate::ids::{CollectionId, CollectionIdBuf, ObjectId, ObjectIdBuf, TagIdBuf};
 use crate::model::normalize;
+use crate::read::Source;
 
+/// A tag in the [`ReadCache`].
 #[derive(Debug, Clone)]
 pub struct CachedTag {
-    pub id: String,
+    pub id: TagIdBuf,
     pub namespace: String,
     pub text: String,
     /// Lowercase `text`.
@@ -33,10 +35,12 @@ pub struct CachedTag {
     key: i64,
 }
 
+/// A collection in the [`ReadCache`].
 #[derive(Debug, Clone)]
 pub struct CachedCollection {
-    pub id: String,
+    pub id: CollectionIdBuf,
     pub title: String,
+    /// Lowercase `title`.
     pub lower: String,
     pub created_at: i64,
     key: i64,
@@ -116,8 +120,8 @@ impl LowerArena {
                 if slot < self.spans.len()
                     && pos >= (self.spans[slot].start + self.spans[slot].len) as usize
                 {
-                    slot += self.spans[slot..]
-                        .partition_point(|s| (s.start + s.len) as usize <= pos);
+                    slot +=
+                        self.spans[slot..].partition_point(|s| (s.start + s.len) as usize <= pos);
                 }
             }
             if slot >= self.spans.len() {
@@ -284,8 +288,10 @@ fn tag_order(tag: &CachedTag) -> (&str, Reverse<i64>, Reverse<i64>) {
     )
 }
 
-/// Each object's tags and collections, decoded once and patched by the
-/// container's own writes.
+/// Every object's tags and collections in memory, from
+/// [`ReadOps::cache`](crate::ReadOps::cache): per-row tag lists and tag
+/// counts without a query, and the substring search behind
+/// [`Query::text`].
 pub struct ReadCache {
     tags: Vec<CachedTag>,
     /// True while `tags` is in `tag_order` (so slot index == rank).
@@ -304,7 +310,7 @@ pub struct ReadCache {
     /// Per-object metadata & CSR spans, indexed by `obj_idx`.
     objects: Vec<ObjectEntry>,
     by_oid: OidIndex,
-    by_id: HashMap<String, u32>,
+    by_id: HashMap<ObjectIdBuf, u32>,
 }
 
 /// Which tags and collections a text search hits, by slot: each one is
@@ -325,7 +331,7 @@ impl TextHits {
 }
 
 impl ReadCache {
-    fn load(conn: &Connection) -> Result<Self> {
+    pub(crate) fn load(conn: &Connection) -> Result<Self> {
         // Load all tags, then sort into canonical `tag_order` once so slot
         // indices are already ordered everywhere.
         let mut tags = Vec::new();
@@ -422,7 +428,12 @@ impl ReadCache {
                 let oid: i64 = row.get(0)?;
                 if cur_oid != Some(oid) {
                     if cur_oid.is_some() {
-                        finish_tags(&mut cache.tag_links, &mut cache.objects, cur_obj, span_start);
+                        finish_tags(
+                            &mut cache.tag_links,
+                            &mut cache.objects,
+                            cur_obj,
+                            span_start,
+                        );
                     }
                     let obj_idx = cache.objects.len() as u32;
                     cache.objects.push(ObjectEntry {
@@ -440,7 +451,12 @@ impl ReadCache {
                 }
             }
             if cur_oid.is_some() {
-                finish_tags(&mut cache.tag_links, &mut cache.objects, cur_obj, span_start);
+                finish_tags(
+                    &mut cache.tag_links,
+                    &mut cache.objects,
+                    cur_obj,
+                    span_start,
+                );
             }
         }
 
@@ -515,7 +531,7 @@ impl ReadCache {
             while let Some(row) = rows.next()? {
                 let oid: i64 = row.get(0)?;
                 if let Some(obj_idx) = cache.by_oid.get(oid) {
-                    let id: String = row.get(1)?;
+                    let id: ObjectIdBuf = row.get(1)?;
                     cache.by_id.insert(id, obj_idx);
                 }
             }
@@ -574,7 +590,7 @@ impl ReadCache {
         Ok(slot)
     }
 
-    pub(crate) fn refresh_object(&mut self, conn: &Connection, object_id: &str) -> Result<()> {
+    pub(crate) fn refresh_object(&mut self, conn: &Connection, object_id: &ObjectId) -> Result<()> {
         let oid: Option<i64> = conn
             .prepare_cached("SELECT oid FROM nvlhd_objects WHERE id = ?1")?
             .query_row(params![object_id], |row| row.get(0))
@@ -663,61 +679,46 @@ impl ReadCache {
         &self.col_links[self.objects[obj_idx as usize].collections.range()]
     }
 
-    /// An object's tags in tag order (namespace ASC, created_at DESC,
-    /// insertion DESC), each once.
-    pub fn object_tags(&self, object_id: &str) -> impl Iterator<Item = &CachedTag> {
-        let slots = self
-            .by_id
-            .get(object_id)
-            .map(|&idx| self.tag_slots_for(idx))
-            .unwrap_or_default();
-        slots.iter().map(|&slot| &self.tags[slot as usize])
+    fn slots(&self, object: &ObjectId) -> (&[u32], &[u32]) {
+        match self.by_id.get(object) {
+            Some(&idx) => (self.tag_slots_for(idx), self.col_slots_for(idx)),
+            None => (&[], &[]),
+        }
+    }
+
+    /// An object's tags, ordered by namespace, then newest first; each once.
+    pub fn object_tags(&self, object: &ObjectId) -> impl Iterator<Item = &CachedTag> + Clone {
+        self.object_links(object).tags()
     }
 
     /// An object's collections, newest first.
-    pub fn object_collections(&self, object_id: &str) -> impl Iterator<Item = &CachedCollection> {
-        let slots = self
-            .by_id
-            .get(object_id)
-            .map(|&idx| self.col_slots_for(idx))
-            .unwrap_or_default();
-        slots.iter().map(|&slot| &self.collections[slot as usize])
-    }
-
-    /// Returns both the tag and collection iterators for `object_id` with a
-    /// single hash lookup.
-    pub fn object_links(
+    pub fn object_collections(
         &self,
-        object_id: &str,
-    ) -> (
-        impl Iterator<Item = &CachedTag> + Clone,
-        impl Iterator<Item = &CachedCollection> + Clone,
-    ) {
-        let (tag_slots, col_slots) = match self.by_id.get(object_id) {
-            Some(&idx) => (self.tag_slots_for(idx), self.col_slots_for(idx)),
-            None => (&[][..], &[][..]),
-        };
-        (
-            tag_slots.iter().map(|&slot| &self.tags[slot as usize]),
-            col_slots
-                .iter()
-                .map(|&slot| &self.collections[slot as usize]),
-        )
+        object: &ObjectId,
+    ) -> impl Iterator<Item = &CachedCollection> + Clone {
+        self.object_links(object).collections()
     }
 
-    /// Whether a tag text or collection title of the object contains
-    /// `lower_query` (already lowercase). Tests only this object's own links.
-    pub fn matches_text(&self, object_id: &str, lower_query: &str) -> bool {
-        let Some(&idx) = self.by_id.get(object_id) else {
-            return false;
-        };
-        self.tag_slots_for(idx)
-            .iter()
-            .any(|&slot| self.tag_lowers.get(slot as usize).contains(lower_query))
-            || self
-                .col_slots_for(idx)
+    /// An object's tags and collections, with one lookup.
+    pub fn object_links(&self, object: &ObjectId) -> ObjectLinks<'_> {
+        let (tags, collections) = self.slots(object);
+        ObjectLinks {
+            cache: self,
+            tags,
+            collections,
+        }
+    }
+
+    /// Whether one of the object's tag texts or collection titles contains
+    /// `query`, ignoring case.
+    pub fn matches_text(&self, object: &ObjectId, query: &str) -> bool {
+        let query = query.to_lowercase();
+        let (tags, collections) = self.slots(object);
+        tags.iter()
+            .any(|&slot| self.tag_lowers.get(slot as usize).contains(&query))
+            || collections
                 .iter()
-                .any(|&slot| self.col_lowers.get(slot as usize).contains(lower_query))
+                .any(|&slot| self.col_lowers.get(slot as usize).contains(&query))
     }
 
     fn text_hits(&self, lower_query: &str) -> TextHits {
@@ -759,12 +760,12 @@ impl ReadCache {
         (tids, cids)
     }
 
-    /// Every tag linked to at least one `visible` object, with that count,
-    /// in tag order.
-    pub fn tag_counts(&self, visible: impl Fn(&str) -> bool) -> Vec<(&CachedTag, u32)> {
+    /// Every tag linked to at least one object `visible` accepts, with how
+    /// many, in tag order.
+    pub fn tag_counts(&self, visible: impl Fn(&ObjectId) -> bool) -> Vec<TagCount<'_>> {
         let mut counts = vec![0_u32; self.tags.len()];
-        for (object_id, &idx) in &self.by_id {
-            if visible(object_id) {
+        for (object, &idx) in &self.by_id {
+            if visible(object) {
                 for &slot in self.tag_slots_for(idx) {
                     counts[slot as usize] += 1;
                 }
@@ -774,20 +775,24 @@ impl ReadCache {
             .into_iter()
             .enumerate()
             .filter(|&(_, count)| count > 0)
-            .map(|(slot, count)| (&self.tags[slot], count))
+            .map(|(slot, count)| TagCount {
+                tag: &self.tags[slot],
+                count,
+            })
             .collect::<Vec<_>>();
         if !self.tags_sorted {
-            linked.sort_unstable_by_key(|(tag, _)| tag_order(tag));
+            linked.sort_unstable_by_key(|entry| tag_order(entry.tag));
         }
         linked
     }
 
-    /// Every linked tag with its object ids (ascending), in tag order.
-    pub fn linked_tags(&self) -> Vec<(&CachedTag, Vec<&str>)> {
-        let mut objects: Vec<(&str, u32)> = self
+    /// Every linked tag with the objects linking it (ids ascending), in tag
+    /// order.
+    pub fn linked_tags(&self) -> Vec<LinkedTag<'_>> {
+        let mut objects: Vec<(&ObjectId, u32)> = self
             .by_id
             .iter()
-            .map(|(id, &idx)| (id.as_str(), idx))
+            .map(|(id, &idx)| (id.as_id(), idx))
             .collect();
         objects.sort_unstable_by(|a, b| a.0.cmp(b.0));
 
@@ -798,23 +803,26 @@ impl ReadCache {
                 counts[slot as usize] += 1;
             }
         }
-        let mut by_slot: Vec<Vec<&str>> = counts
+        let mut by_slot: Vec<Vec<&ObjectId>> = counts
             .into_iter()
             .map(|c| Vec::with_capacity(c as usize))
             .collect();
-        for (object_id, idx) in objects {
+        for (object, idx) in objects {
             for &slot in self.tag_slots_for(idx) {
-                by_slot[slot as usize].push(object_id);
+                by_slot[slot as usize].push(object);
             }
         }
         let mut linked = by_slot
             .into_iter()
             .enumerate()
             .filter(|(_, objects)| !objects.is_empty())
-            .map(|(slot, objects)| (&self.tags[slot], objects))
+            .map(|(slot, objects)| LinkedTag {
+                tag: &self.tags[slot],
+                objects,
+            })
             .collect::<Vec<_>>();
         if !self.tags_sorted {
-            linked.sort_unstable_by_key(|(tag, _)| tag_order(tag));
+            linked.sort_unstable_by_key(|entry| tag_order(entry.tag));
         }
         linked
     }
@@ -823,6 +831,52 @@ impl ReadCache {
     pub fn linked_object_count(&self) -> usize {
         self.by_id.len()
     }
+}
+
+/// An object's tags and collections in the [`ReadCache`]: see
+/// [`ReadCache::object_links`].
+#[derive(Clone, Copy)]
+pub struct ObjectLinks<'a> {
+    cache: &'a ReadCache,
+    tags: &'a [u32],
+    collections: &'a [u32],
+}
+
+impl<'a> ObjectLinks<'a> {
+    /// The tags, ordered by namespace, then newest first.
+    pub fn tags(&self) -> impl Iterator<Item = &'a CachedTag> + Clone + use<'a> {
+        let cache = self.cache;
+        self.tags
+            .iter()
+            .map(move |&slot| &cache.tags[slot as usize])
+    }
+
+    /// The collections, newest first.
+    pub fn collections(&self) -> impl Iterator<Item = &'a CachedCollection> + Clone + use<'a> {
+        let cache = self.cache;
+        self.collections
+            .iter()
+            .map(move |&slot| &cache.collections[slot as usize])
+    }
+
+    /// Whether the object has no tag and is in no collection.
+    pub fn is_empty(&self) -> bool {
+        self.tags.is_empty() && self.collections.is_empty()
+    }
+}
+
+/// A tag and how many objects link it: see [`ReadCache::tag_counts`].
+#[derive(Debug, Clone, Copy)]
+pub struct TagCount<'a> {
+    pub tag: &'a CachedTag,
+    pub count: u32,
+}
+
+/// A tag and the objects linking it: see [`ReadCache::linked_tags`].
+#[derive(Debug, Clone)]
+pub struct LinkedTag<'a> {
+    pub tag: &'a CachedTag,
+    pub objects: Vec<&'a ObjectId>,
 }
 
 /// Deduplicates a sorted slice in place and returns its new length.
@@ -864,120 +918,140 @@ fn sort_collection_slice(slots: &mut [u32], collections: &[CachedCollection]) {
     });
 }
 
-impl Container {
-    /// Runs `read` against the read cache, loading it on first use.
-    pub fn with_cache<T>(&self, read: impl FnOnce(&ReadCache) -> Result<T>) -> Result<T> {
-        let mut slot = self.cache.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(ReadCache::load(self.conn())?);
-        }
-        read(slot.as_ref().expect("loaded above"))
-    }
+/// The order of a [`Query`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sort {
+    /// Newest first (`created_at` descending, then id descending).
+    #[default]
+    Newest,
+    /// Oldest first (`created_at` ascending, then id descending).
+    Oldest,
+}
 
-    /// Drops the read cache; the next read rebuilds it.
-    pub fn invalidate_cache(&self) {
-        self.cache.replace(None);
-    }
+/// Which collections a [`Query`] wants objects to be in.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Membership {
+    /// In any collection or none.
+    #[default]
+    Any,
+    /// In at least one collection.
+    InSome,
+    /// In no collection.
+    InNone,
+    /// In at least one of these (none of them: nothing matches).
+    AnyOf(Vec<CollectionIdBuf>),
+    /// In every one of these (none of them: nothing matches).
+    AllOf(Vec<CollectionIdBuf>),
+}
 
-    pub fn query(&self) -> Query<'_> {
-        Query {
-            c: self,
-            created_after: None,
+/// An object a [`Query`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hit {
+    pub id: ObjectIdBuf,
+    pub created_at: i64,
+}
+
+/// One page of a [`Query`]: the hits in its offset and limit, and how many
+/// match in all.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryPage {
+    pub hits: Vec<Hit>,
+    pub total: usize,
+}
+
+/// A filtered, sorted listing of objects, from
+/// [`ReadOps::query`](crate::ReadOps::query). Filters combine; run it with
+/// [`Self::fetch`], [`Self::page`] or [`Self::count`].
+///
+/// ```no_run
+/// # use nvlhd::prelude::*;
+/// # fn f(c: &Container) -> nvlhd::Result<()> {
+/// let page = c.query().kind("image/png").text("land").offset(100).limit(50).page()?;
+/// println!("{} of {}", page.hits.len(), page.total);
+/// # Ok(()) }
+/// ```
+#[must_use]
+pub struct Query<'a> {
+    src: &'a dyn Source,
+    created_since: Option<i64>,
+    created_before: Option<i64>,
+    kind: Option<String>,
+    membership: Membership,
+    within: Vec<CollectionIdBuf>,
+    tags: Vec<(String, String)>,
+    text: Option<String>,
+    sort: Sort,
+    offset: usize,
+    limit: Option<usize>,
+}
+
+/// What a run of a [`Query`] has to produce.
+#[derive(Clone, Copy)]
+struct Want {
+    hits: bool,
+    total: bool,
+}
+
+/// Up to this many tags and collections matching a text search, the search
+/// runs through SQLite's link indexes instead of scanning every object.
+const SELECTIVE_TEXT_LIMIT: usize = 32;
+
+impl<'a> Query<'a> {
+    pub(crate) fn new(src: &'a dyn Source) -> Self {
+        Self {
+            src,
+            created_since: None,
+            created_before: None,
             kind: None,
             membership: Membership::Any,
             within: Vec::new(),
             tags: Vec::new(),
             text: None,
             sort: Sort::Newest,
+            offset: 0,
+            limit: None,
         }
     }
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Sort {
-    /// created_at DESC, id DESC.
-    Newest,
-    /// created_at ASC, id DESC.
-    Oldest,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Membership {
-    Any,
-    InSome,
-    InNone,
-    AnyOf(Vec<String>),
-    AllOf(Vec<String>),
-}
-
-/// A filtered, sorted listing of objects. See [`Container::query`].
-pub struct Query<'c> {
-    c: &'c Container,
-    created_after: Option<i64>,
-    kind: Option<String>,
-    membership: Membership,
-    within: Vec<String>,
-    tags: Vec<(String, String)>,
-    text: Option<String>,
-    sort: Sort,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QueryPage {
-    /// `(object id, created_at)`.
-    pub rows: Vec<(String, i64)>,
-    pub total: usize,
-}
-
-impl<'c> Query<'c> {
-    /// Objects created at or after `ts`.
-    pub fn created_after(mut self, ts: i64) -> Self {
-        self.created_after = Some(ts);
+    /// Created at or after `ts`.
+    pub fn created_since(mut self, ts: i64) -> Self {
+        self.created_since = Some(ts);
         self
     }
 
+    /// Created before `ts`.
+    pub fn created_before(mut self, ts: i64) -> Self {
+        self.created_before = Some(ts);
+        self
+    }
+
+    /// Of this kind.
     pub fn kind(mut self, kind: &str) -> Self {
         self.kind = Some(kind.to_owned());
         self
     }
 
-    /// Members of at least one collection.
-    pub fn in_any_collection(mut self) -> Self {
-        self.membership = Membership::InSome;
+    /// Which collections the objects are in; see [`Membership`].
+    pub fn membership(mut self, membership: Membership) -> Self {
+        self.membership = membership;
         self
     }
 
-    /// Members of no collection.
-    pub fn in_no_collection(mut self) -> Self {
-        self.membership = Membership::InNone;
-        self
-    }
-
-    /// Members of any of `ids` (none matches nothing).
-    pub fn collections_any(mut self, ids: &[String]) -> Self {
-        self.membership = Membership::AnyOf(ids.to_vec());
-        self
-    }
-
-    /// Members of all of `ids` (none matches nothing).
-    pub fn collections_all(mut self, ids: &[String]) -> Self {
-        self.membership = Membership::AllOf(ids.to_vec());
-        self
-    }
-
-    /// Additionally restricted to members of `id`.
-    pub fn within(mut self, id: &str) -> Self {
+    /// In this collection (also, when called again: in each of them).
+    pub fn in_collection(mut self, id: &CollectionId) -> Self {
         self.within.push(id.to_owned());
         self
     }
 
-    /// Linked to the tag `(namespace, text)`.
+    /// Linked to the tag `(namespace, text)` (also, when called again: to
+    /// each of them). Text compares trimmed and lowercased.
     pub fn tag(mut self, namespace: &str, text: &str) -> Self {
         self.tags.push((namespace.to_owned(), normalize(text)));
         self
     }
 
-    /// Case-insensitive substring of any tag text or collection title.
+    /// With a tag text or collection title that contains `query`, ignoring
+    /// case. An empty query does not filter.
     pub fn text(mut self, query: &str) -> Self {
         let query = query.trim().to_lowercase();
         self.text = (!query.is_empty()).then_some(query);
@@ -989,11 +1063,73 @@ impl<'c> Query<'c> {
         self
     }
 
+    /// Skip the first `offset` hits.
+    pub fn offset(mut self, offset: usize) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    /// At most `limit` hits.
+    pub fn limit(mut self, limit: usize) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    /// The hits within the offset and limit.
+    pub fn fetch(&self) -> Result<Vec<Hit>> {
+        Ok(self
+            .run(Want {
+                hits: true,
+                total: false,
+            })?
+            .hits)
+    }
+
+    /// The hits within the offset and limit, and how many match in all.
+    pub fn page(&self) -> Result<QueryPage> {
+        self.run(Want {
+            hits: true,
+            total: true,
+        })
+    }
+
+    /// How many objects match (offset and limit aside).
+    pub fn count(&self) -> Result<usize> {
+        Ok(self
+            .run(Want {
+                hits: false,
+                total: true,
+            })?
+            .total)
+    }
+
+    fn run(&self, want: Want) -> Result<QueryPage> {
+        let conn = self.src.parts().conn;
+        let (mut clause, mut values) = self.where_clause();
+        if let Some(text) = &self.text {
+            let cache = self.src.cache_guard()?;
+            let hits = cache.text_hits(text);
+            if !hits.any() {
+                return Ok(QueryPage::default());
+            }
+            if hits.total_matches() > SELECTIVE_TEXT_LIMIT {
+                return self.scan(conn, &cache, &hits, &clause, &values, want);
+            }
+            let (tids, cids) = cache.hit_keys(&hits);
+            append_text_clause(&mut clause, &mut values, &tids, &cids);
+        }
+        self.select(conn, &clause, values, want)
+    }
+
     fn where_clause(&self) -> (String, Vec<Value>) {
         let mut clauses = Vec::new();
         let mut values = Vec::new();
-        if let Some(ts) = self.created_after {
+        if let Some(ts) = self.created_since {
             clauses.push("o.created_at >= ?".to_owned());
+            values.push(Value::Integer(ts));
+        }
+        if let Some(ts) = self.created_before {
+            clauses.push("o.created_at < ?".to_owned());
             values.push(Value::Integer(ts));
         }
         if let Some(kind) = &self.kind {
@@ -1009,32 +1145,37 @@ impl<'c> Query<'c> {
                            WHERE c.id IN ({ids}))"
             )
         };
+        let ids = |ids: &[CollectionIdBuf]| {
+            ids.iter()
+                .map(|id| Value::Text(id.as_str().to_owned()))
+                .collect::<Vec<_>>()
+        };
         let in_some = "EXISTS (SELECT 1 FROM nvlhd_collection_objects co WHERE co.oid = o.oid)";
         match &self.membership {
             Membership::Any => {}
             Membership::InSome => clauses.push(in_some.to_owned()),
             Membership::InNone => clauses.push(format!("NOT {in_some}")),
-            Membership::AnyOf(ids) | Membership::AllOf(ids) if ids.is_empty() => {
-                clauses.push("0".to_owned())
+            Membership::AnyOf(list) | Membership::AllOf(list) if list.is_empty() => {
+                clauses.push("0".to_owned());
             }
-            Membership::AnyOf(ids) => {
-                clauses.push(members(&marks(ids.len())));
-                values.extend(ids.iter().cloned().map(Value::Text));
+            Membership::AnyOf(list) => {
+                clauses.push(members(&marks(list.len())));
+                values.extend(ids(list));
             }
-            Membership::AllOf(ids) => {
+            Membership::AllOf(list) => {
                 clauses.push(format!(
                     "(SELECT COUNT(DISTINCT co.cid) FROM nvlhd_collections c
                       JOIN nvlhd_collection_objects co ON co.cid = c.cid
                       WHERE co.oid = o.oid AND c.id IN ({})) = ?",
-                    marks(ids.len())
+                    marks(list.len())
                 ));
-                values.extend(ids.iter().cloned().map(Value::Text));
-                values.push(Value::Integer(ids.len() as i64));
+                values.extend(ids(list));
+                values.push(Value::Integer(list.len() as i64));
             }
         }
         for id in &self.within {
             clauses.push(members("?"));
-            values.push(Value::Text(id.clone()));
+            values.push(Value::Text(id.as_str().to_owned()));
         }
         for (namespace, text) in &self.tags {
             // From the tag to its links, not a probe per object.
@@ -1062,167 +1203,120 @@ impl<'c> Query<'c> {
         }
     }
 
-    /// Maximum matching tags + collections for which text search drives the
-    /// query through SQLite's link indexes instead of scanning `nvlhd_objects`.
-    const SELECTIVE_TEXT_LIMIT: usize = 32;
-
-    fn append_text_clause(clause: &mut String, values: &mut Vec<Value>, tids: &[i64], cids: &[i64]) {
-        let mut parts = Vec::with_capacity(2);
-        if !tids.is_empty() {
-            parts.push(format!(
-                "SELECT ot.oid FROM nvlhd_object_tags ot WHERE ot.tid IN ({})",
-                marks(tids.len())
-            ));
-            values.extend(tids.iter().copied().map(Value::Integer));
-        }
-        if !cids.is_empty() {
-            parts.push(format!(
-                "SELECT co.oid FROM nvlhd_collection_objects co WHERE co.cid IN ({})",
-                marks(cids.len())
-            ));
-            values.extend(cids.iter().copied().map(Value::Integer));
-        }
-        let sub = parts.join(" UNION ");
-        let filter = format!("o.oid IN ({sub})");
-        if clause == "1" {
-            *clause = filter;
-        } else {
-            clause.push_str(" AND ");
-            clause.push_str(&filter);
-        }
-    }
-
-    fn query_all_sql(&self, clause: &str, values: &[Value]) -> Result<Vec<(String, i64)>> {
-        let sql = format!(
-            "SELECT o.id, o.created_at FROM nvlhd_objects o WHERE {clause} ORDER BY {}",
-            self.order()
-        );
-        let mut stmt = self.c.conn().prepare(&sql)?;
-        let rows = stmt
-            .query_map(params_from_iter(values.iter()), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
-    }
-
-    fn query_page_sql(
+    fn select(
         &self,
+        conn: &Connection,
         clause: &str,
         values: Vec<Value>,
-        offset: usize,
-        limit: usize,
+        want: Want,
     ) -> Result<QueryPage> {
-        let total: i64 = self.c.conn().query_row(
-            &format!("SELECT COUNT(*) FROM nvlhd_objects o WHERE {clause}"),
-            params_from_iter(values.iter()),
-            |row| row.get(0),
-        )?;
-        let mut paged = values;
-        paged.push(Value::Integer(
-            i64::try_from(limit).map_err(|_| Error::Invalid("limit"))?,
-        ));
-        paged.push(Value::Integer(
-            i64::try_from(offset).map_err(|_| Error::Invalid("offset"))?,
-        ));
+        let mut page = QueryPage::default();
+        if want.total {
+            let total: i64 = conn
+                .prepare_cached(&format!(
+                    "SELECT COUNT(*) FROM nvlhd_objects o WHERE {clause}"
+                ))?
+                .query_row(params_from_iter(values.iter()), |row| row.get(0))?;
+            page.total = total.max(0) as usize;
+        }
+        if want.hits {
+            let mut paged = values;
+            paged.push(Value::Integer(
+                self.limit
+                    .map_or(Ok(-1), i64::try_from)
+                    .map_err(|_| Error::Invalid("limit"))?,
+            ));
+            paged.push(Value::Integer(
+                i64::try_from(self.offset).map_err(|_| Error::Invalid("offset"))?,
+            ));
+            let sql = format!(
+                "SELECT o.id, o.created_at FROM nvlhd_objects o WHERE {clause}
+                 ORDER BY {} LIMIT ? OFFSET ?",
+                self.order()
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            page.hits = stmt
+                .query_map(params_from_iter(paged.iter()), |row| {
+                    Ok(Hit {
+                        id: row.get(0)?,
+                        created_at: row.get(1)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+        }
+        Ok(page)
+    }
+
+    /// A text search matching many tags or collections: every object the
+    /// other filters let through, tested against the cache.
+    fn scan(
+        &self,
+        conn: &Connection,
+        cache: &ReadCache,
+        hits: &TextHits,
+        clause: &str,
+        values: &[Value],
+        want: Want,
+    ) -> Result<QueryPage> {
         let sql = format!(
-            "SELECT o.id, o.created_at FROM nvlhd_objects o WHERE {clause}
-             ORDER BY {} LIMIT ? OFFSET ?",
+            "SELECT o.oid, o.id, o.created_at FROM nvlhd_objects o WHERE {clause} ORDER BY {}",
             self.order()
         );
-        let rows = {
-            let mut stmt = self.c.conn().prepare(&sql)?;
-            stmt.query_map(params_from_iter(paged.iter()), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?
-        };
-        Ok(QueryPage {
-            rows,
-            total: total.max(0) as usize,
-        })
-    }
-
-    /// Every matching row, sorted.
-    pub fn all(&self) -> Result<Vec<(String, i64)>> {
-        if let Some(text) = &self.text {
-            return self.c.with_cache(|cache| {
-                let hits = cache.text_hits(text);
-                if !hits.any() {
-                    return Ok(Vec::new());
-                }
-                let (mut clause, mut values) = self.where_clause();
-                if hits.total_matches() <= Self::SELECTIVE_TEXT_LIMIT {
-                    let (tids, cids) = cache.hit_keys(&hits);
-                    Self::append_text_clause(&mut clause, &mut values, &tids, &cids);
-                    return self.query_all_sql(&clause, &values);
-                }
-                let sql = format!(
-                    "SELECT o.oid, o.id, o.created_at FROM nvlhd_objects o WHERE {clause} ORDER BY {}",
-                    self.order()
-                );
-                let mut stmt = self.c.conn().prepare(&sql)?;
-                let mut rows = stmt.query(params_from_iter(values.iter()))?;
-                let mut out = Vec::new();
-                while let Some(row) = rows.next()? {
-                    let oid: i64 = row.get(0)?;
-                    if cache.oid_hits(oid, &hits) {
-                        out.push((row.get::<_, String>(1)?, row.get::<_, i64>(2)?));
-                    }
-                }
-                Ok(out)
-            });
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query(params_from_iter(values.iter()))?;
+        let end = self
+            .limit
+            .map_or(usize::MAX, |limit| self.offset.saturating_add(limit));
+        let mut page = QueryPage::default();
+        let mut matched = 0_usize;
+        while let Some(row) = rows.next()? {
+            if !cache.oid_hits(row.get(0)?, hits) {
+                continue;
+            }
+            if want.hits && matched >= self.offset && matched < end {
+                page.hits.push(Hit {
+                    id: row.get(1)?,
+                    created_at: row.get(2)?,
+                });
+            }
+            matched += 1;
+            if !want.total && matched >= end {
+                break;
+            }
         }
-        let (clause, values) = self.where_clause();
-        self.query_all_sql(&clause, &values)
-    }
-
-    /// One page of matching rows and the total count.
-    pub fn page(&self, offset: usize, limit: usize) -> Result<QueryPage> {
-        if let Some(text) = &self.text {
-            return self.c.with_cache(|cache| {
-                let hits = cache.text_hits(text);
-                if !hits.any() {
-                    return Ok(QueryPage {
-                        rows: Vec::new(),
-                        total: 0,
-                    });
-                }
-                let (mut clause, mut values) = self.where_clause();
-                if hits.total_matches() <= Self::SELECTIVE_TEXT_LIMIT {
-                    let (tids, cids) = cache.hit_keys(&hits);
-                    Self::append_text_clause(&mut clause, &mut values, &tids, &cids);
-                    return self.query_page_sql(&clause, values, offset, limit);
-                }
-                let sql = format!(
-                    "SELECT o.oid, o.id, o.created_at FROM nvlhd_objects o WHERE {clause} ORDER BY {}",
-                    self.order()
-                );
-                let mut stmt = self.c.conn().prepare(&sql)?;
-                let mut rows = stmt.query(params_from_iter(values.iter()))?;
-                let mut page_rows = Vec::with_capacity(limit.min(1024));
-                let mut total = 0_usize;
-                while let Some(row) = rows.next()? {
-                    let oid: i64 = row.get(0)?;
-                    if cache.oid_hits(oid, &hits) {
-                        if total >= offset && page_rows.len() < limit {
-                            page_rows.push((row.get::<_, String>(1)?, row.get::<_, i64>(2)?));
-                        }
-                        total += 1;
-                    }
-                }
-                Ok(QueryPage {
-                    rows: page_rows,
-                    total,
-                })
-            });
+        if want.total {
+            page.total = matched;
         }
-        let (clause, values) = self.where_clause();
-        self.query_page_sql(&clause, values, offset, limit)
+        Ok(page)
     }
 }
 
-fn marks(count: usize) -> String {
+fn append_text_clause(clause: &mut String, values: &mut Vec<Value>, tids: &[i64], cids: &[i64]) {
+    let mut parts = Vec::with_capacity(2);
+    if !tids.is_empty() {
+        parts.push(format!(
+            "SELECT ot.oid FROM nvlhd_object_tags ot WHERE ot.tid IN ({})",
+            marks(tids.len())
+        ));
+        values.extend(tids.iter().copied().map(Value::Integer));
+    }
+    if !cids.is_empty() {
+        parts.push(format!(
+            "SELECT co.oid FROM nvlhd_collection_objects co WHERE co.cid IN ({})",
+            marks(cids.len())
+        ));
+        values.extend(cids.iter().copied().map(Value::Integer));
+    }
+    let filter = format!("o.oid IN ({})", parts.join(" UNION "));
+    if clause == "1" {
+        *clause = filter;
+    } else {
+        clause.push_str(" AND ");
+        clause.push_str(&filter);
+    }
+}
+
+pub(crate) fn marks(count: usize) -> String {
     vec!["?"; count].join(",")
 }
 

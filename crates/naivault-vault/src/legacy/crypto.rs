@@ -47,7 +47,7 @@ pub fn decrypt_with_key(key: &[u8; VAULT_KEY_LEN], payload: &[u8]) -> Result<Vec
     Aes256Gcm::new_from_slice(key)
         .map_err(|_| StoreError::Crypto)?
         .decrypt(Nonce::from_slice(nonce), ciphertext)
-        .map_err(|_| StoreError::Crypto)
+        .map_err(|_| StoreError::WrongPassword)
 }
 
 /// AES-256-GCM under the vault key (ring, for hardware AES everywhere).

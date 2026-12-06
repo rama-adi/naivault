@@ -37,7 +37,7 @@ impl Vault {
     }
 
     /// Imports a NovelAI PNG as stored, metadata and all; returns its id.
-    pub fn import_png(&self, png_bytes: &[u8], created_at: Option<i64>) -> Result<String> {
+    pub fn import_png(&mut self, png_bytes: &[u8], created_at: Option<i64>) -> Result<String> {
         let prepared = self.prepare_png(png_bytes, created_at)?;
         self.insert_prepared(prepared)
     }
@@ -109,7 +109,7 @@ mod tests {
     #[test]
     fn imports_and_exports_novelai_pngs() {
         let dir = tempfile::tempdir().unwrap();
-        let vault = Vault::create(dir.path().join("i.nvlhd"), LockMode::Open, None).unwrap();
+        let mut vault = Vault::create(dir.path().join("i.nvlhd"), LockMode::Open, None).unwrap();
         let file = novelai_png(COMMENT, 600);
         let parsed = png::parse(&file).unwrap();
         assert_eq!((parsed.width, parsed.height), (600, 600));

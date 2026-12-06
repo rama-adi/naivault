@@ -1,30 +1,39 @@
-//! NVLHD ("NaiVault Hard Disk"): one file holding named object streams and
-//! an embedded SQLite index, encrypted as a whole in 4 KiB AES-256-GCM
-//! pages.
+//! NVLHD ("NaiVault Hard Disk"): one file holding objects with named byte
+//! streams, tags and collections, and an embedded SQLite index, encrypted
+//! as a whole in 4 KiB AES-256-GCM pages.
 //!
-//! Guides, in the crate's `docs/` directory:
-//! - `docs/quickstart.md`: using the API, from creating a container to
-//!   maintenance and error handling.
-//! - `docs/architecture.md`: how the page layer, the SQLite VFS, streams,
-//!   crash recovery and compaction work.
-//! - `docs/format.md`: the on-disk format and the threat model.
-//!
-//! Runnable examples live in `examples/` (`cargo run --example basic`).
+//! - [`Container`] is the open file. It alone writes, through a [`Tx`].
+//! - [`ReadOps`] has every read, the same on a [`Container`], a [`Reader`]
+//!   (a concurrent `Send` handle for other threads) and a [`Tx`] (which
+//!   sees its own writes).
+//! - [`Options`] says how to create or open one: credentials, app id,
+//!   read-only, I/O tuning.
 //!
 //! ```no_run
-//! use nvlhd::{Codec, Container, CreateOptions, Encoded, NewKey, NewObject};
+//! use nvlhd::prelude::*;
+//!
 //! # fn main() -> nvlhd::Result<()> {
-//! let c = Container::create("x.nvlhd", NewKey::Open, CreateOptions::default())?;
-//! c.write(|tx| {
-//!     let id = tx.create_object(NewObject { id: None, kind: "image/png", created_at: 0 })?;
-//!     tx.put_stream(&id, "image", &Encoded::encode(b"bytes", Codec::Zstd)?)?;
-//!     let tag = tx.tag("subject", "landscape")?;
-//!     tx.link_tag(&id, &tag, None)?;
-//!     Ok(())
+//! let mut c = Container::options().password("hunter2").create("photos.nvlhd")?;
+//! let id = c.write(|tx| {
+//!     let id = tx.create_object("image/png")?;
+//!     tx.write_stream(&id, "image").bytes(b"...", Codec::Zstd)?;
+//!     let tag = tx.ensure_tag(("subject", "landscape"))?;
+//!     tx.link_tag(&id, &tag)?;
+//!     Ok(id)
 //! })?;
-//! let page = c.query().text("land").page(0, 100)?;
+//! let image = c.stream(&id, "image").read()?;
+//! let hits = c.query().text("land").limit(100).fetch()?;
 //! # Ok(()) }
 //! ```
+//!
+//! Guides, in the crate's `docs/` directory:
+//! - `docs/quickstart.md`: the API, from creating a container to
+//!   maintenance and errors.
+//! - `docs/architecture.md`: the page layer, the SQLite VFS, streams, crash
+//!   recovery and compaction.
+//! - `docs/format.md`: the on-disk format and the threat model.
+//!
+//! Runnable examples are in `examples/` (`cargo run --example basic`).
 
 mod allocator;
 mod check;
@@ -32,12 +41,15 @@ mod codec;
 mod compact;
 mod container;
 mod error;
+mod ids;
 mod lock;
 mod model;
+mod options;
 mod page_crypto;
 mod pages;
 mod query;
 mod raw_sql;
+mod read;
 mod reader;
 mod recover;
 mod stream;
@@ -45,30 +57,55 @@ mod superblock;
 mod sys;
 mod toc;
 mod toc_vfs;
+mod tx;
 
-pub use allocator::{Alloc, SEGMENT_PAGES, SMALL_LIMIT};
-pub use check::CheckReport;
-pub use codec::{
-    Codec, Encoded, SEEKABLE_FRAME_SIZE, ZSTD_LEVEL, ZSTD_MAX_LEVEL, content_digest,
+pub use allocator::Alloc;
+pub use check::{CheckDepth, CheckReport, Problem};
+pub use codec::{Codec, Encoded, content_digest};
+pub use compact::CompactStats;
+pub use container::{Container, ContainerStats, Migration, Reader};
+pub use error::{Entity, Error, Result};
+pub use ids::{
+    AppId, CollectionId, CollectionIdBuf, ObjectId, ObjectIdBuf, SlotTag, TagId, TagIdBuf,
 };
-pub use compact::{CompactStats, PositionedStream};
-pub use container::{
-    APP_SCHEMA_VERSION_KEY, Container, ContainerStats, CreateOptions, CustomKeyResolver, Header,
-    NewKey, OpenOptions, Reader, Tx, Unlock,
-};
-pub use error::{Error, Result};
 pub use lock::LockStrategy;
-pub use model::{CollectionInfo, NewObject, NewTag, ObjectInfo, TagInfo, normalize, unix_now};
-pub use page_crypto::{KEY_LEN, PAGE_SIZE, PAYLOAD_LEN};
-pub use pages::{IoProfile, SyncMode, WalLocation};
-pub use query::{CachedCollection, CachedTag, Query, QueryPage, ReadCache, Sort};
-pub use raw_sql::{RawExecStmt, RawQueryStmt};
-pub use reader::{SeekableStreamReader, StreamReader, ZstdSeekReader};
-pub use rusqlite;
-pub use stream::{Extent, Placement, StreamInfo};
-pub use superblock::{
-    APP_ID_LEN, CustomSlotRef, KdfParams, KeySlot, MAGIC, MAX_CUSTOM_META_LEN, MAX_KEY_SLOTS,
-    SALT_LEN, SLOT_TAG_LEN, SlotId, SlotInfo, SlotKind, app_id_from_str, derive_kek,
-    slot_tag_from_str,
+pub use model::{
+    CollectionInfo, NewCollection, NewObject, NewTag, ObjectInfo, TagInfo, TagLink, normalize,
+    unix_now,
 };
+pub use options::{Access, Header, Options};
+pub use page_crypto::KEY_LEN;
+pub use pages::{IoProfile, SyncMode, WalLocation};
+pub use query::{
+    CachedCollection, CachedTag, Hit, LinkedTag, Membership, ObjectLinks, Query, QueryPage,
+    ReadCache, Sort, TagCount,
+};
+pub use raw_sql::{RawExec, RawQuery};
+pub use read::{
+    CacheGuard, ReadOps, StreamEntry, StreamOrder, StreamQuery, StreamRef, StreamTotals,
+};
+pub use reader::StreamReader;
+pub use rusqlite;
+pub use stream::{Placement, StreamInfo, StreamWrite};
+pub use superblock::{
+    CustomResolver, CustomSlotRef, KdfParams, KeySlot, KeySpec, SlotId, SlotInfo, SlotKind,
+};
+pub use tx::Tx;
 pub use zeroize::Zeroizing;
+
+/// The types most programs use, and [`ReadOps`] so its methods resolve.
+pub mod prelude {
+    pub use crate::{
+        Codec, CollectionId, Container, Encoded, KeySpec, ObjectId, Options, ReadOps, Reader,
+        TagId, Tx,
+    };
+}
+
+/// Format constants and low-level building blocks, for tools and tests
+/// that look below the API.
+pub mod advanced {
+    pub use crate::allocator::{SEGMENT_PAGES, SMALL_LIMIT};
+    pub use crate::codec::{SEEKABLE_FRAME_SIZE, ZSTD_LEVEL, ZSTD_MAX_LEVEL};
+    pub use crate::page_crypto::{PAGE_SIZE, PAYLOAD_LEN};
+    pub use crate::superblock::{MAGIC, MAX_CUSTOM_META_LEN, MAX_KEY_SLOTS, SALT_LEN, derive_kek};
+}

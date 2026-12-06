@@ -81,7 +81,7 @@ Each 132-byte `RawKeySlot` has a uniform header:
   - **`kind == 0` (Open, `key_mode == 0`, `key_slot_count == 1`):** zeroed.
   - **`kind == 1` (Password, `key_mode == 1`):** `memory_cost_kib (u32)`, `time_cost (u32)`, `parallelism (u32)`, `salt ([u8; 16])`, 36 zero bytes. `KEK = Argon2id v0x13(password, salt, ...)`.
   - **`kind == 2` (RawKey, `key_mode == 1`):** `tag ([u8; 16])` (caller label, e.g. `"recovery-key"`), 48 zero bytes. `KEK` is the caller-supplied 32-byte key directly.
-  - **`kind == 3` (Custom, `key_mode == 1`):** `tag ([u8; 16])` (authenticator type, e.g. `"fido2-hmac-v1"`), `metadata ([u8; 48])` (first `meta_len` bytes hold public parameters such as challenge/credential ID/ephemeral pubkey). `KEK` is supplied by the caller's `Unlock::Custom` resolver.
+  - **`kind == 3` (Custom, `key_mode == 1`):** `tag ([u8; 16])` (authenticator type, e.g. `"fido2-hmac-v1"`), `metadata ([u8; 48])` (first `meta_len` bytes hold public parameters such as challenge/credential ID/ephemeral pubkey). `KEK` is supplied by the caller's custom resolver (`Options::resolve_custom`).
 
 Open and locked slots cannot be mixed, and a locked container always has `1..=16` active slots (removing the last remaining slot is refused).
 
@@ -96,7 +96,7 @@ Open and locked slots cannot be mixed, and a locked container always has `1..=16
    - `key_mode` is not `0` or `1`, or any active slot's `kind` is unknown (`Unsupported`),
    - `toc_count > 128` (`Corrupt`).
 3. Choose the decoded slot with the highest `generation`. If neither slot decodes, return `NotContainer` when neither has `magic`, otherwise the error of the slot that failed.
-4. If `expected_app_id` was provided and does not match `app_id`, refuse with `AppIdMismatch`.
+4. If the caller passed an `app_id` (`Options::app_id`) and it does not match `app_id`, refuse with `AppIdMismatch`.
 5. If `INCOMPLETE` is set and caller did not set `allow_incomplete`, refuse with `Incomplete`.
 6. Unlock `vault_key` from the matching slot (`Open`, `Password`, `RawKey`, or `Custom` resolver).
 7. Derive `sb_hmac_key` (§3.1) and verify `HMAC-SHA256(sb_hmac_key, slot[0..3748]) == slot[3748..3780]` in constant time. A mismatch fails the open with `Corrupt`; there is no fallback to the other slot.
@@ -208,7 +208,7 @@ Tables with the `nvlhd_` prefix (matched case-insensitively) are owned by `nvlhd
 
 Rows refer to each other by integer keys (`oid`, `sid`, `tid`, `cid`). The text `id`s applications use appear once, in their table's unique index. Integer keys keep every index small, and rows created together sit together in each B-tree, so a transaction rewrites few index pages.
 
-`text_norm` holds the trimmed, lowercased tag text (`nvlhd::normalize`). Tags are unique per `(namespace, text_norm)`; collection titles are not unique. `nvlhd_settings` holds `nvlhd`'s own settings (none in this version).
+`text_norm` holds the trimmed, lowercased tag text (`nvlhd::normalize`). Tags are unique per `(namespace, text_norm)`; collection titles are not unique. `nvlhd_settings` holds `nvlhd`'s own settings: in this version only `app_schema_version`, the application schema version `migrate` records (decimal text). Containers written before it moved there kept it under the same key in `nvlhd_app_settings`; readers fall back to that, and the next migration moves it. `nvlhd_app_settings` holds the application's key-value settings.
 
 `nvlhd_object_tags` stores `Option<i64>` qualifiers as `(has_qualifier, qualifier)` (`(0, 0)` for `None`, `(1, q)` for `Some(q)`), so the table is `WITHOUT ROWID` with one composite primary key and one reverse index (`tid, oid`) rather than separate rowid/partial-unique B-trees.
 
@@ -330,5 +330,5 @@ Pages are still AES-256-GCM encrypted and the superblock is still covered by `au
 `Container::set_key` re-wraps the same `vault_key`; no page is re-encrypted. An older copy of the file still opens with the old password, and anyone who learned the `vault_key` (or an open-mode copy of the file) can still decrypt every page of the current file.
 
 ### Explicit Non-Goals (Format v1)
-- **Rollback protection:** An attacker with write access to storage can replace the entire file with an older valid snapshot, or replace a single page with an older valid version of that same page. Full stream reads verify the stream's seal (§5), catching mixed old/new pages within a stream; range reads and `open_stream` do not. Whole-container rollback protection (e.g. a Merkle root in the superblock) is not part of format v1.
+- **Rollback protection:** An attacker with write access to storage can replace the entire file with an older valid snapshot, or replace a single page with an older valid version of that same page. Full stream reads verify the stream's seal (§5), catching mixed old/new pages within a stream; `StreamReader`s do not. Whole-container rollback protection (e.g. a Merkle root in the superblock) is not part of format v1.
 - **Vault-key rotation:** There is no operation that re-encrypts the container under a new `vault_key`.

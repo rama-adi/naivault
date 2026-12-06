@@ -2,9 +2,10 @@
 //! resumable batches. Each image is re-indexed in place, so the gallery
 //! stays complete while a rebuild runs.
 
+use nvlhd::prelude::*;
 use rayon::prelude::*;
 
-use crate::images::{index_captions, into_nvlhd};
+use crate::images::index_captions;
 use crate::metadata::CommentMetadata;
 use crate::records::TagRebuildBatch;
 use crate::vault::{Result, Vault};
@@ -19,29 +20,28 @@ impl Vault {
     }
 
     fn pending_tag_rebuild(&self) -> Result<u32> {
-        let rows = self
-            .c
-            .raw_query("SELECT COUNT(*) FROM tag_rebuild_pending", [], |row| {
-                row.get::<_, i64>(0)
-            })?;
-        Ok(rows.first().copied().unwrap_or(0) as u32)
+        let count =
+            self.c
+                .raw_query_first("SELECT COUNT(*) FROM tag_rebuild_pending", [], |row| {
+                    row.get::<_, i64>(0)
+                })?;
+        Ok(count.unwrap_or(0) as u32)
     }
 
-    pub fn rebuild_tags_batch(&self, limit: usize) -> Result<TagRebuildBatch> {
+    pub fn rebuild_tags_batch(&mut self, limit: usize) -> Result<TagRebuildBatch> {
         if !self.tag_rebuild_active()? {
-            let ids = self.c.object_ids()?;
+            let ids = self.c.query().fetch()?;
             self.c.write(|tx| {
                 tx.raw_execute("DELETE FROM tag_rebuild_pending", [])?;
-                {
-                    let mut insert = tx.prepare_raw_execute(
-                        "INSERT INTO tag_rebuild_pending (image_id) VALUES (?1)",
-                    )?;
-                    for id in &ids {
-                        insert.execute([id])?;
-                    }
+                let mut insert = tx.prepare_raw_execute(
+                    "INSERT INTO tag_rebuild_pending (image_id) VALUES (?1)",
+                )?;
+                for hit in &ids {
+                    insert.execute([hit.id.as_str()])?;
                 }
-                tx.set_app_setting(TOTAL_KEY, ids.len().to_string().as_bytes())?;
-                tx.set_app_setting(ACTIVE_KEY, b"1")
+                drop(insert);
+                tx.set_app_setting(TOTAL_KEY, ids.len().to_string())?;
+                tx.set_app_setting(ACTIVE_KEY, "1")
             })?;
         }
         let total: u32 = self
@@ -66,25 +66,24 @@ impl Vault {
                 (id, metadata)
             })
             .collect();
-        self.c.write(|tx| {
-            for &(id, ref metadata) in &parsed {
-                let old = tx.unlink_tags(id)?;
-                if tx.container().object(id)?.is_some()
-                    && let Some(metadata) = metadata
-                {
-                    index_captions(tx, id, metadata).map_err(into_nvlhd)?;
-                }
-                for tag in old {
-                    tx.delete_tag_if_unlinked(&tag)?;
-                }
+        let mut tx = self.c.transaction()?;
+        for &(id, ref metadata) in &parsed {
+            let id = ObjectId::new(id);
+            tx.unlink_tags(id)?;
+            if tx.object(id)?.is_some()
+                && let Some(metadata) = metadata
+            {
+                index_captions(&mut tx, id, metadata)?;
             }
-            let mut delete_pending =
-                tx.prepare_raw_execute("DELETE FROM tag_rebuild_pending WHERE image_id = ?1")?;
-            for &(id, _) in &parsed {
-                delete_pending.execute([id])?;
-            }
-            Ok(())
-        })?;
+        }
+        tx.delete_orphaned_tags()?;
+        let mut delete_pending =
+            tx.prepare_raw_execute("DELETE FROM tag_rebuild_pending WHERE image_id = ?1")?;
+        for &(id, _) in &parsed {
+            delete_pending.execute([id])?;
+        }
+        drop(delete_pending);
+        tx.commit()?;
         let remaining = self.pending_tag_rebuild()?;
         if remaining == 0 {
             self.finish_tag_rebuild()?;
@@ -97,7 +96,7 @@ impl Vault {
         })
     }
 
-    fn finish_tag_rebuild(&self) -> Result<()> {
+    fn finish_tag_rebuild(&mut self) -> Result<()> {
         self.c.write(|tx| {
             tx.raw_execute("DELETE FROM tag_rebuild_pending", [])?;
             tx.delete_app_setting(ACTIVE_KEY)?;
@@ -107,7 +106,7 @@ impl Vault {
     }
 
     /// Stops a rebuild; images already re-indexed keep their new tags.
-    pub fn cancel_tag_rebuild(&self) -> Result<bool> {
+    pub fn cancel_tag_rebuild(&mut self) -> Result<bool> {
         if !self.tag_rebuild_active()? {
             return Ok(false);
         }

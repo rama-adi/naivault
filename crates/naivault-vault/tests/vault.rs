@@ -1,5 +1,6 @@
 //! The NVLHD vault through its public API.
 
+use naivault_vault::nvlhd::{AppId, CheckDepth, Container, Error, ReadOps};
 use naivault_vault::{
     ImageInput, KdfParams, LockMode, StoreError, ThumbnailSummaryCategoryMode,
     ThumbnailSummaryFilter, ThumbnailSummarySort, Vault,
@@ -27,7 +28,7 @@ fn payload(seed: usize, len: usize) -> Vec<u8> {
         .collect()
 }
 
-fn insert(vault: &Vault, id: &str, prompt: &str, created_at: i64) {
+fn insert(vault: &mut Vault, id: &str, prompt: &str, created_at: i64) {
     vault
         .insert_image(ImageInput {
             id: Some(id),
@@ -54,9 +55,9 @@ fn filter() -> ThumbnailSummaryFilter {
 #[test]
 fn images_tags_and_categories() {
     let dir = tempfile::tempdir().unwrap();
-    let vault = Vault::create(dir.path().join("v.nvlhd"), LockMode::Open, None).unwrap();
-    insert(&vault, "a", "Cat, blue sky", 1);
-    insert(&vault, "b", "dog, Blue Sky", 2);
+    let mut vault = Vault::create(dir.path().join("v.nvlhd"), LockMode::Open, None).unwrap();
+    insert(&mut vault, "a", "Cat, blue sky", 1);
+    insert(&mut vault, "b", "dog, Blue Sky", 2);
     let cats = vault.add_category("Cats").unwrap();
     vault.assign_image_to_category("a", &cats).unwrap();
 
@@ -139,7 +140,7 @@ fn images_tags_and_categories() {
 fn devices_settings_and_ids_persist() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("d.nvlhd");
-    let vault = Vault::create_with_kdf(
+    let mut vault = Vault::create_with_kdf(
         &path,
         LockMode::MasterPassword,
         Some("pw"),
@@ -165,7 +166,7 @@ fn devices_settings_and_ids_persist() {
     ));
     drop(vault);
 
-    let vault = Vault::open(&path, Some("pw")).unwrap();
+    let mut vault = Vault::open(&path, Some("pw")).unwrap();
     assert_eq!(vault.vault_id(), id);
     assert_eq!(vault.lock_mode().unwrap(), LockMode::MasterPassword);
     assert!(vault.pairing_required().unwrap());
@@ -183,9 +184,14 @@ fn devices_settings_and_ids_persist() {
 fn compression_rewrites_in_place_and_compacts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("c.nvlhd");
-    let vault = Vault::create(&path, LockMode::Open, None).unwrap();
+    let mut vault = Vault::create(&path, LockMode::Open, None).unwrap();
     for index in 0..30 {
-        insert(&vault, &format!("i{index}"), &format!("tag {index}"), index);
+        insert(
+            &mut vault,
+            &format!("i{index}"),
+            &format!("tag {index}"),
+            index,
+        );
     }
     let before = vault.container().file_size().unwrap();
     let config = vault.compression_config().unwrap();
@@ -223,11 +229,11 @@ fn compression_rewrites_in_place_and_compacts() {
             payload(index + 1, 12_000)
         );
     }
-    let report = vault.container().check(true).unwrap();
+    let report = vault.container().check(CheckDepth::Deep).unwrap();
     assert!(report.is_clean(), "{:?}", report.problems);
 
     // New images use the configured codec; going back to none works too.
-    insert(&vault, "late", "late", 99);
+    insert(&mut vault, "late", "late", 99);
     while !vault
         .compress_vault_batch("none", None, 100, 1 << 30)
         .unwrap()
@@ -241,17 +247,17 @@ fn compression_rewrites_in_place_and_compacts() {
     );
     drop(vault);
     let vault = Vault::open(&path, None).unwrap();
-    let report = vault.container().check(true).unwrap();
+    let report = vault.container().check(CheckDepth::Deep).unwrap();
     assert!(report.is_clean(), "{:?}", report.problems);
 }
 
 #[test]
 fn tag_rebuild_reindexes_from_metadata() {
     let dir = tempfile::tempdir().unwrap();
-    let vault = Vault::create(dir.path().join("t.nvlhd"), LockMode::Open, None).unwrap();
+    let mut vault = Vault::create(dir.path().join("t.nvlhd"), LockMode::Open, None).unwrap();
     for index in 0..7 {
         insert(
-            &vault,
+            &mut vault,
             &format!("i{index}"),
             &format!("tag {}, shared", index % 3),
             index,
@@ -259,7 +265,7 @@ fn tag_rebuild_reindexes_from_metadata() {
     }
     let expected = vault.load_tag_summaries().unwrap();
     // Break the index: drop every tag.
-    vault.container().write(|tx| tx.clear_tags()).unwrap();
+    vault.container_mut().write(|tx| tx.clear_tags()).unwrap();
     assert!(vault.load_tag_summaries().unwrap().is_empty());
 
     let mut batches = 0;
@@ -303,14 +309,12 @@ fn app_id_is_stamped_and_enforced() {
     let vault_path = dir.path().join("naivault.nvlhd");
     let vault = Vault::create(&vault_path, LockMode::Open, None).unwrap();
     assert_eq!(
-        vault.container().app_id().unwrap(),
+        vault.container().header().app_id,
         naivault_vault::NAIVAULT_APP_ID
     );
     drop(vault);
     assert_eq!(
-        naivault_vault::nvlhd::Container::peek(&vault_path)
-            .unwrap()
-            .app_id,
+        Container::peek(&vault_path).unwrap().app_id,
         naivault_vault::NAIVAULT_APP_ID
     );
     assert_eq!(
@@ -319,15 +323,10 @@ fn app_id_is_stamped_and_enforced() {
     );
 
     let other_path = dir.path().join("other.nvlhd");
-    let other = naivault_vault::nvlhd::Container::create(
-        &other_path,
-        naivault_vault::nvlhd::NewKey::Open,
-        naivault_vault::nvlhd::CreateOptions {
-            app_id: naivault_vault::nvlhd::app_id_from_str("OTHER-APP").unwrap(),
-            ..naivault_vault::nvlhd::CreateOptions::default()
-        },
-    )
-    .unwrap();
+    let other = Container::options()
+        .app_id(AppId::new("OTHER-APP"))
+        .create(&other_path)
+        .unwrap();
     drop(other);
 
     assert_eq!(
@@ -336,8 +335,6 @@ fn app_id_is_stamped_and_enforced() {
     );
     assert!(matches!(
         Vault::open(&other_path, None),
-        Err(StoreError::Container(
-            naivault_vault::nvlhd::Error::AppIdMismatch
-        ))
+        Err(StoreError::Container(Error::AppIdMismatch { .. }))
     ));
 }

@@ -1,196 +1,56 @@
-//! Opening, creating and closing a container; the write transaction;
-//! concurrent in-process [`Reader`] handles; stats and online backups.
+//! Opening, creating and closing a container; key slots, backups, schema
+//! migrations and concurrent in-process [`Reader`] handles.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
 use std::fs::{File, OpenOptions as FsOpenOptions};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Params, Row, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use zeroize::Zeroizing;
 
-use crate::codec::Encoded;
 use crate::error::{Error, Result};
-use crate::lock::{self, LockStrategy, LockToken};
-use crate::model::{CollectionInfo, ObjectInfo, TagInfo, normalize_cow};
+use crate::ids::AppId;
+use crate::lock::{self, LockToken};
+use crate::options::{Credentials, Header, Options};
 use crate::page_crypto::{KEY_LEN, PAGE_SIZE, PageBuf, PageCodec};
-use crate::pages::{ARENA_START, Core, IoProfile, PageSpan, Slot, SyncMode, WalLocation};
+use crate::pages::{ARENA_START, Core, PageSpan, Slot};
 use crate::query::ReadCache;
-use crate::raw_sql::RawQueryStmt;
-use crate::reader::{StreamReader, open_stream_from_layout};
-use crate::stream::{
-    Extent, StreamInfo, read_stream_into_on, read_stream_range_into_on, read_stream_with_info_on,
-    stream_info_on, stream_layout_on,
-};
+use crate::read::ReadOps;
 use crate::superblock::{
-    APP_ID_LEN, CustomSlotRef, FEATURE_INCOMPLETE, KdfParams, KeySlot, KeySlots, SLOT_TAG_LEN,
-    SlotId, SlotInfo, Superblock, TocMap,
+    FEATURE_INCOMPLETE, KeySlot, KeySlots, KeySpec, SlotData, SlotId, Superblock, TocMap,
 };
 use crate::sys::sync_dir;
+use crate::tx::Tx;
 use crate::{recover, toc, toc_vfs};
 
-/// Type alias for custom KEK resolution closures used by [`Unlock::Custom`].
-pub type CustomKeyResolver<'a> =
-    &'a dyn Fn(&CustomSlotRef<'_>) -> Result<Option<Zeroizing<[u8; KEY_LEN]>>>;
+/// One step of an application's schema: see [`Container::migrate`].
+pub type Migration = fn(&mut Tx<'_>) -> Result<()>;
 
-/// How to unlock an existing container.
-#[derive(Clone, Copy)]
-pub enum Unlock<'a> {
-    Open,
-    Password(&'a str),
-    /// Direct 32-byte KEK (recovery key, OS keychain, DPAPI) with no KDF step.
-    RawKey(&'a [u8; KEY_LEN]),
-    /// Custom external authentication (FIDO2/YubiKey, Touch ID, Windows Hello,
-    /// KMS, X25519). If `slot_id` is `Some`, only that slot is offered to `resolve`.
-    Custom {
-        slot_id: Option<SlotId>,
-        resolve: CustomKeyResolver<'a>,
-    },
-}
+/// Where the application's schema version is kept.
+const SCHEMA_VERSION_KEY: &str = "app_schema_version";
 
-impl std::fmt::Debug for Unlock<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Open => f.write_str("Unlock::Open"),
-            Self::Password(_) => f.write_str("Unlock::Password(..)"),
-            Self::RawKey(_) => f.write_str("Unlock::RawKey(..)"),
-            Self::Custom { slot_id, .. } => write!(f, "Unlock::Custom(slot_id={slot_id:?})"),
-        }
-    }
-}
-
-impl<'a> Unlock<'a> {
-    pub fn from_option(password: Option<&'a str>) -> Self {
-        password.map_or(Self::Open, Self::Password)
-    }
-}
-
-/// The initial key of a new container.
-pub enum NewKey<'a> {
-    /// A fresh vault key, stored unwrapped.
-    Open,
-    /// A fresh vault key wrapped under the password.
-    Password { password: &'a str, kdf: KdfParams },
-    /// A fresh vault key wrapped directly under a 32-byte KEK (no KDF).
-    RawKey {
-        kek: &'a [u8; KEY_LEN],
-        tag: [u8; SLOT_TAG_LEN],
-    },
-    /// A fresh vault key wrapped under a custom-auth 32-byte KEK with public
-    /// `tag` and up to 48 bytes of `metadata`.
-    Custom {
-        kek: &'a [u8; KEY_LEN],
-        tag: [u8; SLOT_TAG_LEN],
-        metadata: &'a [u8],
-    },
-    /// An existing vault key and slot, e.g. carried over from another store.
-    /// An open slot must hold `vault_key`; a locked slot must wrap it.
-    Existing {
-        vault_key: Zeroizing<[u8; KEY_LEN]>,
-        slot: KeySlot,
-    },
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct OpenOptions {
-    pub read_only: bool,
-    /// Open a container whose `INCOMPLETE` feature is set (resuming a
-    /// conversion). Otherwise such a container is refused.
-    pub allow_incomplete: bool,
-    /// When `Some`, refuse containers whose superblock `app_id` differs
-    /// (`Error::AppIdMismatch`) before running any key derivation.
-    pub expected_app_id: Option<[u8; APP_ID_LEN]>,
-    pub sync: SyncMode,
-    /// I/O tuning profile (`Local` vs `Network` for SMB/NFS/FUSE drives).
-    pub io: IoProfile,
-    /// Override locking strategy; defaults to `LockFile` for `IoProfile::Network`
-    /// and `OsLock` for `IoProfile::Local`.
-    pub lock: Option<LockStrategy>,
-    /// Override WAL placement; defaults to `Embedded` when an embedded WAL
-    /// extent is already present or `io == IoProfile::Network`, else `Sidecar`.
-    pub wal: Option<WalLocation>,
-}
-
-impl OpenOptions {
-    fn lock_strategy(self) -> LockStrategy {
-        self.lock.unwrap_or(match self.io {
-            IoProfile::Local => LockStrategy::OsLock,
-            IoProfile::Network => LockStrategy::LockFile,
-        })
-    }
-
-    fn wal_location(self, has_embedded: bool) -> WalLocation {
-        self.wal.unwrap_or(if has_embedded || self.io == IoProfile::Network {
-            WalLocation::Embedded
-        } else {
-            WalLocation::Sidecar
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CreateOptions {
-    /// Mark the container `INCOMPLETE` until [`Container::set_incomplete`]
-    /// clears it.
-    pub incomplete: bool,
-    /// Authenticated 16-byte application identifier (`[0; 16]` for generic NVLHD).
-    /// See [`crate::app_id_from_str`].
-    pub app_id: [u8; APP_ID_LEN],
-    pub sync: SyncMode,
-    /// I/O tuning profile (`Local` vs `Network` for SMB/NFS/FUSE drives).
-    pub io: IoProfile,
-    /// Override locking strategy; defaults to `LockFile` for `IoProfile::Network`
-    /// and `OsLock` for `IoProfile::Local`.
-    pub lock: Option<LockStrategy>,
-    /// Where the write-ahead log lives while open for writing (`Sidecar` or
-    /// single-file `Embedded`).
-    pub wal: WalLocation,
-}
-
-impl CreateOptions {
-    fn lock_strategy(self) -> LockStrategy {
-        self.lock.unwrap_or(match self.io {
-            IoProfile::Local => LockStrategy::OsLock,
-            IoProfile::Network => LockStrategy::LockFile,
-        })
-    }
-}
-
-/// What the plaintext superblock says, readable without the key.
-#[derive(Debug, Clone)]
-pub struct Header {
-    pub app_id: [u8; APP_ID_LEN],
-    pub password: bool,
-    pub kdf: Option<KdfParams>,
-    pub key_slot_count: u8,
-    pub slots: Vec<SlotInfo>,
-    pub incomplete: bool,
-    pub clean: bool,
-}
-
-/// Space utilization and fragmentation snapshot returned by
-/// [`Container::stats`] and [`Reader::stats`].
+/// Space use and fragmentation, from [`ReadOps::stats`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ContainerStats {
     pub file_size: u64,
     pub arena_pages: u64,
-    pub toc_mapped_pages: u64,
-    pub toc_used_pages: u64,
+    pub index_mapped_pages: u64,
+    pub index_used_pages: u64,
     pub stream_pages: u64,
     pub small_segment_pages: u64,
     pub small_free_pages: u64,
     pub free_pages: u64,
-    pub object_count: u64,
-    pub stream_count: u64,
+    pub objects: u64,
+    pub streams: u64,
     pub wal_bytes: u64,
 }
 
 impl ContainerStats {
-    /// Fraction of allocated arena space that is currently free (`0.0..=1.0`),
-    /// useful for deciding when to trigger [`Container::compact`].
-    pub fn fragmentation_ratio(&self) -> f64 {
+    /// The share of the arena that is free (`0.0..=1.0`): a hint for when
+    /// to [`Container::compact`].
+    pub fn fragmentation(&self) -> f64 {
         if self.arena_pages == 0 {
             return 0.0;
         }
@@ -198,20 +58,77 @@ impl ContainerStats {
     }
 }
 
+/// Makes a container's [`Core`] openable by SQLite under a unique name for
+/// as long as any connection to it may exist: the container's own and
+/// every [`Reader`]'s. The last one to go unregisters it.
+pub(crate) struct VfsName(String);
+
+impl VfsName {
+    fn register(core: Arc<Core>) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self(toc_vfs::register(core)?)))
+    }
+
+    fn connect(&self, writable: bool) -> Result<Connection> {
+        let flags = if writable {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        };
+        Ok(Connection::open_with_flags_and_vfs(
+            &self.0,
+            flags,
+            toc_vfs::VFS_NAME,
+        )?)
+    }
+}
+
+impl Drop for VfsName {
+    fn drop(&mut self) {
+        toc_vfs::unregister(&self.0);
+    }
+}
+
+/// An open container: the only handle that writes.
+///
+/// Every write and maintenance method takes `&mut self`, so the borrow
+/// checker rules out a write starting while another is open. Reads come
+/// from [`ReadOps`], which [`Reader`] and [`Tx`] implement too.
 pub struct Container {
     conn: Option<Connection>,
     pub(crate) core: Arc<Core>,
-    db_name: String,
+    vfs: Arc<VfsName>,
     lock: Arc<LockToken>,
     pub(crate) cache: RefCell<Option<ReadCache>>,
-    in_write: Cell<bool>,
     /// A rolled-back write left pages this session could not return to the
     /// free list; the container then closes unclean so the next open
     /// rebuilds the free lists.
     pub(crate) leaked_pages: Cell<bool>,
 }
 
-fn read_superblocks(file: &File) -> Result<(Superblock, Slot, Vec<u8>)> {
+/// A concurrent, read-only, `Send` handle on an open container, from
+/// [`Container::reader`]. It shares the container's page layer and log, so
+/// it sees each commit as it lands, while the container keeps writing on
+/// another thread. Reads come from [`ReadOps`].
+pub struct Reader {
+    conn: Option<Connection>,
+    pub(crate) core: Arc<Core>,
+    _vfs: Arc<VfsName>,
+    _lock: Arc<LockToken>,
+    /// The read cache and the links generation it was loaded at.
+    pub(crate) cache: RefCell<Option<(u64, ReadCache)>>,
+}
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<Container>();
+    assert_send::<Reader>();
+    assert_send::<crate::StreamReader>();
+};
+
+/// The newer valid superblock of the two slots.
+pub(crate) fn read_superblocks(file: &File) -> Result<(Superblock, Slot, Vec<u8>)> {
     let mut best: Option<(Superblock, Slot, Vec<u8>)> = None;
     let mut corrupt = None;
     for slot in Slot::BOTH {
@@ -237,128 +154,152 @@ fn read_superblocks(file: &File) -> Result<(Superblock, Slot, Vec<u8>)> {
     }
 }
 
-fn stats_on(core: &Core, conn: &Connection) -> Result<ContainerStats> {
+pub(crate) fn header_of(sb: &Superblock) -> Header {
+    Header {
+        app_id: AppId::from_bytes(sb.app_id),
+        slots: sb.key_slots.infos(),
+        incomplete: sb.required_features & FEATURE_INCOMPLETE != 0,
+        clean: sb.clean,
+    }
+}
+
+pub(crate) fn stats_on(core: &Core, conn: &Connection) -> Result<ContainerStats> {
     let file_size = core.file_len()?;
-    let (arena_end, toc_mapped_pages) = {
+    let (arena_end, index_mapped_pages) = {
         let state = core.state()?;
         (state.arena_end, state.sb.toc_map.capacity_pages())
     };
-    let toc_used_pages: i64 = conn
-        .prepare_cached("PRAGMA page_count")?
-        .query_row([], |row| row.get(0))?;
-    let stream_pages: i64 = conn
-        .prepare_cached(
-            "SELECT COALESCE(SUM(e.page_count), 0)
-             FROM nvlhd_extents e JOIN nvlhd_streams s ON s.sid = e.sid
-             WHERE s.placement = 0",
-        )?
-        .query_row([], |row| row.get(0))?;
-    let small_segment_pages: i64 = conn
-        .prepare_cached("SELECT COALESCE(SUM(page_count), 0) FROM nvlhd_small_segments")?
-        .query_row([], |row| row.get(0))?;
-    let small_free_pages: i64 = conn
-        .prepare_cached("SELECT COALESCE(SUM(page_count), 0) FROM nvlhd_small_free")?
-        .query_row([], |row| row.get(0))?;
-    let free_pages: i64 = conn
-        .prepare_cached("SELECT COALESCE(SUM(page_count), 0) FROM nvlhd_free")?
-        .query_row([], |row| row.get(0))?;
-    let object_count: i64 = conn
-        .prepare_cached("SELECT COUNT(*) FROM nvlhd_objects")?
-        .query_row([], |row| row.get(0))?;
-    let stream_count: i64 = conn
-        .prepare_cached("SELECT COUNT(*) FROM nvlhd_streams")?
-        .query_row([], |row| row.get(0))?;
+    let count = |sql: &str| -> Result<u64> {
+        let value: i64 = conn.prepare_cached(sql)?.query_row([], |row| row.get(0))?;
+        Ok(value.max(0) as u64)
+    };
     let wal_bytes = core
         .shared_wal
         .lock()
         .ok()
-        .and_then(|slot| slot.as_ref().and_then(|w| w.read().ok().map(|s| s.len() as u64)))
+        .and_then(|slot| {
+            slot.as_ref()
+                .and_then(|w| w.read().ok().map(|s| s.len() as u64))
+        })
         .unwrap_or(0);
     Ok(ContainerStats {
         file_size,
         arena_pages: arena_end.saturating_sub(ARENA_START),
-        toc_mapped_pages,
-        toc_used_pages: toc_used_pages.max(0) as u64,
-        stream_pages: stream_pages.max(0) as u64,
-        small_segment_pages: small_segment_pages.max(0) as u64,
-        small_free_pages: small_free_pages.max(0) as u64,
-        free_pages: free_pages.max(0) as u64,
-        object_count: object_count.max(0) as u64,
-        stream_count: stream_count.max(0) as u64,
+        index_mapped_pages,
+        index_used_pages: count("PRAGMA page_count")?,
+        stream_pages: count(
+            "SELECT COALESCE(SUM(e.page_count), 0)
+             FROM nvlhd_extents e JOIN nvlhd_streams s ON s.sid = e.sid
+             WHERE s.placement = 0",
+        )?,
+        small_segment_pages: count(
+            "SELECT COALESCE(SUM(page_count), 0) FROM nvlhd_small_segments",
+        )?,
+        small_free_pages: count("SELECT COALESCE(SUM(page_count), 0) FROM nvlhd_small_free")?,
+        free_pages: count("SELECT COALESCE(SUM(page_count), 0) FROM nvlhd_free")?,
+        objects: count("SELECT COUNT(*) FROM nvlhd_objects")?,
+        streams: count("SELECT COUNT(*) FROM nvlhd_streams")?,
         wal_bytes,
     })
 }
 
+/// The application schema version: 0 before the first migration.
+pub(crate) fn schema_version_on(conn: &Connection) -> Result<u32> {
+    let stored: Option<Vec<u8>> = conn
+        .prepare_cached("SELECT value FROM nvlhd_settings WHERE key = ?1")?
+        .query_row(params![SCHEMA_VERSION_KEY], |row| row.get(0))
+        .optional()?;
+    // Containers written before the version moved out of the application's
+    // own settings.
+    let stored = match stored {
+        Some(value) => Some(value),
+        None => crate::model::app_setting_on(conn, SCHEMA_VERSION_KEY)?,
+    };
+    let Some(value) = stored else {
+        return Ok(0);
+    };
+    std::str::from_utf8(&value)
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(|| Error::corrupt("application schema version"))
+}
+
+fn set_schema_version_on(conn: &Connection, version: u32) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO nvlhd_settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )?
+    .execute(params![SCHEMA_VERSION_KEY, version.to_string().as_bytes()])?;
+    conn.prepare_cached("DELETE FROM nvlhd_app_settings WHERE key = ?1")?
+        .execute(params![SCHEMA_VERSION_KEY])?;
+    Ok(())
+}
+
 impl Container {
-    /// Reads the plaintext superblock: app_id, key slots, and flags.
+    /// How to create or open a container: see [`Options`].
+    pub fn options<'a>() -> Options<'a> {
+        Options::new()
+    }
+
+    /// The plaintext superblock of the container at `path`: its app id, key
+    /// slots and flags, readable without a key.
     pub fn peek(path: impl AsRef<Path>) -> Result<Header> {
         let file = File::open(path)?;
         let (sb, _, _) = read_superblocks(&file)?;
-        Ok(Header {
-            app_id: sb.app_id,
-            password: sb.key_slots.is_locked(),
-            kdf: sb.key_slots.primary_kdf(),
-            key_slot_count: sb.key_slots.len() as u8,
-            slots: sb.key_slots.infos(),
-            incomplete: sb.required_features & FEATURE_INCOMPLETE != 0,
-            clean: sb.clean,
-        })
+        Ok(header_of(&sb))
     }
 
-    /// Whether `path` starts with the NVLHD signature.
+    /// Whether `path` is an NVLHD container (`false` if it does not exist).
+    /// A container this build cannot read, or a damaged one, still is one.
     pub fn is_container(path: impl AsRef<Path>) -> Result<bool> {
-        use std::io::Read;
-        let mut magic = [0_u8; 8];
-        let mut file = File::open(path)?;
-        match file.read_exact(&mut magic) {
-            Ok(()) => Ok(magic == crate::superblock::MAGIC),
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
-            Err(error) => Err(error.into()),
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        match read_superblocks(&file) {
+            Ok(_) | Err(Error::Corrupt(_) | Error::Unsupported(_)) => Ok(true),
+            Err(Error::NotContainer) => Ok(false),
+            Err(error) => Err(error),
         }
     }
 
-    /// Creates a new container at `path`, which must not exist.
-    pub fn create(path: impl AsRef<Path>, key: NewKey<'_>, options: CreateOptions) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        let (vault_key, key_slot) = match key {
-            NewKey::Open => {
-                let key = Zeroizing::new(rand::random::<[u8; KEY_LEN]>());
-                (key.clone(), KeySlot::Open { vault_key: key })
-            }
-            NewKey::Password { password, kdf } => {
-                let key = Zeroizing::new(rand::random::<[u8; KEY_LEN]>());
-                let slot = KeySlot::wrap(&key, password, kdf)?;
+    pub(crate) fn create_with(path: &Path, options: &Options<'_>) -> Result<Self> {
+        let fresh = || Zeroizing::new(rand::random::<[u8; KEY_LEN]>());
+        let (vault_key, key_slot) = match &options.credentials {
+            Credentials::None => {
+                let key = fresh();
+                let slot = KeySlot::unprotected(&key);
                 (key, slot)
             }
-            NewKey::RawKey { kek, tag } => {
-                let key = Zeroizing::new(rand::random::<[u8; KEY_LEN]>());
-                let slot = KeySlot::wrap_raw_key(&key, kek, tag)?;
+            Credentials::Key(spec) => {
+                let key = fresh();
+                let slot = KeySlot::wrap(&key, spec)?;
                 (key, slot)
             }
-            NewKey::Custom { kek, tag, metadata } => {
-                let key = Zeroizing::new(rand::random::<[u8; KEY_LEN]>());
-                let slot = KeySlot::wrap_custom(&key, kek, tag, metadata)?;
-                (key, slot)
+            Credentials::Resolve { .. } => {
+                return Err(Error::Invalid(
+                    "a custom resolver unlocks an existing container; create with Options::key",
+                ));
             }
-            NewKey::Existing { vault_key, slot } => {
-                if let KeySlot::Open { vault_key: stored } = &slot
-                    && **stored != *vault_key
+            Credentials::Existing { vault_key, slot } => {
+                if let SlotData::Open { vault_key: stored } = &slot.0
+                    && **stored != **vault_key
                 {
-                    return Err(Error::Invalid("the open key slot holds another key"));
+                    return Err(Error::Invalid("the unprotected key slot holds another key"));
                 }
-                (vault_key, slot)
+                (vault_key.clone(), slot.clone())
             }
         };
         let file = FsOpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
-            .open(&path)?;
-        let lock_strategy = options.lock_strategy();
-        let lock = match lock::acquire(&file, &path, true, lock_strategy) {
+            .open(path)?;
+        let lock = match lock::acquire(&file, path, true, options.lock_strategy()) {
             Ok(lock) => lock,
             Err(error) => {
-                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_file(path);
                 return Err(error);
             }
         };
@@ -370,7 +311,7 @@ impl Container {
             },
             compat_features: 0,
             container_uuid: *uuid::Uuid::new_v4().as_bytes(),
-            app_id: options.app_id,
+            app_id: options.app_id.unwrap_or(AppId::GENERIC).to_bytes(),
             generation: 1,
             key_epoch: 1,
             clean: false,
@@ -378,22 +319,18 @@ impl Container {
             wal_extent: None,
             toc_map: TocMap::default(),
         };
-        let wal_location = if options.io == IoProfile::Network {
-            WalLocation::Embedded
-        } else {
-            options.wal
-        };
+        let wal_location = options.wal_location(false);
         let created = (|| {
             let raw = sb.encode(&vault_key)?;
             crate::sys::pwrite(&file, &raw, 0)?;
             crate::sys::pwrite(&file, &vec![0_u8; PAGE_SIZE], PAGE_SIZE as u64)?;
             file.set_len(ARENA_START * PAGE_SIZE as u64)?;
             crate::sys::sync_file(&file, options.sync)?;
-            sync_dir(&path, options.sync)?;
+            sync_dir(path, options.sync)?;
             let codec = PageCodec::new(sb.container_uuid, &vault_key, sb.key_epoch)?;
             let core = Arc::new(Core::new(
                 file,
-                path.clone(),
+                path.to_path_buf(),
                 codec,
                 true,
                 options.sync,
@@ -409,33 +346,30 @@ impl Container {
             Ok(container)
         })();
         if created.is_err() {
-            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path);
             for suffix in ["-wal", "-journal"] {
-                let _ = std::fs::remove_file(crate::pages::sidecar_path(&path, suffix));
+                let _ = std::fs::remove_file(crate::pages::sidecar_path(path, suffix));
             }
         }
         created
     }
 
-    pub fn open(path: impl AsRef<Path>, unlock: Unlock<'_>, options: OpenOptions) -> Result<Self> {
-        let path: PathBuf = path.as_ref().to_path_buf();
-        let writable = !options.read_only;
-        let file = FsOpenOptions::new()
-            .read(true)
-            .write(writable)
-            .open(&path)?;
+    pub(crate) fn open_with(path: &Path, options: &Options<'_>, writable: bool) -> Result<Self> {
+        let unlock = options.unlock()?;
+        let file = FsOpenOptions::new().read(true).write(writable).open(path)?;
         let (sb, slot, raw) = read_superblocks(&file)?;
-        if let Some(expected) = options.expected_app_id
-            && sb.app_id != expected
-        {
-            return Err(Error::AppIdMismatch);
+        if let Some(expected) = options.app_id {
+            let found = AppId::from_bytes(sb.app_id);
+            if found != expected {
+                return Err(Error::AppIdMismatch { expected, found });
+            }
         }
-        if sb.required_features & FEATURE_INCOMPLETE != 0 && !options.allow_incomplete {
+        if sb.required_features & FEATURE_INCOMPLETE != 0 && !options.incomplete {
             return Err(Error::Incomplete);
         }
-        let vault_key = sb.key_slots.unlock(unlock)?;
+        let vault_key = sb.key_slots.unlock(&unlock)?;
         Superblock::verify(&raw, &vault_key)?;
-        let lock = lock::acquire(&file, &path, writable, options.lock_strategy())?;
+        let lock = lock::acquire(&file, path, writable, options.lock_strategy())?;
         let was_clean = sb.clean;
         let file_pages = file.metadata()?.len().div_ceil(PAGE_SIZE as u64);
         let toc_end = sb.toc_map.end_page();
@@ -451,7 +385,7 @@ impl Container {
         let codec = PageCodec::new(sb.container_uuid, &vault_key, write_epoch)?;
         let core = Arc::new(Core::new(
             file,
-            path,
+            path.to_path_buf(),
             codec,
             writable,
             options.sync,
@@ -482,50 +416,32 @@ impl Container {
     }
 
     fn attach(core: Arc<Core>, lock: Arc<LockToken>, writable: bool) -> Result<Self> {
-        let db_name = toc_vfs::register(core.clone())?;
-        let flags = if writable {
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        } else {
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        };
-        let conn = match Connection::open_with_flags_and_vfs(&db_name, flags, toc_vfs::VFS_NAME) {
-            Ok(conn) => conn,
-            Err(error) => {
-                toc_vfs::unregister(&db_name);
-                return Err(error.into());
-            }
-        };
+        let vfs = VfsName::register(core.clone())?;
+        let conn = vfs.connect(writable)?;
         let container = Self {
             conn: Some(conn),
             core,
-            db_name,
+            vfs,
             lock,
             cache: RefCell::new(None),
-            in_write: Cell::new(false),
             leaked_pages: Cell::new(false),
         };
         toc::configure(container.conn(), writable)?;
         Ok(container)
     }
 
-    /// Spawns a concurrent in-process read-only handle (`Send`) sharing this
-    /// container's encrypted page layer and in-memory WAL/SHM. Readers see
-    /// consistent snapshots concurrently while this container writes.
-    ///
-    /// All spawned [`Reader`]s must be dropped before calling [`Container::close`].
+    /// A concurrent read-only handle that can move to another thread. See
+    /// [`Reader`].
     pub fn reader(&self) -> Result<Reader> {
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags_and_vfs(&self.db_name, flags, toc_vfs::VFS_NAME)?;
+        let conn = self.vfs.connect(false)?;
         toc::configure_reader(&conn)?;
         self.core.active_readers.fetch_add(1, Ordering::AcqRel);
         Ok(Reader {
             conn: Some(conn),
             core: self.core.clone(),
+            _vfs: self.vfs.clone(),
             _lock: self.lock.clone(),
-            owns_vfs_name: None,
-            attached_to_writer: true,
+            cache: RefCell::new(None),
         })
     }
 
@@ -535,144 +451,180 @@ impl Container {
             .expect("container connection is open until drop")
     }
 
-    pub fn path(&self) -> &Path {
-        &self.core.path
-    }
-
+    /// Whether the container was opened for writing.
     pub fn is_writable(&self) -> bool {
         self.core.writable
     }
 
-    /// Space utilization and fragmentation statistics.
-    pub fn stats(&self) -> Result<ContainerStats> {
-        stats_on(&self.core, self.conn())
-    }
-
-    /// SHA-256 of `prefix || vault key`: a stable, non-secret identifier
-    /// for applications (e.g. an id for the vault), the same for every copy
-    /// and unchanged by [`Container::set_key`].
-    pub fn key_fingerprint(&self, prefix: &[u8]) -> [u8; 32] {
-        let mut bytes = Zeroizing::new(Vec::with_capacity(prefix.len() + KEY_LEN));
-        bytes.extend_from_slice(prefix);
-        bytes.extend_from_slice(self.core.codec.vault_key());
-        crate::codec::sha256(&bytes)
-    }
-
-    pub fn is_password_protected(&self) -> Result<bool> {
-        Ok(self.core.state()?.sb.key_slots.is_locked())
-    }
-
-    /// Authenticated 16-byte application identifier recorded in the superblock.
-    pub fn app_id(&self) -> Result<[u8; APP_ID_LEN]> {
-        Ok(self.core.state()?.sb.app_id)
-    }
-
-    /// Number of active key slots (1 for open; 1..=16 for locked containers).
-    pub fn key_slot_count(&self) -> Result<usize> {
-        Ok(self.core.state()?.sb.key_slots.len())
-    }
-
-    /// Public descriptors of every active key slot.
-    pub fn key_slots(&self) -> Result<Vec<SlotInfo>> {
-        Ok(self.core.state()?.sb.key_slots.infos())
-    }
-
-    pub fn is_incomplete(&self) -> Result<bool> {
-        Ok(self.core.state()?.sb.required_features & FEATURE_INCOMPLETE != 0)
-    }
-
-    /// Sets or clears `INCOMPLETE` (a conversion in progress).
-    pub fn set_incomplete(&self, incomplete: bool) -> Result<()> {
-        self.require_writable()?;
-        let mut state = self.core.state()?;
-        let mut sb = state.sb.clone();
-        if incomplete {
-            sb.required_features |= FEATURE_INCOMPLETE;
+    pub(crate) fn require_writable(&self) -> Result<()> {
+        if self.core.writable {
+            Ok(())
         } else {
-            sb.required_features &= !FEATURE_INCOMPLETE;
+            Err(Error::ReadOnly)
         }
-        self.core.commit_superblock(&mut state, sb)
     }
 
-    /// Replaces all key slots with a single password or open slot. The
-    /// vault key itself does not change, so no page is rewritten.
-    pub fn set_key(&self, password: Option<&str>, kdf: KdfParams) -> Result<()> {
+    // ---- transactions -------------------------------------------------
+
+    /// Starts a write transaction. Nothing it writes is visible to other
+    /// handles until [`Tx::commit`]; dropping it uncommitted rolls back.
+    pub fn transaction(&mut self) -> Result<Tx<'_>> {
         self.require_writable()?;
+        Tx::begin(self)
+    }
+
+    /// Runs `body` in one transaction and commits it if `body` succeeds:
+    /// every stream, index row and freed page commits together or not at
+    /// all.
+    pub fn write<T>(&mut self, body: impl FnOnce(&mut Tx<'_>) -> Result<T>) -> Result<T> {
+        let mut tx = self.transaction()?;
+        let value = body(&mut tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    /// Maps index space for the pages the open transaction will commit.
+    pub(crate) fn reserve_index(&self) -> Result<()> {
+        let pages: i64 = self
+            .conn()
+            .prepare_cached("PRAGMA page_count")?
+            .query_row([], |row| row.get(0))?;
+        self.core.reserve_toc(pages as u64)
+    }
+
+    /// After a rollback: pages a transaction took from the arena end are
+    /// referenced by nothing. Give them back to the free list.
+    pub(crate) fn return_arena_pages(&self, ranges: &[PageSpan]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let returned = (|| -> Result<()> {
+            self.conn().prepare_cached("BEGIN IMMEDIATE")?.execute([])?;
+            for &span in ranges {
+                crate::allocator::insert_free(self.conn(), span)?;
+            }
+            self.conn().prepare_cached("COMMIT")?.execute([])?;
+            Ok(())
+        })();
+        if returned.is_err() {
+            if !self.conn().is_autocommit() {
+                let _ = self
+                    .conn()
+                    .prepare_cached("ROLLBACK")
+                    .and_then(|mut s| s.execute([]));
+            }
+            self.leaked_pages.set(true);
+        }
+    }
+
+    /// Runs the application's schema migrations: `steps[n]` takes the
+    /// schema from version `n` to `n + 1`, each in its own transaction that
+    /// also records the new version. Returns how many ran.
+    ///
+    /// A container already at `steps.len()` needs no write, so this also
+    /// works read-only then; one past it is refused with
+    /// [`Error::SchemaTooNew`].
+    pub fn migrate(&mut self, steps: &[Migration]) -> Result<u32> {
+        let target =
+            u32::try_from(steps.len()).map_err(|_| Error::Invalid("too many migrations"))?;
+        let from = self.app_schema_version()?;
+        if from > target {
+            return Err(Error::SchemaTooNew {
+                found: from,
+                supported: target,
+            });
+        }
+        if from == target {
+            return Ok(0);
+        }
+        self.require_writable()?;
+        for (version, step) in (from..).zip(&steps[from as usize..]) {
+            self.write(|tx| {
+                step(tx)?;
+                set_schema_version_on(tx.conn(), version + 1)
+            })?;
+        }
+        Ok(target - from)
+    }
+
+    // ---- superblock ---------------------------------------------------
+
+    fn update_superblock<T>(
+        &mut self,
+        change: impl FnOnce(&mut Superblock) -> Result<T>,
+    ) -> Result<T> {
+        self.require_writable()?;
+        let mut state = self.core.state()?;
+        let mut sb = state.sb.clone();
+        let value = change(&mut sb)?;
+        self.core.commit_superblock(&mut state, sb)?;
+        Ok(value)
+    }
+
+    /// Marks the container complete: a conversion created with
+    /// [`Options::incomplete`] has finished.
+    pub fn mark_complete(&mut self) -> Result<()> {
+        self.update_superblock(|sb| {
+            sb.required_features &= !FEATURE_INCOMPLETE;
+            Ok(())
+        })
+    }
+
+    /// Marks the container incomplete: it then opens only with
+    /// [`Options::incomplete`].
+    pub fn mark_incomplete(&mut self) -> Result<()> {
+        self.update_superblock(|sb| {
+            sb.required_features |= FEATURE_INCOMPLETE;
+            Ok(())
+        })
+    }
+
+    /// Adds a key slot to a protected container: another password, a raw
+    /// key or a custom slot, unlocking the same key. Returns its id.
+    pub fn add_key_slot(&mut self, spec: KeySpec<'_>) -> Result<SlotId> {
         let vault_key = Zeroizing::new(*self.core.codec.vault_key());
-        let slot = match password {
-            Some(password) => KeySlot::wrap(&vault_key, password, kdf)?,
-            None => KeySlot::Open { vault_key },
-        };
-        let mut state = self.core.state()?;
-        let mut sb = state.sb.clone();
-        sb.key_slots = KeySlots::from_single(slot);
-        self.core.commit_superblock(&mut state, sb)
+        self.update_superblock(|sb| sb.key_slots.add(&vault_key, &spec))
     }
 
-    /// Adds an additional password slot to a locked container, returning its
-    /// stable [`SlotId`].
-    pub fn add_password_slot(&self, password: &str, kdf: KdfParams) -> Result<SlotId> {
-        self.require_writable()?;
-        let vault_key = *self.core.codec.vault_key();
-        let mut state = self.core.state()?;
-        let mut sb = state.sb.clone();
-        let id = sb.key_slots.add_password(&vault_key, password, kdf)?;
-        self.core.commit_superblock(&mut state, sb)?;
-        Ok(id)
+    /// Removes a key slot. The last one cannot go: use
+    /// [`Self::remove_protection`] for that.
+    pub fn remove_key_slot(&mut self, id: SlotId) -> Result<()> {
+        self.update_superblock(|sb| sb.key_slots.remove(id))
     }
 
-    /// Adds a direct 32-byte KEK slot (recovery key, OS keychain, DPAPI) to a
-    /// locked container, returning its stable [`SlotId`].
-    pub fn add_raw_key_slot(
-        &self,
-        kek: &[u8; KEY_LEN],
-        tag: [u8; SLOT_TAG_LEN],
-    ) -> Result<SlotId> {
-        self.require_writable()?;
-        let vault_key = *self.core.codec.vault_key();
-        let mut state = self.core.state()?;
-        let mut sb = state.sb.clone();
-        let id = sb.key_slots.add_raw_key(&vault_key, kek, tag)?;
-        self.core.commit_superblock(&mut state, sb)?;
-        Ok(id)
+    /// Replaces every key slot with one: protects an unprotected container,
+    /// or changes the password of a protected one. The key itself does not
+    /// change, so no page is rewritten.
+    pub fn set_key(&mut self, spec: KeySpec<'_>) -> Result<()> {
+        let vault_key = Zeroizing::new(*self.core.codec.vault_key());
+        let slot = KeySlot::wrap(&vault_key, &spec)?;
+        self.update_superblock(|sb| {
+            sb.key_slots = KeySlots::from_single(slot);
+            Ok(())
+        })
     }
 
-    /// Adds a custom-auth key slot (FIDO2/YubiKey, Touch ID, Windows Hello,
-    /// KMS, X25519) wrapping the vault key under `kek` with public `tag` and up
-    /// to 48 bytes of `metadata`. Returns its stable [`SlotId`].
-    pub fn add_custom_slot(
-        &self,
-        kek: &[u8; KEY_LEN],
-        tag: [u8; SLOT_TAG_LEN],
-        metadata: &[u8],
-    ) -> Result<SlotId> {
-        self.require_writable()?;
-        let vault_key = *self.core.codec.vault_key();
-        let mut state = self.core.state()?;
-        let mut sb = state.sb.clone();
-        let id = sb.key_slots.add_custom(&vault_key, kek, tag, metadata)?;
-        self.core.commit_superblock(&mut state, sb)?;
-        Ok(id)
+    /// Replaces every key slot with an unprotected one: the container then
+    /// opens without credentials.
+    pub fn remove_protection(&mut self) -> Result<()> {
+        let slot = KeySlot::unprotected(self.core.codec.vault_key());
+        self.update_superblock(|sb| {
+            sb.key_slots = KeySlots::from_single(slot);
+            Ok(())
+        })
     }
 
-    /// Removes the key slot with `slot_id`. Refuses to remove the last remaining
-    /// slot so a locked container can never be permanently orphaned.
-    pub fn remove_key_slot(&self, slot_id: SlotId) -> Result<()> {
-        self.require_writable()?;
-        let mut state = self.core.state()?;
-        let mut sb = state.sb.clone();
-        sb.key_slots.remove(slot_id)?;
-        self.core.commit_superblock(&mut state, sb)
+    // ---- maintenance --------------------------------------------------
+
+    /// Drops the read cache; the next cached read rebuilds it.
+    pub fn clear_cache(&mut self) {
+        self.cache.replace(None);
     }
 
-    /// Writes a self-contained, consistent, clean single-file snapshot of this
-    /// container to `dest` (which must not already exist) without closing the
-    /// container.
+    /// Writes a consistent, clean, single-file copy of the container to
+    /// `dest`, which must not exist, while it stays open.
     pub fn backup_to(&self, dest: impl AsRef<Path>) -> Result<()> {
         let dest = dest.as_ref();
-        if self.in_write.get() {
-            return Err(Error::Invalid("cannot back up inside a write transaction"));
-        }
         if self.core.writable {
             toc::checkpoint(self.conn())?;
             self.core.sync()?;
@@ -709,8 +661,8 @@ impl Container {
                     pos += take as u64;
                 }
             }
-            // Rewrite SQLite page 1's header from WAL (2, 2) to rollback (1, 1)
-            // in the backup so it opens as a clean single-file container.
+            // Rewrite SQLite page 1's header from WAL (2, 2) to rollback
+            // (1, 1) so the copy opens as a clean single-file container.
             if let Some(phys0) = sb_snapshot.toc_map.physical(0) {
                 let mut page: PageBuf = [0_u8; PAGE_SIZE];
                 crate::sys::pread(&out, &mut page, phys0 * PAGE_SIZE as u64)?;
@@ -745,136 +697,70 @@ impl Container {
         copied
     }
 
+    /// Rebuilds both free lists from what the index references and trims
+    /// the file after the last used page: the recovery an unclean open
+    /// runs. It repairs lost or doubly free space, not overlapping data.
+    pub fn repair(&mut self) -> Result<()> {
+        self.require_writable()?;
+        recover::reconcile(self)
+    }
+
     /// Test hook: sets an index pragma (e.g. a tiny `cache_size` so a
     /// transaction spills pages before it commits).
     #[doc(hidden)]
-    pub fn debug_pragma(&self, name: &str, value: i64) -> Result<()> {
+    pub fn __set_pragma(&mut self, name: &str, value: i64) -> Result<()> {
         self.conn().pragma_update(None, name, value)?;
         Ok(())
     }
 
-    pub(crate) fn require_writable(&self) -> Result<()> {
-        if self.core.writable {
-            Ok(())
-        } else {
-            Err(Error::ReadOnly)
-        }
+    /// Test hook: where a stream's pages are, as `(logical_page,
+    /// start_page, page_count)` extents in logical order (empty if the
+    /// stream does not exist), for tests that tamper with pages.
+    #[doc(hidden)]
+    pub fn __stream_extents(
+        &self,
+        object: &crate::ids::ObjectId,
+        name: &str,
+    ) -> Result<Vec<(u64, u64, u64)>> {
+        Ok(crate::stream::stream_layout_on(self.conn(), object, name)?
+            .map(|layout| {
+                layout
+                    .extents
+                    .iter()
+                    .map(|e| (e.logical_page, e.start_page, e.page_count))
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
-    /// Size of the container file in bytes.
-    pub fn file_size(&self) -> Result<u64> {
-        self.core.file_len()
-    }
-
-    /// Runs `body` as one transaction: every stream write, index row and
-    /// freed page commits together or not at all.
-    pub fn write<T>(&self, body: impl FnOnce(&mut Tx<'_>) -> Result<T>) -> Result<T> {
-        self.require_writable()?;
-        if self.in_write.replace(true) {
-            return Err(Error::Invalid("nested write transaction"));
-        }
-        struct WriteGuard<'a>(&'a Cell<bool>);
-        impl Drop for WriteGuard<'_> {
-            fn drop(&mut self) {
-                self.0.set(false);
-            }
-        }
-        let _guard = WriteGuard(&self.in_write);
-        self.write_inner(body)
-    }
-
-    fn write_inner<T>(&self, body: impl FnOnce(&mut Tx<'_>) -> Result<T>) -> Result<T> {
-        self.conn().prepare_cached("BEGIN IMMEDIATE")?.execute([])?;
-        let mut tx = Tx::new(self);
-        let outcome = body(&mut tx).and_then(|value| {
-            tx.release_freed()?;
-            Ok(value)
-        });
-        let outcome = match outcome {
-            // Stream pages must reach storage before the commit that
-            // references them: the commit syncs only the log.
-            Ok(value) => self
-                .reserve_index()
-                .and_then(|()| self.core.order_data())
-                .and_then(|()| {
-                    self.conn().prepare_cached("COMMIT")?.execute([])?;
-                    Ok(())
-                })
-                .map(|()| value),
-            Err(error) => Err(error),
-        };
-        match outcome {
-            Ok(value) => {
-                tx.patch_cache();
-                Ok(value)
-            }
-            Err(error) => {
-                if !self.conn().is_autocommit() {
-                    let _ = self
-                        .conn()
-                        .prepare_cached("ROLLBACK")
-                        .and_then(|mut s| s.execute([]));
-                }
-                // Rows changed by the transaction are gone; drop the cache
-                // rather than trust it.
-                self.cache.replace(None);
-                self.return_arena_pages(&tx.arena_taken);
-                Err(error)
-            }
-        }
-    }
-
-    /// Maps index space for the pages the open transaction will commit.
-    fn reserve_index(&self) -> Result<()> {
-        let pages: i64 = self
-            .conn()
-            .prepare_cached("PRAGMA page_count")?
-            .query_row([], |row| row.get(0))?;
-        self.core.reserve_toc(pages as u64)
-    }
-
-    /// After a rollback: pages a transaction took from the arena end are
-    /// referenced by nothing. Give them back to the free list.
-    fn return_arena_pages(&self, ranges: &[PageSpan]) {
-        if ranges.is_empty() {
-            return;
-        }
-        let returned = (|| -> Result<()> {
-            self.conn().prepare_cached("BEGIN IMMEDIATE")?.execute([])?;
-            for &span in ranges {
-                crate::allocator::insert_free(self.conn(), span)?;
-            }
-            self.conn().prepare_cached("COMMIT")?.execute([])?;
-            Ok(())
-        })();
-        if returned.is_err() {
-            if !self.conn().is_autocommit() {
-                let _ = self
-                    .conn()
-                    .prepare_cached("ROLLBACK")
-                    .and_then(|mut s| s.execute([]));
-            }
-            self.leaked_pages.set(true);
-        }
-    }
+    // ---- closing ------------------------------------------------------
 
     /// Closes the container cleanly: trims free space at the end of the
     /// file, closes the index and marks the superblock clean. Dropping the
     /// container does the same, ignoring errors.
+    ///
+    /// With a [`Reader`] still open the container cannot close cleanly: its
+    /// index is flushed and closed, the file stays as after a crash (the
+    /// next open recovers it), and this returns [`Error::ReadersOpen`].
     pub fn close(mut self) -> Result<()> {
         self.close_inner()
     }
 
     fn close_inner(&mut self) -> Result<()> {
-        if self.core.active_readers.load(Ordering::Acquire) > 0 {
-            return Err(Error::Invalid(
-                "cannot close container while concurrent readers are still open",
-            ));
-        }
         let Some(conn) = self.conn.take() else {
             return Ok(());
         };
         let writable = self.core.writable;
+        if self.core.active_readers.load(Ordering::Acquire) > 0 {
+            let flushed = if writable {
+                self.core.flush_toc_staged()
+            } else {
+                Ok(())
+            };
+            conn.close().map_err(|(_, error)| Error::from(error))?;
+            flushed?;
+            return Err(Error::ReadersOpen);
+        }
         // Checkpoint the log into the index and delete it first: index
         // pages reach the file (and grow its map) only then, so trimming
         // after it sees the final layout.
@@ -904,7 +790,6 @@ impl Container {
             trimmed = recover::trim_tail(&self.core, &conn);
         }
         let closed = conn.close().map_err(|(_, error)| Error::from(error));
-        toc_vfs::unregister(&self.db_name);
         closed?;
         unlogged?;
         trimmed?;
@@ -924,58 +809,7 @@ impl Container {
         }
         Ok(())
     }
-
-    // ---- settings ----------------------------------------------------------
-
-    /// An application setting (`nvlhd_app_settings`).
-    pub fn app_setting(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        app_setting_on(self.conn(), key)
-    }
-
-    pub fn app_setting_str(&self, key: &str) -> Result<Option<String>> {
-        self.app_setting(key)?
-            .map(|value| String::from_utf8(value).map_err(|_| Error::corrupt("setting utf8")))
-            .transpose()
-    }
-
-    /// The application's own schema version (0 before the first migration).
-    pub fn app_schema_version(&self) -> Result<u32> {
-        Ok(self
-            .app_setting_str(APP_SCHEMA_VERSION_KEY)?
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0))
-    }
-
-    /// Runs `migrate(tx, from)` for each version below `target`, one
-    /// transaction per step, recording the new version with it.
-    pub fn migrate_app(
-        &self,
-        target: u32,
-        mut migrate: impl FnMut(&mut Tx<'_>, u32) -> Result<()>,
-    ) -> Result<()> {
-        let mut version = self.app_schema_version()?;
-        if version > target {
-            return Err(Error::Unsupported("application schema is newer"));
-        }
-        while version < target {
-            self.write(|tx| {
-                migrate(tx, version)?;
-                tx.set_app_setting(APP_SCHEMA_VERSION_KEY, (version + 1).to_string().as_bytes())
-            })?;
-            version += 1;
-        }
-        Ok(())
-    }
 }
-
-pub(crate) fn app_setting_on(conn: &Connection, key: &str) -> Result<Option<Vec<u8>>> {
-    Ok(conn
-        .prepare_cached("SELECT value FROM nvlhd_app_settings WHERE key = ?1")?
-        .query_row(params![key], |row| row.get(0))
-        .optional()?)
-}
-
-pub const APP_SCHEMA_VERSION_KEY: &str = "app_schema_version";
 
 impl Drop for Container {
     fn drop(&mut self) {
@@ -983,215 +817,11 @@ impl Drop for Container {
     }
 }
 
-/// A compile-time read-only, `Send` handle to a container.
-///
-/// Created either concurrently from an open [`Container::reader`] (sharing its
-/// in-memory WAL/SHM to read consistent snapshots while the writer commits on
-/// another thread), or standalone via [`Reader::open_read_only`]. Write
-/// operations do not exist on this type.
-pub struct Reader {
-    conn: Option<Connection>,
-    core: Arc<Core>,
-    _lock: Arc<LockToken>,
-    owns_vfs_name: Option<String>,
-    attached_to_writer: bool,
-}
-
-// Compile-time guarantee: both `Reader` and `StreamReader` can move across threads.
-const _: fn() = || {
-    fn assert_send<T: Send>() {}
-    assert_send::<Reader>();
-    assert_send::<StreamReader>();
-};
-
 impl Reader {
-    /// Opens an existing container strictly read-only. Write operations are
-    /// unrepresentable on the returned [`Reader`].
-    pub fn open_read_only(
-        path: impl AsRef<Path>,
-        unlock: Unlock<'_>,
-        mut options: OpenOptions,
-    ) -> Result<Self> {
-        options.read_only = true;
-        let path: PathBuf = path.as_ref().to_path_buf();
-        let file = FsOpenOptions::new().read(true).write(false).open(&path)?;
-        let (sb, slot, raw) = read_superblocks(&file)?;
-        if let Some(expected) = options.expected_app_id
-            && sb.app_id != expected
-        {
-            return Err(Error::AppIdMismatch);
-        }
-        if sb.required_features & FEATURE_INCOMPLETE != 0 && !options.allow_incomplete {
-            return Err(Error::Incomplete);
-        }
-        let vault_key = sb.key_slots.unlock(unlock)?;
-        Superblock::verify(&raw, &vault_key)?;
-        let lock = lock::acquire(&file, &path, false, options.lock_strategy())?;
-        let file_pages = file.metadata()?.len().div_ceil(PAGE_SIZE as u64);
-        let toc_end = sb.toc_map.end_page();
-        let wal_end = sb.wal_extent.map_or(0, PageSpan::end);
-        let wal_location = options.wal_location(sb.wal_extent.is_some());
-        let codec = PageCodec::new(sb.container_uuid, &vault_key, sb.key_epoch)?;
-        let core = Arc::new(Core::new(
-            file,
-            path,
-            codec,
-            false,
-            options.sync,
-            options.io,
-            wal_location,
-            sb,
-            slot,
-            file_pages.max(toc_end).max(wal_end).max(ARENA_START),
-            file_pages,
-        ));
-        let db_name = toc_vfs::register(core.clone())?;
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = match Connection::open_with_flags_and_vfs(&db_name, flags, toc_vfs::VFS_NAME) {
-            Ok(conn) => conn,
-            Err(error) => {
-                toc_vfs::unregister(&db_name);
-                return Err(error.into());
-            }
-        };
-        toc::configure_reader(&conn)?;
-        toc::check_version(&conn)?;
-        Ok(Self {
-            conn: Some(conn),
-            core,
-            _lock: lock,
-            owns_vfs_name: Some(db_name),
-            attached_to_writer: false,
-        })
-    }
-
-    fn conn(&self) -> &Connection {
-        self.conn.as_ref().expect("reader connection open until drop")
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.core.path
-    }
-
-    pub fn stats(&self) -> Result<ContainerStats> {
-        stats_on(&self.core, self.conn())
-    }
-
-    pub fn object(&self, id: &str) -> Result<Option<ObjectInfo>> {
-        crate::model::object_on(self.conn(), id)
-    }
-
-    pub fn object_count(&self) -> Result<u64> {
-        crate::model::object_count_on(self.conn())
-    }
-
-    pub fn object_ids(&self) -> Result<Vec<String>> {
-        crate::model::object_ids_on(self.conn())
-    }
-
-    pub fn meta_encoded(&self, object_id: &str, name: &str) -> Result<Option<Encoded>> {
-        crate::model::meta_encoded_on(self.conn(), object_id, name)
-    }
-
-    pub fn meta(&self, object_id: &str, name: &str) -> Result<Option<Vec<u8>>> {
-        self.meta_encoded(object_id, name)?
-            .map(Encoded::decode)
-            .transpose()
-    }
-
-    pub fn stream_info(&self, object_id: &str, name: &str) -> Result<Option<StreamInfo>> {
-        stream_info_on(self.conn(), object_id, name)
-    }
-
-    pub fn stream_extents(&self, object_id: &str, name: &str) -> Result<Vec<Extent>> {
-        Ok(stream_layout_on(self.conn(), object_id, name)?
-            .map(|layout| layout.extents)
-            .unwrap_or_default())
-    }
-
-    pub fn read_stream_encoded(&self, object_id: &str, name: &str) -> Result<Encoded> {
-        Ok(read_stream_with_info_on(self.conn(), &self.core, object_id, name)?.0)
-    }
-
-    pub fn read_stream(&self, object_id: &str, name: &str) -> Result<Vec<u8>> {
-        self.read_stream_encoded(object_id, name)?.decode()
-    }
-
-    pub fn read_stream_into(&self, object_id: &str, name: &str, out: &mut Vec<u8>) -> Result<()> {
-        read_stream_into_on(self.conn(), &self.core, object_id, name, out)
-    }
-
-    pub fn read_stream_range(
-        &self,
-        object_id: &str,
-        name: &str,
-        offset: u64,
-        len: u64,
-    ) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        self.read_stream_range_into(object_id, name, offset, len, &mut out)?;
-        Ok(out)
-    }
-
-    pub fn read_stream_range_into(
-        &self,
-        object_id: &str,
-        name: &str,
-        offset: u64,
-        len: u64,
-        out: &mut Vec<u8>,
-    ) -> Result<()> {
-        read_stream_range_into_on(self.conn(), &self.core, object_id, name, offset, len, out)
-    }
-
-    pub fn open_stream(&self, object_id: &str, name: &str) -> Result<StreamReader> {
-        let layout = stream_layout_on(self.conn(), object_id, name)?
-            .ok_or(Error::NotFound("stream"))?;
-        Ok(open_stream_from_layout(self.core.clone(), layout))
-    }
-
-    pub fn find_tag(&self, namespace: &str, text: &str) -> Result<Option<String>> {
-        let norm = normalize_cow(text);
-        crate::model::find_tag_norm_on(self.conn(), namespace, &norm)
-    }
-
-    pub fn tag_info(&self, id: &str) -> Result<Option<TagInfo>> {
-        crate::model::tag_info_on(self.conn(), id)
-    }
-
-    pub fn object_tag_ids(&self, object_id: &str) -> Result<Vec<(String, Option<i64>)>> {
-        crate::model::object_tag_ids_on(self.conn(), object_id)
-    }
-
-    pub fn collections(&self) -> Result<Vec<CollectionInfo>> {
-        crate::model::collections_on(self.conn())
-    }
-
-    pub fn object_collection_ids(&self, object_id: &str) -> Result<Vec<String>> {
-        crate::model::object_collection_ids_on(self.conn(), object_id)
-    }
-
-    pub fn app_setting(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        app_setting_on(self.conn(), key)
-    }
-
-    pub fn app_setting_str(&self, key: &str) -> Result<Option<String>> {
-        self.app_setting(key)?
-            .map(|value| String::from_utf8(value).map_err(|_| Error::corrupt("setting utf8")))
-            .transpose()
-    }
-
-    pub fn prepare_raw_query(&self, sql: &str) -> Result<RawQueryStmt<'_>> {
-        crate::raw_sql::prepare_read(self.conn(), sql)
-    }
-
-    pub fn raw_query<T>(
-        &self,
-        sql: &str,
-        params: impl Params,
-        map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
-    ) -> Result<Vec<T>> {
-        self.prepare_raw_query(sql)?.query(params, map)
+    pub(crate) fn conn(&self) -> &Connection {
+        self.conn
+            .as_ref()
+            .expect("reader connection is open until drop")
     }
 }
 
@@ -1200,105 +830,6 @@ impl Drop for Reader {
         if let Some(conn) = self.conn.take() {
             let _ = conn.close();
         }
-        if let Some(name) = self.owns_vfs_name.take() {
-            toc_vfs::unregister(&name);
-        }
-        if self.attached_to_writer {
-            self.core.active_readers.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-}
-
-/// One write transaction. See [`Container::write`].
-pub struct Tx<'c> {
-    pub(crate) c: &'c Container,
-    /// Pages freed by this transaction, released to `nvlhd_free` only when
-    /// it is about to commit, so it never reuses them itself.
-    pub(crate) freed: Vec<PageSpan>,
-    pub(crate) small_freed: Vec<PageSpan>,
-    /// Pages taken from the arena end, returned if the transaction fails.
-    pub(crate) arena_taken: Vec<PageSpan>,
-    /// Reusable page staging buffer for stream writes and page moves in this
-    /// transaction.
-    pub(crate) scratch: Vec<PageBuf>,
-    pub(crate) cache_patch: CachePatch,
-}
-
-/// How the read cache catches up with a committed transaction.
-pub(crate) enum CachePatch {
-    /// Re-read the links of these objects (a deleted one drops out).
-    Objects(HashSet<String>),
-    /// Too much changed (a collection renamed, every tag cleared): reload.
-    Reload,
-}
-
-impl CachePatch {
-    pub(crate) fn reload(&mut self) {
-        *self = Self::Reload;
-    }
-}
-
-impl<'c> Tx<'c> {
-    fn new(c: &'c Container) -> Self {
-        Self {
-            c,
-            freed: Vec::new(),
-            small_freed: Vec::new(),
-            arena_taken: Vec::new(),
-            scratch: Vec::new(),
-            cache_patch: CachePatch::Objects(HashSet::new()),
-        }
-    }
-
-    /// Reads inside the transaction see its own writes.
-    pub fn container(&self) -> &'c Container {
-        self.c
-    }
-
-    pub(crate) fn conn(&self) -> &'c Connection {
-        self.c.conn()
-    }
-
-    /// Notes that an object's links changed.
-    pub(crate) fn touched(&mut self, object_id: &str) {
-        if let CachePatch::Objects(ids) = &mut self.cache_patch
-            && !ids.contains(object_id)
-        {
-            ids.insert(object_id.to_owned());
-        }
-    }
-
-    pub fn set_app_setting(&mut self, key: &str, value: &[u8]) -> Result<()> {
-        self.conn()
-            .prepare_cached(
-                "INSERT INTO nvlhd_app_settings (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            )?
-            .execute(params![key, value])?;
-        Ok(())
-    }
-
-    pub fn delete_app_setting(&mut self, key: &str) -> Result<()> {
-        self.conn()
-            .prepare_cached("DELETE FROM nvlhd_app_settings WHERE key = ?1")?
-            .execute(params![key])?;
-        Ok(())
-    }
-
-    fn patch_cache(&self) {
-        let mut slot = self.c.cache.borrow_mut();
-        let Some(cache) = slot.as_mut() else {
-            return;
-        };
-        let CachePatch::Objects(ids) = &self.cache_patch else {
-            *slot = None;
-            return;
-        };
-        for id in ids {
-            if cache.refresh_object(self.c.conn(), id).is_err() {
-                *slot = None;
-                return;
-            }
-        }
+        self.core.active_readers.fetch_sub(1, Ordering::AcqRel);
     }
 }

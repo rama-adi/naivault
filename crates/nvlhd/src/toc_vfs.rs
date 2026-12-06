@@ -27,9 +27,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::codec::{Seal, TagSink};
 use crate::error::{Error, Result};
-use crate::page_crypto::{
-    Domain, PAGE_SIZE, PAYLOAD_LEN, PageBuf, TAG_LEN, TagBuf, page_tag,
-};
+use crate::page_crypto::{Domain, PAGE_SIZE, PAYLOAD_LEN, PageBuf, TAG_LEN, TagBuf, page_tag};
 use crate::pages::{Core, PageSpan, Slot, WalLocation};
 use crate::superblock::crc32c;
 use crate::sys::{pread, pwrite, sync_dir, sync_file};
@@ -59,9 +57,16 @@ pub(crate) fn register(core: Arc<Core>) -> Result<String> {
 }
 
 pub(crate) fn unregister(name: &str) {
-    if let Ok(mut registry) = REGISTRY.lock() {
-        registry.remove(name);
-    }
+    let core = REGISTRY
+        .lock()
+        .ok()
+        .and_then(|mut registry| registry.remove(name));
+    // Every connection is closed by now. A log no connection deleted (the
+    // writer closed with readers open, and readers cannot delete it) still
+    // sits in the core and holds it: drop it, or the core and its locked
+    // file would never be freed. The file keeps the log for the next open.
+    let wal = core.and_then(|core| core.shared_wal.lock().ok()?.take());
+    drop(wal);
 }
 
 fn lookup(name: &str) -> Option<Arc<Core>> {
@@ -82,7 +87,11 @@ impl DbLockState {
     }
 
     fn lock(&mut self, conn_id: u64, level: c_int) -> c_int {
-        let current = self.holders.get(&conn_id).copied().unwrap_or(ffi::SQLITE_LOCK_NONE);
+        let current = self
+            .holders
+            .get(&conn_id)
+            .copied()
+            .unwrap_or(ffi::SQLITE_LOCK_NONE);
         if level <= current {
             return ffi::SQLITE_OK;
         }
@@ -155,13 +164,7 @@ impl ShmState {
         }
     }
 
-    fn map(
-        &mut self,
-        conn_id: u64,
-        region: usize,
-        size: usize,
-        extend: bool,
-    ) -> Option<*mut u8> {
+    fn map(&mut self, conn_id: u64, region: usize, size: usize, extend: bool) -> Option<*mut u8> {
         if !self.mapped_conns.contains(&conn_id) {
             self.mapped_conns.push(conn_id);
         }
@@ -376,8 +379,7 @@ fn open_or_get_shared_wal(
     if let Some(existing) = slot.as_ref() {
         return Ok(existing.clone());
     }
-    let use_embedded = core.wal_location == WalLocation::Embedded
-        || core.wal_extent()?.is_some();
+    let use_embedded = core.wal_location == WalLocation::Embedded || core.wal_extent()?.is_some();
     let sidecar = if use_embedded {
         Sidecar::open_embedded(core.clone(), create, read_only)?
     } else {
@@ -481,7 +483,10 @@ unsafe extern "C" fn x_delete(
             if let Ok(Some(extent)) = core.wal_extent() {
                 // Zero page 0 of the embedded WAL extent so it loads as empty.
                 let zero = [0_u8; PAGE_SIZE];
-                if core.pwrite(&zero, extent.start() * PAGE_SIZE as u64).is_err() {
+                if core
+                    .pwrite(&zero, extent.start() * PAGE_SIZE as u64)
+                    .is_err()
+                {
                     return ffi::SQLITE_IOERR_DELETE;
                 }
                 if core.sync().is_err() {
@@ -698,7 +703,9 @@ unsafe extern "C" fn x_write(
     // SAFETY: SQLite passes `amount` readable bytes.
     let data = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), amount as usize) };
     let result = match kind(file) {
-        FileKind::Main { core, read_only, .. } => {
+        FileKind::Main {
+            core, read_only, ..
+        } => {
             if *read_only {
                 Err(Error::ReadOnly)
             } else {
@@ -807,10 +814,7 @@ unsafe extern "C" fn x_unlock(file: *mut ffi::sqlite3_file, level: c_int) -> c_i
     }
 }
 
-unsafe extern "C" fn x_check_reserved_lock(
-    file: *mut ffi::sqlite3_file,
-    out: *mut c_int,
-) -> c_int {
+unsafe extern "C" fn x_check_reserved_lock(file: *mut ffi::sqlite3_file, out: *mut c_int) -> c_int {
     let reserved = match kind(file) {
         FileKind::Main { core, conn_id, .. } => core
             .db_locks
@@ -854,9 +858,11 @@ unsafe extern "C" fn x_shm_lock(
     let FileKind::Main { core, conn_id, .. } = kind(file) else {
         return ffi::SQLITE_IOERR_SHMLOCK;
     };
-    core.shm.lock().map_or(ffi::SQLITE_IOERR_SHMLOCK, |mut shm| {
-        shm.lock(*conn_id, offset as usize, n as usize, flags)
-    })
+    core.shm
+        .lock()
+        .map_or(ffi::SQLITE_IOERR_SHMLOCK, |mut shm| {
+            shm.lock(*conn_id, offset as usize, n as usize, flags)
+        })
 }
 
 unsafe extern "C" fn x_shm_barrier(_file: *mut ffi::sqlite3_file) {
@@ -1139,8 +1145,8 @@ impl DirtyChunks {
         }
         let mut run: Option<(usize, usize)> = None;
         let max_words = limit.div_ceil(64).min(self.words.len());
-        for word_idx in 0..max_words {
-            let mut word = std::mem::take(&mut self.words[word_idx]);
+        for (word_idx, slot) in self.words[..max_words].iter_mut().enumerate() {
+            let mut word = std::mem::take(slot);
             let base = word_idx * 64;
             if base + 64 > limit {
                 let keep = limit - base;
@@ -1188,8 +1194,13 @@ impl SidecarBacking {
                     return Ok(0);
                 }
                 let avail_pages = span.count() - page_index;
-                let max_bytes = (avail_pages as usize).saturating_mul(PAGE_SIZE).min(buf.len());
-                let read = core.pread(&mut buf[..max_bytes], (span.start() + page_index) * PAGE_SIZE as u64)?;
+                let max_bytes = (avail_pages as usize)
+                    .saturating_mul(PAGE_SIZE)
+                    .min(buf.len());
+                let read = core.pread(
+                    &mut buf[..max_bytes],
+                    (span.start() + page_index) * PAGE_SIZE as u64,
+                )?;
                 buf[read..].fill(0);
                 Ok(read)
             }
@@ -1629,7 +1640,7 @@ fn file_control_reserve(conn: &rusqlite::Connection, value: &mut c_int) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Container, CreateOptions, NewKey};
+    use crate::Container;
 
     fn pattern(len: usize, seed: u8) -> Vec<u8> {
         (0..len)
@@ -1693,12 +1704,9 @@ mod tests {
     #[test]
     fn a_torn_flush_leaves_the_synced_journal_or_the_new_one() {
         let dir = tempfile::tempdir().unwrap();
-        let c = Container::create(
-            dir.path().join("c.nvlhd"),
-            NewKey::Open,
-            CreateOptions::default(),
-        )
-        .unwrap();
+        let c = Container::options()
+            .create(dir.path().join("c.nvlhd"))
+            .unwrap();
         let core = c.core.clone();
         let mut journal =
             Sidecar::open_at(core.clone(), &dir.path().join("journal"), true, false).unwrap();

@@ -17,10 +17,8 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use nvlhd::{
-    Codec, Container, CreateOptions, Encoded, KdfParams, KeySlot, NewKey, NewObject, NewTag,
-    OpenOptions, Unlock,
-};
+use nvlhd::prelude::*;
+use nvlhd::{CollectionId, KdfParams, KeySlot, NewCollection, NewObject, NewTag, TagIdBuf};
 use rusqlite::Connection;
 use zeroize::Zeroizing;
 
@@ -158,13 +156,20 @@ fn plain_size(payload: &StoredPayload) -> Result<u64> {
     Ok(plain.len() as u64)
 }
 
+/// The codec of a legacy payload's code.
+fn legacy_codec(code: i64) -> Result<Codec> {
+    match code {
+        0 => Ok(Codec::None),
+        1 => Ok(Codec::Zstd),
+        2 => Ok(Codec::ZstdMax),
+        _ => Err(StoreError::InvalidMetadata("legacy payload codec")),
+    }
+}
+
 fn encoded(payload: StoredPayload) -> Result<Encoded> {
     let size = plain_size(&payload)?;
-    Ok(Encoded::stored(
-        payload.bytes,
-        Codec::from_code(payload.codec)?,
-        size,
-    )?)
+    let codec = legacy_codec(payload.codec)?;
+    Ok(Encoded::from_parts(codec, payload.bytes, size)?)
 }
 
 /// Upgrades a `.naivl` step by step; see the module docs.
@@ -177,7 +182,7 @@ pub struct Upgrader {
     password: Option<String>,
     vault: Option<Vault>,
     /// Legacy caption id -> tag id in the new container.
-    tag_ids: HashMap<String, String>,
+    tag_ids: HashMap<String, TagIdBuf>,
     image_ids: Vec<String>,
     next: usize,
     phase: UpgradePhase,
@@ -343,7 +348,7 @@ impl Upgrader {
         let legacy = self.legacy()?;
         let vault_id = legacy.vault_id();
         let material = legacy.key_material()?;
-        let vault = match self.reopen_partial(&vault_id)? {
+        let mut vault = match self.reopen_partial(&vault_id)? {
             Some(vault) => vault,
             None => {
                 let _ = std::fs::remove_file(&self.partial);
@@ -352,10 +357,8 @@ impl Upgrader {
                 }
                 let vault_key = Zeroizing::new(material.vault_key);
                 let slot = match material.wrapped {
-                    None => KeySlot::Open {
-                        vault_key: vault_key.clone(),
-                    },
-                    Some((kdf, salt, wrapped)) => KeySlot::from_wrapped(
+                    None => KeySlot::unprotected(&vault_key),
+                    Some((kdf, salt, wrapped)) => KeySlot::wrapped_password(
                         KdfParams {
                             memory_cost_kib: kdf.memory_cost_kib,
                             time_cost: kdf.time_cost,
@@ -365,16 +368,12 @@ impl Upgrader {
                         &wrapped,
                     )?,
                 };
-                let c = Container::create(
-                    &self.partial,
-                    NewKey::Existing { vault_key, slot },
-                    CreateOptions {
-                        app_id: NAIVAULT_APP_ID,
-                        incomplete: true,
-                        ..CreateOptions::default()
-                    },
-                )?;
-                let vault = Vault::from_container(c)?;
+                let c = Container::options()
+                    .existing_key(vault_key, slot)
+                    .app_id(NAIVAULT_APP_ID)
+                    .incomplete()
+                    .create(&self.partial)?;
+                let mut vault = Vault::from_container(c)?;
                 vault.set_setting(CONVERTED_FROM_KEY, &vault_id)?;
                 vault
             }
@@ -394,37 +393,40 @@ impl Upgrader {
             .container()
             .collections()?
             .into_iter()
-            .map(|collection| collection.id)
+            .map(|collection| collection.id.into_string())
             .collect::<BTreeSet<_>>();
         let existing_devices = vault
             .list_paired_devices()?
             .into_iter()
             .map(|device| device.id)
             .collect::<BTreeSet<_>>();
-        let tag_ids = vault.container().write(|tx| {
+        let tag_ids = vault.container_mut().write(|tx| {
             if let Some(value) = &compression {
-                tx.set_app_setting(COMPRESSION_KEY, value.as_bytes())?;
+                tx.set_app_setting(COMPRESSION_KEY, value)?;
             }
             if let Some(value) = &original_size {
-                tx.set_app_setting(ORIGINAL_SIZE_KEY, value.as_bytes())?;
+                tx.set_app_setting(ORIGINAL_SIZE_KEY, value)?;
             }
             tx.set_app_setting(
                 PAIRING_REQUIRED_KEY,
-                if pairing_required { b"1" } else { b"0" },
+                if pairing_required { "1" } else { "0" },
             )?;
             for (id, title, created_at) in &categories {
                 if !existing_categories.contains(id) {
-                    tx.insert_collection(id, title, *created_at)?;
+                    tx.create_collection(
+                        NewCollection::new(title)
+                            .with_id(CollectionId::new(id))
+                            .created_at(*created_at),
+                    )?;
                 }
             }
             let mut tag_ids = HashMap::with_capacity(captions.len());
             for caption in &captions {
-                let id = tx.insert_tag(NewTag {
-                    id: &caption.id,
-                    namespace: &caption.caption_type,
-                    text: &caption.text,
-                    created_at: caption.created_at,
-                })?;
+                let id = tx.ensure_tag(
+                    NewTag::new(&caption.caption_type, &caption.text)
+                        .with_id(TagId::new(&caption.id))
+                        .created_at(caption.created_at),
+                )?;
                 tag_ids.insert(caption.id.clone(), id);
             }
             for device in devices.iter().filter(|d| !existing_devices.contains(&d.id)) {
@@ -451,19 +453,14 @@ impl Upgrader {
         if !self.partial.exists() {
             return Ok(None);
         }
-        let opened = Container::open(
-            &self.partial,
-            Unlock::from_option(self.password.as_deref()),
-            OpenOptions {
-                allow_incomplete: true,
-                expected_app_id: Some(NAIVAULT_APP_ID),
-                ..OpenOptions::default()
-            },
-        );
-        let Ok(c) = opened else {
+        let mut options = Container::options().app_id(NAIVAULT_APP_ID).incomplete();
+        if let Some(password) = &self.password {
+            options = options.password(password);
+        }
+        let Ok(c) = options.open(&self.partial) else {
             return Ok(None);
         };
-        if !c.is_incomplete()?
+        if !c.header().incomplete
             || c.app_setting_str(CONVERTED_FROM_KEY)?.as_deref() != Some(vault_id)
         {
             return Ok(None);
@@ -471,44 +468,52 @@ impl Upgrader {
         Ok(Some(Vault::from_container(c)?))
     }
 
-    fn copy_images(&self, ids: &[String]) -> Result<()> {
-        let vault = self.vault()?;
-        let legacy = self.legacy()?;
+    fn copy_images(&mut self, ids: &[String]) -> Result<()> {
         let mut exported = Vec::with_capacity(ids.len());
-        for id in ids {
-            if vault.container().object(id)?.is_some() {
-                continue;
+        {
+            let vault = self.vault()?;
+            let legacy = self.legacy()?;
+            for id in ids {
+                if vault.container().object(ObjectId::new(id))?.is_some() {
+                    continue;
+                }
+                exported.push(encoded_payloads(legacy.export_image(id)?)?);
             }
-            let image = legacy.export_image(id)?;
-            let payload = encoded_payloads(image)?;
-            exported.push(payload);
         }
         if exported.is_empty() {
             return Ok(());
         }
         let tag_ids = &self.tag_ids;
-        vault.container().write(|tx| {
+        let vault = self
+            .vault
+            .as_mut()
+            .ok_or(StoreError::Internal("upgrade target not open"))?;
+        vault.container_mut().write(|tx| {
             for (image, payload, thumbnail) in &exported {
-                tx.create_object(NewObject {
-                    id: Some(&image.id),
-                    kind: &image.kind,
-                    created_at: image.created_at,
-                })?;
-                tx.put_stream(&image.id, IMAGE_STREAM, payload)?;
+                let id = ObjectId::new(&image.id);
+                tx.create_object(
+                    NewObject::new(&image.kind)
+                        .with_id(id)
+                        .created_at(image.created_at),
+                )?;
+                tx.write_stream(id, IMAGE_STREAM).encoded(payload)?;
                 if let Some(thumbnail) = thumbnail {
-                    tx.put_stream(&image.id, THUMB_STREAM, thumbnail)?;
+                    tx.write_stream(id, THUMB_STREAM).encoded(thumbnail)?;
                 }
                 if let Some(json) = &image.metadata_json {
-                    tx.put_meta(&image.id, METADATA, json.as_bytes(), Codec::Zstd)?;
+                    tx.put_meta(id, METADATA, json.as_bytes(), Codec::Zstd)?;
                 }
                 for (caption_id, chara_idx) in &image.caption_links {
                     let Some(tag) = tag_ids.get(caption_id) else {
                         continue;
                     };
-                    tx.link_tag(&image.id, tag, *chara_idx)?;
+                    match chara_idx {
+                        Some(index) => tx.link_tag_qualified(id, tag, *index)?,
+                        None => tx.link_tag(id, tag)?,
+                    };
                 }
                 for category in &image.category_ids {
-                    tx.add_to_collection(&image.id, category)?;
+                    tx.add_to_collection(id, CollectionId::new(category))?;
                 }
             }
             Ok(())
@@ -535,21 +540,23 @@ impl Upgrader {
         let legacy = self.legacy()?;
         let image = legacy.export_image(id)?;
         let c = vault.container();
+        let oid = ObjectId::new(id);
         let object = c
-            .object(id)?
+            .object(oid)?
             .ok_or_else(|| mismatch("upgrade verification failed: missing image"))?;
         if object.kind != image.kind || object.created_at != image.created_at {
             return Err(mismatch("upgrade verification failed: image record"));
         }
         let stream = c
-            .stream_info(id, IMAGE_STREAM)?
+            .stream(oid, IMAGE_STREAM)
+            .info()?
             .ok_or_else(|| mismatch("upgrade verification failed: missing image stream"))?;
         if stream.digest != nvlhd::content_digest(&image.image.bytes)
-            || stream.codec.code() != image.image.codec
+            || stream.codec != legacy_codec(image.image.codec)?
         {
             return Err(mismatch("upgrade verification failed: image payload"));
         }
-        match (&image.thumbnail, c.stream_info(id, THUMB_STREAM)?) {
+        match (&image.thumbnail, c.stream(oid, THUMB_STREAM).info()?) {
             (None, None) => {}
             (Some(legacy_thumb), Some(stream))
                 if stream.digest == nvlhd::content_digest(&legacy_thumb.bytes) => {}
@@ -560,8 +567,9 @@ impl Upgrader {
         }
         let legacy_categories = image.category_ids.iter().cloned().collect::<BTreeSet<_>>();
         let categories = c
-            .object_collection_ids(id)?
+            .collection_ids(oid)?
             .into_iter()
+            .map(|id| id.into_string())
             .collect::<BTreeSet<_>>();
         if legacy_categories != categories {
             return Err(mismatch("upgrade verification failed: category membership"));
@@ -571,7 +579,11 @@ impl Upgrader {
             .iter()
             .filter_map(|(caption, idx)| self.tag_ids.get(caption).map(|tag| (tag.clone(), *idx)))
             .collect::<BTreeSet<_>>();
-        let tags = c.object_tag_ids(id)?.into_iter().collect::<BTreeSet<_>>();
+        let tags = c
+            .tag_links(oid)?
+            .into_iter()
+            .map(|link| (link.tag, link.qualifier))
+            .collect::<BTreeSet<_>>();
         if legacy_tags != tags {
             return Err(mismatch("upgrade verification failed: tag set"));
         }
@@ -580,11 +592,11 @@ impl Upgrader {
 
     /// Clears `INCOMPLETE`, closes the container and moves it into place.
     fn finish(&mut self) -> Result<()> {
-        let vault = self
+        let mut vault = self
             .vault
             .take()
             .ok_or(StoreError::Internal("upgrade target not open"))?;
-        vault.container().set_incomplete(false)?;
+        vault.container_mut().mark_complete()?;
         vault.close()?;
         if self.target.exists() {
             return Err(StoreError::Io(std::io::Error::new(

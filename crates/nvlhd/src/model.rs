@@ -3,39 +3,15 @@
 use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::codec::{Codec, Encoded};
-use crate::container::{Container, Tx};
-use crate::error::{Error, Result};
+use crate::error::{Entity, Error, Result};
+use crate::ids::{CollectionId, CollectionIdBuf, ObjectId, ObjectIdBuf, TagId, TagIdBuf, new_id};
 use crate::stream::Placement;
+use crate::tx::Tx;
 
-/// Tables with a unique text `id` mapped to an integer primary key.
-#[derive(Clone, Copy)]
-pub(crate) enum KeyTable {
-    Object,
-    Tag,
-    Collection,
-}
-
-impl KeyTable {
-    fn sql(self) -> &'static str {
-        match self {
-            Self::Object => "SELECT oid FROM nvlhd_objects WHERE id = ?1",
-            Self::Tag => "SELECT tid FROM nvlhd_tags WHERE id = ?1",
-            Self::Collection => "SELECT cid FROM nvlhd_collections WHERE id = ?1",
-        }
-    }
-
-    fn what(self) -> &'static str {
-        match self {
-            Self::Object => "object",
-            Self::Tag => "tag",
-            Self::Collection => "collection",
-        }
-    }
-}
-
+/// Seconds since the Unix epoch.
 pub fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -48,10 +24,14 @@ pub fn normalize(text: &str) -> String {
     normalize_cow(text).into_owned()
 }
 
-/// Zero-allocation fast path when `text` is already trimmed lowercase ASCII.
+/// [`normalize`] without allocating when `text` is already trimmed
+/// lowercase ASCII.
 pub(crate) fn normalize_cow(text: &str) -> Cow<'_, str> {
     let trimmed = text.trim();
-    if trimmed.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
         Cow::Borrowed(trimmed)
     } else {
         Cow::Owned(trimmed.to_lowercase())
@@ -60,63 +40,225 @@ pub(crate) fn normalize_cow(text: &str) -> Cow<'_, str> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectInfo {
-    pub id: String,
+    pub id: ObjectIdBuf,
     pub kind: String,
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone)]
+/// A new object for [`Tx::create_object`]: its kind, and optionally the id
+/// and creation time to give it. A `&str` is an object of that kind.
+///
+/// ```
+/// # use nvlhd::{NewObject, ObjectId};
+/// let fresh = NewObject::new("image/png");
+/// let carried = NewObject::new("image/png").with_id(ObjectId::new("a1")).created_at(1_700_000_000);
+/// ```
+#[derive(Debug, Clone, Copy)]
+#[must_use]
 pub struct NewObject<'a> {
-    /// Keep an existing id (e.g. carried over); otherwise a time-ordered
-    /// UUID v7, so new ids append to the index instead of landing at random.
-    pub id: Option<&'a str>,
-    pub kind: &'a str,
-    pub created_at: i64,
+    kind: &'a str,
+    id: Option<&'a ObjectId>,
+    created_at: Option<i64>,
+}
+
+impl<'a> NewObject<'a> {
+    /// An object of `kind`, with a fresh time-ordered id, created now.
+    pub fn new(kind: &'a str) -> Self {
+        Self {
+            kind,
+            id: None,
+            created_at: None,
+        }
+    }
+
+    /// Keep this id (e.g. carried over from another store).
+    pub fn with_id(mut self, id: &'a ObjectId) -> Self {
+        self.id = Some(id);
+        self
+    }
+
+    /// Created at this time (seconds since the Unix epoch) instead of now.
+    pub fn created_at(mut self, created_at: i64) -> Self {
+        self.created_at = Some(created_at);
+        self
+    }
+}
+
+impl<'a> From<&'a str> for NewObject<'a> {
+    fn from(kind: &'a str) -> Self {
+        Self::new(kind)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagInfo {
-    pub id: String,
+    pub id: TagIdBuf,
     pub namespace: String,
     pub text: String,
     pub created_at: i64,
 }
 
-/// A tag with a known id and creation time, e.g. carried over.
-#[derive(Debug, Clone)]
+/// A tag for [`Tx::ensure_tag`]: `(namespace, text)`, and optionally the id
+/// and creation time to give it if it does not exist yet. A
+/// `(namespace, text)` pair converts into one.
+#[derive(Debug, Clone, Copy)]
+#[must_use]
 pub struct NewTag<'a> {
-    pub id: &'a str,
-    pub namespace: &'a str,
-    pub text: &'a str,
-    pub created_at: i64,
+    namespace: &'a str,
+    text: &'a str,
+    id: Option<&'a TagId>,
+    created_at: Option<i64>,
+}
+
+impl<'a> NewTag<'a> {
+    pub fn new(namespace: &'a str, text: &'a str) -> Self {
+        Self {
+            namespace,
+            text,
+            id: None,
+            created_at: None,
+        }
+    }
+
+    /// The id to create the tag with (e.g. carried over).
+    pub fn with_id(mut self, id: &'a TagId) -> Self {
+        self.id = Some(id);
+        self
+    }
+
+    /// The creation time to create the tag with, instead of now.
+    pub fn created_at(mut self, created_at: i64) -> Self {
+        self.created_at = Some(created_at);
+        self
+    }
+}
+
+impl<'a> From<(&'a str, &'a str)> for NewTag<'a> {
+    fn from((namespace, text): (&'a str, &'a str)) -> Self {
+        Self::new(namespace, text)
+    }
+}
+
+/// One tag link of an object: the tag, and the qualifier it was linked
+/// with, if any.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TagLink {
+    pub tag: TagIdBuf,
+    pub qualifier: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectionInfo {
-    pub id: String,
+    pub id: CollectionIdBuf,
     pub title: String,
     pub created_at: i64,
-    pub object_count: u64,
+    /// How many objects it holds.
+    pub objects: u64,
+}
+
+/// A new collection for [`Tx::create_collection`]: its title, and
+/// optionally the id and creation time. A `&str` is a collection with that
+/// title.
+#[derive(Debug, Clone, Copy)]
+#[must_use]
+pub struct NewCollection<'a> {
+    title: &'a str,
+    id: Option<&'a CollectionId>,
+    created_at: Option<i64>,
+}
+
+impl<'a> NewCollection<'a> {
+    pub fn new(title: &'a str) -> Self {
+        Self {
+            title,
+            id: None,
+            created_at: None,
+        }
+    }
+
+    pub fn with_id(mut self, id: &'a CollectionId) -> Self {
+        self.id = Some(id);
+        self
+    }
+
+    pub fn created_at(mut self, created_at: i64) -> Self {
+        self.created_at = Some(created_at);
+        self
+    }
+}
+
+impl<'a> From<&'a str> for NewCollection<'a> {
+    fn from(title: &'a str) -> Self {
+        Self::new(title)
+    }
 }
 
 impl Tx<'_> {
-    pub fn create_object(&mut self, spec: NewObject<'_>) -> Result<String> {
-        let id = spec
+    // ---- keys ---------------------------------------------------------
+
+    pub(crate) fn object_key(&self, id: &ObjectId) -> Result<Option<i64>> {
+        Ok(self
+            .conn()
+            .prepare_cached("SELECT oid FROM nvlhd_objects WHERE id = ?1")?
+            .query_row(params![id], |row| row.get(0))
+            .optional()?)
+    }
+
+    pub(crate) fn require_object(&self, id: &ObjectId) -> Result<i64> {
+        self.object_key(id)?.ok_or(Error::NotFound(Entity::Object))
+    }
+
+    fn require_tag(&self, id: &TagId) -> Result<i64> {
+        self.conn()
+            .prepare_cached("SELECT tid FROM nvlhd_tags WHERE id = ?1")?
+            .query_row(params![id], |row| row.get(0))
+            .optional()?
+            .ok_or(Error::NotFound(Entity::Tag))
+    }
+
+    fn require_collection(&self, id: &CollectionId) -> Result<i64> {
+        self.conn()
+            .prepare_cached("SELECT cid FROM nvlhd_collections WHERE id = ?1")?
+            .query_row(params![id], |row| row.get(0))
+            .optional()?
+            .ok_or(Error::NotFound(Entity::Collection))
+    }
+
+    /// The `tid`s an object links to.
+    fn linked_tids(&self, oid: i64) -> Result<Vec<i64>> {
+        let mut stmt = self
+            .conn()
+            .prepare_cached("SELECT DISTINCT tid FROM nvlhd_object_tags WHERE oid = ?1")?;
+        let tids = stmt
+            .query_map(params![oid], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(tids)
+    }
+
+    // ---- objects ------------------------------------------------------
+
+    /// Creates an object and returns its id.
+    pub fn create_object<'a>(&mut self, object: impl Into<NewObject<'a>>) -> Result<ObjectIdBuf> {
+        let object = object.into();
+        let id = object
             .id
-            .map(str::to_owned)
-            .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+            .map_or_else(|| ObjectIdBuf::new(new_id()), ObjectId::to_owned);
         self.conn()
             .prepare_cached("INSERT INTO nvlhd_objects (id, kind, created_at) VALUES (?1, ?2, ?3)")?
-            .execute(params![id, spec.kind, spec.created_at])?;
+            .execute(params![
+                id,
+                object.kind,
+                object.created_at.unwrap_or_else(unix_now)
+            ])?;
         Ok(id)
     }
 
-    /// Deletes an object, its streams (pages freed on commit), metadata and
-    /// links. Returns the ids of the tags it was linked to, so the caller
-    /// can drop the ones nothing uses any more; `None` if it did not exist.
-    pub fn delete_object(&mut self, id: &str) -> Result<Option<Vec<String>>> {
-        let Some(oid) = self.c.object_key(id)? else {
-            return Ok(None);
+    /// Deletes an object with its streams (their pages are freed on
+    /// commit), metadata and links. Returns whether it existed. Tags it
+    /// leaves unlinked stay until [`Self::delete_orphaned_tags`].
+    pub fn delete_object(&mut self, id: &ObjectId) -> Result<bool> {
+        let Some(oid) = self.object_key(id)? else {
+            return Ok(false);
         };
         let extents = {
             let mut stmt = self.conn().prepare_cached(
@@ -136,27 +278,37 @@ impl Tx<'_> {
         for (placement, start, count) in extents {
             self.free_stream_pages(Placement::from_code(placement)?, start as u64, count as u64);
         }
-        let tags = self.c.linked_tag_ids(oid)?;
+        let tids = self.linked_tids(oid)?;
+        self.unlinked_tags.extend(tids);
         self.conn()
             .prepare_cached("DELETE FROM nvlhd_objects WHERE oid = ?1")?
             .execute(params![oid])?;
         self.touched(id);
-        Ok(Some(tags))
+        Ok(true)
     }
 
-    /// Stores a small named blob in the index itself, encoding it.
+    // ---- metadata -----------------------------------------------------
+
+    /// Stores a small named blob of an object in the index itself, encoded
+    /// with `codec`.
     pub fn put_meta(
         &mut self,
-        object_id: &str,
+        object: &ObjectId,
         name: &str,
         plain: &[u8],
         codec: Codec,
     ) -> Result<()> {
-        self.put_meta_encoded(object_id, name, &Encoded::encode(plain, codec)?)
+        self.put_meta_encoded(object, name, &Encoded::encode(plain, codec)?)
     }
 
-    pub fn put_meta_encoded(&mut self, object_id: &str, name: &str, value: &Encoded) -> Result<()> {
-        let oid = self.c.require_object(object_id)?;
+    /// Stores already-encoded metadata.
+    pub fn put_meta_encoded(
+        &mut self,
+        object: &ObjectId,
+        name: &str,
+        value: &Encoded,
+    ) -> Result<()> {
+        let oid = self.require_object(object)?;
         self.conn()
             .prepare_cached(
                 "INSERT INTO nvlhd_meta (oid, name, codec, plain_size, value)
@@ -176,162 +328,219 @@ impl Tx<'_> {
         Ok(())
     }
 
-    pub fn delete_meta(&mut self, object_id: &str, name: &str) -> Result<bool> {
+    /// Removes a metadata blob; returns whether it existed.
+    pub fn delete_meta(&mut self, object: &ObjectId, name: &str) -> Result<bool> {
         Ok(self
             .conn()
             .prepare_cached(
                 "DELETE FROM nvlhd_meta
                  WHERE oid = (SELECT oid FROM nvlhd_objects WHERE id = ?1) AND name = ?2",
             )?
-            .execute(params![object_id, name])?
+            .execute(params![object, name])?
             > 0)
     }
 
-    /// The id of the tag `(namespace, text)`, created if missing.
-    pub fn tag(&mut self, namespace: &str, text: &str) -> Result<String> {
-        let norm = normalize_cow(text);
-        if let Some(id) = self.c.find_tag_norm(namespace, &norm)? {
-            return Ok(id);
-        }
-        let id = uuid::Uuid::now_v7().to_string();
-        self.insert_tag_row(&id, namespace, text, &norm, unix_now())?;
-        Ok(id)
-    }
+    // ---- tags ---------------------------------------------------------
 
-    /// Inserts a tag with a given id unless `(namespace, text)` exists;
-    /// returns the id in use.
-    pub fn insert_tag(&mut self, tag: NewTag<'_>) -> Result<String> {
+    /// The id of the tag `(namespace, text)`, creating it if it does not
+    /// exist. Text compares trimmed and lowercased; a new tag keeps `text`
+    /// as given.
+    ///
+    /// ```no_run
+    /// # fn f(tx: &mut nvlhd::Tx<'_>) -> nvlhd::Result<()> {
+    /// let tag = tx.ensure_tag(("subject", "Landscape"))?;
+    /// # Ok(()) }
+    /// ```
+    pub fn ensure_tag<'a>(&mut self, tag: impl Into<NewTag<'a>>) -> Result<TagIdBuf> {
+        let tag = tag.into();
         let norm = normalize_cow(tag.text);
-        if let Some(id) = self.c.find_tag_norm(tag.namespace, &norm)? {
+        if let Some(id) = find_tag_norm_on(self.conn(), tag.namespace, &norm)? {
             return Ok(id);
         }
-        self.insert_tag_row(tag.id, tag.namespace, tag.text, &norm, tag.created_at)?;
-        Ok(tag.id.to_owned())
-    }
-
-    fn insert_tag_row(
-        &mut self,
-        id: &str,
-        namespace: &str,
-        text: &str,
-        text_norm: &str,
-        created_at: i64,
-    ) -> Result<()> {
+        let id = tag
+            .id
+            .map_or_else(|| TagIdBuf::new(new_id()), TagId::to_owned);
         self.conn()
             .prepare_cached(
                 "INSERT INTO nvlhd_tags (id, namespace, text, text_norm, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?
-            .execute(params![id, namespace, text, text_norm, created_at])?;
-        Ok(())
+            .execute(params![
+                id,
+                tag.namespace,
+                tag.text,
+                norm,
+                tag.created_at.unwrap_or_else(unix_now)
+            ])?;
+        Ok(id)
     }
 
-    /// Links a tag to an object; both must exist. Linking the same
-    /// `(object, tag, qualifier)` again is a no-op, including with
-    /// `qualifier: None`.
-    pub fn link_tag(
+    /// Links a tag to an object; both must exist. Returns whether the link
+    /// is new.
+    pub fn link_tag(&mut self, object: &ObjectId, tag: &TagId) -> Result<bool> {
+        self.insert_link(object, tag, None)
+    }
+
+    /// Links a tag to an object with a qualifier (e.g. a weight or a
+    /// position). The same tag can link with several qualifiers.
+    pub fn link_tag_qualified(
         &mut self,
-        object_id: &str,
-        tag_id: &str,
+        object: &ObjectId,
+        tag: &TagId,
+        qualifier: i64,
+    ) -> Result<bool> {
+        self.insert_link(object, tag, Some(qualifier))
+    }
+
+    fn insert_link(
+        &mut self,
+        object: &ObjectId,
+        tag: &TagId,
         qualifier: Option<i64>,
-    ) -> Result<()> {
-        let oid = self.c.require_object(object_id)?;
-        let tid = self.c.require_key(KeyTable::Tag, tag_id)?;
-        let (has_qualifier, qualifier) = match qualifier {
-            Some(q) => (1_i64, q),
-            None => (0_i64, 0_i64),
-        };
+    ) -> Result<bool> {
+        let oid = self.require_object(object)?;
+        let tid = self.require_tag(tag)?;
         let added = self
             .conn()
             .prepare_cached(
                 "INSERT OR IGNORE INTO nvlhd_object_tags (oid, tid, has_qualifier, qualifier)
                  VALUES (?1, ?2, ?3, ?4)",
             )?
-            .execute(params![oid, tid, has_qualifier, qualifier])?;
-        if added > 0 {
-            self.touched(object_id);
+            .execute(params![
+                oid,
+                tid,
+                i64::from(qualifier.is_some()),
+                qualifier.unwrap_or(0)
+            ])?
+            > 0;
+        if added {
+            self.touched(object);
         }
-        Ok(())
+        Ok(added)
     }
 
-    /// Removes every tag link of an object; returns the tag ids it had.
-    pub fn unlink_tags(&mut self, object_id: &str) -> Result<Vec<String>> {
-        let Some(oid) = self.c.object_key(object_id)? else {
-            return Ok(Vec::new());
+    /// Removes every link between an object and a tag (with any
+    /// qualifier); returns how many there were.
+    pub fn unlink_tag(&mut self, object: &ObjectId, tag: &TagId) -> Result<usize> {
+        let Some(oid) = self.object_key(object)? else {
+            return Ok(0);
         };
-        let ids = self.c.linked_tag_ids(oid)?;
-        self.conn()
+        let Ok(tid) = self.require_tag(tag) else {
+            return Ok(0);
+        };
+        let removed = self
+            .conn()
+            .prepare_cached("DELETE FROM nvlhd_object_tags WHERE oid = ?1 AND tid = ?2")?
+            .execute(params![oid, tid])?;
+        if removed > 0 {
+            self.unlinked_tags.push(tid);
+            self.touched(object);
+        }
+        Ok(removed)
+    }
+
+    /// Removes every tag link of an object; returns how many there were.
+    pub fn unlink_tags(&mut self, object: &ObjectId) -> Result<usize> {
+        let Some(oid) = self.object_key(object)? else {
+            return Ok(0);
+        };
+        let tids = self.linked_tids(oid)?;
+        let removed = self
+            .conn()
             .prepare_cached("DELETE FROM nvlhd_object_tags WHERE oid = ?1")?
             .execute(params![oid])?;
-        self.touched(object_id);
-        Ok(ids)
+        if removed > 0 {
+            self.unlinked_tags.extend(tids);
+            self.touched(object);
+        }
+        Ok(removed)
     }
 
-    /// Deletes a tag that no object links to any more.
-    pub fn delete_tag_if_unlinked(&mut self, tag_id: &str) -> Result<bool> {
-        Ok(self
-            .conn()
-            .prepare_cached(
-                "DELETE FROM nvlhd_tags AS t WHERE t.id = ?1
-                 AND NOT EXISTS (SELECT 1 FROM nvlhd_object_tags ot WHERE ot.tid = t.tid)",
-            )?
-            .execute(params![tag_id])?
-            > 0)
+    /// Deletes the tags that lost links in this transaction and now have
+    /// none; returns how many.
+    pub fn delete_orphaned_tags(&mut self) -> Result<usize> {
+        let mut tids = std::mem::take(&mut self.unlinked_tags);
+        tids.sort_unstable();
+        tids.dedup();
+        let mut stmt = self.conn().prepare_cached(
+            "DELETE FROM nvlhd_tags AS t WHERE t.tid = ?1
+             AND NOT EXISTS (SELECT 1 FROM nvlhd_object_tags ot WHERE ot.tid = t.tid)",
+        )?;
+        let mut deleted = 0;
+        for tid in tids {
+            deleted += stmt.execute(params![tid])?;
+        }
+        Ok(deleted)
     }
 
     /// Deletes every tag and link (a full re-index starts from here).
     pub fn clear_tags(&mut self) -> Result<()> {
         self.conn()
             .execute_batch("DELETE FROM nvlhd_object_tags; DELETE FROM nvlhd_tags;")?;
-        self.cache_patch.reload();
+        self.unlinked_tags.clear();
+        self.reload_cache();
         Ok(())
     }
 
-    pub fn create_collection(&mut self, title: &str) -> Result<String> {
-        let id = uuid::Uuid::now_v7().to_string();
-        self.insert_collection(&id, title, unix_now())?;
-        Ok(id)
-    }
+    // ---- collections --------------------------------------------------
 
-    pub fn insert_collection(&mut self, id: &str, title: &str, created_at: i64) -> Result<()> {
+    /// Creates a collection and returns its id.
+    pub fn create_collection<'a>(
+        &mut self,
+        collection: impl Into<NewCollection<'a>>,
+    ) -> Result<CollectionIdBuf> {
+        let collection = collection.into();
+        let id = collection
+            .id
+            .map_or_else(|| CollectionIdBuf::new(new_id()), CollectionId::to_owned);
         self.conn()
             .prepare_cached(
                 "INSERT INTO nvlhd_collections (id, title, created_at) VALUES (?1, ?2, ?3)",
             )?
-            .execute(params![id, title, created_at])?;
-        Ok(())
+            .execute(params![
+                id,
+                collection.title,
+                collection.created_at.unwrap_or_else(unix_now)
+            ])?;
+        Ok(id)
     }
 
-    pub fn rename_collection(&mut self, id: &str, title: &str) -> Result<bool> {
+    /// Renames a collection; returns whether it exists.
+    pub fn rename_collection(&mut self, id: &CollectionId, title: &str) -> Result<bool> {
         let changed = self
             .conn()
             .prepare_cached("UPDATE nvlhd_collections SET title = ?2 WHERE id = ?1")?
             .execute(params![id, title])?
             > 0;
         if changed {
-            self.cache_patch.reload();
+            self.reload_cache();
         }
         Ok(changed)
     }
 
-    /// Deletes a collection and its memberships; objects stay.
-    pub fn delete_collection(&mut self, id: &str) -> Result<bool> {
+    /// Deletes a collection and its memberships; its objects stay. Returns
+    /// whether it existed.
+    pub fn delete_collection(&mut self, id: &CollectionId) -> Result<bool> {
         let deleted = self
             .conn()
             .prepare_cached("DELETE FROM nvlhd_collections WHERE id = ?1")?
             .execute(params![id])?
             > 0;
         if deleted {
-            self.cache_patch.reload();
+            self.reload_cache();
         }
         Ok(deleted)
     }
 
-    /// Adds an object to a collection; both must exist. Returns whether
-    /// it was not a member yet.
-    pub fn add_to_collection(&mut self, object_id: &str, collection_id: &str) -> Result<bool> {
-        let oid = self.c.require_object(object_id)?;
-        let cid = self.c.require_key(KeyTable::Collection, collection_id)?;
+    /// Adds an object to a collection; both must exist. Returns whether it
+    /// was not a member yet.
+    pub fn add_to_collection(
+        &mut self,
+        object: &ObjectId,
+        collection: &CollectionId,
+    ) -> Result<bool> {
+        let oid = self.require_object(object)?;
+        let cid = self.require_collection(collection)?;
         let added = self
             .conn()
             .prepare_cached(
@@ -340,12 +549,17 @@ impl Tx<'_> {
             .execute(params![cid, oid])?
             > 0;
         if added {
-            self.touched(object_id);
+            self.touched(object);
         }
         Ok(added)
     }
 
-    pub fn remove_from_collection(&mut self, object_id: &str, collection_id: &str) -> Result<bool> {
+    /// Removes an object from a collection; returns whether it was a member.
+    pub fn remove_from_collection(
+        &mut self,
+        object: &ObjectId,
+        collection: &CollectionId,
+    ) -> Result<bool> {
         let removed = self
             .conn()
             .prepare_cached(
@@ -353,102 +567,18 @@ impl Tx<'_> {
                  WHERE cid = (SELECT cid FROM nvlhd_collections WHERE id = ?1)
                    AND oid = (SELECT oid FROM nvlhd_objects WHERE id = ?2)",
             )?
-            .execute(params![collection_id, object_id])?
+            .execute(params![collection, object])?
             > 0;
         if removed {
-            self.touched(object_id);
+            self.touched(object);
         }
         Ok(removed)
     }
 }
 
-impl Container {
-    /// The integer key of the row whose text `id` is `id`.
-    fn key(&self, table: KeyTable, id: &str) -> Result<Option<i64>> {
-        Ok(self
-            .conn()
-            .prepare_cached(table.sql())?
-            .query_row(params![id], |row| row.get(0))
-            .optional()?)
-    }
+// ---- reads, shared by every handle -----------------------------------
 
-    pub(crate) fn require_key(&self, table: KeyTable, id: &str) -> Result<i64> {
-        self.key(table, id)?.ok_or(Error::NotFound(table.what()))
-    }
-
-    pub(crate) fn object_key(&self, id: &str) -> Result<Option<i64>> {
-        self.key(KeyTable::Object, id)
-    }
-
-    pub(crate) fn require_object(&self, id: &str) -> Result<i64> {
-        self.require_key(KeyTable::Object, id)
-    }
-
-    /// Distinct ids of the tags an object links to, sorted.
-    fn linked_tag_ids(&self, oid: i64) -> Result<Vec<String>> {
-        let mut stmt = self.conn().prepare_cached(
-            "SELECT DISTINCT t.id FROM nvlhd_object_tags ot JOIN nvlhd_tags t ON t.tid = ot.tid
-             WHERE ot.oid = ?1 ORDER BY t.id",
-        )?;
-        let ids = stmt
-            .query_map(params![oid], |row| row.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(ids)
-    }
-
-    pub fn object(&self, id: &str) -> Result<Option<ObjectInfo>> {
-        object_on(self.conn(), id)
-    }
-
-    pub fn object_count(&self) -> Result<u64> {
-        object_count_on(self.conn())
-    }
-
-    /// Every object id, oldest first.
-    pub fn object_ids(&self) -> Result<Vec<String>> {
-        object_ids_on(self.conn())
-    }
-
-    pub fn meta_encoded(&self, object_id: &str, name: &str) -> Result<Option<Encoded>> {
-        meta_encoded_on(self.conn(), object_id, name)
-    }
-
-    pub fn meta(&self, object_id: &str, name: &str) -> Result<Option<Vec<u8>>> {
-        self.meta_encoded(object_id, name)?
-            .map(Encoded::decode)
-            .transpose()
-    }
-
-    fn find_tag_norm(&self, namespace: &str, text_norm: &str) -> Result<Option<String>> {
-        find_tag_norm_on(self.conn(), namespace, text_norm)
-    }
-
-    pub fn find_tag(&self, namespace: &str, text: &str) -> Result<Option<String>> {
-        let norm = normalize_cow(text);
-        self.find_tag_norm(namespace, &norm)
-    }
-
-    pub fn tag_info(&self, id: &str) -> Result<Option<TagInfo>> {
-        tag_info_on(self.conn(), id)
-    }
-
-    /// `(tag id, qualifier)` links of one object.
-    pub fn object_tag_ids(&self, object_id: &str) -> Result<Vec<(String, Option<i64>)>> {
-        object_tag_ids_on(self.conn(), object_id)
-    }
-
-    /// Every collection with its member count, newest first.
-    pub fn collections(&self) -> Result<Vec<CollectionInfo>> {
-        collections_on(self.conn())
-    }
-
-    /// Collection ids an object belongs to.
-    pub fn object_collection_ids(&self, object_id: &str) -> Result<Vec<String>> {
-        object_collection_ids_on(self.conn(), object_id)
-    }
-}
-
-pub(crate) fn object_on(conn: &rusqlite::Connection, id: &str) -> Result<Option<ObjectInfo>> {
+pub(crate) fn object_on(conn: &Connection, id: &ObjectId) -> Result<Option<ObjectInfo>> {
     Ok(conn
         .prepare_cached("SELECT id, kind, created_at FROM nvlhd_objects WHERE id = ?1")?
         .query_row(params![id], |row| {
@@ -461,25 +591,9 @@ pub(crate) fn object_on(conn: &rusqlite::Connection, id: &str) -> Result<Option<
         .optional()?)
 }
 
-pub(crate) fn object_count_on(conn: &rusqlite::Connection) -> Result<u64> {
-    let count: i64 = conn
-        .prepare_cached("SELECT COUNT(*) FROM nvlhd_objects")?
-        .query_row([], |row| row.get(0))?;
-    Ok(count as u64)
-}
-
-pub(crate) fn object_ids_on(conn: &rusqlite::Connection) -> Result<Vec<String>> {
-    let mut stmt =
-        conn.prepare_cached("SELECT id FROM nvlhd_objects ORDER BY created_at, id")?;
-    let ids = stmt
-        .query_map([], |row| row.get(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(ids)
-}
-
 pub(crate) fn meta_encoded_on(
-    conn: &rusqlite::Connection,
-    object_id: &str,
+    conn: &Connection,
+    object: &ObjectId,
     name: &str,
 ) -> Result<Option<Encoded>> {
     let row: Option<(i64, i64, Vec<u8>)> = conn
@@ -488,28 +602,28 @@ pub(crate) fn meta_encoded_on(
              FROM nvlhd_objects o JOIN nvlhd_meta m ON m.oid = o.oid
              WHERE o.id = ?1 AND m.name = ?2",
         )?
-        .query_row(params![object_id, name], |row| {
+        .query_row(params![object, name], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })
         .optional()?;
     row.map(|(codec, plain_size, value)| {
-        Encoded::stored(value, Codec::from_code(codec)?, plain_size as u64)
+        Encoded::from_parts(Codec::from_code(codec)?, value, plain_size as u64)
     })
     .transpose()
 }
 
 pub(crate) fn find_tag_norm_on(
-    conn: &rusqlite::Connection,
+    conn: &Connection,
     namespace: &str,
     text_norm: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<TagIdBuf>> {
     Ok(conn
         .prepare_cached("SELECT id FROM nvlhd_tags WHERE namespace = ?1 AND text_norm = ?2")?
         .query_row(params![namespace, text_norm], |row| row.get(0))
         .optional()?)
 }
 
-pub(crate) fn tag_info_on(conn: &rusqlite::Connection, id: &str) -> Result<Option<TagInfo>> {
+pub(crate) fn tag_on(conn: &Connection, id: &TagId) -> Result<Option<TagInfo>> {
     Ok(conn
         .prepare_cached("SELECT id, namespace, text, created_at FROM nvlhd_tags WHERE id = ?1")?
         .query_row(params![id], |row| {
@@ -523,10 +637,7 @@ pub(crate) fn tag_info_on(conn: &rusqlite::Connection, id: &str) -> Result<Optio
         .optional()?)
 }
 
-pub(crate) fn object_tag_ids_on(
-    conn: &rusqlite::Connection,
-    object_id: &str,
-) -> Result<Vec<(String, Option<i64>)>> {
+pub(crate) fn tag_links_on(conn: &Connection, object: &ObjectId) -> Result<Vec<TagLink>> {
     let mut stmt = conn.prepare_cached(
         "SELECT t.id, CASE WHEN ot.has_qualifier = 1 THEN ot.qualifier ELSE NULL END
          FROM nvlhd_objects o
@@ -535,12 +646,17 @@ pub(crate) fn object_tag_ids_on(
          WHERE o.id = ?1",
     )?;
     let rows = stmt
-        .query_map(params![object_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .query_map(params![object], |row| {
+            Ok(TagLink {
+                tag: row.get(0)?,
+                qualifier: row.get(1)?,
+            })
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
-pub(crate) fn collections_on(conn: &rusqlite::Connection) -> Result<Vec<CollectionInfo>> {
+pub(crate) fn collections_on(conn: &Connection) -> Result<Vec<CollectionInfo>> {
     let mut stmt = conn.prepare_cached(
         "SELECT c.id, c.title, c.created_at,
                 (SELECT COUNT(*) FROM nvlhd_collection_objects co WHERE co.cid = c.cid)
@@ -553,17 +669,17 @@ pub(crate) fn collections_on(conn: &rusqlite::Connection) -> Result<Vec<Collecti
                 id: row.get(0)?,
                 title: row.get(1)?,
                 created_at: row.get(2)?,
-                object_count: row.get::<_, i64>(3)? as u64,
+                objects: row.get::<_, i64>(3)?.max(0) as u64,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
-pub(crate) fn object_collection_ids_on(
-    conn: &rusqlite::Connection,
-    object_id: &str,
-) -> Result<Vec<String>> {
+pub(crate) fn collection_ids_on(
+    conn: &Connection,
+    object: &ObjectId,
+) -> Result<Vec<CollectionIdBuf>> {
     let mut stmt = conn.prepare_cached(
         "SELECT c.id
          FROM nvlhd_objects o
@@ -572,7 +688,14 @@ pub(crate) fn object_collection_ids_on(
          WHERE o.id = ?1",
     )?;
     let rows = stmt
-        .query_map(params![object_id], |row| row.get(0))?
+        .query_map(params![object], |row| row.get(0))?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+pub(crate) fn app_setting_on(conn: &Connection, key: &str) -> Result<Option<Vec<u8>>> {
+    Ok(conn
+        .prepare_cached("SELECT value FROM nvlhd_app_settings WHERE key = ?1")?
+        .query_row(params![key], |row| row.get(0))
+        .optional()?)
 }

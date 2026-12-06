@@ -272,7 +272,10 @@ pub fn attach_metadata_in_place_at(
 }
 
 /// Inserts a `Comment` chunk directly before `IEND` in `png` in place.
-pub fn attach_metadata_in_place(png: &mut Vec<u8>, metadata_json: &str) -> Result<bool, StoreError> {
+pub fn attach_metadata_in_place(
+    png: &mut Vec<u8>,
+    metadata_json: &str,
+) -> Result<bool, StoreError> {
     attach_metadata_in_place_at(png, 0, metadata_json)
 }
 

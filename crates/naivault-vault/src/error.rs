@@ -12,6 +12,9 @@ pub enum StoreError {
     Serde(#[from] serde_json::Error),
     #[error("crypto operation failed")]
     Crypto,
+    /// The password does not unlock the vault.
+    #[error("that password does not unlock this vault")]
+    WrongPassword,
     #[error("master password is required for this lock mode")]
     MissingPassword,
     #[error("master password must not be provided for open mode")]
@@ -44,11 +47,17 @@ impl From<nvlhd::Error> for StoreError {
         match error {
             nvlhd::Error::Db(error) => Self::Db(error),
             nvlhd::Error::Crypto => Self::Crypto,
-            nvlhd::Error::MissingPassword => Self::MissingPassword,
-            nvlhd::Error::PasswordNotExpected => Self::PasswordNotExpected,
+            nvlhd::Error::WrongKey => Self::WrongPassword,
+            nvlhd::Error::CredentialsRequired => Self::MissingPassword,
+            nvlhd::Error::NotProtected => Self::PasswordNotExpected,
             nvlhd::Error::ReadOnly => Self::ReadOnly,
             nvlhd::Error::Locked => Self::Locked,
-            nvlhd::Error::NotFound(what) => Self::NotFound(what),
+            nvlhd::Error::NotFound(entity) => Self::NotFound(match entity {
+                nvlhd::Entity::Object => "image",
+                nvlhd::Entity::Tag => "tag",
+                nvlhd::Entity::Collection => "category",
+                _ => "key slot",
+            }),
             nvlhd::Error::Io(error) if is_read_only_io_error(&error) => Self::ReadOnly,
             nvlhd::Error::Io(error) => Self::Io(error),
             other => Self::Container(other),

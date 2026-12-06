@@ -104,7 +104,7 @@ Every container needs a table of contents (TOC) to track which objects exist, wh
 
 1. **Battle-tested storage & crash safety for free:** SQLite is one of, if not the most widely deployed relational databases in the world, embedded in millions of apps and devices and thoroughly tested across decades of edge cases. Using it gives the TOC ACID transactions, B-tree indexes, foreign keys, and write-ahead-log crash recovery out of the box without inventing a custom index format or recovery log.
 2. **Rich built-in indexing becomes trivial:** Once the TOC is a relational database, features like many-to-many collections, namespaced tags, sorting, and filtered pagination are just ordinary indexed SQL queries rather than bespoke on-disk structures.
-3. **An embedded relational DB for your own app:** Think of it this way: you get a random-access encrypted storage container for binary payloads *and* a fast SQL database to store and search your own metadata alongside it, all in one file. That is exactly how NaiVault uses `nvlhd` (and why it originally started on SQLite in the first place): applications aren't boxed into `nvlhd`'s built-in types, and can create their own tables, schemas, and indexes inside the same encrypted container (`migrate_app`, `raw_execute`, `raw_query`).
+3. **An embedded relational DB for your own app:** Think of it this way: you get a random-access encrypted storage container for binary payloads *and* a fast SQL database to store and search your own metadata alongside it, all in one file. That is exactly how NaiVault uses `nvlhd` (and why it originally started on SQLite in the first place): applications aren't boxed into `nvlhd`'s built-in types, and can create their own tables, schemas, and indexes inside the same encrypted container (`migrate`, `raw_execute`, `raw_query`).
 
 ### The 32-Reserved-Bytes Trick
 
@@ -134,7 +134,7 @@ What is stored on disk (physical page P, 4096 B):
 SQLite thinks its database is one contiguous file starting at byte 0. Underneath, our custom VFS (`toc_vfs.rs`) translates SQLite's logical page numbers through `superblock.toc_map`, a list of `(start_page, page_count)` extents.
 
 **Worked example:**
-1. When you call `Container::create`, `arena_end` starts at `16`. Creating the SQLite schema triggers the first write, so `grow_toc` allocates the first extent of **256 pages (1 MiB)** at page `16`:
+1. When you create a container, `arena_end` starts at `16`. Creating the SQLite schema triggers the first write, so `grow_toc` allocates the first extent of **256 pages (1 MiB)** at page `16`:
    - `toc_map = [(16, 256)]` → logical SQLite pages `0..255` live at physical pages `16..271`.
 2. Next, you store images and streams. They get allocated starting at page `272`, pushing `arena_end` to, say, page `5000`.
 3. Later, your index grows past 256 pages and SQLite writes logical page `256`. `grow_toc` allocates a second extent of `max(pages needed, 256, 12.5% of current)` = 256 pages at `arena_end` (`5000`):
@@ -174,8 +174,8 @@ Inside the container, there are no folders, just a flat namespace of **objects**
 | Data type | Typical size | Where it lives | Why |
 | --- | --- | --- | --- |
 | **Inline metadata** (`put_meta`) | Bytes to a few KiB (e.g. JSON) | `nvlhd_meta` row inside SQLite | Avoids burning a full 4 KiB arena page for tiny blobs |
-| **Small stream** (`put_stream`, stored size `1 B – < 64 KiB`) | Up to 64 KiB (e.g. thumbnails) | Packed into **1 MiB (256-page) segments** (`nvlhd_small_segments`), lowest free slot first | Keeps small payloads physically adjacent so gallery/batch reads hit contiguous disk runs |
-| **Regular stream** (`put_stream`, stored size `≥ 64 KiB`) | 64 KiB – GiB (e.g. images, video) | Allocated as **arena extents** (`nvlhd_extents`): the smallest free range that fits, else the arena end | Zero B-tree bloat; supports O(1) range reads and streaming |
+| **Small stream** (`write_stream`, stored size `1 B – < 64 KiB`) | Up to 64 KiB (e.g. thumbnails) | Packed into **1 MiB (256-page) segments** (`nvlhd_small_segments`), lowest free slot first | Keeps small payloads physically adjacent so gallery/batch reads hit contiguous disk runs |
+| **Regular stream** (`write_stream`, stored size `≥ 64 KiB`) | 64 KiB – GiB (e.g. images, video) | Allocated as **arena extents** (`nvlhd_extents`): the smallest free range that fits, else the arena end | Zero B-tree bloat; supports O(1) range reads and streaming |
 
 The 64 KiB threshold applies to the **stored** (post-compression) size. An empty stream gets a header row and no pages.
 
@@ -193,15 +193,15 @@ Suppose you have a 100 KiB uncompressed stream (`Codec::None`) stored across two
 
 Now you run:
 ```rust
-let mut r = c.open_stream(&id, "video")?;
+let mut r = c.stream(&id, "video").open()?.expect("stream exists");
 r.seek(SeekFrom::Start(45_000))?;
 let mut buf = [0u8; 1024];
 r.read_exact(&mut buf)?;
 ```
 
 Step by step:
-1. **`open_stream` queries SQLite:** SQLite walks its encrypted B-trees (decrypting only the few 4 KiB index pages it touches, or hitting its 16 MiB page cache) to fetch the `StreamInfo` and the 2 extent rows above.
-2. **Pinning:** `open_stream` registers a **pin** on physical page ranges `[300..310)` and `[850..866)` in `Core`. Until `r` is dropped, the allocator and compactor will never reuse or overwrite those pages, even if another write deletes or rewrites the stream.
+1. **`open` queries SQLite:** SQLite walks its encrypted B-trees (decrypting only the few 4 KiB index pages it touches, or hitting its 16 MiB page cache) to fetch the `StreamInfo` and the 2 extent rows above.
+2. **Pinning:** `open` registers a **pin** on physical page ranges `[300..310)` and `[850..866)` in `Core`. Until `r` is dropped, the allocator and compactor will never reuse or overwrite those pages, even if another write deletes or rewrites the stream.
 3. **`seek(45_000)`:** Just sets `r.pos = 45_000` in memory. Zero disk I/O.
 4. **`read_exact(&mut buf)`:**
    - `logical_page = 45_000 / 4064 = 11`
@@ -210,20 +210,20 @@ Step by step:
    - Physical page `P = 850 + 1 = 851`.
    - `StreamReader` reads up to 64 contiguous pages starting at `851` (capped by extent end: `851..866`) with one vectored `preadv`, which puts each page's payload straight into its buffer and the 32-byte trailers into a side array, decrypts the payloads in place, and copies `1024` bytes starting at byte `296` of page `851`.
 
-For compressed streams (`Codec::Zstd` / `Codec::ZstdMax`), `StreamReader` still seeks over stored bytes, while `StreamReader::decoded()` wraps it in a streaming zstd decoder (`Read`, no random `Seek`). Streams encoded with `Codec::ZstdSeekable` (independent 256 KiB zstd frames + trailing standard seek table) additionally support `StreamReader::decoded_seekable()`, giving O(log F) `Read + Seek` over plain bytes. `StreamReader` owns `Arc<Core>` (`'static + Send`), so it can be moved to background or HTTP worker threads independently of `Container`.
+`StreamReader` always reads and seeks over plain bytes; the walkthrough above is the `Codec::None` case, where stored and plain offsets are the same. For `Codec::ZstdSeekable` (independent 256 KiB zstd frames + trailing standard seek table) a seek finds its frame in O(log F) through the seek table and decodes only that frame. For `Codec::Zstd` / `Codec::ZstdMax` (one zstd frame) a seek decodes forward from the current position, restarting from the beginning to go backwards, so prefer `ZstdSeekable` for large streams read at random. `StreamReader` owns `Arc<Core>` (`'static + Send`), so it can be moved to background or HTTP worker threads independently of `Container`.
 
-Full reads via `Container::read_stream` / `read_stream_encoded` / `read_stream_into` read straight into the output buffer (using `preadv` on Unix local mounts, or a single contiguous `pread` per batch on Windows and `IoProfile::Network`) and verify the stream's `seal` before decompressing. The seal hashes only the 16-byte GCM tag of each page, so it costs a 254th of hashing the bytes, while still catching an older but valid page put back in place. Streams of several MiB are read and written in parallel across up to 8 threads, each taking a contiguous run of pages; the main thread feeds their tags into the seal in order. `StreamReader`, `decoded()`, `decoded_seekable()`, and `read_stream_range` do **not** check the seal (they never see the whole stream), but every page they read is still authenticated. `check(true)` checks both the seal and the BLAKE3 `digest` of the stored bytes.
+Full reads via `stream(..).read()` / `read_into()` / `read_encoded()` read straight into the output buffer (using `preadv` on Unix local mounts, or a single contiguous `pread` per batch on Windows and `IoProfile::Network`) and verify the stream's `seal` before decompressing. The seal hashes only the 16-byte GCM tag of each page, so it costs a 254th of hashing the bytes, while still catching an older but valid page put back in place. Streams of several MiB are read and written in parallel across up to 8 threads, each taking a contiguous run of pages; the main thread feeds their tags into the seal in order. `StreamReader` does **not** check the seal (it never sees the whole stream), but every page it reads is still authenticated. `check(CheckDepth::Deep)` checks both the seal and the BLAKE3 `digest` of the stored bytes.
 
 ---
 
 ## 7. Querying: SQLite Indexes vs. `ReadCache`
 
-`Container::query()` combines two strategies so both structured queries and substring search are fast:
+`ReadOps::query()` combines two strategies so both structured queries and substring search are fast:
 
 1. **Structured queries run purely in SQLite:**
-   Filters like `collections_any`, `collections_all`, `within`, `in_any_collection`, `in_no_collection`, exact `tag(namespace, text)`, `created_after`, `kind`, `sort`, and `page(offset, limit)` compile to indexed SQL (`EXISTS`, `ORDER BY`, `LIMIT/OFFSET`). SQLite decrypts only the 4 KiB index pages it visits; `ReadCache` is not loaded at all.
-   - `collections_any`, `collections_all`, `in_any_collection` and `in_no_collection` set one membership filter, so the last call wins. `within` and `tag` add a condition per call, and all conditions are ANDed.
-   - `created_after(ts)` is inclusive (`created_at >= ts`). Passing an empty slice to `collections_any` / `collections_all` matches nothing.
+   Filters like `membership(..)`, `in_collection`, exact `tag(namespace, text)`, `created_since`, `created_before`, `kind`, `sort`, `offset` and `limit` compile to indexed SQL (`IN (SELECT ..)` driven from the collection or tag side, `ORDER BY`, `LIMIT/OFFSET`). SQLite decrypts only the 4 KiB index pages it visits; `ReadCache` is not loaded at all.
+   - `membership(..)` (`Any`, `InSome`, `InNone`, `AnyOf(ids)`, `AllOf(ids)`) is one filter, so the last call wins. `in_collection` and `tag` add a condition per call, and all conditions are ANDed.
+   - `created_since(ts)` is inclusive (`created_at >= ts`); `created_before(ts)` is exclusive. An empty `AnyOf` / `AllOf` matches nothing.
 2. **Substring text search (`.text("blue")`) uses a SOA/CSR `ReadCache` + cost-based routing:**
    `ReadCache` packs all object→tag and object→collection links into two flat `Vec<u32>` CSR arenas and all lowercase tag/collection strings into NUL-delimited contiguous `LowerArena` buffers, scanned once per query into L1-resident `u64` bitsets. When `.text(..)` matches no tags/collections, `Query` returns empty immediately without touching SQLite; when it matches ≤ 32 tags/collections, it routes through SQLite's link indexes (`nvlhd_idx_object_tags_tag` / `nvlhd_collection_objects`); for broader matches, it scans the covering index by integer `oid` (dense array lookup) and materializes `String` IDs only for matching rows in the requested page. `ReadCache` loads lazily via three zero-join sequential scans and is patched incrementally on committed writes.
 
@@ -283,7 +283,7 @@ Free ranges that overlap pages pinned by open `StreamReader`s are never used as 
 ## 10. Locking, Concurrency & Application Isolation
 
 - **Cross-process locking (`lock.rs`):** Opening a container acquires either an OS lock (`LockStrategy::OsLock`: `flock` on Unix with a 200 ms retry window, `LockFileEx` on Windows) or an atomic cooperative lockfile (`LockStrategy::LockFile`, default for `IoProfile::Network` on SMB/NFS/FUSE mounts), plus an in-process weak-handle registry keyed by file identity. In `IoProfile::Network`, superblock commits also verify generation fencing against the on-disk slot before writing.
-- **In-process concurrency (`Reader` & `StreamReader`):** Within the owning process, `Container::reader()` spawns `Send`, compile-time read-only `Reader` handles backed by SQLite connections sharing the VFS's in-memory SHM and WAL. `StreamReader` is detached (`'static + Send`) and pins its extents in `Core`.
-- **Application SQL isolation (`raw_sql.rs`):** Applications can create and query their own tables inside the same encrypted SQLite index using `raw_query`, `prepare_raw_query`, `raw_execute`, `prepare_raw_execute`, `raw_execute_batch`, and `migrate_app`. Before preparing any caller SQL, `nvlhd` installs an RAII-guarded SQLite authorizer callback:
-  - `raw_query` / `prepare_raw_query` only allow read-only queries (`SELECT`, functions, and recursive CTEs) against any table, including `nvlhd_*`. Any `PRAGMA`, or any statement SQLite does not consider read-only, is rejected.
+- **In-process concurrency (`Reader` & `StreamReader`):** Within the owning process, `Container::reader()` returns `Send`, read-only `Reader` handles backed by SQLite connections sharing the VFS's in-memory SHM and WAL. `StreamReader` is detached (`'static + Send`) and pins its extents in `Core`.
+- **Application SQL isolation (`raw_sql.rs`):** Applications can create and query their own tables inside the same encrypted SQLite index using `raw_query`, `prepare_raw_query`, `raw_execute`, `prepare_raw_execute`, `raw_execute_batch`, and `migrate`. Before preparing any caller SQL, `nvlhd` installs an RAII-guarded SQLite authorizer callback:
+  - `raw_query` / `prepare_raw_query` only allow read-only queries (`SELECT`, functions, and recursive CTEs) against application tables. Reading `nvlhd_*` tables is rejected: the typed API reads them, so their layout stays free to change. Any `PRAGMA`, or any statement SQLite does not consider read-only, is rejected.
   - Write/DDL statements may only touch non-`nvlhd_*` tables, indexes, triggers, and views (temporary objects are also allowed). Modifying `nvlhd_*` objects, running explicit `BEGIN`/`COMMIT`/`SAVEPOINT`, `ATTACH`/`DETACH`, or setting `PRAGMA`s is rejected with `Error::Denied`. Reading a `PRAGMA` is allowed.

@@ -362,14 +362,14 @@ impl NativeVaultStore {
 
     fn with_store<T>(
         &self,
-        action: impl FnOnce(&core::Vault) -> std::result::Result<T, core::StoreError>,
+        action: impl FnOnce(&mut core::Vault) -> std::result::Result<T, core::StoreError>,
     ) -> Result<T> {
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| code_error("native_failure", "vault mutex poisoned"))?;
         let store = guard
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| code_error("closed_session", "vault session is closed"))?;
         action(store).map_err(map_store_error)
     }
@@ -410,7 +410,7 @@ pub fn inspect_vault_file(vault_path: String) -> Result<NativeVaultFileInfo> {
             password_required: Some(
                 core::vault::nvlhd::Container::peek(path)
                     .map_err(|error| map_store_error(error.into()))?
-                    .password,
+                    .has_password(),
             ),
             upgraded_path: None,
             upgraded_exists: None,

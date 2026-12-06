@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use naivault_vault::legacy::{UpgradePhase, Upgrader, upgrade};
+use naivault_vault::nvlhd::ReadOps;
 use naivault_vault::{
     CaptionFilter, ThumbnailSummaryCategoryMode, ThumbnailSummaryFilter, ThumbnailSummarySort,
     Vault,
@@ -152,7 +153,10 @@ fn assert_matches_golden(name: &str, vault: &Vault) {
     for key in golden.as_object().unwrap().keys() {
         assert_eq!(actual[key], golden[key], "{name}: {key} differs");
     }
-    let report = vault.container().check(true).unwrap();
+    let report = vault
+        .container()
+        .check(naivault_vault::nvlhd::CheckDepth::Deep)
+        .unwrap();
     assert!(report.is_clean(), "{name}: {:?}", report.problems);
 }
 
@@ -173,7 +177,7 @@ fn upgrade_fixture(
 fn schema_3_compressed_vault_upgrades_with_identical_reads() {
     let (_dir, target, phases) = upgrade_fixture("v3-open-zstd", None);
     assert!(!phases.contains(&UpgradePhase::Migrating));
-    let vault = Vault::open(&target, None).unwrap();
+    let mut vault = Vault::open(&target, None).unwrap();
     assert_matches_golden("v3-open-zstd", &vault);
 
     // The converted vault takes writes like any other.

@@ -1,6 +1,7 @@
 //! Adding, changing and removing images and categories.
 
-use nvlhd::{Codec, Encoded, NewObject, Tx};
+use nvlhd::prelude::*;
+use nvlhd::{CollectionId, NewObject};
 
 use crate::compression::Algorithm;
 use crate::error::StoreError;
@@ -54,7 +55,7 @@ impl PreparedImage {
 /// (chara_undesired), and the undesired content (undesired).
 pub(crate) fn index_captions(
     tx: &mut Tx<'_>,
-    image_id: &str,
+    image_id: &ObjectId,
     parsed: &CommentMetadata,
 ) -> Result<()> {
     index_tokens(tx, image_id, extract_base_caption(parsed), "generic", None)?;
@@ -83,14 +84,17 @@ pub(crate) fn index_captions(
 
 fn index_tokens(
     tx: &mut Tx<'_>,
-    image_id: &str,
+    image_id: &ObjectId,
     caption: &str,
     caption_type: &str,
     chara_idx: Option<i64>,
 ) -> Result<()> {
     for_each_caption_token(caption, |token| {
-        let tag = tx.tag(caption_type, token)?;
-        tx.link_tag(image_id, &tag, chara_idx)?;
+        let tag = tx.ensure_tag((caption_type, token))?;
+        match chara_idx {
+            Some(index) => tx.link_tag_qualified(image_id, &tag, index)?,
+            None => tx.link_tag(image_id, &tag)?,
+        };
         Ok(())
     })
 }
@@ -103,112 +107,100 @@ impl Vault {
         PreparedImage::new(input, self.configured_compression()?)
     }
 
-    pub fn insert_image(&self, input: ImageInput<'_>) -> Result<String> {
+    pub fn insert_image(&mut self, input: ImageInput<'_>) -> Result<String> {
         let prepared = self.prepare_image(input)?;
         self.insert_prepared(prepared)
     }
 
     /// Inserts a prepared image: payloads, metadata and tags in one
     /// transaction.
-    pub fn insert_prepared(&self, image: PreparedImage) -> Result<String> {
+    pub fn insert_prepared(&mut self, image: PreparedImage) -> Result<String> {
         self.insert_prepared_batch(vec![image])
             .map(|mut ids| ids.remove(0))
     }
 
     /// Inserts several prepared images in one transaction (one commit).
-    pub fn insert_prepared_batch(&self, images: Vec<PreparedImage>) -> Result<Vec<String>> {
-        Ok(self.c.write(|tx| {
-            let mut ids = Vec::with_capacity(images.len());
-            for image in &images {
-                tx.create_object(NewObject {
-                    id: Some(&image.id),
-                    kind: &image.kind,
-                    created_at: image.created_at,
-                })?;
-                tx.put_stream(&image.id, IMAGE_STREAM, &image.image)?;
-                tx.put_stream(&image.id, THUMB_STREAM, &image.thumbnail)?;
-                tx.put_meta(
-                    &image.id,
-                    METADATA,
-                    image.metadata_json.as_bytes(),
-                    Codec::Zstd,
-                )?;
-                index_captions(tx, &image.id, &image.parsed).map_err(into_nvlhd)?;
-                ids.push(image.id.clone());
-            }
-            Ok(ids)
-        })?)
+    pub fn insert_prepared_batch(&mut self, images: Vec<PreparedImage>) -> Result<Vec<String>> {
+        let mut tx = self.c.transaction()?;
+        let mut ids = Vec::with_capacity(images.len());
+        for image in images {
+            let id = ObjectId::new(&image.id);
+            tx.create_object(
+                NewObject::new(&image.kind)
+                    .with_id(id)
+                    .created_at(image.created_at),
+            )?;
+            tx.write_stream(id, IMAGE_STREAM).encoded(&image.image)?;
+            tx.write_stream(id, THUMB_STREAM)
+                .encoded(&image.thumbnail)?;
+            tx.put_meta(id, METADATA, image.metadata_json.as_bytes(), Codec::Zstd)?;
+            index_captions(&mut tx, id, &image.parsed)?;
+            ids.push(image.id);
+        }
+        tx.commit()?;
+        Ok(ids)
     }
 
     pub fn load_image_metadata_json(&self, image_id: &str) -> Result<Option<String>> {
-        self.c
-            .meta(image_id, METADATA)?
-            .map(|bytes| {
-                String::from_utf8(bytes).map_err(|_| StoreError::InvalidMetadata("utf8 decode"))
-            })
-            .transpose()
+        crate::vault::metadata_json(&self.c, image_id)
     }
 
     /// Replaces an image's thumbnail; false if the image does not exist.
-    pub fn update_thumbnail(&self, image_id: &str, thumbnail_bytes: &[u8]) -> Result<bool> {
+    pub fn update_thumbnail(&mut self, image_id: &str, thumbnail_bytes: &[u8]) -> Result<bool> {
         let encoded = self.configured_compression()?.encode(thumbnail_bytes)?;
+        let id = ObjectId::new(image_id);
         Ok(self.c.write(|tx| {
-            match tx.put_stream(image_id, THUMB_STREAM, &encoded) {
-                Ok(()) => Ok(true),
-                Err(nvlhd::Error::NotFound("object")) => Ok(false),
-                Err(error) => Err(error),
-            }
-        })?)
-    }
-
-    /// Deletes an image and the tags only it used. False if it was missing.
-    pub fn delete_image(&self, image_id: &str) -> Result<bool> {
-        Ok(self.c.write(|tx| {
-            let Some(tags) = tx.delete_object(image_id)? else {
+            if tx.object(id)?.is_none() {
                 return Ok(false);
-            };
-            for tag in tags {
-                tx.delete_tag_if_unlinked(&tag)?;
             }
+            tx.write_stream(id, THUMB_STREAM).encoded(&encoded)?;
             Ok(true)
         })?)
     }
 
-    pub fn add_category(&self, title: &str) -> Result<String> {
-        Ok(self.c.write(|tx| tx.create_collection(title))?)
+    /// Deletes an image and the tags only it used. False if it was missing.
+    pub fn delete_image(&mut self, image_id: &str) -> Result<bool> {
+        Ok(self.c.write(|tx| {
+            let deleted = tx.delete_object(ObjectId::new(image_id))?;
+            tx.delete_orphaned_tags()?;
+            Ok(deleted)
+        })?)
     }
 
-    pub fn assign_image_to_category(&self, image_id: &str, category_id: &str) -> Result<()> {
-        self.c
-            .write(|tx| tx.add_to_collection(image_id, category_id).map(|_| ()))?;
+    pub fn add_category(&mut self, title: &str) -> Result<String> {
+        Ok(self
+            .c
+            .write(|tx| tx.create_collection(title))?
+            .into_string())
+    }
+
+    pub fn assign_image_to_category(&mut self, image_id: &str, category_id: &str) -> Result<()> {
+        self.c.write(|tx| {
+            tx.add_to_collection(ObjectId::new(image_id), CollectionId::new(category_id))
+        })?;
         Ok(())
     }
 
-    pub fn unassign_image_from_category(&self, image_id: &str, category_id: &str) -> Result<bool> {
-        Ok(self
-            .c
-            .write(|tx| tx.remove_from_collection(image_id, category_id))?)
+    pub fn unassign_image_from_category(
+        &mut self,
+        image_id: &str,
+        category_id: &str,
+    ) -> Result<bool> {
+        Ok(self.c.write(|tx| {
+            tx.remove_from_collection(ObjectId::new(image_id), CollectionId::new(category_id))
+        })?)
     }
 
-    pub fn rename_category(&self, category_id: &str, title: &str) -> Result<bool> {
+    pub fn rename_category(&mut self, category_id: &str, title: &str) -> Result<bool> {
         Ok(self
             .c
-            .write(|tx| tx.rename_collection(category_id, title))?)
+            .write(|tx| tx.rename_collection(CollectionId::new(category_id), title))?)
     }
 
     /// Deletes a category; its images stay.
-    pub fn delete_category(&self, category_id: &str) -> Result<bool> {
-        Ok(self.c.write(|tx| tx.delete_collection(category_id))?)
-    }
-}
-
-/// Carries a vault error through a container transaction closure.
-pub(crate) fn into_nvlhd(error: StoreError) -> nvlhd::Error {
-    match error {
-        StoreError::Container(error) => error,
-        StoreError::Db(error) => nvlhd::Error::Db(error),
-        StoreError::Io(error) => nvlhd::Error::Io(error),
-        StoreError::InvalidMetadata(message) => nvlhd::Error::Invalid(message),
-        other => nvlhd::Error::Corrupt(other.to_string()),
+    pub fn delete_category(&mut self, category_id: &str) -> Result<bool> {
+        Ok(self
+            .c
+            .write(|tx| tx.delete_collection(CollectionId::new(category_id)))?)
     }
 }

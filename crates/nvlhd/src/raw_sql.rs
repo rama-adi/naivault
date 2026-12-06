@@ -1,13 +1,14 @@
-//! Raw SQL against the index for application tables (`raw_query`,
-//! `raw_execute`, `raw_execute_batch`; `docs/architecture.md` §10). Reads may see
-//! every table; writes may only touch application tables. An authorizer
-//! enforces both while such a statement is prepared.
+//! Raw SQL on the application's own tables in the index (`raw_query`,
+//! `raw_execute`, `raw_execute_batch`; `docs/architecture.md` §10). Neither
+//! reads nor writes may touch the container's `nvlhd_*` tables, whose
+//! layout is private: the typed API covers them. An authorizer enforces it
+//! while a statement is prepared.
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Params, Row};
 
-use crate::container::{Container, Tx};
 use crate::error::{Error, Result};
+use crate::tx::Tx;
 
 /// Names only the crate may create, change or drop. DDL on application
 /// tables writes `sqlite_schema` itself, which SQLite guards on its own.
@@ -15,13 +16,14 @@ fn container_table(name: &str) -> bool {
     name.to_ascii_lowercase().starts_with("nvlhd_")
 }
 
-/// Read-only statements: reads, selects and functions only.
+/// Read-only statements: reads of application tables, selects and
+/// functions only.
 fn authorize_read(ctx: AuthContext<'_>) -> Authorization {
     match ctx.action {
-        AuthAction::Read { .. }
-        | AuthAction::Select
-        | AuthAction::Function { .. }
-        | AuthAction::Recursive => Authorization::Allow,
+        AuthAction::Read { table_name, .. } if !container_table(table_name) => Authorization::Allow,
+        AuthAction::Select | AuthAction::Function { .. } | AuthAction::Recursive => {
+            Authorization::Allow
+        }
         _ => Authorization::Deny,
     }
 }
@@ -74,10 +76,8 @@ fn authorize_write(ctx: AuthContext<'_>) -> Authorization {
         | AuthAction::DropTempTable { .. }
         | AuthAction::DropTempTrigger { .. }
         | AuthAction::DropTempView { .. } => false,
-        AuthAction::Read { .. }
-        | AuthAction::Select
-        | AuthAction::Function { .. }
-        | AuthAction::Recursive => false,
+        AuthAction::Read { table_name, .. } => container_table(table_name),
+        AuthAction::Select | AuthAction::Function { .. } | AuthAction::Recursive => false,
         _ => true,
     };
     if deny {
@@ -116,13 +116,14 @@ impl Drop for AuthorizerGuard<'_> {
     }
 }
 
-/// A prepared read-only SQL statement authorized once at prepare time so it
-/// can be executed repeatedly without re-parsing or re-authorizing.
-pub struct RawQueryStmt<'c> {
+/// A read-only statement prepared once, to run many times: from
+/// [`ReadOps::prepare_raw_query`](crate::ReadOps::prepare_raw_query).
+pub struct RawQuery<'c> {
     stmt: rusqlite::Statement<'c>,
 }
 
-impl RawQueryStmt<'_> {
+impl RawQuery<'_> {
+    /// Every row, each turned into a value by `map`.
     pub fn query<T>(
         &mut self,
         params: impl Params,
@@ -134,21 +135,32 @@ impl RawQueryStmt<'_> {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
+
+    /// The first row, if any.
+    pub fn query_first<T>(
+        &mut self,
+        params: impl Params,
+        map: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Option<T>> {
+        let mut rows = self.stmt.query(params)?;
+        Ok(rows.next()?.map(map).transpose()?)
+    }
 }
 
-/// A prepared write SQL statement authorized once against application tables
-/// so it can be executed repeatedly inside a [`Tx`].
-pub struct RawExecStmt<'c> {
+/// A statement that may write application tables, prepared once to run
+/// many times: from [`Tx::prepare_raw_execute`].
+pub struct RawExec<'c> {
     stmt: rusqlite::Statement<'c>,
 }
 
-impl RawExecStmt<'_> {
+impl RawExec<'_> {
+    /// Runs it; returns how many rows changed.
     pub fn execute(&mut self, params: impl Params) -> Result<usize> {
         Ok(self.stmt.execute(params)?)
     }
 }
 
-pub(crate) fn prepare_read<'c>(conn: &'c rusqlite::Connection, sql: &str) -> Result<RawQueryStmt<'c>> {
+pub(crate) fn prepare_read<'c>(conn: &'c rusqlite::Connection, sql: &str) -> Result<RawQuery<'c>> {
     let prepared = {
         let _guard = AuthorizerGuard::install(conn, authorize_read);
         conn.prepare(sql)
@@ -157,45 +169,30 @@ pub(crate) fn prepare_read<'c>(conn: &'c rusqlite::Connection, sql: &str) -> Res
     if !stmt.readonly() {
         return Err(Error::Denied(sql.chars().take(120).collect()));
     }
-    Ok(RawQueryStmt { stmt })
+    Ok(RawQuery { stmt })
 }
 
-impl Container {
-    /// Prepares a read-only SQL statement once for repeated execution.
-    pub fn prepare_raw_query(&self, sql: &str) -> Result<RawQueryStmt<'_>> {
-        prepare_read(self.conn(), sql)
-    }
-
-    /// Runs a read-only query; `map` turns each row into a value.
-    pub fn raw_query<T>(
-        &self,
-        sql: &str,
-        params: impl Params,
-        map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
-    ) -> Result<Vec<T>> {
-        self.prepare_raw_query(sql)?.query(params, map)
-    }
-}
-
-impl Tx<'_> {
-    /// Prepares a write statement against application tables once for repeated
-    /// execution inside this transaction.
-    pub fn prepare_raw_execute(&self, sql: &str) -> Result<RawExecStmt<'_>> {
+impl<'c> Tx<'c> {
+    /// Prepares a statement that may write application tables once, to run
+    /// many times in this transaction.
+    pub fn prepare_raw_execute(&self, sql: &str) -> Result<RawExec<'c>> {
         let conn = self.conn();
         let prepared = {
             let _guard = AuthorizerGuard::install(conn, authorize_write);
             conn.prepare(sql)
         };
         let stmt = prepared.map_err(|error| denied(error, sql))?;
-        Ok(RawExecStmt { stmt })
+        Ok(RawExec { stmt })
     }
 
-    /// Executes one statement that may write application tables.
+    /// Runs one statement that may write application tables (including
+    /// creating them); returns how many rows changed.
     pub fn raw_execute(&mut self, sql: &str, params: impl Params) -> Result<usize> {
         self.prepare_raw_execute(sql)?.execute(params)
     }
 
-    /// Executes several `;`-separated statements (no parameters).
+    /// Runs several `;`-separated statements without parameters, e.g. a
+    /// migration's DDL.
     pub fn raw_execute_batch(&mut self, sql: &str) -> Result<()> {
         let conn = self.conn();
         let result = {
@@ -203,15 +200,5 @@ impl Tx<'_> {
             conn.execute_batch(sql)
         };
         result.map_err(|error| denied(error, sql))
-    }
-
-    /// A query inside the transaction, seeing its writes.
-    pub fn raw_query<T>(
-        &self,
-        sql: &str,
-        params: impl Params,
-        map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
-    ) -> Result<Vec<T>> {
-        self.c.raw_query(sql, params, map)
     }
 }

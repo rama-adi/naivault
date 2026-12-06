@@ -5,7 +5,8 @@
 
 use std::path::Path;
 
-use nvlhd::{Container, CreateOptions, Encoded, KdfParams, NewKey, OpenOptions, Reader, Unlock};
+use nvlhd::prelude::*;
+use nvlhd::{Access, AppId, KdfParams, Migration};
 use zeroize::Zeroizing;
 
 use crate::error::StoreError;
@@ -25,10 +26,26 @@ pub const CONVERTED_FROM_KEY: &str = "naivault.converted_from_vault_id";
 
 /// Authenticated NVLHD application identifier written to every NaiVault
 /// container superblock and verified on open.
-pub const NAIVAULT_APP_ID: [u8; 16] = *b"NAIVAULT-V1\0\0\0\0\0";
+pub const NAIVAULT_APP_ID: AppId = AppId::new("NAIVAULT-V1");
 
-/// The application schema (`nvlhd_app_settings.app_schema_version`).
-pub const APP_SCHEMA_VERSION: u32 = 1;
+/// The vault's application tables, one migration per schema version.
+const MIGRATIONS: &[Migration] = &[|tx| {
+    tx.raw_execute_batch(
+        "CREATE TABLE IF NOT EXISTS paired_devices (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            key BLOB NOT NULL,
+            created_at INTEGER NOT NULL,
+            last_seen INTEGER NULL
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS tag_rebuild_pending (
+            image_id TEXT PRIMARY KEY
+        ) WITHOUT ROWID;",
+    )
+}];
+
+/// The application schema version: how many vault migrations exist.
+pub const APP_SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
 /// What `schema_version()` reports: the `.naivl` schemas were 1-3.
 pub const VAULT_FORMAT_VERSION: u32 = 4;
 
@@ -53,74 +70,43 @@ impl Vault {
         master_password: Option<&str>,
         kdf: KdfParams,
     ) -> Result<Self> {
-        let key = match (lock_mode, master_password) {
+        let options = Container::options().app_id(NAIVAULT_APP_ID);
+        let options = match (lock_mode, master_password) {
             (LockMode::Open, Some(_)) => return Err(StoreError::UnexpectedPassword),
             (LockMode::MasterPassword, None) => return Err(StoreError::MissingPassword),
-            (LockMode::Open, None) => NewKey::Open,
-            (LockMode::MasterPassword, Some(password)) => NewKey::Password { password, kdf },
+            (LockMode::Open, None) => options,
+            (LockMode::MasterPassword, Some(password)) => {
+                options.key(KeySpec::Password { password, kdf })
+            }
         };
-        let c = Container::create(
-            path,
-            key,
-            CreateOptions {
-                app_id: NAIVAULT_APP_ID,
-                ..CreateOptions::default()
-            },
-        )?;
-        Self::from_container(c)
+        Self::from_container(options.create(path)?)
     }
 
     /// Opens a vault for reading and writing, or only for reading when the
     /// file or its folder cannot be written (writes then fail `ReadOnly`).
     pub fn open(path: impl AsRef<Path>, master_password: Option<&str>) -> Result<Self> {
-        let path = path.as_ref();
-        match Self::open_with(path, master_password, OpenOptions::default()) {
-            Err(error) if error.is_read_only() => Self::open_with(
-                path,
-                master_password,
-                OpenOptions {
-                    read_only: true,
-                    ..OpenOptions::default()
-                },
-            ),
-            result => result,
-        }
+        Self::open_with(path, master_password, Access::ReadWriteOrReadOnly)
     }
 
     pub fn open_with(
         path: impl AsRef<Path>,
         master_password: Option<&str>,
-        options: OpenOptions,
+        access: Access,
     ) -> Result<Self> {
-        let options = OpenOptions {
-            expected_app_id: options.expected_app_id.or(Some(NAIVAULT_APP_ID)),
-            ..options
-        };
-        let c = Container::open(path, Unlock::from_option(master_password), options)?;
-        Self::from_container(c)
+        let mut options = Container::options().app_id(NAIVAULT_APP_ID).access(access);
+        if let Some(password) = master_password {
+            options = options.password(password);
+        }
+        Self::from_container(options.open(path)?)
     }
 
-    /// Wraps an open container, bringing its application tables up to date.
-    pub fn from_container(c: Container) -> Result<Self> {
-        if c.is_writable() {
-            c.migrate_app(APP_SCHEMA_VERSION, |tx, from| match from {
-                0 => tx.raw_execute_batch(
-                    "CREATE TABLE IF NOT EXISTS paired_devices (
-                        id TEXT PRIMARY KEY,
-                        name TEXT NOT NULL,
-                        key BLOB NOT NULL,
-                        created_at INTEGER NOT NULL,
-                        last_seen INTEGER NULL
-                    ) WITHOUT ROWID;
-                    CREATE TABLE IF NOT EXISTS tag_rebuild_pending (
-                        image_id TEXT PRIMARY KEY
-                    ) WITHOUT ROWID;",
-                ),
-                _ => Err(nvlhd::Error::Unsupported("unknown vault schema step")),
-            })?;
-        } else if c.app_schema_version()? != APP_SCHEMA_VERSION {
-            return Err(StoreError::ReadOnly);
-        }
+    /// Wraps an open container, bringing its application tables up to date
+    /// (a read-only one must already be).
+    pub fn from_container(mut c: Container) -> Result<Self> {
+        c.migrate(MIGRATIONS).map_err(|error| match error {
+            nvlhd::Error::ReadOnly => StoreError::ReadOnly,
+            other => other.into(),
+        })?;
         Ok(Self { c })
     }
 
@@ -138,6 +124,11 @@ impl Vault {
         &self.c
     }
 
+    /// Drops down to the container API, for writes and maintenance.
+    pub fn container_mut(&mut self) -> &mut Container {
+        &mut self.c
+    }
+
     pub fn path(&self) -> &Path {
         self.c.path()
     }
@@ -148,7 +139,7 @@ impl Vault {
     }
 
     pub fn lock_mode(&self) -> Result<LockMode> {
-        Ok(if self.c.is_password_protected()? {
+        Ok(if self.c.header().is_protected() {
             LockMode::MasterPassword
         } else {
             LockMode::Open
@@ -170,10 +161,8 @@ impl Vault {
         Ok(self.c.app_setting_str(key)?)
     }
 
-    pub(crate) fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        Ok(self
-            .c
-            .write(|tx| tx.set_app_setting(key, value.as_bytes()))?)
+    pub(crate) fn set_setting(&mut self, key: &str, value: &str) -> Result<()> {
+        Ok(self.c.write(|tx| tx.set_app_setting(key, value))?)
     }
 
     // ---- the .naivl schema API, kept for the app's migration flow -------
@@ -201,7 +190,7 @@ impl Vault {
         _backcompat_target: Option<u32>,
         _limit: usize,
     ) -> Result<crate::records::MigrationBatch> {
-        let total = self.c.object_count()? as u32;
+        let total = self.image_count()? as u32;
         Ok(crate::records::MigrationBatch {
             schema_version: VAULT_FORMAT_VERSION,
             processed: total,
@@ -224,21 +213,20 @@ pub struct VaultReader {
 impl VaultReader {
     /// Reads an image's thumbnail into `out` (clearing `out` first).
     pub fn load_thumbnail_into(&self, image_id: &str, out: &mut Vec<u8>) -> Result<bool> {
-        match self.r.read_stream_into(image_id, THUMB_STREAM, out) {
-            Ok(()) => Ok(true),
-            Err(nvlhd::Error::NotFound(_)) => Ok(false),
-            Err(error) => Err(error.into()),
-        }
+        Ok(self
+            .r
+            .stream(ObjectId::new(image_id), THUMB_STREAM)
+            .read_into(out)?)
     }
 
     /// Reads the full image stream into `out` (clearing `out` first) and
     /// returns `(mime_type, created_at)`.
     pub fn load_full_image_into(&self, image_id: &str, out: &mut Vec<u8>) -> Result<(String, i64)> {
-        let object = self
-            .r
-            .object(image_id)?
-            .ok_or(StoreError::NotFound("image"))?;
-        self.r.read_stream_into(image_id, IMAGE_STREAM, out)?;
+        let id = ObjectId::new(image_id);
+        let object = self.r.object(id)?.ok_or(StoreError::NotFound("image"))?;
+        if !self.r.stream(id, IMAGE_STREAM).read_into(out)? {
+            return Err(StoreError::NotFound("image"));
+        }
         Ok((object.kind, object.created_at))
     }
 
@@ -263,53 +251,68 @@ impl VaultReader {
     }
 
     pub fn load_image_metadata_json(&self, image_id: &str) -> Result<Option<String>> {
-        self.r
-            .meta(image_id, METADATA)?
-            .map(|bytes| {
-                String::from_utf8(bytes).map_err(|_| StoreError::InvalidMetadata("utf8 decode"))
-            })
-            .transpose()
+        metadata_json(&self.r, image_id)
     }
 
     pub fn load_categories(&self) -> Result<Vec<CategoryRecord>> {
-        Ok(self
-            .r
-            .collections()?
-            .into_iter()
-            .map(|collection| CategoryRecord {
-                id: collection.id,
-                title: collection.title,
-                created_at: collection.created_at,
-                image_count: Some(collection.object_count as u32),
-            })
-            .collect())
+        categories(&self.r)
     }
 
     pub fn paired_device_key(&self, id: &str) -> Result<Option<Zeroizing<[u8; DEVICE_KEY_LEN]>>> {
-        let rows = self.r.raw_query(
-            "SELECT key FROM paired_devices WHERE id = ?1",
-            [id],
-            |row| row.get::<_, Vec<u8>>(0),
-        )?;
-        let Some(plain) = rows.into_iter().next().map(Zeroizing::new) else {
-            return Ok(None);
-        };
-        let key: [u8; DEVICE_KEY_LEN] = plain
-            .as_slice()
-            .try_into()
-            .map_err(|_| StoreError::InvalidMetadata("paired device key length"))?;
-        Ok(Some(Zeroizing::new(key)))
+        device_key(&self.r, id)
     }
 
     pub(crate) fn read_stream_encoded(
         &self,
         image_id: &str,
         name: &str,
-    ) -> Result<Option<Encoded>> {
-        match self.r.read_stream_encoded(image_id, name) {
-            Ok(encoded) => Ok(Some(encoded)),
-            Err(nvlhd::Error::NotFound(_)) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
+    ) -> Result<Option<nvlhd::Encoded>> {
+        Ok(self
+            .r
+            .stream(ObjectId::new(image_id), name)
+            .read_encoded()?)
     }
+}
+
+// ---- reads shared by `Vault` and `VaultReader` -------------------------
+
+pub(crate) fn metadata_json(r: &impl ReadOps, image_id: &str) -> Result<Option<String>> {
+    r.meta(ObjectId::new(image_id), METADATA)?
+        .map(|bytes| {
+            String::from_utf8(bytes).map_err(|_| StoreError::InvalidMetadata("utf8 decode"))
+        })
+        .transpose()
+}
+
+pub(crate) fn categories(r: &impl ReadOps) -> Result<Vec<CategoryRecord>> {
+    Ok(r.collections()?
+        .into_iter()
+        .map(|collection| CategoryRecord {
+            id: collection.id.into_string(),
+            title: collection.title,
+            created_at: collection.created_at,
+            image_count: Some(collection.objects as u32),
+        })
+        .collect())
+}
+
+pub(crate) fn device_key(
+    r: &impl ReadOps,
+    id: &str,
+) -> Result<Option<Zeroizing<[u8; DEVICE_KEY_LEN]>>> {
+    let Some(plain) = r
+        .raw_query_first(
+            "SELECT key FROM paired_devices WHERE id = ?1",
+            [id],
+            |row| row.get::<_, Vec<u8>>(0),
+        )?
+        .map(Zeroizing::new)
+    else {
+        return Ok(None);
+    };
+    let key: [u8; DEVICE_KEY_LEN] = plain
+        .as_slice()
+        .try_into()
+        .map_err(|_| StoreError::InvalidMetadata("paired device key length"))?;
+    Ok(Some(Zeroizing::new(key)))
 }

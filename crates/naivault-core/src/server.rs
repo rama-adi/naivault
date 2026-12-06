@@ -706,10 +706,10 @@ impl Hub {
     ) -> std::result::Result<VaultMount, StoreError> {
         let policy = AccessPolicy::from_config(&config)?;
         let (vault_id, pairing_required) = {
-            let guard = store
+            let mut guard = store
                 .lock()
                 .map_err(|_| StoreError::Internal("vault mutex poisoned"))?;
-            let vault = guard.as_ref().ok_or(StoreError::Internal("vault closed"))?;
+            let vault = guard.as_mut().ok_or(StoreError::Internal("vault closed"))?;
             let pairing_required = match config.pairing_required {
                 // Best effort: a read-only vault still serves with the override.
                 Some(required) => {
@@ -942,7 +942,7 @@ impl VaultMount {
     }
 
     pub fn paired_devices(&self) -> std::result::Result<Vec<PairedDeviceRecord>, StoreError> {
-        with_store(&self.state, Vault::list_paired_devices)
+        with_store(&self.state, |store| store.list_paired_devices())
     }
 
     /// Forgets a paired device and ends its sessions at once.
@@ -1271,13 +1271,9 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<Shared>) {
                     .and_then(|range| std::str::from_utf8(&scratch.read_buf[range.clone()]).ok())
                     .and_then(|vault| shared.mount_for(vault, ip));
                 match mount {
-                    Some(state) => serve_envelope(
-                        &mut stream,
-                        &parsed,
-                        &mut scratch,
-                        &state,
-                        &client,
-                    ),
+                    Some(state) => {
+                        serve_envelope(&mut stream, &parsed, &mut scratch, &state, &client)
+                    }
                     None => answer_plain(
                         &mut stream,
                         &mut scratch.wire_buf,
@@ -1405,7 +1401,15 @@ fn answer_plain(
             },
         );
     }
-    write_response_into(stream, wire_buf, status, CBOR, &body, retry_after, keep_alive)
+    write_response_into(
+        stream,
+        wire_buf,
+        status,
+        CBOR,
+        &body,
+        retry_after,
+        keep_alive,
+    )
 }
 
 /// Decodes a Protocol v5 binary request envelope directly from the decrypted
@@ -1525,7 +1529,14 @@ fn serve_envelope(
     let sealed_len = 4 + reply_body.len() + TAG_LEN;
     scratch.wire_buf.clear();
     scratch.wire_buf.reserve(160 + sealed_len);
-    write_response_head(&mut scratch.wire_buf, 200, ENVELOPE, sealed_len, None, keep_alive);
+    write_response_head(
+        &mut scratch.wire_buf,
+        200,
+        ENVELOPE,
+        sealed_len,
+        None,
+        keep_alive,
+    );
     let from = scratch.wire_buf.len();
     scratch.wire_buf.extend_from_slice(&[
         (status >> 8) as u8,
@@ -1690,15 +1701,7 @@ fn read_http_request(
         start..start + s.len()
     };
 
-    let (
-        route,
-        method_range,
-        path_range,
-        session_range,
-        vault_range,
-        content_length,
-        keep_alive,
-    ) = {
+    let (route, method_range, path_range, session_range, vault_range, content_length, keep_alive) = {
         let header_text =
             std::str::from_utf8(&buffer[..header_end]).map_err(|_| invalid("header utf8"))?;
         let mut lines = header_text.split("\r\n");
@@ -1743,7 +1746,11 @@ fn read_http_request(
                 if content_length.is_some() {
                     return Err(invalid("duplicate or empty header"));
                 }
-                content_length = Some(value.parse::<usize>().map_err(|_| invalid("content length"))?);
+                content_length = Some(
+                    value
+                        .parse::<usize>()
+                        .map_err(|_| invalid("content length"))?,
+                );
             } else if name.eq_ignore_ascii_case("transfer-encoding") {
                 return Err(invalid("transfer encoding unsupported"));
             } else if name.eq_ignore_ascii_case("connection") {
@@ -1863,16 +1870,14 @@ fn route(
                 },
             )
         }),
-        (EnvelopeMethod::Delete, ["v1", "categories", id]) => {
-            write_route(state, caller, |store| {
-                cbor_into(
-                    out,
-                    &Deleted {
-                        deleted: store.delete_category(id)?,
-                    },
-                )
-            })
-        }
+        (EnvelopeMethod::Delete, ["v1", "categories", id]) => write_route(state, caller, |store| {
+            cbor_into(
+                out,
+                &Deleted {
+                    deleted: store.delete_category(id)?,
+                },
+            )
+        }),
         (EnvelopeMethod::Post, ["v1", "images", image_id, "categories"]) => {
             write_route(state, caller, |store| {
                 let req: CategoryId = decode(body)?;
@@ -1976,9 +1981,7 @@ fn route(
                 cbor_into(out, &runs)
             })
         }
-        (EnvelopeMethod::Get, ["v1", "images", id, "full"])
-            if is_readable(state, caller, id) =>
-        {
+        (EnvelopeMethod::Get, ["v1", "images", id, "full"]) if is_readable(state, caller, id) => {
             let with_metadata = query
                 .get("withMetadata")
                 .is_some_and(|v| v.as_ref() == "1" || v.eq_ignore_ascii_case("true"));
@@ -2024,7 +2027,7 @@ fn handle_insert_image(
         created_at: Option<i64>,
     }
     let req: InsertRequest<'_> = decode(body)?;
-    let algorithm = with_store(state, Vault::configured_compression)?;
+    let algorithm = with_store(state, |store| store.configured_compression())?;
     let prepared = PreparedImage::new(
         ImageInput {
             id: req.image_id.as_deref(),
@@ -2183,7 +2186,7 @@ fn is_readable(state: &ServerState, caller: Caller, id: &str) -> bool {
 fn write_route<T>(
     state: &ServerState,
     caller: Caller,
-    action: impl FnOnce(&Vault) -> std::result::Result<T, StoreError>,
+    action: impl FnOnce(&mut Vault) -> std::result::Result<T, StoreError>,
 ) -> std::result::Result<T, StoreError> {
     if !state.policy(caller).can_write_vault() {
         return Err(StoreError::WriteDenied);
@@ -2211,9 +2214,7 @@ fn changes_route(
     struct Changes {
         cursor: u64,
     }
-    let since = query
-        .get("since")
-        .and_then(|raw| raw.parse::<u64>().ok());
+    let since = query.get("since").and_then(|raw| raw.parse::<u64>().ok());
     let timeout_ms = query
         .get("timeoutMs")
         .and_then(|raw| raw.parse::<u64>().ok())
@@ -2242,13 +2243,13 @@ pub(crate) fn with_reader<T>(
 /// `ReadCache`-backed queries.
 fn with_store<T>(
     state: &ServerState,
-    action: impl FnOnce(&Vault) -> std::result::Result<T, StoreError>,
+    action: impl FnOnce(&mut Vault) -> std::result::Result<T, StoreError>,
 ) -> std::result::Result<T, StoreError> {
-    let guard = state
+    let mut guard = state
         .store
         .lock()
         .map_err(|_| StoreError::Internal("vault mutex poisoned"))?;
-    let store = guard.as_ref().ok_or(StoreError::Internal("vault closed"))?;
+    let store = guard.as_mut().ok_or(StoreError::Internal("vault closed"))?;
     action(store)
 }
 
@@ -2505,7 +2506,11 @@ mod tests {
         assert!(!second.keep_alive);
         buffer.drain(..second.request_length);
         // A clean EOF between requests is not a parse error.
-        assert!(read_http_request(&mut stream, &mut buffer).unwrap().is_none());
+        assert!(
+            read_http_request(&mut stream, &mut buffer)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -2734,7 +2739,7 @@ mod tests {
         assert_eq!(named["mode"], "read");
         assert_eq!(
             named["vaultId"],
-            with_store_result(&archive, Vault::vault_id)
+            with_store_result(&archive, |store| store.vault_id())
         );
         let other = vaults
             .iter()
@@ -3952,10 +3957,12 @@ mod tests {
                 r#"{"prompt":"1girl"}"#,
             )
             .unwrap();
-            plain.extend_from_slice(&naivault_vault::png::strip_metadata(&img, r#"{"prompt":"1girl"}"#).unwrap());
+            plain.extend_from_slice(
+                &naivault_vault::png::strip_metadata(&img, r#"{"prompt":"1girl"}"#).unwrap(),
+            );
             plain
         };
-        let vault = Vault::create(dir.path().join("par.nvlhd"), LockMode::Open, None).unwrap();
+        let mut vault = Vault::create(dir.path().join("par.nvlhd"), LockMode::Open, None).unwrap();
         for i in 0..8 {
             vault
                 .insert_image(ImageInput {
@@ -4042,7 +4049,7 @@ mod tests {
         file: &str,
         images: &[(&str, &str, i64)],
     ) -> Arc<Mutex<Option<Vault>>> {
-        let store = Vault::create(dir.path().join(file), LockMode::Open, None).unwrap();
+        let mut store = Vault::create(dir.path().join(file), LockMode::Open, None).unwrap();
         for (id, metadata, created_at) in images {
             store
                 .insert_image(ImageInput {
@@ -4071,12 +4078,12 @@ mod tests {
         (TestServer(mount), target)
     }
 
-    fn with_server_store(server: &VaultMount, action: impl FnOnce(&Vault)) {
+    fn with_server_store(server: &VaultMount, action: impl FnOnce(&mut Vault)) {
         with_store_result(server, action);
     }
 
-    fn with_store_result<T>(server: &VaultMount, action: impl FnOnce(&Vault) -> T) -> T {
-        action(server.state.store.lock().unwrap().as_ref().unwrap())
+    fn with_store_result<T>(server: &VaultMount, action: impl FnOnce(&mut Vault) -> T) -> T {
+        action(server.state.store.lock().unwrap().as_mut().unwrap())
     }
 
     fn cbor(value: &impl Serialize) -> Vec<u8> {
@@ -4380,8 +4387,7 @@ mod tests {
                 "DELETE" => EnvelopeMethod::Delete as u8,
                 _ => 255,
             };
-            let mut plain =
-                Vec::with_capacity(3 + path.len() + body.as_ref().map_or(0, Vec::len));
+            let mut plain = Vec::with_capacity(3 + path.len() + body.as_ref().map_or(0, Vec::len));
             plain.push(method_code);
             plain.extend_from_slice(&(path.len() as u16).to_be_bytes());
             plain.extend_from_slice(path.as_bytes());
@@ -4424,7 +4430,8 @@ mod tests {
             let status = u16::from_be_bytes([plain[0], plain[1]]);
             let flags = plain[2];
             let ct = ContentType::from_code(plain[3]).expect("valid content type code");
-            let mut headers = HashMap::from([("content-type".to_string(), ct.as_str().to_string())]);
+            let mut headers =
+                HashMap::from([("content-type".to_string(), ct.as_str().to_string())]);
             if flags & 1 != 0 {
                 headers.insert("x-zstd".to_string(), "1".to_string());
             }

@@ -35,9 +35,13 @@ pub(crate) fn map_store_error(error: core::StoreError) -> Error {
             "unexpected_password",
             "this vault opens without a password; leave the password field empty",
         ),
-        core::StoreError::Crypto => code_error(
+        core::StoreError::WrongPassword => code_error(
             "wrong_password",
             "that password did not unlock this vault. Check it and try again",
+        ),
+        core::StoreError::Crypto => code_error(
+            "invalid_vault",
+            "decryption failed; the vault file may be damaged",
         ),
         core::StoreError::InvalidMetadata(message) => code_error("invalid_vault", message),
         core::StoreError::InvalidImage(message) => code_error("invalid_import", message),
@@ -56,12 +60,18 @@ pub(crate) fn map_store_error(error: core::StoreError) -> Error {
         ),
         core::StoreError::Container(error) => match error {
             core::vault::nvlhd::Error::NotContainer
-            | core::vault::nvlhd::Error::AppIdMismatch
+            | core::vault::nvlhd::Error::AppIdMismatch { .. }
             | core::vault::nvlhd::Error::Corrupt(_)
             | core::vault::nvlhd::Error::Unsupported(_)
             | core::vault::nvlhd::Error::Incomplete => code_error(
                 "invalid_vault",
                 format!("this file cannot be opened as a vault: {error}"),
+            ),
+            core::vault::nvlhd::Error::SchemaTooNew { .. } => code_error(
+                "invalid_vault",
+                format!(
+                    "this vault was written by a newer NaiVault. Update NaiVault to open it ({error})"
+                ),
             ),
             other => code_error("native_failure", other.to_string()),
         },

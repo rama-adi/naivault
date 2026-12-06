@@ -3,6 +3,7 @@
 //! with it and serve the desktop app and the headless CLI alike. The page
 //! layer encrypts the whole container, so the columns are plaintext.
 
+use nvlhd::prelude::*;
 use zeroize::Zeroizing;
 
 use crate::error::StoreError;
@@ -14,7 +15,7 @@ impl Vault {
         Ok(self.setting(PAIRING_REQUIRED_KEY)?.as_deref() == Some("1"))
     }
 
-    pub fn set_pairing_required(&self, required: bool) -> Result<()> {
+    pub fn set_pairing_required(&mut self, required: bool) -> Result<()> {
         self.set_setting(PAIRING_REQUIRED_KEY, if required { "1" } else { "0" })
     }
 
@@ -35,7 +36,7 @@ impl Vault {
     }
 
     pub fn add_paired_device(
-        &self,
+        &mut self,
         id: &str,
         name: &str,
         key: &[u8; DEVICE_KEY_LEN],
@@ -45,52 +46,37 @@ impl Vault {
 
     /// Adds a device with known timestamps (the `.naivl` upgrade).
     pub fn add_paired_device_record(
-        &self,
+        &mut self,
         id: &str,
         name: &str,
         key: &[u8; DEVICE_KEY_LEN],
         created_at: i64,
         last_seen: Option<i64>,
     ) -> Result<()> {
-        self.c
-            .write(|tx| {
-                let count = tx.raw_query("SELECT COUNT(*) FROM paired_devices", [], |row| {
-                    row.get::<_, i64>(0)
-                })?;
-                if count.first().copied().unwrap_or(0) as usize >= MAX_PAIRED_DEVICES {
-                    return Err(nvlhd::Error::Invalid("too many paired devices"));
-                }
-                tx.raw_execute(
-                    "INSERT INTO paired_devices (id, name, key, created_at, last_seen)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                    nvlhd::rusqlite::params![id, name, key.as_slice(), created_at, last_seen],
-                )?;
-                Ok(())
-            })
-            .map_err(|error| match error {
-                nvlhd::Error::Invalid(message) => StoreError::InvalidMetadata(message),
-                other => other.into(),
-            })
+        let mut tx = self.c.transaction()?;
+        let count = tx
+            .raw_query_first("SELECT COUNT(*) FROM paired_devices", [], |row| {
+                row.get::<_, i64>(0)
+            })?
+            .unwrap_or(0);
+        if count as usize >= MAX_PAIRED_DEVICES {
+            return Err(StoreError::InvalidMetadata("too many paired devices"));
+        }
+        tx.raw_execute(
+            "INSERT INTO paired_devices (id, name, key, created_at, last_seen)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            nvlhd::rusqlite::params![id, name, key.as_slice(), created_at, last_seen],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// The key of a paired device, or `None` for an unknown (or removed) id.
     pub fn paired_device_key(&self, id: &str) -> Result<Option<Zeroizing<[u8; DEVICE_KEY_LEN]>>> {
-        let rows = self.c.raw_query(
-            "SELECT key FROM paired_devices WHERE id = ?1",
-            [id],
-            |row| row.get::<_, Vec<u8>>(0),
-        )?;
-        let Some(plain) = rows.into_iter().next().map(Zeroizing::new) else {
-            return Ok(None);
-        };
-        let key: [u8; DEVICE_KEY_LEN] = plain
-            .as_slice()
-            .try_into()
-            .map_err(|_| StoreError::InvalidMetadata("paired device key length"))?;
-        Ok(Some(Zeroizing::new(key)))
+        crate::vault::device_key(&self.c, id)
     }
 
-    pub fn touch_paired_device(&self, id: &str) -> Result<()> {
+    pub fn touch_paired_device(&mut self, id: &str) -> Result<()> {
         self.c.write(|tx| {
             tx.raw_execute(
                 "UPDATE paired_devices SET last_seen = ?2 WHERE id = ?1",
@@ -101,7 +87,7 @@ impl Vault {
         Ok(())
     }
 
-    pub fn remove_paired_device(&self, id: &str) -> Result<bool> {
+    pub fn remove_paired_device(&mut self, id: &str) -> Result<bool> {
         Ok(self.c.write(|tx| {
             tx.raw_execute("DELETE FROM paired_devices WHERE id = ?1", [id])
                 .map(|changed| changed > 0)

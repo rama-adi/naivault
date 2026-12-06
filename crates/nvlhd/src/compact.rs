@@ -7,12 +7,14 @@ use rusqlite::{OptionalExtension, params};
 use zerocopy::IntoBytes;
 
 use crate::codec::{Seal, TagSink};
-use crate::container::{Container, Tx};
+use crate::container::Container;
 use crate::error::{Error, Result};
+use crate::ids::ObjectIdBuf;
 use crate::page_crypto::{Domain, PAGE_SIZE, PageBuf, PageFailed, ZERO_FILE_ID};
 use crate::pages::{IO_PAGES, PageSpan};
 use crate::recover::trim_tail;
 use crate::stream::{StreamInfo, info_from_row};
+use crate::tx::Tx;
 
 /// How moving an index extent failed.
 enum Flip {
@@ -24,13 +26,15 @@ enum Flip {
 
 /// An extent-placed stream and where it starts.
 #[derive(Debug, Clone)]
-pub struct PositionedStream {
-    pub object_id: String,
-    pub name: String,
-    pub first_page: u64,
-    pub info: StreamInfo,
+pub(crate) struct PositionedStream {
+    pub(crate) object: ObjectIdBuf,
+    pub(crate) name: String,
+    pub(crate) first_page: u64,
+    #[allow(dead_code)]
+    pub(crate) info: StreamInfo,
 }
 
+/// What a compaction moved, and the file size after it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CompactStats {
     pub streams_moved: u64,
@@ -42,7 +46,7 @@ pub struct CompactStats {
 impl Container {
     /// Extent-placed streams whose first page is at or after `from_page`,
     /// front of the file first.
-    pub fn streams_by_position(
+    pub(crate) fn streams_by_position(
         &self,
         from_page: u64,
         limit: usize,
@@ -60,7 +64,7 @@ impl Container {
         let mut streams = Vec::new();
         while let Some(row) = rows.next()? {
             streams.push(PositionedStream {
-                object_id: row.get(0)?,
+                object: row.get(0)?,
                 name: row.get(1)?,
                 first_page: row.get::<_, i64>(2)? as u64,
                 info: info_from_row(row, 3)?,
@@ -89,7 +93,7 @@ impl Container {
     /// claim the range, copy, flip the superblock, then free the old pages
     /// (`docs/architecture.md` §9). A crash in between leaves pages that the next open's
     /// reconcile returns.
-    pub fn compact_index(&self) -> Result<u64> {
+    pub(crate) fn compact_index(&mut self) -> Result<u64> {
         self.require_writable()?;
         // Index pages still in the log reach their extents first.
         crate::toc::checkpoint(self.conn())?;
@@ -175,18 +179,28 @@ impl Container {
         }
     }
 
-    /// Hands a free range at the end of the file back to the OS. Returns
-    /// the new file size.
-    pub fn trim(&self) -> Result<u64> {
+    /// Hands free space at the end of the file back to the OS. Returns the
+    /// new file size.
+    pub fn trim(&mut self) -> Result<u64> {
         self.require_writable()?;
         crate::toc::checkpoint(self.conn())?;
         trim_tail(&self.core, self.conn())?;
         self.core.file_len()
     }
 
-    /// A full compaction: streams front to back, then segments, then index
-    /// extents, then the tail. `progress(done)` is called per batch.
-    pub fn compact(&self, mut progress: impl FnMut(&CompactStats)) -> Result<CompactStats> {
+    /// Compacts the file: moves streams, small-object segments and index
+    /// pages toward the front, then gives the free tail back to the OS.
+    /// Every batch commits on its own, so an interrupted compaction keeps
+    /// what it did.
+    pub fn compact(&mut self) -> Result<CompactStats> {
+        self.compact_with_progress(|_| {})
+    }
+
+    /// [`Self::compact`], calling `progress` after each batch.
+    pub fn compact_with_progress(
+        &mut self,
+        mut progress: impl FnMut(&CompactStats),
+    ) -> Result<CompactStats> {
         self.require_writable()?;
         let mut stats = CompactStats::default();
         let mut from = 0;
@@ -199,7 +213,7 @@ impl Container {
             let moved = self.write(|tx| {
                 let mut moved = 0;
                 for stream in &batch {
-                    if tx.relocate_stream(&stream.object_id, &stream.name)? {
+                    if tx.relocate_stream(&stream.object, &stream.name)? {
                         moved += 1;
                     }
                 }
@@ -238,7 +252,7 @@ impl Container {
 impl Tx<'_> {
     /// Moves a whole small-object segment into a lower free range of the
     /// same size, re-sealing its pages. Returns whether it moved.
-    pub fn relocate_segment(&mut self, start: u64) -> Result<bool> {
+    pub(crate) fn relocate_segment(&mut self, start: u64) -> Result<bool> {
         let count: Option<i64> = self
             .conn()
             .prepare_cached("SELECT page_count FROM nvlhd_small_segments WHERE start_page = ?1")?
@@ -310,7 +324,9 @@ impl Tx<'_> {
                     opener
                         .open(Domain::Arena, old_page, &ZERO_FILE_ID, page)
                         .map_err(|_| PageFailed(old_page))?;
-                    let tag = core.codec.seal(Domain::Arena, new_page, &ZERO_FILE_ID, page)?;
+                    let tag = core
+                        .codec
+                        .seal(Domain::Arena, new_page, &ZERO_FILE_ID, page)?;
                     seal.add(&tag);
                 }
                 reseal.execute(params![sid, seal.finish().as_slice()])?;

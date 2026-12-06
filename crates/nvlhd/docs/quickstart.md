@@ -201,8 +201,38 @@ let id = c.write(|tx| {
 - `.bytes(&plain, codec)` — compress (exactly with `codec`) and write.
 - `.encoded(&encoded)` — write bytes you already encoded.
 - `.reader(impl Read, codec)` — stream from a reader with bounded memory (~2 MiB), for inputs of any size.
+- `.writer(codec)?` — a `StreamWriter` you push the plain bytes into (`std::io::Write`), for bytes that arrive a piece at a time: an upload, an encoder's output. Also constant memory, for every codec. `.reader(..)` is just a copy into one.
 
-Each returns the stored stream's `StreamInfo` (codec, plain and stored sizes, placement, content digest). Before the terminal, `.alloc(Alloc::Front)` places the stream in the lowest free pages instead of the best-fitting free range; rewriting streams that way slides them toward the front of the file.
+Each returns the stored stream's `StreamInfo`: codec, plain and stored sizes, placement, the content digest of the stored bytes, the **content hash** (BLAKE3 of the plain bytes, the same whatever the codec), content type and `written_at` time. Before the terminal:
+
+- `.content_type("image/webp")` records the media type, for serving the stream later.
+- `.written_at(ts)` keeps a source's timestamp on import (default: now).
+- `.expect(Expect::content_hash(hash).size(len))` refuses the write with `Error::ContentMismatch` (kind `InvalidInput`) unless the plain bytes have that hash and size, e.g. the hash an uploader sent along. The old stream stays.
+- `.alloc(Alloc::Front)` places the stream in the lowest free pages instead of the best-fitting free range; rewriting streams that way slides them toward the front of the file.
+
+```rust
+use std::io::Write;
+use nvlhd::Expect;
+
+c.write(|tx| {
+    let mut upload = tx
+        .write_stream(&id, "video")
+        .content_type("video/mp4")
+        .expect(Expect::content_hash(client_hash).size(client_len))
+        .writer(Codec::ZstdSeekable)?;
+    for chunk in body_chunks {
+        upload.write_all(&chunk)?;
+    }
+    let info = upload.finish()?; // checks the expectation, then replaces the old stream
+    Ok(())
+})?;
+```
+
+A writer only replaces the stream when `finish` succeeds. Dropping it unfinished (or calling `.abort()`, or an error mid-way) discards what it wrote and returns its pages; the old stream stays and the transaction carries on. The writer borrows the `Tx` mutably, so the compiler stops you from committing while a stream is half written.
+
+Every stream write is atomic this way: a write that fails (an I/O error, a reader that errors, a mismatched expectation) changes nothing.
+
+**Already imported?** Every stream records its content hash in an indexed column, so finding a duplicate is one lookup: `c.streams().content_hash(&nvlhd::content_digest(&bytes)).first()?`. Content is not deduplicated on disk: each stream keeps pages of its own. `Encoded::encode` and `Encoded::compress` carry the hash of the bytes they were given (`encoded.content_hash()`); `Encoded::from_parts(codec, bytes, plain_size, hash)` takes one if you have it, and a stream written from parts without one records none.
 
 ### Batch your imports
 
@@ -307,7 +337,7 @@ Avoid N+1 SQL queries when rendering a list of objects by reading from the in-me
 
 Other lookups: `c.object(&id)?` (kind and `created_at`), `c.objects(ids)?`, `c.find_tag(ns, text)?`, `c.tag(&tag_id)?`, `c.tag_links(&id)?`, `c.collections()?` (with object counts) and `c.collection_ids(&id)?`.
 
-### Reading streams (full and `Read + Seek`)
+### Reading streams (full, ranges, and `Read + BufRead + Seek`)
 
 `c.stream(&id, name)` names a stream; its methods read it:
 
@@ -322,27 +352,60 @@ let full_png: Option<Vec<u8>> = c.stream(&id, "image").read()?;
 let mut buf = Vec::new();
 c.stream(&id, "image").read_into(&mut buf)?;
 
-// 3. Read + Seek over the plain bytes, for every codec. Pins its pages until dropped.
+// 3. A byte range (an HTTP Range request), clamped to the stream.
+let head: Option<Vec<u8>> = c.stream(&id, "video").read_range(..1024)?;
+let part = c.stream(&id, "video").read_range(1_000_000..=1_999_999)?;
+
+// 4. Read + BufRead + Seek over the plain bytes, for every codec. Pins its pages
+//    until dropped.
 let mut reader = c.stream(&id, "thumb").open()?.expect("thumb exists");
 reader.seek(SeekFrom::Start(64))?;
 let mut chunk = [0u8; 256];
 reader.read_exact(&mut chunk)?;
 
-// 4. Size, codec, placement and digest without reading any data.
+// 5. Positional reads through `&self`: one reader, shared in an `Arc`, serves
+//    concurrent range requests without moving its position.
+let shared = std::sync::Arc::new(c.stream(&id, "video").open()?.unwrap());
+let n = shared.read_at(&mut chunk, 4096)?;
+
+// 6. Size, codec, hashes, content type and write time without reading any data.
 let info = c.stream(&id, "image").info()?;
 
-// 5. The stored bytes as `Encoded`, to copy into another container without recompressing.
+// 7. Check the whole stream (seal and digest) in constant memory.
+c.stream(&id, "image").verify()?;
+
+// 8. The stored bytes as `Encoded`, to copy into another container without recompressing.
 let encoded = c.stream(&id, "image").read_encoded()?;
 
-// 6. Inline metadata
+// 9. Inline metadata
 let exif: Option<Vec<u8>> = c.meta(&id, "exif")?;
 ```
 
-Seeking costs depend on the codec: `Codec::None` and `Codec::ZstdSeekable` jump straight to the page or frame that holds the offset; `Zstd` and `ZstdMax` decode forward to it (and restart from the beginning to go backwards), so prefer `ZstdSeekable` for large streams you read at random.
+Seeking costs depend on the codec: `Codec::None` and `Codec::ZstdSeekable` jump straight to the page or frame that holds the offset; `Zstd` and `ZstdMax` decode forward to it (and restart from the beginning to go backwards), so prefer `ZstdSeekable` for large streams you read at random. The same goes for `read_range` and `read_at`.
 
-Only the full reads (`read`, `read_into`, `read_encoded`) check the stream's seal, a SHA-256 over the authentication tags of its pages, which catches an older page put back in place. A `StreamReader` authenticates every page it touches but never sees the whole stream, so it can't check the seal.
+**What is checked.** Every page read is authenticated (AES-GCM). The stream's *seal*, a SHA-256 over the authentication tags of its pages, also catches an older page put back in place; it and the content digest are checked by:
 
-To list streams without naming them: `c.streams()` with filters `.object(id)`, `.named(n)`, `.codec(c)`, `.not_codec(c)`, `.order(StreamOrder::Position)` and `.limit(n)`, ending in `.fetch()?` (each stream's object, name and `StreamInfo`) or `.totals()?` (counts and plain/stored byte totals).
+- the full reads (`read`, `read_into`, `read_encoded`) and `verify()`;
+- a `StreamReader` read in order from the start: it checks the seal and digest as it goes, and when the last byte is read a mismatch fails that read with `io::ErrorKind::InvalidData` instead of ending the stream. `reader.is_verified()` then says the whole stream checked out. A seek that moves the position, or a `read_at`, stops this check (the reader then authenticates pages only).
+
+`read_range` and `read_at` authenticate the pages they touch but never see the whole stream, so they can't check the seal; call `verify()` when that matters.
+
+To list streams without naming them: `c.streams()` with filters `.object(id)`, `.named(n)`, `.name_prefix(p)`, `.codec(c)`, `.not_codec(c)`, `.content_hash(&h)`, `.content_type(t)`, `.order(StreamOrder::Position)` and `.limit(n)`, ending in:
+
+- `.fetch()?` (each stream's object, name and `StreamInfo`) or `.first()?`;
+- `.page()?`: a `StreamPage` of `limit` entries (1000 by default) and a `next` cursor; continue with `.after(&cursor)` (same filters and order). Unlike an offset, a cursor stays cheap deep into a listing;
+- `.for_each(|entry| ControlFlow::Continue(()))?`: visits rows one at a time, for millions of streams without a `Vec`;
+- `.totals()?` (counts and plain/stored byte totals; the limit and cursor do not apply).
+
+```rust
+let mut query = c.streams().name_prefix("thumb/").limit(500);
+loop {
+    let page = query.page()?;
+    for entry in &page.entries { /* ... */ }
+    let Some(next) = page.next else { break };
+    query = query.after(&next);
+}
+```
 
 ---
 
@@ -518,6 +581,7 @@ c.repair()?;
 | `Error::ReadersOpen` | `close()` ran while a `Reader` was open; the next open recovers the file |
 | `Error::NotFound(Entity)` | A write named an object, tag, collection or key slot that does not exist |
 | `Error::Invalid(&'static str)` | Bad argument, e.g. invalid KDF parameters or removing the last key slot |
+| `Error::ContentMismatch(&'static str)` | A stream write did not match its `.expect(Expect::..)` (content hash or size); the old stream stays |
 | `Error::Denied(String)` | Raw SQL broke the authorizer rules |
 | `Error::SchemaTooNew { found, supported }` | The application schema is newer than the migrations passed to `migrate` |
 | `Error::Corrupt(String)` | A page or the superblock failed authentication, structural corruption, or a failed decompression / seal check |
@@ -528,6 +592,6 @@ Lookups that may legitimately miss return `Option` instead: `c.object(id)`, `c.m
 ### Multi-threaded usage & concurrent readers
 
 - **Concurrent reads alongside writes:** `let reader = c.reader()?;` returns a `Send`, read-only `Reader` that owns its handle (no borrow of the container). Readers share the container's in-memory WAL/SHM and run queries and stream reads on other threads while the `Container` writes; each sees every commit as it lands, read cache included. Drop all `Reader`s before calling `c.close()`.
-- **Detached streaming:** `c.stream(&id, name).open()?` (on a container, a reader or a transaction) returns a `'static + Send` `StreamReader`. Move it freely to HTTP or media worker threads; its pages stay pinned until it drops, so concurrent writes and compaction never overwrite them. `.with_read_ahead_pages(n)` tunes its read size.
-- **Large payloads without RAM spikes:** use `tx.write_stream(&id, name).reader(input, codec)?` to stream multi-gigabyte inputs with ~2 MiB of RAM, and `c.stream(&id, name).read_into(&mut buf)?` to reuse read buffers.
+- **Detached streaming:** `c.stream(&id, name).open()?` (on a container, a reader or a transaction) returns a `'static + Send + Sync` `StreamReader`. Move it freely to HTTP or media worker threads, or share one in an `Arc` and serve range requests with `read_at(&self, ..)`; its pages stay pinned until it drops, so concurrent writes and compaction never overwrite them. Like a `Reader`, it keeps the file open: drop it before closing. `.read_ahead_pages(n)` tunes its read size.
+- **Large payloads without RAM spikes:** use `tx.write_stream(&id, name).reader(input, codec)?` or `.writer(codec)?` to write multi-gigabyte inputs with ~2 MiB of RAM, and `c.stream(&id, name).read_into(&mut buf)?` to reuse read buffers.
 - **Sharing the writer:** `Container` is `Send` but `!Sync`, and every write takes `&mut self`. If multiple threads need to write, wrap it in `Arc<Mutex<Container>>`, run `Encoded::compress(...)` before locking, and batch writes into a single transaction.

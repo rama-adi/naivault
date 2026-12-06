@@ -135,11 +135,7 @@ fn a_duplicate_generated_id_is_already_exists() {
 
 #[test]
 fn rekey_keeps_the_clock_and_ids() {
-    const FAST_KDF: KdfParams = KdfParams {
-        memory_cost_kib: 64,
-        time_cost: 1,
-        parallelism: 1,
-    };
+    const FAST_KDF: KdfParams = KdfParams::new(64, 1, 1);
     let c = Container::options()
         .protect(KeySpec::password_with("old", FAST_KDF))
         .clock(ManualClock::new(T0))

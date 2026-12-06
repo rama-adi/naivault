@@ -144,11 +144,7 @@ fn devices_settings_and_ids_persist() {
         &path,
         LockMode::MasterPassword,
         Some("pw"),
-        KdfParams {
-            memory_cost_kib: 64,
-            time_cost: 1,
-            parallelism: 1,
-        },
+        KdfParams::new(64, 1, 1),
     )
     .unwrap();
     let id = vault.vault_id();

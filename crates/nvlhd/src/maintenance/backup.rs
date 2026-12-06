@@ -12,6 +12,7 @@ use zerocopy::IntoBytes;
 use zeroize::Zeroizing;
 
 use crate::container::Container;
+use crate::crypto::kdf::PasswordKdfs;
 use crate::crypto::page_crypto::{
     Domain, KEY_LEN, PAGE_SIZE, PageBuf, PageCodec, ZERO_FILE_ID, is_blank,
 };
@@ -308,7 +309,7 @@ fn write_rekeyed(
             wal_extent: None,
             ..snapshot.sb.clone()
         };
-        let (sb, area) = superblock_area(sb, &vault_key, Slots::Rebuild(keys))?;
+        let (sb, area) = superblock_area(sb, &vault_key, Slots::Rebuild(keys, &c.password_kdfs))?;
         let codec = PageCodec::new(sb.container_uuid, &vault_key, sb.key_epoch)?;
 
         let streams = stream_extents(c.conn())?;
@@ -417,6 +418,7 @@ impl Container {
             .wal(self.core.wal_location);
         options.clock = self.clock.clone();
         options.ids = self.ids.clone();
+        options.password_kdfs = self.password_kdfs.clone();
         // Written while the container is open, which is then closed before
         // the copy replaces it.
         let mut open = Some(self);
@@ -466,8 +468,8 @@ impl Snapshot {
 enum Slots<'k> {
     /// The original's.
     Keep,
-    /// One per key, in order.
-    Rebuild(&'k [KeySpec<'k>]),
+    /// One per key, in order, deriving passwords with these KDFs.
+    Rebuild(&'k [KeySpec<'k>], &'k PasswordKdfs),
 }
 
 /// Builds a copy's superblock area, pages `0..ARENA_START`: its key slots,
@@ -482,11 +484,11 @@ fn superblock_area(
     vault_key: &[u8; KEY_LEN],
     slots: Slots<'_>,
 ) -> Result<(Superblock, Vec<u8>)> {
-    if let Slots::Rebuild(keys) = slots {
+    if let Slots::Rebuild(keys, kdfs) = slots {
         if keys.is_empty() {
             return Err(Error::Invalid("a rekeyed backup needs at least one key"));
         }
-        sb.key_slots = KeySlots::from_specs(vault_key, keys)?;
+        sb.key_slots = KeySlots::from_specs(vault_key, keys, kdfs)?;
     }
     let mut area = vec![0_u8; ARENA_OFFSET as usize];
     let encoded = sb.encode(vault_key)?;

@@ -86,7 +86,18 @@ Each 132-byte `RawKeySlot` has a uniform header:
 - `8..68`: `wrapped` (`[u8; 60]`): for `Open`, raw 32-byte `vault_key` + 28 zero bytes; for locked kinds, `nonce (12) || ciphertext (32) || tag (16)` where `ciphertext || tag` is `AES-256-GCM(key=KEK, nonce=nonce, aad="", plaintext=vault_key)`
 - `68..132`: `params` (`[u8; 64]`):
   - **`kind == 0` (Open, `key_mode == 0`, `key_slot_count == 1`):** zeroed.
-  - **`kind == 1` (Password, `key_mode == 1`):** `memory_cost_kib (u32)`, `time_cost (u32)`, `parallelism (u32)`, `salt ([u8; 16])`, 36 zero bytes. `KEK = Argon2id v0x13(password, salt, ...)`.
+  - **`kind == 1` (Password, `key_mode == 1`):** the key derivation function's name and its inputs. `KEK = KDF(password, salt, costs)`, computed by the `PasswordKdf` registered under that name.
+
+    | Offset in `params` | Size | Field | Description |
+    |---|---|---|---|
+    | `0` | 16 | `algorithm` | `[u8; 16]`, KDF name, UTF-8 NUL-padded; `"argon2id"` is built in |
+    | `16` | 16 | `salt` | `[u8; 16]`, random per slot |
+    | `32` | 4 | `memory_cost_kib` | `u32` |
+    | `36` | 4 | `time_cost` | `u32` |
+    | `40` | 4 | `parallelism` | `u32` |
+    | `44` | 20 | `reserved` | written as `0` |
+
+    The three costs are stored as given; each algorithm defines their meaning. For `"argon2id"` they are memory in KiB, passes and lanes, and `KEK = Argon2id v0x13(password, salt, m=memory_cost_kib, t=time_cost, p=parallelism, 32-byte output)`. A name this build has no `PasswordKdf` for does not make the slot invalid: decoding accepts it, and unlocking that slot with a password fails with `KdfUnavailable`.
   - **`kind == 2` (RawKey, `key_mode == 1`):** `tag ([u8; 16])` (caller label; `"nvlhd-recovery"` marks a recovery key), 48 zero bytes. `KEK` is the caller-supplied 32-byte key directly.
   - **`kind == 3` (Custom, `key_mode == 1`):** `tag ([u8; 16])` (authenticator type, e.g. `"fido2-hmac-v1"`), 48 zero bytes. The slot's public metadata (credential id, salt, sealed blob) is its `meta_len` bytes of the metadata area: the area is the concatenation of every custom slot's metadata, in slot order. `KEK` comes from the caller's `Unlocker`.
 
@@ -106,7 +117,7 @@ Open and locked slots cannot be mixed, and a locked container always has `1..=16
 3. Choose the decoded slot with the highest `generation`. If neither slot decodes, return `NotContainer` when neither has `magic`, otherwise the error of the slot that failed.
 4. If the caller passed an `app_id` (`Options::app_id`) and it does not match `app_id`, refuse with `AppIdMismatch`.
 5. If `INCOMPLETE` is set and caller did not set `allow_incomplete`, refuse with `Incomplete`.
-6. Unlock `vault_key`: for each credential in the order given, try each slot it fits (passwords fit `Password` slots, raw keys `RawKey` slots with their tag, unlockers `Custom` slots with their tag). A password slot whose KDF parameters exceed the caller's ceiling is skipped (`KdfTooExpensive` if nothing unlocks). No fitting slot is `NoMatchingSlot`; fitting slots that all fail is `WrongKey`.
+6. Unlock `vault_key`: for each credential in the order given, try each slot it fits (passwords fit `Password` slots, raw keys `RawKey` slots with their tag, unlockers `Custom` slots with their tag). A password slot whose KDF is not registered is skipped (`KdfUnavailable` if nothing unlocks), as is one whose parameters exceed the ceiling for its algorithm (`KdfTooExpensive`); a KDF that fails is noted as `Kdf` and the next slot tried. No fitting slot is `NoMatchingSlot`. When fitting slots all fail, the most telling reason is reported: an `Unlocker` or `Kdf` error, then `KdfUnavailable`, then `KdfTooExpensive`, else `WrongKey`.
 7. Derive `sb_hmac_key` (§3.1) and verify `HMAC-SHA256(sb_hmac_key, slot[0..3784]) == slot[3784..3816]` in constant time. A mismatch fails the open with `Corrupt`; there is no fallback to the other slot.
 8. When opening for writing, write a new slot with `key_epoch + 1` and `clean = 0` before any arena page is written.
 
@@ -117,7 +128,7 @@ Open and locked slots cannot be mixed, and a locked container always has `1..=16
 ### 3.1 Key Hierarchy
 
 ```text
-password + salt ──Argon2id──► KEK (32 B) ──AES-256-GCM unwrap──► vault_key (32 B)
+password + salt ──KDF (Argon2id)──► KEK (32 B) ──AES-256-GCM unwrap──► vault_key (32 B)
 
 vault_key ──HKDF-SHA256(salt=none, info="nvlhd-page-v1" || epoch_u32_le)──► page_key[epoch] (32 B)
 vault_key ──HKDF-SHA256(salt=none, info="nvlhd-superblock")───────────────► sb_hmac_key     (32 B)
@@ -321,7 +332,7 @@ CREATE INDEX nvlhd_idx_object_tags_tag ON nvlhd_object_tags(tid, oid);
 
 ### What an attacker with a copy of a password-protected `.nvlhd` file **can** see
 - Format signature, version, and feature flags (including `INCOMPLETE`)
-- Lock mode (`Password`) and Argon2id KDF parameters + salt
+- Lock mode (`Password`), each password slot's KDF name and parameters, and its salt
 - `container_uuid`, which is stable across copies and links copies of the same container
 - `generation` and `key_epoch`: roughly how many superblock updates and writable opens the container has had
 - `clean`: whether the last writer closed cleanly

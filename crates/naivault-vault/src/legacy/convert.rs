@@ -356,11 +356,7 @@ impl Upgrader {
                 let slot = match material.wrapped {
                     None => KeySlot::unprotected(&vault_key),
                     Some((kdf, salt, wrapped)) => KeySlot::wrapped_password(
-                        KdfParams {
-                            memory_cost_kib: kdf.memory_cost_kib,
-                            time_cost: kdf.time_cost,
-                            parallelism: kdf.parallelism,
-                        },
+                        KdfParams::new(kdf.memory_cost_kib, kdf.time_cost, kdf.parallelism),
                         salt,
                         &wrapped,
                     )?,

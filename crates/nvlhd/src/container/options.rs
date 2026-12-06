@@ -8,12 +8,12 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 use crate::container::{Container, Migration};
+use crate::crypto::kdf::{KdfParams, PasswordKdf, PasswordKdfs};
 use crate::crypto::keys::{Enroller, Kek, RecoveryKey, Unlocker};
 use crate::crypto::page_crypto::KEY_LEN;
 use crate::error::{Error, Result};
 use crate::format::superblock::{
-    Credential, CustomSlotRef, KdfParams, KeySlot, KeySpec, SlotId, SlotInfo, SlotKind,
-    UnlockRequest,
+    Credential, CustomSlotRef, KeySlot, KeySpec, SlotId, SlotInfo, SlotKind, UnlockRequest,
 };
 use crate::ids::{AppId, IdGenerator, SlotTag, UuidV7};
 use crate::time::{Clock, SystemClock};
@@ -75,10 +75,13 @@ pub struct Options<'a> {
     protect: Vec<Protect<'a>>,
     pub(crate) credentials: Vec<Credential<'a>>,
     kdf: KdfParams,
+    /// Argon2id and what [`Self::password_kdf`] registered.
+    pub(crate) password_kdfs: PasswordKdfs,
     unprotected: bool,
     existing: Option<(Zeroizing<[u8; KEY_LEN]>, KeySlot)>,
     pub(crate) only_slot: Option<SlotId>,
-    pub(crate) max_kdf: KdfParams,
+    /// Ceilings set with [`Self::max_kdf`], at most one per algorithm.
+    max_kdf: Vec<KdfParams>,
     pub(crate) upgrade_kdf: Option<KdfParams>,
     pub(crate) app_id: Option<AppId>,
     access: Access,
@@ -122,10 +125,11 @@ impl<'a> Options<'a> {
             protect: Vec::new(),
             credentials: Vec::new(),
             kdf: KdfParams::DEFAULT,
+            password_kdfs: PasswordKdfs::default(),
             unprotected: false,
             existing: None,
             only_slot: None,
-            max_kdf: KdfParams::DEFAULT_MAX,
+            max_kdf: Vec::new(),
             upgrade_kdf: None,
             app_id: None,
             access: Access::ReadWrite,
@@ -216,9 +220,27 @@ impl<'a> Options<'a> {
     }
 
     /// Create: the key derivation of [`Self::password`] slots (default
-    /// [`KdfParams::DEFAULT`]).
+    /// [`KdfParams::DEFAULT`], Argon2id). Parameters of another algorithm
+    /// need its [`Self::password_kdf`]; without it, creating is
+    /// [`Error::Invalid`].
     pub fn kdf(mut self, kdf: KdfParams) -> Self {
         self.kdf = kdf;
+        self
+    }
+
+    /// Registers a password key derivation function besides the built-in
+    /// [`Argon2id`](crate::Argon2id) (or in its place, given the same
+    /// name). Create: slots can use it through [`Self::kdf`] or
+    /// [`KeySpec::password_with`]. Open: password slots it made can be
+    /// opened; a slot whose KDF is not registered is
+    /// [`Error::KdfUnavailable`]. The container keeps it for the key slot
+    /// methods ([`Container::add_key_slot`] and friends) and
+    /// [`Self::upgrade_kdf`].
+    ///
+    /// Register an `Arc` to share one implementation between several
+    /// options.
+    pub fn password_kdf(mut self, kdf: impl PasswordKdf + 'static) -> Self {
+        self.password_kdfs.register(Arc::new(kdf));
         self
     }
 
@@ -238,18 +260,25 @@ impl<'a> Options<'a> {
         self.creating("existing_key")
     }
 
-    /// Open: refuse password slots that ask for more than `max` (default
-    /// [`KdfParams::DEFAULT_MAX`]) with [`Error::KdfTooExpensive`] instead
-    /// of deriving them, so a hostile file cannot hang the open or exhaust
-    /// memory.
+    /// Open: refuse password slots of `max`'s algorithm that ask for more
+    /// than `max` with [`Error::KdfTooExpensive`] instead of deriving
+    /// them, so a hostile file cannot hang the open or exhaust memory.
+    ///
+    /// Each algorithm has its own ceiling: the last one set here for it,
+    /// else its KDF's [`default_max`](crate::PasswordKdf::default_max)
+    /// ([`KdfParams::DEFAULT_MAX`] for Argon2id). An algorithm with
+    /// neither has no ceiling.
     pub fn max_kdf(mut self, max: KdfParams) -> Self {
-        self.max_kdf = max;
+        self.max_kdf.retain(|have| have.algorithm != max.algorithm);
+        self.max_kdf.push(max);
         self
     }
 
     /// Open: when a password unlocks a slot with weaker parameters than
-    /// `target`, rewrap that slot with `target` (same id, one superblock
-    /// write). Read-only opens leave it alone.
+    /// `target`, or made with another algorithm, rewrap that slot with
+    /// `target` (same id, one superblock write). Read-only opens leave it
+    /// alone. `target`'s algorithm must be registered
+    /// ([`Self::password_kdf`]), else opening is [`Error::Invalid`].
     pub fn upgrade_kdf(mut self, target: KdfParams) -> Self {
         self.upgrade_kdf = Some(target);
         self
@@ -444,7 +473,8 @@ impl<'a> Options<'a> {
         UnlockRequest {
             credentials: &self.credentials,
             only_slot: self.only_slot,
-            max_kdf: self.max_kdf,
+            kdfs: &self.password_kdfs,
+            max_kdf: &self.max_kdf,
         }
     }
 
@@ -559,6 +589,8 @@ impl fmt::Debug for Options<'_> {
         f.debug_struct("Options")
             .field("protect", &self.protect.len())
             .field("credentials", &self.credentials)
+            .field("kdf", &self.kdf)
+            .field("password_kdfs", &self.password_kdfs)
             .field("unprotected", &self.unprotected)
             .field("only_slot", &self.only_slot)
             .field("app_id", &self.app_id)

@@ -45,10 +45,11 @@ use zerocopy::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned, transmute};
 use zeroize::Zeroizing;
 
+use crate::crypto::kdf::{KdfParams, PasswordKdf, PasswordKdfs};
 use crate::crypto::keys::{Kek, RecoveryKey, Unlocker};
 use crate::crypto::page_crypto::{KEY_LEN, PAGE_SIZE, hkdf, open_blob, seal_blob};
 use crate::error::{Entity, Error, Result};
-use crate::ids::SlotTag;
+use crate::ids::{KdfName, SlotTag};
 use crate::pages::PageSpan;
 
 /// The bytes every superblock slot starts with.
@@ -70,7 +71,7 @@ pub(crate) const FEATURE_INCOMPLETE: u64 = 1;
 const KNOWN_REQUIRED: u64 = FEATURE_INCOMPLETE;
 
 const WRAPPED_LEN: usize = 60;
-/// Bytes in a password slot's Argon2id salt.
+/// Bytes in a password slot's random salt.
 pub const SALT_LEN: usize = 16;
 const PARAMS_LEN: usize = 64;
 
@@ -119,9 +120,10 @@ pub struct SlotInfo {
 pub enum SlotKind {
     /// No protection: the container opens without credentials.
     Open,
-    /// A password, stretched with Argon2id.
+    /// A password, stretched with a [`PasswordKdf`](crate::PasswordKdf)
+    /// (Argon2id unless another was chosen).
     Password {
-        /// The Argon2id parameters it was made with.
+        /// The algorithm and costs it was made with.
         kdf: KdfParams,
     },
     /// A raw key; [`SlotTag::RECOVERY`] marks a recovery key.
@@ -219,12 +221,15 @@ struct RawKeySlot {
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
 #[repr(C)]
 struct RawPasswordParams {
+    algorithm: [u8; KDF_NAME_LEN],
+    salt: [u8; SALT_LEN],
     memory_cost_kib: U32,
     time_cost: U32,
     parallelism: U32,
-    salt: [u8; SALT_LEN],
-    reserved: [u8; PARAMS_LEN - 12 - SALT_LEN],
+    reserved: [u8; PARAMS_LEN - KDF_NAME_LEN - SALT_LEN - 12],
 }
+
+const KDF_NAME_LEN: usize = 16;
 
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
 #[repr(C)]
@@ -278,6 +283,9 @@ const _: () = {
     assert!(size_of::<RawTocEntry>() == 12);
     assert!(size_of::<RawKeySlot>() == 132);
     assert!(size_of::<RawPasswordParams>() == PARAMS_LEN);
+    assert!(offset_of!(RawPasswordParams, salt) == 16);
+    assert!(offset_of!(RawPasswordParams, memory_cost_kib) == 32);
+    assert!(offset_of!(RawPasswordParams, reserved) == 44);
     assert!(size_of::<RawTaggedParams>() == PARAMS_LEN);
     assert!(offset_of!(RawSuperblock, required_features) == 16);
     assert!(offset_of!(RawSuperblock, container_uuid) == 32);
@@ -300,79 +308,6 @@ const _: () = {
     assert!(SUPERBLOCK_LEN == 3820);
     assert!(SUPERBLOCK_LEN <= PAGE_SIZE);
 };
-
-/// Argon2id parameters of a password key slot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct KdfParams {
-    /// Memory to use, in KiB.
-    pub memory_cost_kib: u32,
-    /// Passes over that memory.
-    pub time_cost: u32,
-    /// Lanes (threads) to split the memory into.
-    pub parallelism: u32,
-}
-
-impl KdfParams {
-    /// What new password slots use: 64 MiB, 3 passes, 1 lane (the OWASP
-    /// recommendation for Argon2id, about half a second).
-    pub const DEFAULT: Self = Self {
-        memory_cost_kib: 64 * 1024,
-        time_cost: 3,
-        parallelism: 1,
-    };
-
-    /// The most a password slot may ask for before
-    /// [`Options::max_kdf`](crate::Options::max_kdf) refuses it: 1 GiB,
-    /// 16 passes, 16 lanes. A hostile file cannot make opening it hang or
-    /// run out of memory.
-    pub const DEFAULT_MAX: Self = Self {
-        memory_cost_kib: 1024 * 1024,
-        time_cost: 16,
-        parallelism: 16,
-    };
-
-    /// Barely any work: **for tests only**, where real key derivation
-    /// would make every open take half a second. Never protect real data
-    /// with it.
-    pub const INSECURE_FAST: Self = Self {
-        memory_cost_kib: 64,
-        time_cost: 1,
-        parallelism: 1,
-    };
-
-    /// Memory in KiB, passes and lanes.
-    #[must_use]
-    pub const fn new(memory_cost_kib: u32, time_cost: u32, parallelism: u32) -> Self {
-        Self {
-            memory_cost_kib,
-            time_cost,
-            parallelism,
-        }
-    }
-
-    /// Whether any parameter is above `max`'s.
-    #[must_use]
-    pub fn exceeds(&self, max: &Self) -> bool {
-        self.memory_cost_kib > max.memory_cost_kib
-            || self.time_cost > max.time_cost
-            || self.parallelism > max.parallelism
-    }
-
-    /// Whether these parameters are cheaper than `target` in memory or
-    /// passes: a slot [`Options::upgrade_kdf`](crate::Options::upgrade_kdf)
-    /// rewraps.
-    #[must_use]
-    pub fn is_weaker_than(&self, target: &Self) -> bool {
-        self.memory_cost_kib < target.memory_cost_kib || self.time_cost < target.time_cost
-    }
-}
-
-impl Default for KdfParams {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
 
 #[derive(Clone)]
 pub(crate) struct LockedSlot {
@@ -485,11 +420,27 @@ impl fmt::Debug for Credential<'_> {
     }
 }
 
-/// How an open may unlock: which credentials, which slot, at what cost.
+/// How an open may unlock: which credentials, which slot, with which
+/// password KDFs, at what cost.
 pub(crate) struct UnlockRequest<'r, 'a> {
     pub credentials: &'r [Credential<'a>],
     pub only_slot: Option<SlotId>,
-    pub max_kdf: KdfParams,
+    pub kdfs: &'r PasswordKdfs,
+    /// Ceilings set for particular algorithms; the others use their
+    /// KDF's [`PasswordKdf::default_max`].
+    pub max_kdf: &'r [KdfParams],
+}
+
+impl UnlockRequest<'_, '_> {
+    /// Whether `params`, derived by `kdf`, cost more than allowed.
+    fn too_expensive(&self, kdf: &dyn PasswordKdf, params: &KdfParams) -> bool {
+        self.max_kdf
+            .iter()
+            .find(|max| max.algorithm == params.algorithm)
+            .copied()
+            .or_else(|| kdf.default_max())
+            .is_some_and(|max| max.algorithm == params.algorithm && kdf.exceeds(params, &max))
+    }
 }
 
 /// The vault key, the slot that gave it (`None` when unprotected) and the
@@ -519,14 +470,18 @@ impl KeySlots {
         }
     }
 
-    /// Locked slots for each spec, in order.
-    pub(crate) fn from_specs(vault_key: &[u8; KEY_LEN], specs: &[KeySpec<'_>]) -> Result<Self> {
+    /// Locked slots for each spec, in order, deriving passwords with `kdfs`.
+    pub(crate) fn from_specs(
+        vault_key: &[u8; KEY_LEN],
+        specs: &[KeySpec<'_>],
+        kdfs: &PasswordKdfs,
+    ) -> Result<Self> {
         let (first, rest) = specs
             .split_first()
             .ok_or(Error::Invalid("at least one key slot is needed"))?;
-        let mut slots = Self::from_single(KeySlot::wrap(vault_key, first)?);
+        let mut slots = Self::from_single(KeySlot::wrap(vault_key, first, kdfs)?);
         for spec in rest {
-            slots.add(vault_key, spec)?;
+            slots.add(vault_key, spec, kdfs)?;
         }
         Ok(slots)
     }
@@ -575,7 +530,8 @@ impl KeySlots {
         let mut fitted = false;
         let note = |error: Error, failure: &mut Option<Error>| {
             let rank = |e: &Error| match e {
-                Error::Unlocker { .. } => 2,
+                Error::Unlocker { .. } | Error::Kdf { .. } => 3,
+                Error::KdfUnavailable { .. } => 2,
                 Error::KdfTooExpensive { .. } => 1,
                 _ => 0,
             };
@@ -591,7 +547,17 @@ impl KeySlots {
                 let kek = match (*credential, &slot.detail) {
                     (Credential::Password(password), LockedSlotDetail::Password { kdf, salt }) => {
                         fitted = true;
-                        if kdf.exceeds(&request.max_kdf) {
+                        let Some(imp) = request.kdfs.get(kdf.algorithm) else {
+                            note(
+                                Error::KdfUnavailable {
+                                    slot: slot.id,
+                                    name: kdf.algorithm,
+                                },
+                                &mut failure,
+                            );
+                            continue;
+                        };
+                        if request.too_expensive(imp, kdf) {
                             note(
                                 Error::KdfTooExpensive {
                                     slot: slot.id,
@@ -601,7 +567,19 @@ impl KeySlots {
                             );
                             continue;
                         }
-                        Kek::from(derive_kek(password, salt, *kdf)?)
+                        match imp.derive(password.as_bytes(), salt, kdf) {
+                            Ok(kek) => kek,
+                            Err(source) => {
+                                note(
+                                    Error::Kdf {
+                                        name: kdf.algorithm,
+                                        source,
+                                    },
+                                    &mut failure,
+                                );
+                                continue;
+                            }
+                        }
                     }
                     (Credential::RawKey { kek, tag }, LockedSlotDetail::RawKey { tag: have })
                         if tag.is_none_or(|tag| tag == *have) =>
@@ -663,7 +641,12 @@ impl KeySlots {
 
     /// Adds a slot for `spec`, returning its id. An unprotected container
     /// has exactly one open slot; give it a key with `set_keys` instead.
-    pub(crate) fn add(&mut self, vault_key: &[u8; KEY_LEN], spec: &KeySpec<'_>) -> Result<SlotId> {
+    pub(crate) fn add(
+        &mut self,
+        vault_key: &[u8; KEY_LEN],
+        spec: &KeySpec<'_>,
+        kdfs: &PasswordKdfs,
+    ) -> Result<SlotId> {
         let Self::Locked { next_id, slots } = self else {
             return Err(Error::Invalid(
                 "an unprotected container has no key slots to add to; use set_keys",
@@ -672,7 +655,7 @@ impl KeySlots {
         if slots.len() >= MAX_KEY_SLOTS {
             return Err(Error::Invalid("all 16 key slots are in use"));
         }
-        let SlotData::Locked { wrapped, detail } = KeySlot::wrap(vault_key, spec)?.0 else {
+        let SlotData::Locked { wrapped, detail } = KeySlot::wrap(vault_key, spec, kdfs)?.0 else {
             unreachable!("a key spec always wraps the key");
         };
         let id = SlotId::new(*next_id).ok_or(Error::Unsupported("key slot id exhausted"))?;
@@ -694,6 +677,7 @@ impl KeySlots {
         id: SlotId,
         vault_key: &[u8; KEY_LEN],
         spec: &KeySpec<'_>,
+        kdfs: &PasswordKdfs,
     ) -> Result<()> {
         let Self::Locked { slots, .. } = self else {
             return Err(Error::NotFound(Entity::KeySlot));
@@ -702,7 +686,7 @@ impl KeySlots {
             .iter_mut()
             .find(|slot| slot.id == id)
             .ok_or(Error::NotFound(Entity::KeySlot))?;
-        let SlotData::Locked { wrapped, detail } = KeySlot::wrap(vault_key, spec)?.0 else {
+        let SlotData::Locked { wrapped, detail } = KeySlot::wrap(vault_key, spec, kdfs)?.0 else {
             unreachable!("a key spec always wraps the key");
         };
         slot.wrapped = wrapped;
@@ -756,12 +740,17 @@ fn wrap_with_kek(kek: &Kek, vault_key: &[u8; KEY_LEN]) -> Result<[u8; WRAPPED_LE
 /// [`Container::add_key_slot`](crate::Container::add_key_slot) and friends.
 ///
 /// ```
-/// use nvlhd::{KdfParams, Kek, KeySpec, RecoveryKey, SlotTag};
+/// use nvlhd::{KdfName, KdfParams, Kek, KeySpec, RecoveryKey, SlotTag};
 /// let recovery = RecoveryKey::generate();
 /// let keychain = Kek::random();
 /// let specs = [
 ///     KeySpec::password("hunter2"),
 ///     KeySpec::password_with("hunter2", KdfParams::new(256 * 1024, 4, 1)),
+///     // Needs a PasswordKdf of that name registered with Options::password_kdf.
+///     KeySpec::password_with(
+///         "hunter2",
+///         KdfParams::for_algorithm(KdfName::new("pbkdf2-sha256"), 0, 600_000, 0),
+///     ),
 ///     KeySpec::recovery(&recovery),
 ///     KeySpec::raw_key(&keychain, SlotTag::new("os-keychain")),
 ///     KeySpec::custom(&keychain, SlotTag::new("fido2-hmac-v1"), b"credential id"),
@@ -788,14 +777,17 @@ pub(crate) enum Spec<'a> {
 }
 
 impl<'a> KeySpec<'a> {
-    /// The key wrapped under an Argon2id key derived from `password`, with
-    /// [`KdfParams::DEFAULT`].
+    /// The key wrapped under a key derived from `password` with
+    /// [`KdfParams::DEFAULT`] (Argon2id).
     #[must_use]
     pub fn password(password: &'a str) -> Self {
         Self::password_with(password, KdfParams::DEFAULT)
     }
 
-    /// [`Self::password`] with other key derivation parameters.
+    /// [`Self::password`] with other key derivation parameters, or another
+    /// algorithm: one registered with
+    /// [`Options::password_kdf`](crate::Options::password_kdf), else
+    /// making the slot is [`Error::Invalid`].
     #[must_use]
     pub fn password_with(password: &'a str, kdf: KdfParams) -> Self {
         Self(Spec::Password { password, kdf })
@@ -870,7 +862,7 @@ impl KeySlot {
         })
     }
 
-    /// A password slot another store already made: its Argon2id
+    /// A password slot another store already made: its key derivation
     /// parameters, salt and wrapped key, in the same layout
     /// (`nonce (12) || ciphertext (32) || tag (16)`, `docs/format.md` §2.2).
     ///
@@ -885,13 +877,18 @@ impl KeySlot {
         }))
     }
 
-    /// A slot wrapping `vault_key` as `spec` says.
-    pub(crate) fn wrap(vault_key: &[u8; KEY_LEN], spec: &KeySpec<'_>) -> Result<Self> {
+    /// A slot wrapping `vault_key` as `spec` says, deriving a password
+    /// with the KDF in `kdfs` its parameters name.
+    pub(crate) fn wrap(
+        vault_key: &[u8; KEY_LEN],
+        spec: &KeySpec<'_>,
+        kdfs: &PasswordKdfs,
+    ) -> Result<Self> {
         let (kek, detail) = match spec.0 {
             Spec::Password { password, kdf } => {
                 let salt: [u8; SALT_LEN] = rand::random();
                 (
-                    Kek::from(derive_kek(password, &salt, kdf)?),
+                    kdfs.derive(password, &salt, &kdf)?,
                     LockedSlotDetail::Password { kdf, salt },
                 )
             }
@@ -914,31 +911,6 @@ impl KeySlot {
             detail,
         }))
     }
-}
-
-/// Derives a password's key-encryption key: what a password slot wraps the
-/// container key under.
-///
-/// # Errors
-/// [`Error::Kdf`] for parameters Argon2 refuses.
-pub fn derive_kek(
-    password: &str,
-    salt: &[u8; SALT_LEN],
-    kdf: KdfParams,
-) -> Result<Zeroizing<[u8; KEY_LEN]>> {
-    use argon2::{Algorithm, Argon2, Params, Version};
-    let params = Params::new(
-        kdf.memory_cost_kib,
-        kdf.time_cost,
-        kdf.parallelism,
-        Some(KEY_LEN),
-    )
-    .map_err(Error::Kdf)?;
-    let mut out = Zeroizing::new([0_u8; KEY_LEN]);
-    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(password.as_bytes(), salt, out.as_mut())
-        .map_err(Error::Kdf)?;
-    Ok(out)
 }
 
 /// The index's extents in logical order, `(start_page, page_count)`: at
@@ -1135,6 +1107,7 @@ impl Superblock {
                         LockedSlotDetail::Password { kdf, salt } => {
                             dst.kind = SLOT_KIND_PASSWORD;
                             let mut p = RawPasswordParams::new_zeroed();
+                            p.algorithm = kdf.algorithm.to_bytes();
                             p.memory_cost_kib = kdf.memory_cost_kib.into();
                             p.time_cost = kdf.time_cost.into();
                             p.parallelism = kdf.parallelism.into();
@@ -1248,11 +1221,12 @@ impl Superblock {
                         SLOT_KIND_PASSWORD => {
                             let p: RawPasswordParams = transmute!(raw_slot.params);
                             LockedSlotDetail::Password {
-                                kdf: KdfParams {
-                                    memory_cost_kib: p.memory_cost_kib.get(),
-                                    time_cost: p.time_cost.get(),
-                                    parallelism: p.parallelism.get(),
-                                },
+                                kdf: KdfParams::for_algorithm(
+                                    KdfName::from_bytes(p.algorithm),
+                                    p.memory_cost_kib.get(),
+                                    p.time_cost.get(),
+                                    p.parallelism.get(),
+                                ),
                                 salt: p.salt,
                             }
                         }
@@ -1369,11 +1343,15 @@ mod tests {
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
     }
 
+    static KDFS: std::sync::LazyLock<PasswordKdfs> =
+        std::sync::LazyLock::new(PasswordKdfs::default);
+
     fn request<'r, 'a>(credentials: &'r [Credential<'a>]) -> UnlockRequest<'r, 'a> {
         UnlockRequest {
             credentials,
             only_slot: None,
-            max_kdf: KdfParams::DEFAULT_MAX,
+            kdfs: &KDFS,
+            max_kdf: &[],
         }
     }
 
@@ -1386,21 +1364,28 @@ mod tests {
         let mut slots = KeySlots::from_specs(
             &key,
             &[KeySpec::password_with("pw1", KdfParams::INSECURE_FAST)],
+            &KDFS,
         )
         .unwrap();
         let raw_id = slots
-            .add(&key, &KeySpec::raw_key(&raw_kek, SlotTag::new("recovery")))
+            .add(
+                &key,
+                &KeySpec::raw_key(&raw_kek, SlotTag::new("recovery")),
+                &KDFS,
+            )
             .unwrap();
         let custom_id = slots
             .add(
                 &key,
                 &KeySpec::custom(&custom_kek, SlotTag::new("fido2-hmac"), b"cred-1234"),
+                &KDFS,
             )
             .unwrap();
         let big_id = slots
             .add(
                 &key,
                 &KeySpec::custom(&custom_kek, SlotTag::new("tpm2"), &big_meta),
+                &KDFS,
             )
             .unwrap();
         assert_eq!(raw_id.get(), 2);
@@ -1431,6 +1416,12 @@ mod tests {
         assert_eq!(back.wal_extent, PageSpan::new(1024, 512));
         let infos = back.key_slots.infos();
         assert_eq!(infos.len(), 4);
+        assert_eq!(
+            infos[0].kind,
+            SlotKind::Password {
+                kdf: KdfParams::INSECURE_FAST
+            }
+        );
         assert_eq!(
             infos[3].kind,
             SlotKind::Custom {
@@ -1504,8 +1495,8 @@ mod tests {
     fn unlock_errors_say_what_went_wrong() {
         let key = [9_u8; 32];
         let kek = Kek::random();
-        let slots =
-            KeySlots::from_specs(&key, &[KeySpec::raw_key(&kek, SlotTag::RECOVERY)]).unwrap();
+        let slots = KeySlots::from_specs(&key, &[KeySpec::raw_key(&kek, SlotTag::RECOVERY)], &KDFS)
+            .unwrap();
         // A password for a container without password slots.
         assert!(matches!(
             slots.unlock(&request(&[Credential::Password("pw")])),
@@ -1517,8 +1508,12 @@ mod tests {
         ));
         // An unlocker's error beats a plain wrong key.
         let failing = unlock_fn(SlotTag::new("x"), |_| Err("device unplugged".into()));
-        let custom =
-            KeySlots::from_specs(&key, &[KeySpec::custom(&kek, SlotTag::new("x"), b"")]).unwrap();
+        let custom = KeySlots::from_specs(
+            &key,
+            &[KeySpec::custom(&kek, SlotTag::new("x"), b"")],
+            &KDFS,
+        )
+        .unwrap();
         let error = custom
             .unlock(&request(&[Credential::Unlocker(&failing)]))
             .err()
@@ -1529,7 +1524,8 @@ mod tests {
         // A password slot above the cost ceiling is refused, not derived.
         let costly = KdfParams::new(KdfParams::DEFAULT_MAX.memory_cost_kib + 1, 1, 1);
         let mut slots =
-            KeySlots::from_specs(&key, &[KeySpec::raw_key(&kek, SlotTag::RECOVERY)]).unwrap();
+            KeySlots::from_specs(&key, &[KeySpec::raw_key(&kek, SlotTag::RECOVERY)], &KDFS)
+                .unwrap();
         if let KeySlots::Locked { slots, .. } = &mut slots {
             slots.push(LockedSlot {
                 id: SlotId::new(2).unwrap(),
@@ -1543,6 +1539,100 @@ mod tests {
         assert!(matches!(
             slots.unlock(&request(&[Credential::Password("pw")])),
             Err(Error::KdfTooExpensive { kdf, .. }) if kdf == costly
+        ));
+
+        // A slot whose KDF is not registered beats both: the password may
+        // be right.
+        let missing = KdfName::new("missing");
+        if let KeySlots::Locked { slots, .. } = &mut slots {
+            slots.push(LockedSlot {
+                id: SlotId::new(3).unwrap(),
+                wrapped: [0; WRAPPED_LEN],
+                detail: LockedSlotDetail::Password {
+                    kdf: KdfParams::for_algorithm(missing, 1, 1, 1),
+                    salt: [0; SALT_LEN],
+                },
+            });
+        }
+        assert!(matches!(
+            slots.unlock(&request(&[Credential::Password("pw")])),
+            Err(Error::KdfUnavailable { slot, name }) if slot.get() == 3 && name == missing
+        ));
+    }
+
+    #[test]
+    fn password_slots_store_their_algorithm() {
+        let key = [3_u8; 32];
+        let other = KdfParams::for_algorithm(KdfName::new("pbkdf2-sha256"), 7, 8, 9);
+        let slots = KeySlots::Locked {
+            next_id: 2,
+            slots: vec![LockedSlot {
+                id: SlotId::new(1).unwrap(),
+                wrapped: [5; WRAPPED_LEN],
+                detail: LockedSlotDetail::Password {
+                    kdf: other,
+                    salt: [6; SALT_LEN],
+                },
+            }],
+        };
+        let block = Superblock {
+            required_features: 0,
+            compat_features: 0,
+            container_uuid: [1; 16],
+            app_id: [0; APP_ID_LEN],
+            generation: 1,
+            key_epoch: 1,
+            clean: true,
+            key_slots: slots,
+            wal_extent: None,
+            toc_map: TocMap::default(),
+        };
+        let encoded = block.encode(&key).unwrap();
+        // The params area: name, salt, then the three costs.
+        let params = &encoded.page[96 + 68..96 + 132];
+        assert_eq!(&params[..13], b"pbkdf2-sha256");
+        assert_eq!(&params[16..32], &[6; SALT_LEN]);
+        assert_eq!(&params[32..44], &[7, 0, 0, 0, 8, 0, 0, 0, 9, 0, 0, 0]);
+        assert!(params[44..].iter().all(|&b| b == 0));
+        let back = Superblock::decode(&encoded.page, |_| unreachable!()).unwrap();
+        assert_eq!(
+            back.key_slots.infos()[0].kind,
+            SlotKind::Password { kdf: other }
+        );
+        // Its KDF is not registered, so a password cannot open it.
+        assert!(matches!(
+            back.key_slots
+                .unlock(&request(&[Credential::Password("pw")])),
+            Err(Error::KdfUnavailable { .. })
+        ));
+        // Parameters Argon2 refuses are noted, not fatal: another slot
+        // still unlocks.
+        let mut slots = KeySlots::from_specs(
+            &key,
+            &[KeySpec::password_with("pw", KdfParams::INSECURE_FAST)],
+            &KDFS,
+        )
+        .unwrap();
+        if let KeySlots::Locked { slots, .. } = &mut slots {
+            slots.insert(
+                0,
+                LockedSlot {
+                    id: SlotId::new(9).unwrap(),
+                    wrapped: [0; WRAPPED_LEN],
+                    detail: LockedSlotDetail::Password {
+                        kdf: KdfParams::new(0, 0, 0),
+                        salt: [0; SALT_LEN],
+                    },
+                },
+            );
+        }
+        let unlocked = slots
+            .unlock(&request(&[Credential::Password("pw")]))
+            .unwrap();
+        assert_eq!(unlocked.slot, SlotId::new(1));
+        assert!(matches!(
+            slots.unlock(&request(&[Credential::Password("nope")])),
+            Err(Error::Kdf { .. })
         ));
     }
 

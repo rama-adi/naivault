@@ -106,7 +106,7 @@ A storage holds up to three **parts**, opened by `Storage::open(part, mode)`:
 ## 3. Layer 2: The Superblock (Bootstrapping Before SQLite)
 
 Before you can open SQLite, you need two things:
-1. The **vault key** (or the Argon2id parameters + wrapped key needed to derive it from a password).
+1. The **vault key** (or the password KDF's name and parameters + wrapped key needed to derive it from a password).
 2. Where the **SQLite database's pages live** inside the arena (`toc_map`).
 
 Those live in the **superblock** at pages 0 and 1:

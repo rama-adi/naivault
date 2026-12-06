@@ -50,77 +50,60 @@ mod readme {}
 #[doc = include_str!("../docs/quickstart.md")]
 mod quickstart {}
 
-mod allocator;
-mod backup;
-mod check;
-mod codec;
-mod compact;
 mod container;
+mod crypto;
 mod error;
+mod format;
 mod ids;
-mod keys;
-mod lock;
-mod model;
-mod notify;
-mod options;
-mod page_crypto;
+mod index;
+mod maintenance;
 mod pages;
-mod progress;
-mod query;
-mod raw_sql;
-mod read;
-mod reader;
-mod recover;
-mod settings;
-mod shared;
-mod stats;
+mod storage;
 mod stream;
-mod superblock;
-mod sys;
+mod time;
+
 #[cfg(feature = "test-util")]
 pub mod testing;
-mod time;
-mod toc;
-mod toc_vfs;
-mod tx;
 
-pub use allocator::Alloc;
-pub use backup::{Backup, RekeyedBackup};
-pub use check::{Check, CheckDepth, CheckReport, PageOwner, Problem};
-pub use codec::{Codec, Encoded, content_digest};
-pub use compact::{Compact, CompactStats};
-pub use container::{Container, ContainerStats, Migration};
-pub use error::{BoxError, Entity, Error, ErrorKind, Result};
-pub use ids::{
-    AppId, CollectionId, CollectionIdBuf, ObjectId, ObjectIdBuf, SlotTag, TagId, TagIdBuf,
-};
-pub use keys::{Enroller, FnUnlocker, Kek, RecoveryKey, Unlocker, unlock_fn};
-pub use lock::LockStrategy;
-pub use model::{
-    CollectionInfo, NewCollection, NewObject, NewTag, ObjectInfo, TagInfo, TagLink, normalize,
-};
-pub use notify::Commit;
-pub use options::{Access, Header, Options};
-pub use page_crypto::KEY_LEN;
-pub use pages::{IoProfile, SyncMode, WalLocation};
-pub use progress::{Phase, Progress};
-pub use query::{
-    CachedCollection, CachedTag, Hit, LinkedTag, Membership, ObjectLinks, Query, QueryCursor,
-    QueryPage, ReadCache, Sort, TagCount,
-};
-pub use raw_sql::{RawExec, RawQuery};
-pub use read::{
+pub use container::notify::Commit;
+pub use container::options::{Access, Header, Options};
+pub use container::read::{
     CacheGuard, ReadOps, STREAM_PAGE_SIZE, StreamCursor, StreamEntry, StreamOrder, StreamPage,
     StreamQuery, StreamRef, StreamTotals,
 };
-pub use reader::StreamReader;
+pub use container::shared::{ReadPool, Reader, Shared, SharedGuard};
+pub use container::tx::{Durability, Tx};
+pub use container::{Container, ContainerStats, Migration};
+pub use crypto::keys::{Enroller, FnUnlocker, Kek, RecoveryKey, Unlocker, unlock_fn};
+pub use crypto::page_crypto::KEY_LEN;
+pub use error::{BoxError, Entity, Error, ErrorKind, Result};
+pub use format::codec::{Codec, Encoded, content_digest};
+pub use format::superblock::{
+    CustomSlotRef, KdfParams, KeySlot, KeySpec, SlotId, SlotInfo, SlotKind,
+};
+pub use ids::{
+    AppId, CollectionId, CollectionIdBuf, ObjectId, ObjectIdBuf, SlotTag, TagId, TagIdBuf,
+};
+pub use index::model::{
+    CollectionInfo, NewCollection, NewObject, NewTag, ObjectInfo, TagInfo, TagLink, normalize,
+};
+pub use index::query::{
+    CachedCollection, CachedTag, Hit, LinkedTag, Membership, ObjectLinks, Query, QueryCursor,
+    QueryPage, ReadCache, Sort, TagCount,
+};
+pub use index::raw_sql::{RawExec, RawQuery};
+pub use index::settings::{Setting, SettingValue};
+pub use maintenance::backup::{Backup, RekeyedBackup};
+pub use maintenance::check::{Check, CheckDepth, CheckReport, PageOwner, Problem};
+pub use maintenance::compact::{Compact, CompactStats};
+pub use maintenance::progress::{Phase, Progress};
+pub use pages::allocator::Alloc;
+pub use pages::{IoProfile, SyncMode, WalLocation};
 pub use rusqlite;
-pub use settings::{Setting, SettingValue};
-pub use shared::{ReadPool, Reader, Shared, SharedGuard};
+pub use storage::lock::LockStrategy;
+pub use stream::reader::StreamReader;
 pub use stream::{Expect, Placement, StreamInfo, StreamWrite, StreamWriter};
-pub use superblock::{CustomSlotRef, KdfParams, KeySlot, KeySpec, SlotId, SlotInfo, SlotKind};
 pub use time::Timestamp;
-pub use tx::{Durability, Tx};
 pub use zeroize::Zeroizing;
 
 /// The types most programs use, and [`ReadOps`] so its methods resolve.
@@ -134,10 +117,10 @@ pub mod prelude {
 /// Format constants and low-level building blocks, for tools and tests
 /// that look below the API.
 pub mod advanced {
-    pub use crate::allocator::{SEGMENT_PAGES, SMALL_LIMIT};
-    pub use crate::codec::{SEEKABLE_FRAME_SIZE, ZSTD_LEVEL, ZSTD_MAX_LEVEL};
-    pub use crate::page_crypto::{PAGE_SIZE, PAYLOAD_LEN};
-    pub use crate::superblock::{
+    pub use crate::crypto::page_crypto::{PAGE_SIZE, PAYLOAD_LEN};
+    pub use crate::format::codec::{SEEKABLE_FRAME_SIZE, ZSTD_LEVEL, ZSTD_MAX_LEVEL};
+    pub use crate::format::superblock::{
         MAGIC, MAX_CUSTOM_META_LEN, MAX_KEY_SLOTS, MAX_META_AREA_LEN, SALT_LEN, derive_kek,
     };
+    pub use crate::pages::allocator::{SEGMENT_PAGES, SMALL_LIMIT};
 }

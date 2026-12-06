@@ -20,14 +20,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
 use rusqlite::Connection;
 
+use crate::container::notify::Commit;
+use crate::container::read::ReadOps;
 use crate::container::{Container, VfsName};
 use crate::error::{Error, Result};
-use crate::lock::LockToken;
-use crate::notify::Commit;
+use crate::index::query::ReadCache;
+use crate::index::toc;
 use crate::pages::{Core, PageSpan, PinId};
-use crate::query::ReadCache;
-use crate::read::ReadOps;
-use crate::toc;
+use crate::storage::lock::LockToken;
 
 /// Locks a mutex whose data stays consistent even if a holder panicked.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -287,7 +287,7 @@ impl Reader {
         &self,
         body: impl FnOnce(&Self) -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E> {
-        let scope = crate::read::Source::parts(self).read_scope()?;
+        let scope = crate::container::read::Source::parts(self).read_scope()?;
         scope.start_now()?;
         body(self)
     }

@@ -8,16 +8,16 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 use crate::container::{Container, Migration};
+use crate::crypto::keys::{Enroller, Kek, RecoveryKey, Unlocker};
+use crate::crypto::page_crypto::KEY_LEN;
 use crate::error::{Error, Result};
-use crate::ids::{AppId, SlotTag};
-use crate::keys::{Enroller, Kek, RecoveryKey, Unlocker};
-use crate::lock::LockStrategy;
-use crate::page_crypto::KEY_LEN;
-use crate::pages::{IoProfile, SyncMode, WalLocation};
-use crate::superblock::{
+use crate::format::superblock::{
     Credential, CustomSlotRef, KdfParams, KeySlot, KeySpec, SlotId, SlotInfo, SlotKind,
     UnlockRequest,
 };
+use crate::ids::{AppId, SlotTag};
+use crate::pages::{IoProfile, SyncMode, WalLocation};
+use crate::storage::lock::LockStrategy;
 
 /// Whether a container opens for writing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

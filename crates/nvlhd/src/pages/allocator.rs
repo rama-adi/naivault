@@ -5,10 +5,10 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::container::tx::Tx;
 use crate::error::{Error, Result};
 use crate::pages::PageSpan;
 use crate::stream::Placement;
-use crate::tx::Tx;
 
 /// Streams below this size go into small-object segments.
 pub const SMALL_LIMIT: usize = 64 * 1024;

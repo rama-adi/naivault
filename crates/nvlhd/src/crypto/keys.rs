@@ -7,10 +7,10 @@ use std::str::FromStr;
 
 use zeroize::Zeroizing;
 
+use crate::crypto::page_crypto::{KEY_LEN, hkdf};
 use crate::error::{BoxError, Error, Result};
+use crate::format::superblock::CustomSlotRef;
 use crate::ids::SlotTag;
-use crate::page_crypto::{KEY_LEN, hkdf};
-use crate::superblock::CustomSlotRef;
 
 /// A 32-byte key-encryption key: what a raw-key, recovery or custom key
 /// slot wraps the container's key under. It is zeroed when dropped and

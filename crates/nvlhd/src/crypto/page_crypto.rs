@@ -20,8 +20,8 @@ use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, Tag, UnboundKey};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-use crate::codec::TagSink;
 use crate::error::{Error, Result};
+use crate::format::codec::TagSink;
 
 /// Bytes in one physical page of the file.
 pub const PAGE_SIZE: usize = 4096;

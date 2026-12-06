@@ -13,22 +13,22 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Params, Row, params_from_iter};
 use zeroize::Zeroizing;
 
-use crate::check::{Check, CheckDepth, CheckReport};
-use crate::codec::{Codec, Encoded};
+use crate::container::options::Header;
+use crate::container::shared::{Hub, Reader, ReaderCache};
+use crate::container::tx::Tx;
 use crate::container::{Container, ContainerStats, header_of, schema_version_on, stats_on};
+use crate::crypto::page_crypto::KEY_LEN;
 use crate::error::{Entity, Error, Result};
+use crate::format::codec::{Codec, Encoded};
 use crate::ids::{CollectionIdBuf, ObjectId, ObjectIdBuf, TagId};
-use crate::model::{self, CollectionInfo, ObjectInfo, TagInfo, TagLink, normalize_cow};
-use crate::options::Header;
-use crate::page_crypto::KEY_LEN;
+use crate::index::model::{self, CollectionInfo, ObjectInfo, TagInfo, TagLink, normalize_cow};
+use crate::index::query::{Query, ReadCache};
+use crate::index::raw_sql::RawQuery;
+use crate::index::settings::{Setting, SettingValue};
+use crate::maintenance::check::{Check, CheckDepth, CheckReport};
 use crate::pages::Core;
-use crate::query::{Query, ReadCache};
-use crate::raw_sql::RawQuery;
-use crate::reader::StreamReader;
-use crate::settings::{Setting, SettingValue};
-use crate::shared::{Hub, Reader, ReaderCache};
+use crate::stream::reader::StreamReader;
 use crate::stream::{self, INFO_COLUMNS, StreamInfo};
-use crate::tx::Tx;
 
 mod sealed {
     use super::*;
@@ -301,7 +301,7 @@ pub trait ReadOps: Source + Sized {
         let mut info = Vec::with_capacity(context.len() + 16);
         info.extend_from_slice(b"nvlhd-app-key:");
         info.extend_from_slice(context.as_bytes());
-        crate::page_crypto::hkdf(self.parts().core.codec.vault_key(), &info, out.as_mut())
+        crate::crypto::page_crypto::hkdf(self.parts().core.codec.vault_key(), &info, out.as_mut())
             .expect("32-byte HKDF output");
         out
     }
@@ -606,7 +606,7 @@ pub trait ReadOps: Source + Sized {
     /// [`Error::Denied`] if `sql` is not a read-only query of application
     /// tables; an index error if it does not prepare.
     fn prepare_raw_query(&self, sql: &str) -> Result<RawQuery<'_>> {
-        crate::raw_sql::prepare_read(self.parts().conn, sql)
+        crate::index::raw_sql::prepare_read(self.parts().conn, sql)
     }
 }
 
@@ -1006,7 +1006,7 @@ impl<'a> StreamQuery<'a> {
         if !self.names.is_empty() {
             clauses.push(format!(
                 "s.name IN ({})",
-                crate::query::marks(self.names.len())
+                crate::index::query::marks(self.names.len())
             ));
             values.extend(self.names.iter().cloned().map(Value::Text));
         }

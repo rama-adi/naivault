@@ -6,6 +6,20 @@ For exact byte offsets, cryptographic parameters, and SQL DDL, see [`format.md`]
 
 ---
 
+
+## Source layout
+
+| Folder | What it holds |
+| --- | --- |
+| `src/container/` | `Container` (create, open, migrations, key slot management), `Options`, transactions (`tx.rs`), the read API (`read.rs`), `Reader`/`ReadPool`/`Shared` and commit notifications |
+| `src/crypto/` | Caller key types (`Kek`, `RecoveryKey`, `Unlocker`) and the per-page AES-256-GCM seal |
+| `src/format/` | The superblock with its key slots, and stream encodings (`Codec`, `Encoded`) |
+| `src/pages/` | The page layer (`Core`: the arena, the superblock commit, read-ahead, pins) and the allocator |
+| `src/index/` | The SQLite schema, the VFS that keeps it in encrypted pages, the object/tag/collection model, queries, raw SQL and settings |
+| `src/stream/` | Stream writes and full reads, and the detached `StreamReader` |
+| `src/maintenance/` | Check, compact, repair, stats, backup and their shared progress callback |
+| `src/storage/` | Where the bytes live: file I/O and locking |
+
 ## 1. The Core Problem & Design Idea
 
 Suppose you want to store thousands of binary files (images, documents, audio, thumbnails) along with rich structured metadata (tags, collections, timestamps, custom tables) inside **one single encrypted file** that users can copy, back up, or sync anywhere.
@@ -131,7 +145,7 @@ What is stored on disk (physical page P, 4096 B):
 
 ### Mapping Logical SQLite Pages to Physical Arena Pages (`toc_map`)
 
-SQLite thinks its database is one contiguous file starting at byte 0. Underneath, our custom VFS (`toc_vfs.rs`) translates SQLite's logical page numbers through `superblock.toc_map`, a list of `(start_page, page_count)` extents.
+SQLite thinks its database is one contiguous file starting at byte 0. Underneath, our custom VFS (`src/index/toc_vfs.rs`) translates SQLite's logical page numbers through `superblock.toc_map`, a list of `(start_page, page_count)` extents.
 
 **Worked example:**
 1. When you create a container, `arena_end` starts at `16`. Creating the SQLite schema triggers the first write, so `grow_toc` allocates the first extent of **256 pages (1 MiB)** at page `16`:
@@ -252,7 +266,7 @@ Imagine a write transaction rewrites stream `"image"` (freeing old pages `300..3
 2. Pages freed during a `Container::write` transaction are held in an in-memory `freed` list and are **not** inserted into `nvlhd_free` / `nvlhd_small_free` until the very end of the transaction, right before `COMMIT`.
 3. The commit syncs the write-ahead log before `commit` returns, making it durable before any subsequent transaction can reuse those freed pages. A `Durability::Deferred` commit skips that sync, so the pages it frees are pinned instead (the allocator skips pinned ranges, as for `StreamReader`s) until the log is synced: if a crash undid the commit, nothing has overwritten the pages the index points at again.
 4. If a transaction rolls back after extending `arena_end`, `nvlhd` returns the unused tail pages to `nvlhd_free` in a follow-up transaction (or, if that fails, marks the container unclean so the next open reconciles them).
-5. **Reader snapshots** (`Reader::read`, multi-statement reads) may still look up a stream a later commit deleted or rewrote. Each snapshot registers with the container's hub (`shared.rs`) before its `BEGIN`; a commit that frees pages while any snapshot is open pins them, and the pin goes when every open snapshot began after that commit. So a snapshot never reads pages reused under it, and outside long snapshots nothing is held back.
+5. **Reader snapshots** (`Reader::read`, multi-statement reads) may still look up a stream a later commit deleted or rewrote. Each snapshot registers with the container's hub (`src/container/shared.rs`) before its `BEGIN`; a commit that frees pages while any snapshot is open pins them, and the pin goes when every open snapshot began after that commit. So a snapshot never reads pages reused under it, and outside long snapshots nothing is held back.
 
 ### Unclean-Close Recovery
 
@@ -307,9 +321,9 @@ Free ranges that overlap pages pinned by open `StreamReader`s are never used as 
 
 ## 10. Locking, Concurrency & Application Isolation
 
-- **Cross-process locking (`lock.rs`):** Opening a container acquires either an OS lock (`LockStrategy::OsLock`: `flock` on Unix with a 200 ms retry window, `LockFileEx` on Windows) or an atomic cooperative lockfile (`LockStrategy::LockFile`, default for `IoProfile::Network` on SMB/NFS/FUSE mounts), plus an in-process weak-handle registry keyed by file identity. In `IoProfile::Network`, superblock commits also verify generation fencing against the on-disk slot before writing.
+- **Cross-process locking (`src/storage/lock.rs`):** Opening a container acquires either an OS lock (`LockStrategy::OsLock`: `flock` on Unix with a 200 ms retry window, `LockFileEx` on Windows) or an atomic cooperative lockfile (`LockStrategy::LockFile`, default for `IoProfile::Network` on SMB/NFS/FUSE mounts), plus an in-process weak-handle registry keyed by file identity. In `IoProfile::Network`, superblock commits also verify generation fencing against the on-disk slot before writing.
 - **In-process concurrency (`Reader`, `ReadPool`, `Shared` & `StreamReader`):** Within the owning process, `Container::reader()` returns `Send`, read-only `Reader` handles backed by SQLite connections sharing the VFS's in-memory SHM and WAL; `Reader::read` runs a body in one read transaction (a WAL snapshot), and `try_clone` opens another connection. `ReadPool` (`Container::read_pool(n)`) lends readers to any thread, opening up to `n` lazily. `Shared` (`Container::into_shared()`) puts the container behind a mutex for writes and a `ReadPool` for reads, so reads never wait on a write. Every handle shares a `Hub`: commit subscribers (`subscribe()`), the open snapshots and the pins they hold (§8), and the pools to drain on close, so `close()` closes idle pooled readers first and only a reader in use makes it `Error::ReadersOpen`. `StreamReader` is detached (`'static + Send + Sync`) and pins its extents in `Core`.
 - **Change notifications:** with a subscriber, a `Tx` records what it changes (objects created and deleted, streams, metadata, links, tag/collection/settings/app-table flags), restoring the record when a savepoint rolls back, and sends a `Commit` to each `std::sync::mpsc` receiver after a successful commit (pruning dropped ones). Without subscribers it records nothing.
-- **Application SQL isolation (`raw_sql.rs`):** Applications can create and query their own tables inside the same encrypted SQLite index using `raw_query`, `prepare_raw_query`, `raw_execute`, `prepare_raw_execute`, `raw_execute_batch`, and `migrate`. Before preparing any caller SQL, `nvlhd` installs an RAII-guarded SQLite authorizer callback:
+- **Application SQL isolation (`src/index/raw_sql.rs`):** Applications can create and query their own tables inside the same encrypted SQLite index using `raw_query`, `prepare_raw_query`, `raw_execute`, `prepare_raw_execute`, `raw_execute_batch`, and `migrate`. Before preparing any caller SQL, `nvlhd` installs an RAII-guarded SQLite authorizer callback:
   - `raw_query` / `prepare_raw_query` only allow read-only queries (`SELECT`, functions, and recursive CTEs) against application tables. Reading `nvlhd_*` tables is rejected: the typed API reads them, so their layout stays free to change. Any `PRAGMA`, or any statement SQLite does not consider read-only, is rejected.
   - Write/DDL statements may only touch non-`nvlhd_*` tables, indexes, triggers, and views (temporary objects are also allowed). Modifying `nvlhd_*` objects, running explicit `BEGIN`/`COMMIT`/`SAVEPOINT`, `ATTACH`/`DETACH`, or setting `PRAGMA`s is rejected with `Error::Denied`. Reading a `PRAGMA` is allowed.

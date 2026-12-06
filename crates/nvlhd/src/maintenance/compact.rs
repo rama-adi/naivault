@@ -10,17 +10,17 @@ use std::time::{Duration, Instant};
 use rusqlite::{OptionalExtension, params};
 use zerocopy::IntoBytes;
 
-use crate::codec::{Seal, TagSink};
 use crate::container::Container;
+use crate::container::read::ReadOps;
+use crate::container::tx::Tx;
+use crate::crypto::page_crypto::{Domain, PAGE_SIZE, PageBuf, PageFailed, ZERO_FILE_ID};
 use crate::error::{Error, Result};
+use crate::format::codec::{Seal, TagSink};
 use crate::ids::ObjectIdBuf;
-use crate::page_crypto::{Domain, PAGE_SIZE, PageBuf, PageFailed, ZERO_FILE_ID};
+use crate::maintenance::progress::{Phase, Progress, ProgressFn, Reporter, debug_callback};
+use crate::maintenance::recover::trim_tail;
 use crate::pages::{IO_PAGES, PageSpan, pages_for};
-use crate::progress::{Phase, Progress, ProgressFn, Reporter, debug_callback};
-use crate::read::ReadOps;
-use crate::recover::trim_tail;
 use crate::stream::{StreamInfo, info_columns, info_from_row};
-use crate::tx::Tx;
 
 /// How moving an index extent failed.
 enum Flip {
@@ -236,7 +236,7 @@ impl Container {
     ) -> Result<bool> {
         self.require_writable()?;
         // Index pages still in the log reach their extents first.
-        crate::toc::checkpoint(self.conn())?;
+        crate::index::toc::checkpoint(self.conn())?;
         self.core.flush_toc_staged()?;
         let mut scratch: Vec<PageBuf> = Vec::new();
         loop {
@@ -264,7 +264,7 @@ impl Container {
                     .prepare_cached("DELETE FROM nvlhd_free WHERE start_page = ?1")?
                     .execute(params![target.0 as i64])?;
                 if let Some(remainder) = PageSpan::new(target.0 + count, target.1 - count) {
-                    crate::allocator::insert_free(tx.conn(), remainder)?;
+                    crate::pages::allocator::insert_free(tx.conn(), remainder)?;
                 }
                 Ok(())
             })?;
@@ -334,7 +334,7 @@ impl Container {
     /// [`Error::ReadOnly`] on a read-only container; I/O and index errors.
     pub fn trim(&mut self) -> Result<u64> {
         self.require_writable()?;
-        crate::toc::checkpoint(self.conn())?;
+        crate::index::toc::checkpoint(self.conn())?;
         trim_tail(&self.core, self.conn())?;
         self.core.file_len()
     }
@@ -499,7 +499,7 @@ impl Tx<'_> {
         conn.prepare_cached("DELETE FROM nvlhd_free WHERE start_page = ?1")?
             .execute(params![target as i64])?;
         if let Some(remainder) = PageSpan::new(target + count, available - count) {
-            crate::allocator::insert_free(conn, remainder)?;
+            crate::pages::allocator::insert_free(conn, remainder)?;
         }
         // Copy only the slots in use; free space inside needs no bytes.
         // Group adjacent occupied slots into contiguous runs so each run is

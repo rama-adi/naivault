@@ -10,8 +10,8 @@ use std::ops::ControlFlow;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Params, Row};
 
+use crate::container::tx::Tx;
 use crate::error::{Error, Result};
-use crate::tx::Tx;
 
 /// Names only the crate may create, change or drop. DDL on application
 /// tables writes `sqlite_schema` itself, which SQLite guards on its own.

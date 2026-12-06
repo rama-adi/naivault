@@ -14,16 +14,18 @@ use rusqlite::{Connection, params};
 use zerocopy::IntoBytes;
 use zeroize::Zeroizing;
 
-use crate::codec::{Seal, TagSink};
 use crate::container::Container;
+use crate::crypto::page_crypto::{
+    Domain, KEY_LEN, PAGE_SIZE, PageBuf, PageCodec, ZERO_FILE_ID, is_blank,
+};
 use crate::error::{Error, Result};
-use crate::lock::{self, LockStrategy};
-use crate::page_crypto::{Domain, KEY_LEN, PAGE_SIZE, PageBuf, PageCodec, ZERO_FILE_ID, is_blank};
+use crate::format::codec::{Seal, TagSink};
+use crate::format::superblock::{KeySlots, KeySpec, Superblock};
+use crate::maintenance::progress::{Phase, Progress, ProgressFn, Reporter, debug_callback};
 use crate::pages::{ARENA_START, Core, IO_PAGES, IoProfile, Slot, SyncMode, sidecar_path};
-use crate::progress::{Phase, Progress, ProgressFn, Reporter, debug_callback};
-use crate::superblock::{KeySlots, KeySpec, Superblock};
-use crate::sys::{pwrite, sync_dir, sync_file};
-use crate::{recover, toc};
+use crate::storage::lock::{self, LockStrategy};
+use crate::storage::sys::{pwrite, sync_dir, sync_file};
+use crate::{index::toc, maintenance::recover};
 
 const ARENA_OFFSET: u64 = ARENA_START * PAGE_SIZE as u64;
 
@@ -406,7 +408,7 @@ impl Snapshot {
         if c.core.writable {
             toc::checkpoint(c.conn())?;
             c.core.sync()?;
-        } else if crate::stats::wal_bytes(&c.core) > 0 {
+        } else if crate::maintenance::stats::wal_bytes(&c.core) > 0 {
             return Err(Error::ReadOnly);
         }
         let sb = c.core.state()?.sb.clone();
@@ -447,7 +449,7 @@ fn superblock_area(
     }
     let mut area = vec![0_u8; ARENA_OFFSET as usize];
     let encoded = sb.encode(vault_key)?;
-    crate::superblock::write_slot(Slot::First.index(), &encoded, |bytes, at| {
+    crate::format::superblock::write_slot(Slot::First.index(), &encoded, |bytes, at| {
         area[at as usize..][..bytes.len()].copy_from_slice(bytes);
         Ok(())
     })?;

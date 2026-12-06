@@ -7,10 +7,10 @@
 
 use rusqlite::{Connection, params};
 
-use crate::check::PageOwner;
 use crate::container::Container;
 use crate::error::{Error, Result};
 use crate::ids::ObjectIdBuf;
+use crate::maintenance::check::PageOwner;
 use crate::pages::{ARENA_START, Core};
 
 /// A used range and what holds it, for overlap reports.
@@ -187,7 +187,7 @@ pub(crate) fn settle_arena_end(c: &Container) -> Result<()> {
         end = end.max(max.unwrap_or(0) as u64);
     }
     c.core.state()?.arena_end = end;
-    if c.core.file_len()? > end * crate::page_crypto::PAGE_SIZE as u64 {
+    if c.core.file_len()? > end * crate::crypto::page_crypto::PAGE_SIZE as u64 {
         c.core.set_len_pages(end)?;
     }
     Ok(())
@@ -276,7 +276,7 @@ pub(crate) fn trim_tail(core: &Core, conn: &Connection) -> Result<()> {
     // A range an open reader still reads stays allocated to the file.
     let tail = tail.filter(|(start, count)| !core.is_pinned(*start as u64, *count as u64));
     let Some((start, _)) = tail else {
-        if core.file_len()? > end * crate::page_crypto::PAGE_SIZE as u64 {
+        if core.file_len()? > end * crate::crypto::page_crypto::PAGE_SIZE as u64 {
             core.set_len_pages(end)?;
         }
         return Ok(());

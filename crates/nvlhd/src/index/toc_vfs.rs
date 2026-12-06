@@ -25,12 +25,14 @@ use rusqlite::ffi;
 use zerocopy::little_endian::{U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-use crate::codec::{Seal, TagSink};
+use crate::crypto::page_crypto::{
+    Domain, PAGE_SIZE, PAYLOAD_LEN, PageBuf, TAG_LEN, TagBuf, page_tag,
+};
 use crate::error::{Error, Result};
-use crate::page_crypto::{Domain, PAGE_SIZE, PAYLOAD_LEN, PageBuf, TAG_LEN, TagBuf, page_tag};
+use crate::format::codec::{Seal, TagSink};
+use crate::format::superblock::crc32c;
 use crate::pages::{Core, PageSpan, Slot, WalLocation};
-use crate::superblock::crc32c;
-use crate::sys::{pread, pwrite, sync_dir, sync_file};
+use crate::storage::sys::{pread, pwrite, sync_dir, sync_file};
 
 pub(crate) const VFS_NAME: &str = "nvlhd";
 const VFS_NAME_C: &CStr = c"nvlhd";

@@ -11,9 +11,9 @@ use std::io::{self, BufRead, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::codec::{Codec, SEEKABLE_FOOTER_LEN, SEEKABLE_FOOTER_MAGIC, TagSink};
+use crate::crypto::page_crypto::PAYLOAD_LEN;
 use crate::error::{Error, Result};
-use crate::page_crypto::PAYLOAD_LEN;
+use crate::format::codec::{Codec, SEEKABLE_FOOTER_LEN, SEEKABLE_FOOTER_MAGIC, TagSink};
 use crate::pages::{Core, PageSpan, PinId};
 use crate::stream::{Extent, Layout, StreamInfo, Verifier, fill_from_extents_on};
 

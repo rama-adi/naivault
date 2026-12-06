@@ -6,22 +6,24 @@
 //! memory; [`StreamWrite::reader`] copies into one) and `put_stored` (bytes
 //! already in memory, written over several threads when large).
 
+pub(crate) mod reader;
+
 use std::fmt;
 use std::io::{self, Read, Write};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::allocator::{Alloc, Policy, SMALL_LIMIT};
-use crate::codec::{
+use crate::container::tx::{Mark, Tx};
+use crate::crypto::page_crypto::{PAYLOAD_LEN, PageBuf, TrailerBuf};
+use crate::error::{Error, Result};
+use crate::format::codec::{
     Codec, Encoded, SEEKABLE_FRAME_SIZE, Seal, TagSink, ZSTD_LEVEL, append_seek_table,
     digest_alongside, plain_hash_of,
 };
-use crate::error::{Error, Result};
 use crate::ids::ObjectId;
-use crate::page_crypto::{PAYLOAD_LEN, PageBuf, TrailerBuf};
+use crate::pages::allocator::{Alloc, Policy, SMALL_LIMIT};
 use crate::pages::{Core, IO_PAGES, pages_for};
 use crate::time::Timestamp;
-use crate::tx::{Mark, Tx};
 
 /// Where a stream's pages are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1499,11 +1501,11 @@ impl Verifier {
     }
 
     /// Takes in the pages from `first_page` on: their tags, one
-    /// [`TAG_LEN`](crate::page_crypto::TAG_LEN) each, and stored bytes.
+    /// [`TAG_LEN`](crate::crypto::page_crypto::TAG_LEN) each, and stored bytes.
     /// Pages already taken in are skipped; pages after a gap are ignored
     /// (a later read in order takes them in).
     pub(crate) fn feed(&mut self, first_page: u64, tags: &[u8], bytes: &[u8]) {
-        use crate::page_crypto::TAG_LEN;
+        use crate::crypto::page_crypto::TAG_LEN;
         let count = (tags.len() / TAG_LEN) as u64;
         if first_page > self.next_page || first_page + count <= self.next_page {
             return;

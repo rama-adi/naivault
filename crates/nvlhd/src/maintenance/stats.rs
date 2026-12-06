@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use rusqlite::Connection;
 
+use crate::crypto::page_crypto::PAGE_SIZE;
 use crate::error::Result;
-use crate::page_crypto::PAGE_SIZE;
 use crate::pages::{ARENA_START, Core};
 
 /// Space use, from [`ReadOps::stats`](crate::ReadOps::stats).
@@ -247,7 +247,7 @@ impl FreeList {
 /// of [`Container::compact`](crate::Container::compact) played on the
 /// layout as it is, in the same order and batches.
 fn compacted_arena_end(core: &Core, conn: &Connection, arena_end: u64) -> Result<u64> {
-    use crate::compact::{BATCH_PAGES, BATCH_STREAMS};
+    use crate::maintenance::compact::{BATCH_PAGES, BATCH_STREAMS};
 
     let mut free = FreeList::default();
     for row in conn

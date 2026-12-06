@@ -4,12 +4,12 @@ use std::borrow::Cow;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::codec::{Codec, Encoded};
+use crate::container::tx::Tx;
 use crate::error::{Entity, Error, Result};
+use crate::format::codec::{Codec, Encoded};
 use crate::ids::{CollectionId, CollectionIdBuf, ObjectId, ObjectIdBuf, TagId, TagIdBuf, new_id};
 use crate::stream::Placement;
 use crate::time::Timestamp;
-use crate::tx::Tx;
 
 /// How tag text is compared: trimmed and lowercased.
 #[must_use]

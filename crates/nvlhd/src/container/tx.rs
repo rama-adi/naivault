@@ -8,14 +8,14 @@ use std::sync::atomic::Ordering;
 use rusqlite::{Connection, params};
 
 use crate::container::Container;
+use crate::container::notify::ChangeSet;
+use crate::container::read::LINKS_GENERATION_KEY;
+use crate::crypto::page_crypto::PageBuf;
 use crate::error::{Error, Result};
 use crate::ids::{ObjectId, ObjectIdBuf};
-use crate::notify::ChangeSet;
-use crate::page_crypto::PageBuf;
+use crate::index::query::ReadCache;
+use crate::index::settings::{Setting, SettingValue};
 use crate::pages::PageSpan;
-use crate::query::ReadCache;
-use crate::read::LINKS_GENERATION_KEY;
-use crate::settings::{Setting, SettingValue};
 
 /// How durable a commit is when [`Tx::commit`] returns: see
 /// [`Tx::durability`].
@@ -220,7 +220,9 @@ impl<'c> Tx<'c> {
                 Ok(())
             }
             // The log sync makes every earlier deferred commit durable too.
-            Durability::Immediate => crate::toc_vfs::sync_wal(core).map(|()| hub.synced(core)),
+            Durability::Immediate => {
+                crate::index::toc_vfs::sync_wal(core).map(|()| hub.synced(core))
+            }
         };
         if synced.is_err() {
             // Committed and visible, but maybe not durable: keep its pages
@@ -496,7 +498,7 @@ impl Container {
     /// [`Error::ReadOnly`] on a read-only container; an I/O error syncing.
     pub fn sync(&self) -> Result<()> {
         self.require_writable()?;
-        crate::toc_vfs::sync_wal(&self.core)?;
+        crate::index::toc_vfs::sync_wal(&self.core)?;
         self.core.sync()?;
         self.hub.synced(&self.core);
         Ok(())

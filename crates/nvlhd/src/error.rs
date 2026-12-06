@@ -3,8 +3,8 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::format::superblock::{KdfParams, SlotId};
 use crate::ids::{AppId, SlotTag};
-use crate::superblock::{KdfParams, SlotId};
 
 /// A `Result` whose error is nvlhd's [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -278,8 +278,8 @@ pub enum ErrorKind {
     Internal,
 }
 
-impl From<crate::page_crypto::PageFailed> for Error {
-    fn from(failed: crate::page_crypto::PageFailed) -> Self {
+impl From<crate::crypto::page_crypto::PageFailed> for Error {
+    fn from(failed: crate::crypto::page_crypto::PageFailed) -> Self {
         Self::corrupt(format!("page {} failed to authenticate", failed.0))
     }
 }

@@ -1,6 +1,12 @@
 //! Opening, creating and closing a container; key slots, backups and schema
 //! migrations. Concurrent [`Reader`] handles are in `shared.rs`.
 
+pub(crate) mod notify;
+pub(crate) mod options;
+pub(crate) mod read;
+pub(crate) mod shared;
+pub(crate) mod tx;
+
 use std::cell::{Cell, RefCell};
 use std::fs::{File, OpenOptions as FsOpenOptions};
 use std::path::{Path, PathBuf};
@@ -10,23 +16,23 @@ use std::sync::atomic::Ordering;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use zeroize::Zeroizing;
 
+use crate::container::options::{Header, InitialKeys, Options};
+use crate::container::read::ReadOps;
+use crate::container::shared::{Hub, Reader};
+use crate::container::tx::Tx;
+use crate::crypto::keys::Enroller;
+use crate::crypto::page_crypto::{KEY_LEN, PAGE_SIZE, PageCodec};
 use crate::error::{Error, Result};
-use crate::ids::AppId;
-use crate::keys::Enroller;
-use crate::lock::{self, LockStrategy, LockToken};
-use crate::options::{Header, InitialKeys, Options};
-use crate::page_crypto::{KEY_LEN, PAGE_SIZE, PageCodec};
-use crate::pages::{ARENA_START, Core, PageSpan, Slot};
-use crate::query::ReadCache;
-use crate::read::ReadOps;
-use crate::shared::{Hub, Reader};
-use crate::superblock::{
+use crate::format::superblock::{
     FEATURE_INCOMPLETE, KdfParams, KeySlot, KeySlots, KeySpec, SlotData, SlotId, SlotKind,
     Superblock, TocMap, Unlocked,
 };
-use crate::sys::sync_dir;
-use crate::tx::Tx;
-use crate::{recover, toc, toc_vfs};
+use crate::ids::AppId;
+use crate::index::query::ReadCache;
+use crate::pages::{ARENA_START, Core, PageSpan, Slot};
+use crate::storage::lock::{self, LockStrategy, LockToken};
+use crate::storage::sys::sync_dir;
+use crate::{index::toc, index::toc_vfs, maintenance::recover};
 
 /// One step of an application's schema, with a name that stays the same
 /// once it ships: see [`Container::migrate`] and
@@ -75,8 +81,8 @@ const SCHEMA_VERSION_KEY: &str = "app_schema_version";
 /// Where the names of the migrations that ran are kept, one per line.
 const SCHEMA_NAMES_KEY: &str = "app_schema_migrations";
 
-pub use crate::stats::ContainerStats;
-pub(crate) use crate::stats::stats_on;
+pub use crate::maintenance::stats::ContainerStats;
+pub(crate) use crate::maintenance::stats::stats_on;
 
 /// Makes a container's [`Core`] openable by SQLite under a unique name for
 /// as long as any connection to it may exist: the container's own and
@@ -146,8 +152,8 @@ pub(crate) fn read_superblocks(file: &File) -> Result<(Superblock, Slot, Vec<u8>
     let mut corrupt = None;
     for slot in Slot::BOTH {
         // A short read leaves zeros, which fail to decode.
-        let read = crate::superblock::read_slot(slot.index(), |buf, at| {
-            crate::sys::pread(file, buf, at).map(drop)
+        let read = crate::format::superblock::read_slot(slot.index(), |buf, at| {
+            crate::storage::sys::pread(file, buf, at).map(drop)
         });
         match read {
             Ok((sb, raw)) => {
@@ -188,7 +194,7 @@ pub(crate) fn schema_version_on(conn: &Connection) -> Result<u32> {
     // own settings.
     let stored = match stored {
         Some(value) => Some(value),
-        None => crate::model::app_setting_on(conn, SCHEMA_VERSION_KEY)?,
+        None => crate::index::model::app_setting_on(conn, SCHEMA_VERSION_KEY)?,
     };
     let Some(value) = stored else {
         return Ok(0);
@@ -289,12 +295,12 @@ impl Container {
         let path = path.as_ref();
         match File::open(path) {
             Ok(file) => {
-                if crate::lock::lockfile_path(path).exists() {
+                if crate::storage::lock::lockfile_path(path).exists() {
                     return Err(Error::Locked);
                 }
                 // Only to check that nobody has it open; released before
                 // deleting, which Windows refuses on an open file.
-                drop(crate::lock::acquire(
+                drop(crate::storage::lock::acquire(
                     &file,
                     path,
                     true,
@@ -377,10 +383,10 @@ impl Container {
         let created = (|| {
             file.set_len(ARENA_START * PAGE_SIZE as u64)?;
             let encoded = sb.encode(&vault_key)?;
-            crate::superblock::write_slot(Slot::First.index(), &encoded, |bytes, at| {
-                crate::sys::pwrite(&file, bytes, at)
+            crate::format::superblock::write_slot(Slot::First.index(), &encoded, |bytes, at| {
+                crate::storage::sys::pwrite(&file, bytes, at)
             })?;
-            crate::sys::sync_file(&file, options.sync)?;
+            crate::storage::sys::sync_file(&file, options.sync)?;
             sync_dir(path, options.sync)?;
             let codec = PageCodec::new(sb.container_uuid, &vault_key, sb.key_epoch)?;
             let core = Arc::new(Core::new(
@@ -618,7 +624,7 @@ impl Container {
         let returned = (|| -> Result<()> {
             self.conn().prepare_cached("BEGIN IMMEDIATE")?.execute([])?;
             for &span in ranges {
-                crate::allocator::insert_free(self.conn(), span)?;
+                crate::pages::allocator::insert_free(self.conn(), span)?;
             }
             self.conn().prepare_cached("COMMIT")?.execute([])?;
             Ok(())
@@ -822,7 +828,7 @@ impl Container {
     /// # Errors
     /// [`Error::Invalid`] for an empty `specs` or more than 16.
     pub fn set_keys(&mut self, specs: &[KeySpec<'_>]) -> Result<()> {
-        if specs.len() > crate::superblock::MAX_KEY_SLOTS {
+        if specs.len() > crate::format::superblock::MAX_KEY_SLOTS {
             return Err(Error::Invalid("at most 16 key slots"));
         }
         let vault_key = Zeroizing::new(*self.core.codec.vault_key());
@@ -971,7 +977,7 @@ impl Container {
         {
             let freed = (|| -> Result<()> {
                 conn.execute_batch("BEGIN IMMEDIATE")?;
-                crate::allocator::insert_free(&conn, wal_span)?;
+                crate::pages::allocator::insert_free(&conn, wal_span)?;
                 conn.execute_batch("COMMIT")?;
                 Ok(())
             })();

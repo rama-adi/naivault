@@ -3,6 +3,8 @@
 //! index extent map, staged write-combining buffers, and in-process WAL/SHM
 //! state for concurrent readers.
 
+pub(crate) mod allocator;
+
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::IoSliceMut;
@@ -13,15 +15,15 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use zerocopy::IntoBytes;
 
-use crate::codec::{Seal, TagSink};
-use crate::error::{Error, Result};
-use crate::page_crypto::{
+use crate::crypto::page_crypto::{
     Domain, Opener, PAGE_SIZE, PAYLOAD_LEN, PageBuf, PageCodec, PageFailed, TrailerBuf,
     ZERO_FILE_ID, is_blank, page_tag, trailer_tag,
 };
-use crate::superblock::Superblock;
-use crate::sys::{pread, pread_vectored, pwrite, sync_file};
-use crate::toc_vfs::{DbLockState, ShmState, Sidecar};
+use crate::error::{Error, Result};
+use crate::format::codec::{Seal, TagSink};
+use crate::format::superblock::Superblock;
+use crate::index::toc_vfs::{DbLockState, ShmState, Sidecar};
+use crate::storage::sys::{pread, pread_vectored, pwrite, sync_file};
 
 /// A non-empty contiguous run of physical pages `[start, start + count)`.
 /// Zero-length spans are unrepresentable.
@@ -347,7 +349,7 @@ impl Core {
     pub(crate) fn order_data(&self) -> Result<()> {
         self.flush_toc_staged()?;
         if self.data_unsynced.swap(false, Ordering::AcqRel)
-            && let Err(error) = crate::sys::order_file(&self.file, self.sync_mode)
+            && let Err(error) = crate::storage::sys::order_file(&self.file, self.sync_mode)
         {
             self.data_unsynced.store(true, Ordering::Release);
             return Err(error);
@@ -510,7 +512,7 @@ impl Core {
         }
         let max_pages = rest.len().div_ceil(PAYLOAD_LEN).min(IO_PAGES);
         if trailers.len() < max_pages {
-            trailers.resize(max_pages, [0_u8; crate::page_crypto::TRAILER_LEN]);
+            trailers.resize(max_pages, [0_u8; crate::crypto::page_crypto::TRAILER_LEN]);
         }
         while !rest.is_empty() {
             let take = rest.len().min(IO_PAGES * PAYLOAD_LEN);
@@ -654,7 +656,7 @@ impl Core {
     /// Reads and decodes superblock slot `slot`.
     fn read_superblock(&self, slot: Slot) -> Result<(Superblock, Vec<u8>)> {
         // A short read leaves zeros, which fail to decode.
-        crate::superblock::read_slot(slot.index(), |buf, at| self.pread(buf, at).map(drop))
+        crate::format::superblock::read_slot(slot.index(), |buf, at| self.pread(buf, at).map(drop))
     }
 
     /// Writes `sb` (with the next generation) to the slot not in use, then
@@ -668,7 +670,9 @@ impl Core {
         sb.generation = state.sb.generation + 1;
         let encoded = sb.encode(self.codec.vault_key())?;
         let slot = state.slot.other();
-        crate::superblock::write_slot(slot.index(), &encoded, |bytes, at| self.pwrite(bytes, at))?;
+        crate::format::superblock::write_slot(slot.index(), &encoded, |bytes, at| {
+            self.pwrite(bytes, at)
+        })?;
         self.sync()?;
         self.toc_capacity
             .store(sb.toc_map.capacity_pages(), Ordering::Release);

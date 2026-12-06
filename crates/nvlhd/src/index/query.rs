@@ -20,10 +20,10 @@ use std::str::FromStr;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
+use crate::container::read::Source;
 use crate::error::{Error, Result};
 use crate::ids::{CollectionId, CollectionIdBuf, ObjectId, ObjectIdBuf, TagIdBuf};
-use crate::model::normalize;
-use crate::read::Source;
+use crate::index::model::normalize;
 use crate::time::Timestamp;
 
 /// A tag in the [`ReadCache`].

@@ -60,7 +60,7 @@ pub(crate) fn configure_reader(conn: &Connection) -> Result<()> {
 /// SQLite page fills one sealed physical page) and the schema.
 pub(crate) fn create(conn: &Connection, core: &crate::pages::Core) -> Result<()> {
     conn.pragma_update(None, "page_size", 4096)?;
-    crate::toc_vfs::set_reserve_bytes(conn, crate::page_crypto::TRAILER_LEN as i32)?;
+    crate::index::toc_vfs::set_reserve_bytes(conn, crate::crypto::page_crypto::TRAILER_LEN as i32)?;
     conn.execute_batch(SCHEMA)?;
     conn.pragma_update(None, "user_version", TOC_SCHEMA_VERSION)?;
     // The header SQLite wrote, not the setting it was asked for: a page
@@ -68,7 +68,7 @@ pub(crate) fn create(conn: &Connection, core: &crate::pages::Core) -> Result<()>
     // trailer.
     let mut header = [0_u8; 100];
     core.toc_read(0, &mut header)?;
-    if header[20] != crate::page_crypto::TRAILER_LEN as u8 {
+    if header[20] != crate::crypto::page_crypto::TRAILER_LEN as u8 {
         return Err(Error::corrupt("index reserved bytes"));
     }
     use_wal(conn)

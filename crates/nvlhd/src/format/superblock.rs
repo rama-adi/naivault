@@ -45,10 +45,10 @@ use zerocopy::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned, transmute};
 use zeroize::Zeroizing;
 
+use crate::crypto::keys::{Kek, RecoveryKey, Unlocker};
+use crate::crypto::page_crypto::{KEY_LEN, PAGE_SIZE, hkdf, open_blob, seal_blob};
 use crate::error::{Entity, Error, Result};
 use crate::ids::SlotTag;
-use crate::keys::{Kek, RecoveryKey, Unlocker};
-use crate::page_crypto::{KEY_LEN, PAGE_SIZE, hkdf, open_blob, seal_blob};
 use crate::pages::PageSpan;
 
 /// The bytes every superblock slot starts with.
@@ -1362,7 +1362,7 @@ pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::unlock_fn;
+    use crate::crypto::keys::unlock_fn;
 
     #[test]
     fn crc32c_known_value() {

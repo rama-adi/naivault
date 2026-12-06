@@ -7,13 +7,13 @@ use std::sync::Arc;
 
 use rusqlite::{Connection, DatabaseName};
 
+use crate::container::read::Parts;
+use crate::crypto::page_crypto::PAGE_SIZE;
 use crate::error::{Error, Result};
 use crate::ids::{ObjectId, ObjectIdBuf};
-use crate::page_crypto::PAGE_SIZE;
+use crate::maintenance::progress::{Phase, Progress, ProgressFn, Reporter, debug_callback};
+use crate::maintenance::recover::{Stray, Used, small_slots_checked, used_ranges};
 use crate::pages::{ARENA_START, Core};
-use crate::progress::{Phase, Progress, ProgressFn, Reporter, debug_callback};
-use crate::read::Parts;
-use crate::recover::{Stray, Used, small_slots_checked, used_ranges};
 
 /// How thoroughly [`ReadOps::check`](crate::ReadOps::check) looks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -452,7 +452,7 @@ fn check_into(
                     error: Arc::new(error),
                 }),
                 Ok(Some((encoded, info)))
-                    if info.digest != crate::codec::content_digest(encoded.as_bytes()) =>
+                    if info.digest != crate::format::codec::content_digest(encoded.as_bytes()) =>
                 {
                     report
                         .problems

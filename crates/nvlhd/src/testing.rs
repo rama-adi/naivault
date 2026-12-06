@@ -3,10 +3,10 @@
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 
-use crate::check::CheckDepth;
+use crate::container::read::ReadOps;
 use crate::container::{Container, Migration};
 use crate::error::{Error, Result};
-use crate::read::ReadOps;
+use crate::maintenance::check::CheckDepth;
 
 /// An unprotected container in a fresh temporary folder, deleted when this
 /// is dropped; from [`Container::temp`]. Derefs to the [`Container`].
@@ -64,7 +64,9 @@ impl DerefMut for TempContainer {
 
 impl std::fmt::Debug for TempContainer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TempContainer").field("path", &self.path).finish()
+        f.debug_struct("TempContainer")
+            .field("path", &self.path)
+            .finish()
     }
 }
 

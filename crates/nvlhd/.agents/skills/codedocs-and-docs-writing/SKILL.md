@@ -137,8 +137,11 @@ the reader decide or act?" "It felt thin without it" is not a reason.
 
 The docs live in rustdoc, and nowhere else: there is no `docs/` directory and no
 `examples/` directory. The task guide is the public `nvlhd::guide` module (one page per
-task in `src/guide/*.rs`); the internals and the on-disk format are the module docs of the
-private modules that implement them (`cargo doc --document-private-items` renders them).
+task in `src/guide/*.rs`). How it works is told twice, at two depths: the public
+`guide::architecture`, `guide::format` and `guide::extensions` pages tell the whole story
+for readers deciding whether to trust the crate with their data, and the module docs of
+the private modules hold the implementation detail for contributors
+(`cargo doc --document-private-items` renders them). When a fact changes, update both.
 Don't add markdown files for documentation.
 
 | Content | Home | Reader and question | Shape |
@@ -147,9 +150,10 @@ Don't add markdown files for documentation.
 | What a module is for | `//!` at the top of the module | A caller choosing between the module's items | What the module covers and which item to start from |
 | Crate overview | `//!` in `src/lib.rs` | Someone deciding whether to use the crate | What it is, the main types, one example, where the guides are |
 | Task guide | A page in `src/guide/` (`nvlhd::guide::*`), listed in order on the `guide` index | A developer doing one task: "how do I...?" | Tasks in the order a developer meets them, each with a doctest that runs |
-| Internals | Module docs of the layer it describes, or `//` comments in private code | A contributor: "how does this work inside?" | Layers from the bottom up; internals are welcome here and only here |
-| On-disk format | Module docs where the format is implemented (`format`, `crypto`, `index`) | Someone writing a reader or reviewing security | Byte offsets, parameters, DDL, threat model. Normative: "is", "must" |
-| Design notes | Docs of the code they would change | A future format change | Proposal, constraints, open questions |
+| How it works | `guide::architecture` | A user deciding whether to trust it: "what am I relying on?" | The problem, then the layers bottom-up, with the reason for each design choice. Public items only |
+| Internals | Module docs of the layer it describes, or `//` comments in private code | A contributor: "how does this work inside?" | The implementation detail of that layer: invariants, private types, edge cases |
+| On-disk format | `guide::format`, with the detail in the module docs where it is implemented (`format`, `crypto`, `index`). The index DDL is `src/index/schema.sql`, included by the code and the page, never copied | Someone writing a reader or reviewing security | Byte offsets, parameters, DDL, threat model. Normative: "is", "must" |
+| Design notes | A `guide` page marked as not implemented (`guide::extensions`), and a pointer in the docs of the code it would change | A future format change | Proposal, constraints, open questions |
 | `README.md` | The repository page | Someone browsing the repo | Short: what it is, adding the dependency, and a pointer to `cargo doc --open` |
 | End-to-end walkthrough | The "A whole session" doctest at the top of the `guide` index | Someone who learns by running code | One runnable session through the common path |
 | Every API together | `tests/kitchen_sink.rs`, one `#[test]` | A contributor: "does it all still work together?" | Runs under `cargo test`, not documentation |

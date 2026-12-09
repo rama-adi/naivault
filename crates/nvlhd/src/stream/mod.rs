@@ -10,8 +10,10 @@
 //! | Stream with stored size from [`SMALL_LIMIT`] | Arena extents | No B-tree involvement; range reads touch only the pages they need |
 //!
 //! The limit applies to the stored (encoded) size. Every stream has a
-//! `nvlhd_streams` row and one or more `nvlhd_extents` rows
-//! ([`crate::index::toc`]); an empty stream has a row and no pages.
+//! `nvlhd_streams` row, plus one `nvlhd_extents` row per extent of its
+//! stored bytes ([`crate::index::toc`]). A stream with no stored bytes (an
+//! empty stream written with [`Codec::None`]) has the row and no extents;
+//! the zstd codecs store a frame or seek table even for empty input.
 //! Compression runs above the page layer, before encryption.
 //!
 //! Every write runs in a savepoint, so a failed write leaves the previous

@@ -13,6 +13,14 @@
 //! 10. [`errors`]: handling errors by kind.
 //! 11. [`threads`]: readers, pools, [`Shared`], snapshots and notifications.
 //!
+//! How it works, for when you want to know what you are trusting your data to:
+//!
+//! - [`architecture`]: the layers from the file up, and how reads, writes,
+//!   crashes and compaction work.
+//! - [`format`](mod@format): the on-disk format and the threat model.
+//! - [`extensions`]: a design note for metadata beyond the superblock (not
+//!   implemented).
+//!
 //! # A whole session
 //!
 //! One run through the common path: create a password-protected container,
@@ -88,9 +96,9 @@
 //! # Ok::<(), nvlhd::Error>(())
 //! ```
 //!
-//! Internals (the page layer, SQLite VFS, crash recovery and compaction) and
-//! the on-disk format live in the private modules that implement them. View
-//! them with `cargo doc -p nvlhd --no-deps --document-private-items --open`.
+//! The [`architecture`] and [`format`](mod@format) pages tell the whole story. Each
+//! internal module also documents its own part in more detail, for
+//! contributors: `cargo doc -p nvlhd --no-deps --document-private-items --open`.
 
 pub mod opening;
 pub mod storage;
@@ -103,6 +111,9 @@ pub mod keys;
 pub mod maintenance;
 pub mod errors;
 pub mod threads;
+pub mod architecture;
+pub mod format;
+pub mod extensions;
 
 // Brings the crate's items into scope for the intra-doc links above.
 #[allow(unused_imports)]

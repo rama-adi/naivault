@@ -126,11 +126,11 @@
 //!
 //! Four codecs are built in:
 //!
-//! - [`Codec::None`]: uncompressed.
-//! - [`Codec::Zstd`]: zstd at level [`ZSTD_LEVEL`](crate::advanced::ZSTD_LEVEL).
-//! - [`Codec::ZstdMax`]: zstd at level [`ZSTD_MAX_LEVEL`](crate::advanced::ZSTD_MAX_LEVEL).
-//! - [`Codec::ZstdSeekable`]: independent zstd frames of
-//!   [`SEEKABLE_FRAME_SIZE`](crate::advanced::SEEKABLE_FRAME_SIZE) plain bytes.
+//! - [`Codec::None`] stores the bytes uncompressed.
+//! - [`Codec::Zstd`] is zstd at level [`ZSTD_LEVEL`](crate::advanced::ZSTD_LEVEL).
+//! - [`Codec::ZstdMax`] is zstd at level [`ZSTD_MAX_LEVEL`](crate::advanced::ZSTD_MAX_LEVEL).
+//! - [`Codec::ZstdSeekable`] is independent zstd frames of
+//!   [`SEEKABLE_FRAME_SIZE`](crate::advanced::SEEKABLE_FRAME_SIZE) plain bytes each.
 //!
 //! Choose `ZstdSeekable` for large streams you read at random (see
 //! [`reading`](super::reading) for seeking costs).

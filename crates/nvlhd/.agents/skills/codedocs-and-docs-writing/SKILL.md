@@ -135,21 +135,24 @@ the reader decide or act?" "It felt thin without it" is not a reason.
 
 ### Where each kind of doc goes
 
-The docs live in rustdoc. The `docs/*.md` guides are being moved into it: don't add new
-material to `docs/*.md`, and when you change a section of one, move that section into
-rustdoc instead of editing it in place.
+The docs live in rustdoc, and nowhere else: there is no `docs/` directory and no
+`examples/` directory. The task guide is the public `nvlhd::guide` module (one page per
+task in `src/guide/*.rs`); the internals and the on-disk format are the module docs of the
+private modules that implement them (`cargo doc --document-private-items` renders them).
+Don't add markdown files for documentation.
 
 | Content | Home | Reader and question | Shape |
 | --- | --- | --- | --- |
 | One item | `///` on the item | A caller: "what does this do, what can fail?" | Summary line, detail, `# Errors`/`# Panics`, example if the usage isn't obvious |
 | What a module is for | `//!` at the top of the module | A caller choosing between the module's items | What the module covers and which item to start from |
 | Crate overview | `//!` in `src/lib.rs` | Someone deciding whether to use the crate | What it is, the main types, one example, where the guides are |
-| Task guide (was `quickstart.md`) | Crate or module docs | A developer doing one task: "how do I...?" | Tasks in the order a developer meets them, each with a compiled example |
-| Internals (was `architecture.md`) | Module docs of the layer it describes, or `//` comments in private code | A contributor: "how does this work inside?" | Layers from the bottom up; internals are welcome here and only here |
-| On-disk format (was `format.md`) | Module docs where the format is implemented (`format`, `crypto`, `index`) | Someone writing a reader or reviewing security | Byte offsets, parameters, DDL, threat model. Normative: "is", "must" |
-| Design notes (was `extensions.md`) | Docs of the code they would change | A future format change | Proposal, constraints, open questions |
+| Task guide | A page in `src/guide/` (`nvlhd::guide::*`), listed in order on the `guide` index | A developer doing one task: "how do I...?" | Tasks in the order a developer meets them, each with a doctest that runs |
+| Internals | Module docs of the layer it describes, or `//` comments in private code | A contributor: "how does this work inside?" | Layers from the bottom up; internals are welcome here and only here |
+| On-disk format | Module docs where the format is implemented (`format`, `crypto`, `index`) | Someone writing a reader or reviewing security | Byte offsets, parameters, DDL, threat model. Normative: "is", "must" |
+| Design notes | Docs of the code they would change | A future format change | Proposal, constraints, open questions |
 | `README.md` | The repository page | Someone browsing the repo | Short: what it is, adding the dependency, and a pointer to `cargo doc --open` |
-| `examples/*.rs` | `examples/` | Someone who learns by running code | Runnable, commented where a step isn't obvious |
+| End-to-end walkthrough | The "A whole session" doctest at the top of the `guide` index | Someone who learns by running code | One runnable session through the common path |
+| Every API together | `tests/kitchen_sink.rs`, one `#[test]` | A contributor: "does it all still work together?" | Runs under `cargo test`, not documentation |
 
 Guide content that sits in a private module isn't rendered in the public docs. Put a guide
 on something public (the crate root, a public module, or a public type), or write it as
@@ -158,7 +161,7 @@ on something public (the crate root, a public module, or a public type), or writ
 When public API changes, update every place it appears: the item's docs, the module and
 crate docs that mention it, the guide section for the task, and the format docs if the
 on-disk format or the index schema changes. Search for the old name across `src/`,
-`README.md` and `examples/` before you finish.
+`tests/` and `README.md` before you finish.
 
 ### Rustdoc
 
@@ -183,13 +186,13 @@ on-disk format or the index schema changes. Search for the old name across `src/
 
 ### Examples and doctests
 
-- Every Rust block in rustdoc is a doctest, and so is every block in `README.md` while
-  `src/lib.rs` still pulls it in with `include_str!` under `#[cfg(doctest)]`. When a
-  `docs/*.md` file is emptied by the move, remove its `include_str!` module too. Each block
-  must compile and pass, so hide setup with `# ` lines
+- Every Rust block in rustdoc is a doctest. `README.md` is not compiled, so keep Rust
+  code out of it. Each block must compile and pass, so hide setup with `# ` lines
   (`# let dir = tempfile::tempdir()?;`). Don't change a block's fence to `ignore` to get past
   a failure.
-- Use `no_run` for examples that touch a real path, as in the crate overview. Use ` ```text `
+- Prefer examples that run, on `MemoryStorage` or a `tempfile::tempdir()`, so a doctest
+  checks behaviour and not only types: assert what the reader should expect to see. Use
+  `no_run` only for examples that must show a real path, as in the crate overview. Use ` ```text `
   for diagrams and shell output.
 - Use the real API, `nvlhd::prelude::*`, and `?` with `nvlhd::Result`. Don't use
   `unwrap()` except where a value is proven to exist, and then prefer
@@ -199,6 +202,9 @@ on-disk format or the index schema changes. Search for the old name across `src/
 
 ### Voice
 
+- The reader is an experienced Rust developer who is new to this crate. Be friendly and
+  direct, and keep the wording simple, but don't explain general concepts (transactions,
+  fsync, AEAD, builders), and don't walk them through what the code already makes obvious.
 - In guides, use second person and the present tense: "Open the container with...".
 - In the spec, be normative: "The superblock is 4096 bytes. Slot A is at offset 0."
 - In rustdoc, be impersonal and say what the item does.
@@ -206,6 +212,52 @@ on-disk format or the index schema changes. Search for the old name across `src/
   "the reader handle thing" or a paraphrase.
 - Write "nvlhd" for the crate and `.nvlhd` for the file. Write "NVLHD" only when you mean
   the format by name.
+
+### Making it readable
+
+Plain and accurate are not in tension; most hard-to-read docs are correct sentences
+packed too tightly. These patterns made the biggest difference in the guide:
+
+- One idea per sentence, one topic per paragraph. When a paragraph covers a plain copy,
+  a rekeyed copy and how seals are stored, make it three paragraphs.
+- Lead with the condition or the main point; exceptions after, in their own sentence.
+  "Return `false` from [`Storage::supports`] for the others and the container keeps…"
+  became "Only [`Part::Main`] is required. If [`Storage::supports`] returns `false` for the
+  other parts, nvlhd keeps…".
+- Say what happens, with a verb. "Creating with no credentials is
+  [`Error::CredentialsRequired`]" became "If you pass no credentials and don't call
+  `.unprotected()`, `create` returns [`Error::CredentialsRequired`]."
+- Unpack inventories. A sentence listing more than three or four things is a list.
+  "Without a credential, someone can see the app id, the flags, the key slots and their
+  KDF names, costs, salts…" became a short lead-in and a four-item list, grouped by kind.
+  The built-in codecs read better as one line each, with what each one is.
+- A matrix is a table. When several methods differ along the same attributes (which
+  read checks pages, the seal, the digest), a table with Yes/No cells replaces a paragraph
+  of "X and Y check A and B; Z also checks C".
+- Prefer the everyday word when it is just as exact: "requested" for "asked", "gaps"
+  for "bytes skipped", "returns" for "is".
+
+These are not licence to pad. Splitting a sentence must not add words that carry nothing.
+
+### Checking facts and rewrites
+
+Check each behavioural claim against the function that implements it, not against the
+docs next to it. Claims of the form "X, Y and Z all do W" are where docs go wrong: open
+each of X, Y and Z. The guide said `read`, `read_into`, `read_encoded` and `verify` all
+check the stream's digest; reading `read_sealed` showed only `verify` and an in-order
+`StreamReader` do.
+
+When you simplify text, re-read each changed sentence against the original for these
+drifts, which are easy to introduce and hard to spot:
+
+- Scope words. "file" vs "container", "any" vs "every", "a `Reader`" vs "a `Reader` of
+  a container being written". `Backup::to` refuses any existing file, not only an existing
+  container.
+- A rule dropped, its exception kept. "nvlhd never relies on unsynced writes, with one
+  exception: …" cut down to the exception alone reads as the only rule.
+- "Does" turned into "can". If the code always does it, say it does.
+- A qualifier that made it true. Keep it; move it to its own sentence if it crowds
+  the main one.
 
 ### Before you finish
 
@@ -230,12 +282,8 @@ docs it needs together, or next to each other in the same branch.
 
 ### Scope
 
-Some existing docs predate this skill and have some of these smells. Fix the sections your
-change touches. Leave unrelated prose alone unless you were asked to clean it up, because a
-docs diff that rewrites everything can't be reviewed.
-
-When you move a section from `docs/*.md` into rustdoc, apply these rules to what you move,
-and check its facts against the code as it is now. Don't move a section across verbatim.
+Fix the sections your change touches. Leave unrelated prose alone unless you were asked
+to clean it up, because a docs diff that rewrites everything can't be reviewed.
 
 ## 5. Checklist
 
@@ -247,6 +295,8 @@ and check its facts against the code as it is now. Don't move a section across v
 | Leakage | Reads correctly to someone who never saw the diff or the prompt | "now", "new", "V2", "pluggable by default" |
 | Copy voice | Plain verbs and nouns, in the code's own names | *seamless, leverage, simply, robust* |
 | Structure | Prose, with lists for parallel items, one level deep | Bullets three deep, em-dash chains |
+| Readability | One idea per sentence, condition first, inventories as lists, matrices as tables | Five clauses joined by semicolons; "is [`Error::X`]" |
+| Meaning kept | Every rewritten sentence says what the original said, checked against the code | "file" became "container"; "does" became "can" |
 | Rustdoc | Summary line adds information; `# Errors` names variants | `/// Closes the container.` on `close` |
 | Examples | Compile, run, and use real-looking values | `ignore` fences, `foo`/`bar`, bare `unwrap()` |
 | Symbols | None | ✨ 🚀 ⚠️ ✅ |

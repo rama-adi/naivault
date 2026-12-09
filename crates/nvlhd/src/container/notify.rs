@@ -1,5 +1,11 @@
 //! Change notifications: what a commit changed, as a [`Commit`] sent to
 //! every [`Container::subscribe`](crate::Container::subscribe) receiver.
+//!
+//! When at least one subscriber exists, a [`Tx`](crate::Tx) records its
+//! changes and restores that record if a savepoint rolls back. After a
+//! commit succeeds, [`Hub`](crate::container::shared::Hub) sends the
+//! [`Commit`] to every receiver and drops any closed ones. With no
+//! subscribers, transactions track nothing.
 
 use std::collections::BTreeSet;
 

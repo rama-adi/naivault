@@ -1,7 +1,36 @@
-//! The container file as an array of encrypted 4 KiB pages, and the state
-//! every layer above shares: the current superblock, the arena end, the
-//! index extent map, staged write-combining buffers, and in-process WAL/SHM
-//! state for concurrent readers.
+//! The container as an array of encrypted 4 KiB pages, and [`Core`], the
+//! state every layer above shares: the current superblock, the arena end,
+//! the index extent map, staged index pages, pins, and the in-process log
+//! and shared-memory state for concurrent readers.
+//!
+//! ```text
+//! objects, streams, tags, collections, application tables
+//! ─────────────────────────────────────────────────────────────────
+//! SQLite index (crate::index)    │ stream extents and small segments
+//!                                │ (crate::stream, allocator)
+//! ─────────────────────────────────────────────────────────────────
+//! sealed 4 KiB pages (this module, crate::crypto::page_crypto)
+//! ─────────────────────────────────────────────────────────────────
+//! Storage: a file, memory, or a caller's (crate::storage)
+//! ```
+//!
+//! Every page from [`ARENA_START`] on is sealed on its own
+//! ([`crate::crypto::page_crypto`]), so page `P` is read with one positioned
+//! read at `P * 4096` and authenticated alone: random access needs no
+//! decryption of anything before it, and a torn write or flipped bit fails
+//! authentication instead of returning bad bytes.
+//!
+//! `arena_end` is never stored: an open derives it from the index, the
+//! superblock and the free lists ([`crate::maintenance::recover`]). Pages
+//! open [`StreamReader`](crate::StreamReader)s and reader snapshots still
+//! need are pinned ([`Core::pin`]); the allocator and compaction skip
+//! pinned ranges.
+//!
+//! [`IoProfile::Network`] reads batches with a single contiguous read
+//! instead of `preadv` and reads the index ahead in 128 KiB runs. Before
+//! each superblock commit, it also re-reads both slots and returns
+//! [`Error::Locked`] if another writer has advanced the generation
+//! (generation fencing for shares where locks do not reach every host).
 
 pub(crate) mod allocator;
 
@@ -73,7 +102,8 @@ struct PinEntry {
     span: PageSpan,
 }
 
-/// First page after the superblock slots and reserved pages.
+/// First page after the superblock slots and their key slot metadata
+/// areas.
 pub const ARENA_START: u64 = 16;
 /// Pages read, decrypted and copied per batch by the stream paths: 1 MiB,
 /// small enough to stay in cache between those steps.
@@ -174,8 +204,8 @@ pub(crate) struct Core {
     toc_staged: Mutex<BTreeMap<u64, PageBuf>>,
     /// Coarse read-ahead window for `toc_read` under [`IoProfile::Network`].
     toc_readahead: Mutex<Option<TocReadahead>>,
-    /// Page ranges open stream readers still read (reader pins,
-    /// `docs/architecture.md` §6): the allocator never hands them out.
+    /// Page ranges open stream readers and reader snapshots still read:
+    /// the allocator never hands them out.
     pins: Mutex<Vec<PinEntry>>,
     /// Number of active entries in `pins`; 0 skips locking on every allocation.
     pin_count: AtomicUsize,
@@ -900,7 +930,7 @@ impl Core {
     }
 
     /// `xWrite` of the main database file. Grows the index map first when
-    /// the write runs past it (`docs/format.md` §4.1), and stages sealed
+    /// the write runs past it ([`crate::index`]), and stages sealed
     /// pages for write-combining until sync or batch limit.
     pub(crate) fn toc_write(&self, offset: u64, data: &[u8]) -> Result<()> {
         let end_logical = (offset + data.len() as u64).div_ceil(PAGE_SIZE as u64);

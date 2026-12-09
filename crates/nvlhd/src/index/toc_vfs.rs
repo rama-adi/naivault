@@ -1,22 +1,96 @@
-//! SQLite VFS that stores the embedded index inside the container
-//! (`docs/format.md` §4, `docs/architecture.md` §4).
+//! The SQLite VFS that stores the index inside the container, and the
+//! format of its write-ahead log and rollback journal.
 //!
-//! - **Main database:** logical pages map through the superblock's index
-//!   extent map to arena pages, sealed with the page codec. Writes are staged
-//!   for write-combining during checkpoints and flushed in sorted contiguous
-//!   runs on `xSync`.
-//! - **Write-ahead log:** backed either by the storage's [`Part::Wal`]
-//!   (`WalLocation::Sidecar`; a `<container>-wal` file for a `FileStorage`)
-//!   or an embedded arena extent inside the container itself
-//!   (`WalLocation::Embedded`, single-file even while open). One shared
-//!   in-memory WAL handle inside [`Core`] serves the writer and all concurrent
-//!   in-process [`crate::Reader`] connections.
-//! - **Rollback journal:** the storage's [`Part::Journal`], or memory for
-//!   storage without one ([`Core::part_storage`]).
-//! - **In-memory SHM & locks:** `xShmMap`/`xShmLock`/`xShmBarrier`/`xShmUnmap`
-//!   and `xLock`/`xUnlock` coordinate multiple SQLite connections within this
-//!   process with zero `-shm` files on disk.
-//! - Temporary files are refused: connections run with `temp_store = MEMORY`.
+//! - Main database: logical pages map through the superblock's `toc_map`
+//!   to arena pages ([`crate::index`]). `xFileSize` reports the mapped
+//!   capacity; SQLite's own header page count ignores the spare pages.
+//!   Writes are staged sealed and flushed in sorted contiguous runs on
+//!   `xSync` (or every [`IO_PAGES`](crate::pages::IO_PAGES) pages), which
+//!   turns a checkpoint into few large writes.
+//! - Write-ahead log: the storage's [`Part::Wal`]
+//!   ([`WalLocation::Sidecar`]; `<container>-wal` for a `FileStorage`), or
+//!   an arena extent recorded in the superblock's `wal_start`/`wal_pages`
+//!   ([`WalLocation::Embedded`], so the container stays one file while
+//!   open; at least [`INITIAL_EMBEDDED_WAL_PAGES`](crate::pages::INITIAL_EMBEDDED_WAL_PAGES)).
+//!   One [`Sidecar`] in [`Core`] serves the writer and every in-process
+//!   [`Reader`](crate::Reader) connection.
+//! - Rollback journal: the storage's [`Part::Journal`], or memory for a
+//!   storage without one ([`Core::part_storage`]). It exists only while the
+//!   index is out of log mode: while a container is created, and while
+//!   close switches it to `DELETE`, which rewrites index page 1 alone.
+//! - Shared memory and locks: `xShm*` and `xLock` work in memory, so
+//!   connections in this process share a log index with no `-shm` file.
+//!   Other processes never open the container while it is writable (the
+//!   storage lock), so nothing needs to be shared across processes.
+//! - Temporary files are refused; connections run with `temp_store = MEMORY`.
+//!
+//! # Commits and checkpoints
+//!
+//! If a write transaction wrote stream pages, it orders them to storage
+//! before `COMMIT` ([`Core::order_data`]: a sync, or `F_BARRIERFSYNC` under
+//! [`SyncMode::Full`](crate::SyncMode::Full) on Apple platforms), so the
+//! log never references undurable data. `COMMIT` appends the changed index
+//! pages to the log and syncs it: one sync per commit, or two when streams
+//! were written. Under `SyncMode::Full`, the log's `F_FULLFSYNC` flushes
+//! the drive cache for both.
+//!
+//! A [`Durability::Deferred`](crate::Durability::Deferred) commit keeps the
+//! data barrier and skips the log sync. The next immediate commit,
+//! [`Container::sync`](crate::Container::sync), checkpoint or close makes
+//! it durable, and pages it freed stay pinned until then
+//! ([`crate::container::shared`]).
+//!
+//! Index pages reach their arena extents only at a checkpoint: automatic
+//! at 4096 logged pages, and explicit before compaction, trimming, a backup
+//! and close. A checkpoint copies the logged pages home, syncs the
+//! container, and lets SQLite reuse the log from the start. Because the
+//! index grows in the container only then, a commit reserves the extent
+//! map for the index's new page count before `COMMIT`
+//! ([`Core::reserve_toc`]).
+//!
+//! After a crash the log (sidecar or embedded) is intact up to its last
+//! durable record. The next open replays its committed transactions, and a
+//! hot journal if the crash hit while the index was out of log mode.
+//!
+//! # Sidecar format
+//!
+//! The log and the journal, in a part of their own or in the embedded
+//! extent, share one format, in physical pages of 4096 bytes:
+//!
+//! | Page | Contents |
+//! | --- | --- |
+//! | 0 | Plaintext [`SidecarHeader`], 44 bytes, zero-padded: magic `"NVLHDJ\0\x01"` (0..8), `container_uuid` (8..24), random `sidecar_id` (24..40), CRC-32C of bytes 0..40 (40..44) |
+//! | 1, 2 | Commit records: [`RecordHead`] (`seq: u64`, `len: u64` the file length in bytes, `seal: [u8; 32]`), then the file's partial last chunk (`len % 4000` bytes), zero-padded |
+//! | `k + 3` | Data chunk `k`: file bytes `k * 4000 .. (k + 1) * 4000`, rest of the payload zero |
+//!
+//! Every page after page 0 is sealed with domain 1, `page_number` its page
+//! index in the sidecar (relative to the extent for an embedded log), and
+//! `file_id = sidecar_id`. A record's `seal` is SHA-256 over the GCM tags
+//! of data chunks `0 .. len / 4000`, in order. A chunk is 4000 bytes, not
+//! 4064, so a record holds its head and a partial chunk in one page.
+//!
+//! Loading: if the header fails, or its `container_uuid` is not the
+//! container's, the file is empty. Otherwise it holds the bytes of the
+//! newest record (highest `seq`) that authenticates and whose full chunks
+//! all authenticate and match its `seal`: those chunks, then the record's
+//! partial chunk. With no such record the file is empty, and the next write
+//! starts over under a new `sidecar_id`.
+//!
+//! Writes stay in memory until SQLite syncs or closes the file. A flush
+//! writes any changed full chunks, then writes a commit record for the
+//! whole file with `seq + 1` into the slot that the last sync did not make
+//! durable ([`RecordState`]), so the last durable record is never
+//! overwritten. SQLite rewrites a log from the start only after a
+//! checkpoint syncs it home, and rewrites a journal header only after its
+//! transaction ends, so live chunks covered by the durable record are not
+//! overwritten while they matter, and the partial tail chunk lives inside
+//! the record itself.
+//!
+//! A crash during a flush, even with a torn page, leaves either the
+//! previous synced file or the new one. This lets the VFS advertise
+//! `SQLITE_IOCAP_SAFE_APPEND` (SQLite trusts a journal's size instead of
+//! syncing a record count) and `SQLITE_IOCAP_POWERSAFE_OVERWRITE` (SQLite
+//! skips padding log commits to sector boundaries).
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -909,8 +983,7 @@ unsafe extern "C" fn x_device_characteristics(_file: *mut ffi::sqlite3_file) -> 
 
 const SIDECAR_MAGIC: [u8; 8] = *b"NVLHDJ\0\x01";
 
-/// The sidecar's plaintext header, at the start of physical page 0
-/// (`docs/format.md` §4.2).
+/// The sidecar's plaintext header, at the start of physical page 0.
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
 #[repr(C)]
 struct SidecarHeader {
@@ -1249,8 +1322,8 @@ struct LoadedSidecar {
     disk_chunks: u64,
 }
 
-/// A write-ahead log or rollback journal as a byte stream over
-/// journal-domain pages (`docs/format.md` §4.2).
+/// A write-ahead log or rollback journal as a byte stream over sidecar
+/// pages (the sidecar format in the module docs).
 ///
 /// Read-only sidecars keep only their verified bytes, making writes and
 /// flushes unrepresentable; writable sidecars hold the backing storage and

@@ -5,6 +5,40 @@
 //! A reader pins its stream's pages in [`Core`]: if a write deletes,
 //! rewrites or compacts the stream while the reader is open (even on
 //! another thread), the freed pages are not reused until the reader drops.
+//! It owns an `Arc<Core>`, so it is `'static + Send + Sync` and outlives
+//! the handle that opened it.
+//!
+//! # Seeking
+//!
+//! A reader reads and seeks over plain bytes. For [`Codec::None`], plain
+//! offset `o` maps to stored page `o / 4064` at byte `o % 4064`. Each read
+//! loads a window of up to `read_ahead_pages` pages (64 locally, 256 under
+//! [`IoProfile::Network`](crate::IoProfile::Network)), capped at the extent
+//! end, using one read (vectored with trailers in a side buffer, or
+//! contiguous on Windows and network shares) and decrypts the payloads in
+//! place. A seek alone does no I/O. [`Codec::ZstdSeekable`] looks up the
+//! target frame in the seek table and decodes only that frame. Single-frame
+//! zstd and custom codecs decode forward, restarting from the beginning to
+//! seek backwards.
+//!
+//! Positional reads ([`StreamReader::read_at`], and `read_range` on top)
+//! leave the position alone, so one reader in an `Arc` serves concurrent
+//! range requests: [`Codec::None`] reads only the pages in the range
+//! straight into the caller's buffer, `ZstdSeekable` decodes the frames
+//! holding it and keeps the last, and single-frame codecs keep a second
+//! decoder behind a lock that moves forward from the previous `read_at`.
+//!
+//! # Verification
+//!
+//! When read in order from the start, a reader verifies the whole stream as
+//! it goes. Each decrypted window passes its tags and bytes to a verifier
+//! that consumes pages in logical order (skipping already-seen pages and
+//! ignoring ahead-of-order windows such as an upfront seek-table read).
+//! Once the last plain byte is read, it reads any remaining unvisited pages
+//! (such as a seek table or frame epilogue) and checks the seal and digest.
+//! A mismatch fails that read with [`io::ErrorKind::InvalidData`] instead
+//! of returning EOF. A seek that changes the position, or a positional
+//! read, turns the verifier off; every page read is still authenticated.
 
 use std::fmt;
 use std::io::{self, BufRead, Read, Seek, SeekFrom};

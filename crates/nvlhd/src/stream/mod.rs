@@ -1,10 +1,44 @@
 //! Streams: an object's named byte sequences (an image, a thumbnail), stored
 //! encoded in arena pages and described by `nvlhd_streams` + `nvlhd_extents`.
 //!
-//! Every write goes through one of two paths: [`StreamWriter`] (plain bytes
-//! pushed through an encoder into pages a batch at a time, in constant
-//! memory; [`StreamWrite::reader`] copies into one) and `put_stored` (bytes
-//! already in memory, written over several threads when large).
+//! An object's data goes to one of three places:
+//!
+//! | Data | Where | Why |
+//! | --- | --- | --- |
+//! | Metadata ([`Tx::put_meta`](crate::Tx::put_meta)) | A `nvlhd_meta` row | Bytes to a few KiB; a page each would waste most of it |
+//! | Stream with stored size below [`SMALL_LIMIT`] | A slot in a small-object segment | Small payloads written together sit together, so batch reads hit contiguous runs |
+//! | Stream with stored size from [`SMALL_LIMIT`] | Arena extents | No B-tree involvement; range reads touch only the pages they need |
+//!
+//! The limit applies to the stored (encoded) size. Every stream has a
+//! `nvlhd_streams` row and one or more `nvlhd_extents` rows
+//! ([`crate::index::toc`]); an empty stream has a row and no pages.
+//! Compression runs above the page layer, before encryption.
+//!
+//! Every write runs in a savepoint, so a failed write leaves the previous
+//! stream and its pages as they were. There are two paths:
+//!
+//! - Bytes in memory (`put_stored`, behind [`StreamWrite::bytes`] and
+//!   [`StreamWrite::encoded`]): the pages are allocated at once and sealed
+//!   and written [`IO_PAGES`] at a time. From 2 MiB, the write splits into
+//!   contiguous runs over up to [`PARALLEL_THREADS`] threads (at least
+//!   [`PARALLEL_SPAN`] each), while the digest is hashed on the other
+//!   cores: BLAKE3 is a tree hash. For [`Codec::None`] the digest of the
+//!   stored bytes is the content hash.
+//! - Streaming writes ([`StreamWriter`], and [`StreamWrite::reader`], which
+//!   copies into one): plain bytes pass through the codec's encoder and the
+//!   content hasher [`WRITE_CHUNK`] at a time. Encoded bytes accumulate in
+//!   a [`BATCH_BYTES`] buffer that is allocated, sealed and written as it
+//!   fills, keeping memory constant. Finishing writes the final batch (into
+//!   a small-object segment if the whole stream turned out small), checks
+//!   [`Expect`]ations and replaces the old row. Dropping the writer
+//!   unfinished rolls back the savepoint, restoring the old row and freeing
+//!   the pages taken.
+//!
+//! Full reads (`read`, `read_into`, `read_encoded`) read straight into the
+//! output buffer, split the same way over up to [`PARALLEL_THREADS`]
+//! threads with the main thread feeding the tags into the seal in order,
+//! and check the seal before decoding. `verify` checks the seal and the
+//! digest in [`VERIFY_CHUNK`] pieces.
 
 pub(crate) mod reader;
 

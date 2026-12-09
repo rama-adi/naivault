@@ -1,15 +1,39 @@
-//! Page encryption (`docs/format.md` §3): every page after the superblock area is
-//! AES-256-GCM encrypted on its own, with a fresh random nonce on every write
-//! and the nonce, tag and key epoch stored in a 32-byte trailer.
+//! Page encryption: every arena page and every sidecar page after the
+//! sidecar header is AES-256-GCM encrypted on its own, with a fresh random
+//! nonce on every write.
+//!
+//! # Page format
 //!
 //! ```text
-//! | ciphertext (4064) | nonce (12) | tag (16) | epoch (u32 LE) |
-//! AAD = container_uuid || domain || page_number (u64 LE) || epoch (u32 LE) || file_id (16)
+//! 0                      4064        4076       4092             4096
+//! | ciphertext (4064)    | nonce (12) | tag (16) | epoch (u32 LE) |
 //! ```
 //!
-//! `file_id` is all zero for the container itself and the journal's random
-//! id for the sidecar rollback journal, so a journal page cannot be replayed
-//! from another journal.
+//! The AAD is 45 bytes:
+//!
+//! | Offset | Size | Field | Value |
+//! | ---: | ---: | --- | --- |
+//! | 0 | 16 | `container_uuid` | From the superblock |
+//! | 16 | 1 | `domain` | [`Domain`]: 0 for the arena, 1 for a sidecar (log or journal) |
+//! | 17 | 8 | `page_number` | `u64` LE: the physical page in the container, or the page index in the sidecar |
+//! | 25 | 4 | `epoch` | `u32` LE, equal to the trailer's |
+//! | 29 | 16 | `file_id` | All zero in the arena; the sidecar's random `sidecar_id` |
+//!
+//! Each page is sealed under `page_key[epoch]` ([`crate::crypto`]), where
+//! `epoch` is the session's write epoch (the superblock's `key_epoch`,
+//! incremented on every writable open). Opening a page reads `epoch` from
+//! the trailer, derives and caches that epoch's key, and authenticates and
+//! decrypts in place. Rotating the key per writable session bounds
+//! random-nonce collisions per session rather than over the container's
+//! lifetime.
+//!
+//! The AAD binds a page to its container, its position, its epoch, and for
+//! a sidecar to one generation of that file: a page moved, copied from
+//! another container, or replayed from an older log fails to open.
+//!
+//! An index page whose 32 trailer bytes are all zero ([`is_blank`]) was
+//! never written and reads as 4096 zero bytes. A sealed page has a zero
+//! tag with negligible probability. Stream pages are never blank.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

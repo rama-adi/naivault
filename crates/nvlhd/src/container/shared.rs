@@ -2,12 +2,25 @@
 //! [`Shared`], and the [`Hub`] every handle on one open container shares
 //! (commit subscribers, reader snapshots, read pools).
 //!
-//! Readers read through their own SQLite connections, which see the
-//! write-ahead log the writer appends to, so reads never wait on writes.
-//! A reader in a snapshot ([`Reader::read`]) may still look up streams the
-//! writer has since deleted or rewritten; pages freed while any snapshot is
-//! open stay pinned (the allocator skips them) until every snapshot that
-//! could see them has ended, so such a read finds its old bytes intact.
+//! Readers use their own SQLite connections against the write-ahead log the
+//! writer appends to, so reads never wait on writes.
+//!
+//! Inside a snapshot ([`Reader::read`]), a reader may still access streams
+//! the writer has since deleted or overwritten. Each snapshot registers
+//! with [`Hub`] before `BEGIN`, and pages freed while any snapshot is open
+//! stay pinned (skipped by the allocator) until every snapshot that could
+//! see them has ended. [`Hub`] also pins pages freed by
+//! [`Durability::Deferred`](crate::Durability::Deferred) commits until the
+//! log is synced.
+//!
+//! Readers share the writer's log through the VFS's in-memory shared memory
+//! ([`crate::index::toc_vfs`]), and [`Reader::try_clone`] opens another
+//! connection. A [`ReadPool`] opens up to `n` readers lazily and lends them
+//! across threads. [`Shared`] combines a write mutex with a read pool.
+//! Because [`Hub`] tracks active pools,
+//! [`Container::close`](crate::Container::close) closes idle pooled readers
+//! first and only returns [`Error::ReadersOpen`] if a reader is still in
+//! use.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;

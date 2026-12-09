@@ -315,7 +315,7 @@ impl<'a> Options<'a> {
     /// Without it, data in that codec still copies, compacts, backs up and
     /// checks; decoding it fails with [`Error::CodecUnavailable`]. Creating
     /// or opening with an invalid name (see
-    /// [`StreamCodec::name`](crate::StreamCodec::name)), or two codecs of
+    /// [`StreamCodec::name`]), or two codecs of
     /// one name, is [`Error::Invalid`].
     pub fn codec(mut self, codec: Arc<dyn StreamCodec>) -> Self {
         self.codecs.push(codec);

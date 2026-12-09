@@ -1,5 +1,13 @@
-//! [`ReadOps::check`](crate::ReadOps::check): read-only consistency checks
-//! (`docs/architecture.md` §8).
+//! [`ReadOps::check`](crate::ReadOps::check): read-only consistency checks.
+//!
+//! Leaked pages (arena pages neither free nor referenced, what a crash or
+//! a failed rollback leaves) are reported only where every page is
+//! accounted for: on the writer's connection outside a transaction, or on
+//! a container nothing writes. A [`Reader`](crate::Reader) cannot tell a
+//! leak from pages an open transaction just took from the arena end.
+//! [`Container::repair`](crate::Container::repair) fixes leaked, lost and
+//! doubly-free space (the free-list rebuild in
+//! [`crate::maintenance::recover`]); it does not fix overlapping data.
 
 use std::fmt;
 use std::ops::ControlFlow;

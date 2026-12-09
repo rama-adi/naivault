@@ -1,6 +1,34 @@
 //! [`Backup`]: a consistent copy of an open container, written atomically
 //! into any storage or streamed to a writer, and optionally re-encrypted
 //! under a new key ([`Backup::rekey`]).
+//!
+//! A plain copy checkpoints the log, then copies the arena page by page
+//! behind a superblock marked clean with no log extent. Index page 1's
+//! header bytes 18 and 19 (file format write and read versions) are flipped
+//! from WAL `(2, 2)` to rollback `(1, 1)` in memory and resealed so the
+//! copy opens as a single file. The same path streams to a `Write`.
+//!
+//! Copies to a storage go through [`Storage::write_new`], so a crash or
+//! error never leaves a partial file at the destination. If the source uses
+//! an embedded log, those pages are zeroed and the copy is opened once in
+//! scratch storage to return them to the free list. A streamed copy is
+//! marked unclean instead, so its first writable open reclaims them.
+//!
+//! A rekeyed copy gets a random vault key, a new container uuid, key epoch
+//! 1 and one key slot per [`KeySpec`]. It walks every stream's extents in
+//! logical order, opening each page under the old key and sealing it at the
+//! same page number under the new one, while hashing the new tags into the
+//! stream's new seal. Index extents are resealed the same way. Unreferenced
+//! pages are skipped and read as zeros, so no ciphertext under the old key
+//! survives.
+//!
+//! Because stream seals live in the index, the copy is then opened once
+//! (under the new key at epoch 1, with log and journal in memory so any
+//! storage works) to write the updated seals, rebuild its free lists and
+//! close cleanly before moving into place. A stream page that fails to open
+//! is written as zeros and its stream keeps the old seal, staying
+//! unreadable in the copy. [`Container::rekey`](crate::Container::rekey)
+//! writes the copy through [`Storage::replace`].
 
 use std::fmt;
 use std::io::Write;

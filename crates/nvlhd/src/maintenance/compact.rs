@@ -1,7 +1,51 @@
-//! Compaction (`docs/architecture.md` §9): slide streams, small-object segments and index
-//! extents toward the front of the file, then give the free tail back to
-//! the OS. Every move goes through the page layer, so pages are re-sealed
-//! under their new position; digests do not change.
+//! Compaction: slide streams, small-object segments and index extents
+//! toward the front of the file, then give the free tail back to the
+//! storage. Every move goes through the page layer, which reseals each
+//! page under its new page number (the AAD binds it), straight from the old
+//! pages to the new; digests do not change.
+//!
+//! ```text
+//! before:  [index 0][stream A][ free ][stream B][free][index 1][stream C]
+//! after:   [index 0][stream A][stream B][stream C][index 1]  <- truncated here
+//! ```
+//!
+//! A round has three steps:
+//!
+//! 1. Streams: extent-placed streams in ascending order of their first
+//!    page, up to [`BATCH_STREAMS`] streams or [`BATCH_PAGES`] pages per
+//!    transaction. A stream moves only if the free space below its first
+//!    page holds all of it, lowest free ranges first (so it may split
+//!    across extents); its `seal` is rewritten from the new tags.
+//! 2. Small-object segments: each whole segment moves into a single lower
+//!    free range that holds it, copying only the slots in use.
+//! 3. Index extents ([`Container::compact_index`]): after a checkpoint puts
+//!    every index page home, each extent moves in four steps. First, claim
+//!    a lower free range in an index transaction. Next, copy and reseal the
+//!    extent into it and sync (unwritten pages stay blank). Then commit the
+//!    new `toc_map` to the superblock. Finally, free the old pages in
+//!    another transaction. A crash between steps leaves orphan pages that
+//!    the next open's reconcile reclaims.
+//!
+//! Pages a transaction frees reach the free list only as it commits, so a
+//! stream may find no room below it only because an earlier stream of the
+//! same batch has not committed yet. That stream ends the batch and is
+//! tried first in the next. Segment and index moves can open room for
+//! streams above them, so rounds repeat until one moves nothing: a
+//! completed compaction leaves nothing a second one would move. Then the
+//! log is checkpointed and the file truncated after the last used page.
+//!
+//! [`Compact::budget`](crate::Compact::budget) starts no batch or move once
+//! its time is up, then trims, and can overrun by about one batch.
+//! [`ContainerStats::reclaimable_bytes`](crate::ContainerStats::reclaimable_bytes)
+//! replays the same moves (same order, batches and whole-range rule) on an
+//! in-memory copy of the free list, so it predicts what a run returns,
+//! holes it cannot fill included.
+//!
+//! Free ranges that overlap pinned pages are never move targets and never
+//! trimmed (`reclaimable_bytes` ignores pins). A stream being read can still
+//! move: its old pages stay pinned until the reader drops. Unlike SQLite's
+//! `VACUUM`, compaction needs no second copy of the file and keeps every
+//! committed batch if it is interrupted.
 
 use std::fmt;
 use std::ops::ControlFlow;
@@ -226,7 +270,7 @@ impl Container {
 
     /// Moves each index extent into a lower free range that holds it:
     /// claim the range, copy, flip the superblock, then free the old pages
-    /// (`docs/architecture.md` §9). A crash in between leaves pages that the next open's
+    /// (see the module docs). A crash in between leaves pages that the next open's
     /// reconcile returns.
     /// Returns whether it finished before the reporter ran out of time.
     fn compact_index(

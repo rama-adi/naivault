@@ -1,8 +1,17 @@
 //! Raw SQL on the application's own tables in the index (`raw_query`,
-//! `raw_execute`, `raw_execute_batch`; `docs/architecture.md` §10). Neither
+//! `raw_execute`, `raw_execute_batch`, and the prepared forms). Neither
 //! reads nor writes may touch the container's `nvlhd_*` tables, whose
-//! layout is private: the typed API covers them. An authorizer enforces it
-//! while a statement is prepared.
+//! layout is private: the typed API covers them. An authorizer, installed
+//! for the duration of each prepare, enforces it:
+//!
+//! - Reads ([`authorize_read`]) allow `SELECT`, functions and recursive
+//!   CTEs over application tables, and deny everything else, `PRAGMA`
+//!   included.
+//! - Writes ([`authorize_write`]) allow DML and DDL on application tables,
+//!   indexes, triggers and views, temporary objects, and reading a
+//!   `PRAGMA`. They deny anything on an `nvlhd_*` name, setting a
+//!   `PRAGMA`, `BEGIN`/`COMMIT`/`SAVEPOINT`, and `ATTACH`/`DETACH`, with
+//!   [`Error::Denied`].
 
 use std::fmt;
 use std::ops::ControlFlow;

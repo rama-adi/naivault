@@ -1,6 +1,110 @@
-//! The `nvlhd_*` tables of the embedded index (`docs/format.md` §5). Their layout is the
-//! crate's own and may change between versions; `PRAGMA user_version`
-//! carries it.
+//! The index's own tables and connection settings. Their layout is the
+//! crate's and carries its version in `PRAGMA user_version`
+//! ([`TOC_SCHEMA_VERSION`]); an open refuses any other version with
+//! [`Error::Unsupported`].
+//!
+//! # Configuration
+//!
+//! Every connection opens through the `"nvlhd"` VFS ([`crate::index::toc_vfs`])
+//! with:
+//!
+//! | Setting | `Container` ([`configure`]) | `Reader` ([`configure_reader`]) |
+//! | --- | --- | --- |
+//! | `locking_mode` | `NORMAL` | `NORMAL` |
+//! | `foreign_keys` | `ON` | default |
+//! | `temp_store` | `MEMORY` | `MEMORY` |
+//! | `cache_size` | `-16384` (16 MiB) | `-8192` (8 MiB) |
+//! | `query_only` | default | `ON` |
+//! | `synchronous` | `FULL` when writable (`NORMAL` inside a [`Tx`](crate::Tx)) | default |
+//! | `wal_autocheckpoint` | 4096 pages ([`LOG_PAGES`]) when writable | default |
+//! | `journal_size_limit` | 4 MiB when writable | default |
+//! | `journal_mode` | `WAL` while open writable, `DELETE` after close | follows the file |
+//!
+//! [`create`] sets `page_size = 4096` and 32 reserved bytes, writes
+//! [`SCHEMA`] and `user_version`, checks that byte 20 of the header (the
+//! reserve) is 32, and switches to `WAL`. Closing checkpoints, switches
+//! back to `DELETE` ([`end_wal`]) and so leaves a rollback-mode database a
+//! read-only open uses without a log.
+//!
+//! A [`Tx`](crate::Tx) sets `synchronous = NORMAL` before `BEGIN` and
+//! restores `FULL` afterward (SQLite forbids changing `synchronous` inside
+//! a transaction). That stops SQLite from syncing the log on `COMMIT`,
+//! letting [`Tx::commit`](crate::Tx::commit) sync the log only when
+//! durability is not [`Durability::Deferred`](crate::Durability::Deferred).
+//!
+//! # Schema
+//!
+//! [`SCHEMA`] is the DDL. Tables whose name starts with `nvlhd_` (matched
+//! case-insensitively) are the crate's: raw SQL may neither read nor write
+//! them ([`crate::index::raw_sql`]).
+//!
+//! - Rows refer to each other by integer keys (`oid`, `sid`, `tid`, `cid`);
+//!   the text `id`s applications use appear once, in their table's unique
+//!   index.
+//! - `nvlhd_settings` holds the crate's keys: `app_schema_version` (the
+//!   application schema version, decimal text), `app_schema_migrations`
+//!   (the names of the migrations run, one per line) and
+//!   `links_generation` (an integer every commit that changes tag or
+//!   collection links increments; absent means 0). An `app_schema_version`
+//!   found only in `nvlhd_app_settings` is read from there and moved by the
+//!   next migration. `nvlhd_app_settings` holds the application's
+//!   [`Setting`](crate::Setting)s.
+//! - `nvlhd_tags.text_norm` is [`normalize`](crate::normalize)d text; a tag
+//!   is unique per `(namespace, text_norm)`. Collection titles are not
+//!   unique.
+//! - `nvlhd_object_tags` stores the `Option<i64>` qualifier as
+//!   `(has_qualifier, qualifier)`: `(0, 0)` for `None`, `(1, q)` for
+//!   `Some(q)`, so the table is `WITHOUT ROWID` with one composite key and
+//!   one reverse index `(tid, oid)`.
+//! - `nvlhd_streams.placement` is 0 for extents, 1 for a small-object
+//!   segment. Each stream has one or more `nvlhd_extents` rows mapping
+//!   `logical_page` to `(start_page, page_count)`; a small stream's single
+//!   row points inside its segment (`nvlhd_small_segments`, free slots in
+//!   `nvlhd_small_free`). `nvlhd_free` holds free arena ranges.
+//! - `content_type` is the media type the writer gave (`NULL` if none);
+//!   `written_at` is Unix seconds.
+//!
+//! The `codec` column of `nvlhd_streams` and `nvlhd_meta` holds the codec's
+//! name ([`Codec::name`](crate::Codec::name)):
+//!
+//! | Name | Codec | Stored bytes |
+//! | --- | --- | --- |
+//! | `none` | [`Codec::None`](crate::Codec::None) | The plain bytes |
+//! | `zstd` | [`Codec::Zstd`](crate::Codec::Zstd) | One zstd frame at [`ZSTD_LEVEL`](crate::advanced::ZSTD_LEVEL) |
+//! | `zstd-max` | [`Codec::ZstdMax`](crate::Codec::ZstdMax) | One zstd frame at [`ZSTD_MAX_LEVEL`](crate::advanced::ZSTD_MAX_LEVEL) |
+//! | `zstd-seekable` | [`Codec::ZstdSeekable`](crate::Codec::ZstdSeekable) | Independent frames of [`SEEKABLE_FRAME_SIZE`](crate::advanced::SEEKABLE_FRAME_SIZE) plain bytes, then a zstd seekable-format seek table in a skippable frame |
+//! | anything else | [`Codec::Custom`](crate::Codec::Custom) | What the [`StreamCodec`](crate::StreamCodec) of that name writes |
+//!
+//! A custom name is 1 to 16 bytes of UTF-8, never a built-in name, and is
+//! the only record of how the bytes were encoded. Decoding needs the codec
+//! registered with [`Options::codec`](crate::Options::codec); the digest,
+//! seal, compaction, backups and rekeying do not.
+//!
+//! Each stream row carries three hashes:
+//!
+//! - `digest`: BLAKE3-256 of the stored bytes
+//!   ([`content_digest`](crate::content_digest)). Checked by
+//!   [`StreamRef::verify`](crate::StreamRef::verify), deep checks and
+//!   in-order [`StreamReader`](crate::StreamReader)s. Full reads
+//!   ([`StreamRef::read`](crate::StreamRef::read),
+//!   [`StreamRef::read_into`](crate::StreamRef::read_into),
+//!   [`StreamRef::read_encoded`](crate::StreamRef::read_encoded)) check page
+//!   GCM tags and `seal` instead.
+//! - `seal`: SHA-256 over the 16-byte GCM tags of the stream's pages in
+//!   logical order. A tag authenticates its page's bytes, position, epoch
+//!   and container, so the seal pins the exact pages the last write
+//!   produced and catches an older valid page put back, hashing 16 bytes
+//!   per page. Checked by full reads (`read`, `read_into`, `read_encoded`),
+//!   [`StreamRef::verify`](crate::StreamRef::verify), deep checks and
+//!   in-order [`StreamReader`](crate::StreamReader)s, before decoding.
+//!   Moving a stream reseals its pages and rewrites `seal`; `digest` does
+//!   not change.
+//! - `content_hash`: BLAKE3-256 of the plain bytes, the same whatever the
+//!   codec, indexed (`nvlhd_idx_streams_hash`) to find content already
+//!   stored. `NULL` when the stream was written from encoded bytes without
+//!   a known hash. Not checked on read: `digest` and `seal` already pin the
+//!   stored bytes it came from. Equal content is never shared: each stream
+//!   has pages of its own.
 
 use rusqlite::Connection;
 
@@ -75,8 +179,8 @@ pub(crate) fn create(conn: &Connection, core: &crate::pages::Core) -> Result<()>
     use_wal(conn)
 }
 
-/// Commits append to a write-ahead log (`docs/format.md` §4.2) while the
-/// container is open for writing; [`end_wal`] goes back before closing.
+/// Commits append to a write-ahead log ([`crate::index::toc_vfs`]) while
+/// the container is open for writing; [`end_wal`] goes back before closing.
 pub(crate) fn use_wal(conn: &Connection) -> Result<()> {
     let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
     if mode != "wal" {

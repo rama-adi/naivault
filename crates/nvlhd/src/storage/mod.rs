@@ -4,7 +4,35 @@
 //!
 //! The page layer reads and writes a container only through these traits,
 //! one call per batch of pages, so any byte store that can read and write
-//! at an offset can hold a container.
+//! at an offset can hold a container. [`Core`](crate::pages::Core) holds an
+//! `Arc<dyn Storage>` and the open main part; the dynamic dispatch is one
+//! call per run of pages, next to the I/O and the crypto it carries.
+//!
+//! A storage holds up to three [`Part`]s:
+//!
+//! | Part | Holds | [`FileStorage`] keeps it in |
+//! | --- | --- | --- |
+//! | [`Part::Main`] | The container: superblock and arena | The path |
+//! | [`Part::Wal`] | The index's write-ahead log, with [`WalLocation::Sidecar`](crate::WalLocation::Sidecar) | `<path>-wal` |
+//! | [`Part::Journal`] | The index's rollback journal | `<path>-journal` |
+//!
+//! Only the main part is required. A storage that does not
+//! [`support`](Storage::supports) the log part gets
+//! [`WalLocation::Embedded`](crate::WalLocation::Embedded) by default (and
+//! `Sidecar` is [`Error::Invalid`](crate::Error::Invalid)); without the
+//! journal part, the VFS keeps the journal in memory. The journal is used
+//! only while a container is created, when a crash leaves nothing worth
+//! keeping, and while close leaves log mode, which rewrites index page 1
+//! alone.
+//!
+//! [`Storage::lock`] returns a guard; a lock held elsewhere is
+//! [`WouldBlock`](std::io::ErrorKind::WouldBlock), which opens retry until
+//! [`Options::lock_timeout`](crate::Options::lock_timeout) and then report
+//! as [`Error::Locked`](crate::Error::Locked). [`MemoryStorage`] allows one
+//! writer or any number of readers across its clones.
+//! [`Storage::write_new`] and [`Storage::replace`] let backups and
+//! [`Container::rekey`](crate::Container::rekey) put a whole container in
+//! place atomically.
 
 pub(crate) mod file;
 pub(crate) mod memory;

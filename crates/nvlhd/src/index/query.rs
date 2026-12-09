@@ -10,6 +10,39 @@
 //! - Objects are indexed by integer `oid` (dense array when `oid`s are
 //!   compact) so text-filtered queries discard non-matching SQLite rows
 //!   before materializing or hashing any `String` object id.
+//!
+//! The cache loads lazily with sequential table scans (tags, collections,
+//! both link tables and objects) and no joins, and committed writes patch
+//! it in place.
+//!
+//! # Query plans
+//!
+//! Without `.text(..)`, a query is SQL alone and never loads the cache:
+//! kind, time bounds, membership, collections and tags become indexed
+//! conditions (`IN (SELECT ..)` driven from the collection or tag side),
+//! the sort an `ORDER BY`, and offset and limit `LIMIT`/`OFFSET`.
+//!
+//! With `.text(..)`, the cache first finds tags and collections whose
+//! lowercase text contains the needle. If none match, the query returns
+//! empty without touching SQLite. Up to [`SELECTIVE_TEXT_LIMIT`] matches,
+//! the query runs through the link indexes (`nvlhd_idx_object_tags_tag`,
+//! `nvlhd_collection_objects`). Above that limit, SQLite scans the objects
+//! matching the other filters by `oid` and tests each against the cache's
+//! bitsets.
+//!
+//! Every [`Sort`] ends in the object id, so the order is total, and
+//! [`Query::after`] is a keyset condition, `(o.created_at, o.id) < (?, ?)`
+//! (or `>`), which `nvlhd_idx_objects_created` serves directly; the scan
+//! plan compares the same key in Rust. A page's `next` cursor comes from
+//! fetching one row past the limit.
+//!
+//! Multi-statement queries (`page()`, which counts and fetches, and text
+//! searches, which read both cache and index) run inside one read
+//! transaction on a [`Reader`](crate::Reader) (on
+//! [`Container`](crate::Container), nothing else can write concurrently).
+//! Every commit that changes links increments `links_generation` inside
+//! the transaction; a reader's cache is current when its `links_generation`
+//! matches the snapshot's, keeping cache and index consistent.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::HashMap;

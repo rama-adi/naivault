@@ -550,7 +550,7 @@ pub(crate) fn digest_alongside<T>(
     })
 }
 
-/// A stream's seal (`docs/format.md` §5): SHA-256 over the GCM tags of
+/// A stream's seal ([`crate::index::toc`]): SHA-256 over the GCM tags of
 /// its pages in logical order. Each tag already authenticates its page's
 /// bytes and position, so the seal pins the exact pages the index
 /// committed, catching an older page put back in place, at a 254th of

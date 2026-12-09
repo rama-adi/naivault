@@ -1,18 +1,36 @@
 //! [`FileStorage`]: a container as a file, with its write-ahead log and
 //! rollback journal as `<file>-wal` and `<file>-journal` next to it.
 //!
-//! Positioned I/O uses `preadv` for split reads on Unix (Windows reads one
-//! buffer at a time), `F_FULLFSYNC` and `F_BARRIERFSYNC` on Apple
-//! platforms. One writer per container: an OS lock on the file (or an
-//! atomic `.lock` file for network mounts where `flock` is unreliable or
-//! local-only) plus a process-wide registry keyed by the file's identity
-//! (this process, where the OS lock would not stop a second open on some
-//! platforms).
+//! Reads use `preadv` for batches of pages on Unix (Windows reads one
+//! buffer at a time). [`SyncMode::Normal`] syncs with `fsync`;
+//! [`SyncMode::Full`] uses `F_FULLFSYNC` on Apple platforms, and
+//! `F_BARRIERFSYNC` for [`StorageFile::order`]. Creating and removing parts
+//! syncs the folder.
 //!
-//! An embedding runtime (e.g. a terminated worker thread) can leave a
+//! One writer per container. [`LockStrategy::OsLock`] takes an advisory
+//! lock on the same handle the container reads and writes through (Windows
+//! refuses I/O through other handles to a `LockFileEx`-locked range). It
+//! retries for 200 ms because a forked child elsewhere in the process holds
+//! a copy of the file description until it execs.
+//!
+//! [`LockStrategy::LockFile`] creates `<file>.lock` with `O_EXCL` for
+//! network mounts where `flock` is local-only or missing, and is the
+//! default under [`IoProfile::Network`]. Both strategies also register the
+//! file's identity (device and inode, or volume and file index) in a
+//! process-wide map, because some platforms let a second open in the same
+//! process re-acquire the OS lock.
+//!
+//! An embedding runtime (a terminated worker thread, say) can leave a
 //! handle that is never dropped normally. Its registry entry holds only a
 //! weak reference, so once that handle is finally dropped (or was never
 //! really alive) the entry is reclaimed.
+//!
+//! [`Storage::write_new`] writes `<dest>.nvlhd-tmp-XXXXXXXX` next to the
+//! destination, syncs it, and hard-links it to the destination (which fails
+//! if the destination exists; without hard links it checks and renames). It
+//! then unlinks the temporary name and syncs the folder. [`Storage::replace`]
+//! writes `<file>.nvlhd-rekey-XXXXXXXX`, removes the old log and journal,
+//! renames the copy over the container and syncs the folder.
 
 use std::collections::HashMap;
 use std::ffi::OsString;

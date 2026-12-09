@@ -1,13 +1,11 @@
-//! Every part of the API in one run: options, migrations, writes (closure,
-//! `try_write` with an app error, a hand-held `Tx`, deferred durability),
-//! streams of every kind, tags and collections, queries with cursor paging,
-//! the read cache, snapshot reads, commit notifications, app tables and
-//! typed settings, key slots, maintenance, storage other than a file,
-//! typed errors, and `Shared` for many threads.
-//!
-//! ```text
-//! cargo run --example kitchen_sink
-//! ```
+//! Every part of the API in one run, in the order an application meets it:
+//! options, migrations, writes (closure, `try_write` with an app error, a
+//! hand-held `Tx`, deferred durability), streams of every kind, tags and
+//! collections, queries with cursor paging, the read cache, snapshot reads,
+//! commit notifications, app tables and typed settings, key slots,
+//! maintenance, storage other than a file, typed errors, and `Shared` for many
+//! threads. The other test files cover each part in depth; this one catches
+//! parts that stop working together.
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
@@ -109,7 +107,8 @@ impl std::fmt::Display for AppError {
 
 impl std::error::Error for AppError {}
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+#[test]
+fn every_part_of_the_api() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("kitchen.nvlhd");
 

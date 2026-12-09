@@ -1,9 +1,23 @@
-//! Free-space bookkeeping on open and close (`docs/architecture.md` §8).
+//! Free-space bookkeeping on open and close, and recovery after an unclean
+//! close.
 //!
 //! The arena end is never stored. After a clean close it is the end of the
-//! last allocated or free range. After an unclean close, pages written by
-//! transactions that never committed are referenced by nothing, so both
-//! free lists are rebuilt as the complement of what the index references.
+//! last index extent, log extent, stream extent, segment or free range
+//! ([`settle_arena_end`]), and the file is trimmed to it.
+//!
+//! After an unclean close (`clean == 0`), SQLite replays any committed
+//! transactions in the log (and any hot journal) through the VFS. Pages
+//! written by uncommitted transactions are then unreferenced. A writable
+//! open ([`reconcile`]) collects every live range ([`used_ranges`]: index
+//! and log extents from the superblock, plus stream extents and segments
+//! from the index), rebuilds `nvlhd_free` and `nvlhd_small_free` as their
+//! exact complement, and trims the file after the last live page. A
+//! read-only open skips this; the next writable open runs it.
+//!
+//! Close leaves the container unclean when a `-wal` or `-journal` is still
+//! there or a rolled-back write could not return its pages, so the next
+//! writable open reconciles. [`Container::repair`](crate::Container::repair)
+//! runs the same rebuild on demand.
 
 use rusqlite::{Connection, OptionalExtension, params};
 

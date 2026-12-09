@@ -1,7 +1,31 @@
-//! Page allocation (`docs/architecture.md` §5, §8): best fit from `nvlhd_free`, else the arena end;
-//! small objects packed into 1 MiB segments. Frees are deferred: a
-//! transaction's freed pages reach the free lists only as it commits, so it
-//! never writes into pages its own rollback would need.
+//! Page allocation. A stream whose stored size is at least
+//! [`SMALL_LIMIT`] gets arena extents: the smallest free range in
+//! `nvlhd_free` that holds it, else the arena end
+//! ([`Alloc::Front`] fills the lowest free ranges instead). A smaller
+//! non-empty stream gets the lowest free slot in a [`SEGMENT_PAGES`]-page
+//! small-object segment, so small payloads written together sit together.
+//! An empty stream gets no pages.
+//!
+//! Rewrites are copy-on-write: new bytes always go to other pages, synced
+//! before the commit that points at them. Frees are deferred: the pages a
+//! transaction frees reach `nvlhd_free` and `nvlhd_small_free` only in
+//! [`Tx::release_freed`], immediately before `COMMIT`, so a transaction never
+//! reuses pages its own rollback would point back at. After the commit:
+//!
+//! - an immediate commit's log sync makes the frees durable before any
+//!   later transaction can take the pages;
+//! - a [`Durability::Deferred`](crate::Durability::Deferred) commit pins
+//!   the pages it freed until the log is synced, so a crash that undoes it
+//!   finds them intact;
+//! - a commit while a reader snapshot is open pins them until every
+//!   snapshot that could see the old rows has ended
+//!   ([`crate::container::shared`]).
+//!
+//! A rolled-back transaction that took pages at the arena end returns
+//! them to `nvlhd_free` in a transaction of its own
+//! ([`Container::return_arena_pages`](crate::Container::return_arena_pages));
+//! if that fails, the container is left unclean and the next writable open
+//! reconciles ([`crate::maintenance::recover`]).
 
 use rusqlite::{Connection, OptionalExtension, params};
 

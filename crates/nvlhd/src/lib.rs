@@ -1,20 +1,11 @@
-//! NVLHD ("NaiVault Hard Disk"): one file holding objects with named byte
-//! streams, tags and collections, and an embedded SQLite index, encrypted
-//! as a whole in 4 KiB AES-256-GCM pages.
+//! A single-file encrypted container for objects with named byte streams,
+//! tags, collections and an embedded SQLite index. Everything past the header
+//! is encrypted in 4 KiB AES-256-GCM pages.
 //!
-//! - [`Container`] is the open file. It alone writes, through a [`Tx`].
-//! - [`ReadOps`] has every read, the same on a [`Container`], a [`Reader`]
-//!   (a concurrent `Send` handle for other threads) and a [`Tx`] (which
-//!   sees its own writes). [`Reader::read`] runs several reads on one
-//!   consistent snapshot.
-//! - [`Shared`] is a container for many threads: writes take turns, reads
-//!   come from a [`ReadPool`] and never wait on a write.
-//!   [`Container::subscribe`] reports every [`Commit`].
-//! - [`Options`] says how to create or open one: credentials, app id,
-//!   read-only, I/O tuning.
-//! - [`Storage`] is where it lives: a path is a [`FileStorage`],
-//!   [`MemoryStorage`] keeps it in memory, and any type implementing the
-//!   trait can hold one.
+//! Streams live in page extents rather than SQLite rows. They can be large,
+//! compressed and seekable, and deleting one frees its pages without a
+//! `VACUUM`. The index is a full SQLite database mapped into the same
+//! encrypted pages, and it can hold your own tables and settings.
 //!
 //! ```no_run
 //! use nvlhd::prelude::*;
@@ -33,30 +24,59 @@
 //! # Ok(()) }
 //! ```
 //!
-//! Guides, in the crate's `docs/` directory:
-//! - `docs/quickstart.md`: the API, from creating a container to
-//!   maintenance and errors.
-//! - `docs/architecture.md`: the page layer, the SQLite VFS, streams, crash
-//!   recovery and compaction.
-//! - `docs/format.md`: the on-disk format and the threat model.
+//! # Main types
 //!
-//! Runnable examples are in `examples/` (`cargo run --example basic`).
+//! - [`Container`] is the open container. Only it can write, through a [`Tx`].
+//! - [`ReadOps`] defines every read method, shared by [`Container`], [`Reader`]
+//!   (a `Send` handle for other threads) and [`Tx`] (which sees its own
+//!   uncommitted writes).
+//! - [`Shared`] wraps a container for multi-threaded use: writes take turns
+//!   while reads run on a [`ReadPool`] without waiting on a write.
+//! - [`Options`] configures how you create or open a container: credentials,
+//!   app id, read-only mode, codecs and I/O tuning.
+//! - [`Storage`] is the backing store: a path uses [`FileStorage`],
+//!   [`MemoryStorage`] keeps the container in memory, and you can implement
+//!   the trait for anything else.
+//!
+//! Start with the [`guide`]: it opens with a whole session in one example,
+//! then walks through each task. Every example runs as a doctest.
+//!
+//! # Security
+//!
+//! A protected container encrypts everything past its two plaintext
+//! superblock slots: objects, streams, metadata, tags, collections and
+//! application tables.
+//!
+//! Without a credential, someone holding the file can still see:
+//!
+//! - the app id, container uuid, `INCOMPLETE` flag and whether the last close
+//!   was clean;
+//! - the key slots and their public parameters (KDF names, costs, salts,
+//!   tags and custom metadata);
+//! - the write counters (`generation`, `key_epoch`) and each page's key
+//!   epoch;
+//! - the file size, the index extent map and, while open for writing, the
+//!   size of the write-ahead log.
+//!
+//! Page tags and the superblock HMAC catch any modification. They do not
+//! catch a rollback of the whole file, or a single page reverted to an older
+//! version of itself. Within a stream, the stream's seal catches reverted
+//! pages on full reads, [`StreamRef::verify`] and in-order [`StreamReader`]
+//! reads.
+//!
+//! An unprotected container ([`Options::unprotected`]) stores its key in the
+//! superblock, so its checks catch accidental corruption only. Adding,
+//! replacing or removing key slots does not change the vault key. To revoke a
+//! credential that may have leaked, rekey the container (see [`guide::keys`]).
 
 #![warn(missing_docs, missing_debug_implementations)]
 #![warn(clippy::missing_errors_doc, clippy::must_use_candidate)]
-
-#[cfg(doctest)]
-#[doc = include_str!("../README.md")]
-mod readme {}
-
-#[cfg(doctest)]
-#[doc = include_str!("../docs/quickstart.md")]
-mod quickstart {}
 
 mod container;
 mod crypto;
 mod error;
 mod format;
+pub mod guide;
 mod ids;
 mod index;
 mod maintenance;

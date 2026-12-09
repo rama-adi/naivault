@@ -1,39 +1,177 @@
-//! The two plaintext superblock slots (`docs/format.md` §2): everything needed
-//! before unlock (including `app_id` and up to 16 typed key slots), the map of
-//! the embedded index's extents, and the optional embedded WAL extent.
+//! The superblock: two plaintext slots holding everything needed before
+//! unlock (app id, key slots, flags), the index extent map, and the
+//! embedded write-ahead log extent.
 //!
-//! Byte layout of a slot (little-endian, one 4 KiB page each):
+//! # Slots and updates
+//!
+//! Pages 0 and 1 hold superblock slots A and B; pages 2..=8 and 9..=15 hold
+//! their respective key-slot metadata areas ([`META_AREA_PAGES`] each).
+//! Each update encodes into the inactive slot with `generation + 1`, writes
+//! its metadata area (if non-empty), writes the 4 KiB superblock page, and
+//! syncs ([`Core::commit_superblock`](crate::pages::Core::commit_superblock)).
+//! Because the superblock stores the metadata area's length and SHA-256, a
+//! torn write leaves a slot that fails to decode and open falls back to the
+//! previous generation.
+//!
+//! The superblock is written on a writable open (`key_epoch + 1`,
+//! `clean = 0`), on a clean close (`clean = 1`), when the index extent map
+//! grows or an index extent moves, when the embedded log extent is
+//! created or grows, and by key slot and `INCOMPLETE` changes. Data commits
+//! never write it: they go through the index's write-ahead log, so the
+//! superblock cannot disagree with a committed transaction.
+//!
+//! # Layout
+//!
+//! [`RawSuperblock`], 3820 bytes ([`SUPERBLOCK_LEN`]), zero-padded to 4096:
 //!
 //! ```text
-//!    0  magic            [8]   "NVLHD\r\n\x1a"
-//!    8  format_version   u32
-//!   12  superblock_len   u32   bytes covered, crc included (3820)
-//!   16  required         u64
-//!   24  compat           u64
-//!   32  container_uuid   [16]
-//!   48  app_id           [16]  authenticated application identifier (0 = generic)
-//!   64  generation       u64
-//!   72  key_epoch        u32
-//!   76  clean            u8
-//!   77  key_mode         u8    0 open, 1 locked
-//!   78  key_slot_count   u8    1 for open; 1..=16 for locked
-//!   79  reserved         u8
-//!   80  next_slot_id     u32   monotonic next SlotId
-//!   84  wal_pages        u32   embedded WAL page count (0 if none)
-//!   88  wal_start        u64   embedded WAL start page (0 if none)
-//!   96  key_slots        [RawKeySlot; 16]   (16 * 132 = 2112 bytes)
-//! 2208  toc_count        u32
-//! 2212  toc_map          [(u64 start, u32 count); 128] (1536 bytes)
-//! 3748  meta_len         u32   bytes of the slot metadata area in use
-//! 3752  meta_hash        [32]  SHA-256 of those bytes
-//! 3784  auth             [32]  HMAC-SHA256 over 0..3784
-//! 3816  crc32c           u32   over 0..3816
+//! offset size field              notes
+//!    0     8  magic              MAGIC
+//!    8     4  format_version     u32, FORMAT_VERSION (1)
+//!   12     4  superblock_len     u32, 3820: bytes covered, crc32c included
+//!   16     8  required_features  u64; an unknown set bit refuses the open.
+//!                                bit 0 (0x1): INCOMPLETE
+//!   24     8  compat_features    u64; written 0, unknown bits ignored
+//!   32    16  container_uuid     random UUID v4 from creation; in every page's AAD
+//!   48    16  app_id             authenticated application id, all zero for none
+//!   64     8  generation         u64, starts at 1, +1 per superblock write
+//!   72     4  key_epoch          u32, starts at 1, +1 per writable open
+//!   76     1  clean              0 while open for writing, 1 after a clean close
+//!   77     1  key_mode           0 open, 1 locked
+//!   78     1  key_slot_count     1 when open; 1..=16 when locked
+//!   79     1  reserved           0
+//!   80     4  next_slot_id       u32, next SlotId to assign (starts at 1)
+//!   84     4  wal_pages          u32, embedded log extent pages (0 if none)
+//!   88     8  wal_start          u64, embedded log extent start page (0 if none)
+//!   96  2112  key_slots          16 x 132-byte RawKeySlot; unused entries zero
+//! 2208     4  toc_count          u32, entries in use in toc_map (0..=128)
+//! 2212  1536  toc_map            128 x (start_page u64, page_count u32); unused zero
+//! 3748     4  meta_len           u32, bytes in use of this slot's metadata area
+//! 3752    32  meta_hash          SHA-256 of those bytes (of "" when meta_len is 0)
+//! 3784    32  auth               HMAC-SHA256(sb_hmac_key, bytes 0..3784)
+//! 3816     4  crc32c             CRC-32C (Castagnoli) of bytes 0..3816
 //! ```
 //!
-//! Custom key slots keep their public metadata (credential ids, salts,
-//! sealed blobs) in a per-slot metadata area: pages 2..9 for the first
-//! superblock slot, 9..16 for the second, written before the superblock
-//! page that hashes them.
+//! `auth` covers the metadata area through `meta_hash`. `sb_hmac_key` is
+//! derived from the vault key ([`crate::crypto`]). Logical index page `L`
+//! is in the `toc_map` entry whose running page count covers it, at
+//! `start_page + (L - pages before the entry)`.
+//!
+//! # Key slots
+//!
+//! Each [`RawKeySlot`] is 132 bytes:
+//!
+//! ```text
+//! offset size field     notes
+//!    0     4  slot_id   u32, non-zero, stable for the slot's life
+//!    4     1  kind      0 open, 1 password, 2 raw key, 3 custom
+//!    5     1  reserved  0
+//!    6     2  meta_len  u16, custom slots: bytes of the metadata area it owns
+//!                       (0..=4096); 0 for the other kinds
+//!    8    60  wrapped   open: the vault key, then 28 zero bytes;
+//!                       locked kinds: nonce (12) || ciphertext (32) || tag (16),
+//!                       AES-256-GCM of the vault key under the slot's KEK, empty AAD
+//!   68    64  params    by kind, below
+//! ```
+//!
+//! `params` by kind:
+//!
+//! - Open (`key_mode` 0, exactly one slot): zero.
+//! - Password: [`RawPasswordParams`]: `algorithm` (16 bytes, the
+//!   [`KdfName`], UTF-8, NUL-padded), `salt` (16 bytes, random per slot),
+//!   `memory_cost_kib`, `time_cost`, `parallelism` (`u32` each), 20 zero
+//!   bytes. `KEK = KDF(password, salt, costs)` by the
+//!   [`PasswordKdf`] registered under that name; the costs mean what that
+//!   algorithm says. For `"argon2id"`: Argon2id v0x13, memory in KiB,
+//!   passes, lanes, 32-byte output. An unknown name still decodes; only
+//!   unlocking that slot with a password fails, with
+//!   [`Error::KdfUnavailable`].
+//! - Raw key: [`RawTaggedParams`]: a 16-byte [`SlotTag`] naming where the
+//!   key comes from (`"nvlhd-recovery"` is [`SlotTag::RECOVERY`]), 48 zero
+//!   bytes. The KEK is the caller's 32-byte key.
+//! - Custom: the same tagged layout, the tag naming the [`Unlocker`]. The
+//!   slot's public metadata is the next `meta_len` bytes of the metadata
+//!   area, which is the concatenation of the custom slots' metadata in slot
+//!   order. The KEK comes from the `Unlocker`.
+//!
+//! Open and locked slots never mix, and a locked container keeps at least
+//! one slot: removing the last one is refused.
+//!
+//! # Choosing and verifying a slot
+//!
+//! [`Superblock::decode`] rejects a slot when:
+//!
+//! - `magic` differs: [`Error::NotContainer`];
+//! - `format_version` is not 1, `required_features` has an unknown bit,
+//!   `key_mode` is not 0 or 1, or a slot's `kind` is unknown:
+//!   [`Error::Unsupported`];
+//! - `superblock_len` is not 3820, `crc32c` fails, `meta_len` exceeds
+//!   [`MAX_META_AREA_LEN`], `meta_hash` fails, the custom slots' `meta_len`s
+//!   do not sum to `meta_len`, an open container has other than one open
+//!   slot, a locked container has 0 or more than 16 slots, a slot id is 0,
+//!   or `toc_count` exceeds 128: [`Error::Corrupt`].
+//!
+//! The open then ([`Container::open_with`](crate::Container)):
+//!
+//! 1. Takes the decoded slot with the higher `generation`. If neither
+//!    decodes: [`Error::NotContainer`] when neither has the magic, else the
+//!    failing slot's error.
+//! 2. Refuses a different `app_id` than the caller asked for
+//!    ([`Error::AppIdMismatch`]), then `INCOMPLETE` unless the caller
+//!    allowed it ([`Error::Incomplete`]). No KDF has run yet.
+//! 3. Unlocks the vault key ([`KeySlots::unlock`]), trying each credential
+//!    in the order given against every slot it fits (passwords against
+//!    password slots, raw keys against raw-key slots with the same tag,
+//!    `Unlocker`s against custom slots with the same tag). Password slots
+//!    whose KDF is unregistered or exceeds the ceiling for its algorithm
+//!    are skipped. If [`Options::slot`](crate::Options::slot) names a
+//!    missing slot, open fails with
+//!    [`Error::NotFound`]`(`[`Entity::KeySlot`]`)`. If no slot fits, open
+//!    fails with [`Error::NoMatchingSlot`]. If every fitting slot fails,
+//!    open returns the most specific error seen: an `Unlocker` or KDF
+//!    failure, then [`Error::KdfUnavailable`], then
+//!    [`Error::KdfTooExpensive`], else [`Error::WrongKey`].
+//! 4. Verifies `auth` in constant time ([`Superblock::verify`]). A mismatch
+//!    is [`Error::Corrupt`]; there is no fallback to the other slot.
+//! 5. Takes the storage lock, and for a writable open writes the next
+//!    slot with `key_epoch + 1` and `clean = 0` before any arena page.
+//!
+//! # Design note: superblock extensions (not implemented)
+//!
+//! For metadata that must be readable before unlock and does not fit the
+//! slot (more than 16 key slots, post-quantum or threshold key wraps,
+//! pre-unlock display metadata, a whole-container Merkle root), the
+//! proposal is one contiguous arena extent referenced from the superblock
+//! with its hash. Data that can wait for unlock belongs in the index.
+//!
+//! - A required feature bit `FEATURE_SB_EXT = 1 << 1` (or a compat bit when
+//!   every record is optional) and a 48-byte descriptor in the slot's 276
+//!   spare bytes (3820..4096 is outside `auth` and `crc32c` today, so the
+//!   descriptor needs a new `superblock_len`): `ext_start: u64`,
+//!   `ext_pages: u32`, `ext_len: u32`, `ext_hash: [u8; 32]` (BLAKE3 of the
+//!   `ext_len` bytes). One contiguous read on `peek`/open, hash checked
+//!   before parsing; the hash under `auth` stops an older extent being
+//!   swapped in. Readers should cap `ext_len` (16 MiB) before allocating.
+//! - Contents: back-to-back records, 4-byte aligned: `flags: u16`,
+//!   `name_len: u8` (1..=255), `reserved: u8`, `payload_len: u32`, the
+//!   name (lowercase ASCII, digits, `.`, `-`, `_`), the payload. Names are
+//!   `nvlhd.*` for the crate and reverse-DNS for applications. Flag bit 0
+//!   marks a record required: an unknown required record refuses the open
+//!   with [`Error::Unsupported`]; an unknown optional one is skipped.
+//! - Updates use the same order as moving an index extent
+//!   ([`crate::maintenance::compact`]): claim a free range, write and sync
+//!   the new extent, commit the superblock, free the old extent in an index
+//!   transaction. A crash before the superblock commit leaves the old
+//!   extent in force; after it, the new one. Either way reconcile
+//!   ([`crate::maintenance::recover`]) returns the orphan.
+//!   `used_ranges`, `settle_arena_end` and compaction must treat the extent
+//!   as live, as they do the index and log extents.
+//!
+//! Open questions: whether the descriptor joins the authenticated range by
+//! growing `superblock_len` (a format change) or by a separate MAC, and
+//! whether a linked list of extents is ever needed (it is not proposed: it
+//! breaks the single A/B flip and costs a round trip per link on network
+//! storage).
 
 use std::fmt;
 use std::mem::{offset_of, size_of};
@@ -120,7 +258,7 @@ pub struct SlotInfo {
 pub enum SlotKind {
     /// No protection: the container opens without credentials.
     Open,
-    /// A password, stretched with a [`PasswordKdf`](crate::PasswordKdf)
+    /// A password, stretched with a [`PasswordKdf`]
     /// (Argon2id unless another was chosen).
     Password {
         /// The algorithm and costs it was made with.
@@ -836,7 +974,8 @@ pub struct KeySlot(pub(crate) SlotData);
 #[derive(Clone)]
 pub(crate) enum SlotData {
     /// No protection: the vault key is stored unwrapped in the superblock,
-    /// so anyone with the file can read the container (`docs/format.md` §6).
+    /// so anyone with the file can read the container (the threat model in
+    /// [`crate::crypto`]).
     Open { vault_key: Zeroizing<[u8; KEY_LEN]> },
     Locked {
         wrapped: [u8; WRAPPED_LEN],
@@ -863,8 +1002,9 @@ impl KeySlot {
     }
 
     /// A password slot another store already made: its key derivation
-    /// parameters, salt and wrapped key, in the same layout
-    /// (`nonce (12) || ciphertext (32) || tag (16)`, `docs/format.md` §2.2).
+    /// parameters, salt and wrapped key, in this crate's layout:
+    /// `nonce (12) || ciphertext (32) || tag (16)`, the vault key sealed with
+    /// AES-256-GCM under the password's key-encryption key, with no AAD.
     ///
     /// # Errors
     /// [`Error::Invalid`] if `wrapped` is not 60 bytes.
